@@ -18,7 +18,7 @@ use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppResult, Application, RequestId, ResultClass, SubmitError,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 const REQUEST_CREDITS: usize = 64;
@@ -28,6 +28,7 @@ const GATEWAY_FRAME_SLOTS: usize = 64;
 const FRAME_SLOT_BYTES: usize = 1024 * 1024;
 const WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const OWNER_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+const WAKE_TURN_BUDGET: usize = 64;
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -133,6 +134,7 @@ struct BridgeSender {
     issuer: u64,
     ingress: mpsc::Sender<BridgeRequest>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    wake: Arc<Notify>,
     credits: Arc<CreditPool>,
     command_pool: BytePool,
     result_pool: BytePool,
@@ -208,17 +210,21 @@ impl BridgeSender {
         };
 
         match self.ingress.try_send(request) {
-            Ok(()) => Ok(BridgeSubmission {
-                response,
-                delivery: DeliveryHandle {
-                    issuer: self.issuer,
-                    key,
-                    binding,
-                    delivery_live,
-                    receipt_sender: self.receipt_sender.clone(),
-                    armed: true,
-                },
-            }),
+            Ok(()) => {
+                self.wake.notify_one();
+                Ok(BridgeSubmission {
+                    response,
+                    delivery: DeliveryHandle {
+                        issuer: self.issuer,
+                        key,
+                        binding,
+                        delivery_live,
+                        receipt_sender: self.receipt_sender.clone(),
+                        wake: Arc::clone(&self.wake),
+                        armed: true,
+                    },
+                })
+            }
             Err(mpsc::error::TrySendError::Full(request)) => {
                 drop(request);
                 Err(AdmissionError::Capacity)
@@ -427,6 +433,7 @@ struct DeliveryHandle {
     binding: u64,
     delivery_live: Arc<AtomicBool>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    wake: Arc<Notify>,
     armed: bool,
 }
 
@@ -476,6 +483,7 @@ impl DeliveryHandle {
                 binding: self.binding,
                 outcome,
             },
+            &self.wake,
         );
     }
 }
@@ -497,6 +505,7 @@ struct WriterReceipt {
     binding: u64,
     delivery_live: Arc<AtomicBool>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    wake: Arc<Notify>,
 }
 
 impl std::fmt::Debug for WriterReceipt {
@@ -522,13 +531,19 @@ impl WriterReceipt {
                 binding: self.binding,
                 outcome,
             },
+            &self.wake,
         );
     }
 }
 
-fn send_receipt(sender: &mpsc::Sender<BoundWriterReceipt>, receipt: BoundWriterReceipt) {
+fn send_receipt(
+    sender: &mpsc::Sender<BoundWriterReceipt>,
+    receipt: BoundWriterReceipt,
+    wake: &Notify,
+) {
     match sender.try_send(receipt) {
-        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Ok(()) => wake.notify_one(),
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             debug_assert!(false, "bounded receipt capacity covers one per credit");
         }
@@ -569,6 +584,7 @@ struct BridgeOwner<A: Application> {
     ingress: mpsc::Receiver<BridgeRequest>,
     receipts: mpsc::Receiver<BoundWriterReceipt>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
     pending: HashMap<RequestOwnerKey, PendingRequest>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
@@ -600,6 +616,7 @@ fn bridge_channel<A: Application>(
     let closed = Arc::new(AtomicBool::new(false));
     let (ingress_tx, ingress_rx) = mpsc::channel(REQUEST_CREDITS);
     let (receipt_tx, receipt_rx) = mpsc::channel(REQUEST_CREDITS);
+    let wake = Arc::new(Notify::new());
 
     Ok((
         BridgeSender {
@@ -607,6 +624,7 @@ fn bridge_channel<A: Application>(
             issuer,
             ingress: ingress_tx,
             receipt_sender: receipt_tx.clone(),
+            wake: Arc::clone(&wake),
             credits: Arc::clone(&credits),
             command_pool,
             result_pool,
@@ -620,6 +638,7 @@ fn bridge_channel<A: Application>(
             ingress: ingress_rx,
             receipts: receipt_rx,
             receipt_sender: receipt_tx,
+            wake,
             closed,
             pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
@@ -651,6 +670,16 @@ impl<A: Application> BridgeOwner<A> {
 
     fn stop_ingress(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.ingress.close();
+        while let Ok(request) = self.ingress.try_recv() {
+            request.delivery_live.store(false, Ordering::Release);
+            let _ = request
+                .reply
+                .try_send(BridgeResponse::Rejected(Rejection::Submit(
+                    SubmitError::Closed,
+                )));
+            drop(request);
+        }
     }
 
     /// Run on the local application owner thread. The caller owns service
@@ -671,10 +700,40 @@ impl<A: Application> BridgeOwner<A> {
                     return;
                 }
                 _ = interval.tick() => {
+                    // Ticks always win over a pending coalesced wake, so a
+                    // continuously busy transport cannot delay C1 pumping.
                     self.pump(service);
+                }
+                _ = self.wake.notified() => {
+                    self.process_wake_turn();
                 }
             }
         }
+    }
+
+    /// Ingress and terminal delivery can be settled as soon as their bounded
+    /// channel reports activity. This turn does not pump the native service or
+    /// collect C1 completions; those remain tick-driven. The bounded channels
+    /// retain every event while Notify coalesces arbitrarily many wakeups.
+    fn process_wake_turn(&mut self) -> usize {
+        let mut processed = 0;
+        while processed < WAKE_TURN_BUDGET {
+            if let Ok(request) = self.ingress.try_recv() {
+                processed += 1;
+                self.submit_request(request, &mut BridgePumpReport::default());
+                continue;
+            }
+            if let Ok(receipt) = self.receipts.try_recv() {
+                processed += 1;
+                self.settle_receipt(receipt);
+                continue;
+            }
+            break;
+        }
+        if !self.ingress.is_empty() || !self.receipts.is_empty() {
+            self.wake.notify_one();
+        }
+        processed
     }
 
     fn is_drained(&self) -> bool {
@@ -799,6 +858,7 @@ impl<A: Application> BridgeOwner<A> {
                         binding: pending.binding,
                         delivery_live: Arc::clone(&pending.delivery_live),
                         receipt_sender: receipt_sender.clone(),
+                        wake: Arc::clone(&self.wake),
                     },
                 };
                 match pending.reply.try_send(response) {
@@ -856,15 +916,6 @@ impl<A: Application> BridgeOwner<A> {
 impl<A: Application> Drop for BridgeOwner<A> {
     fn drop(&mut self) {
         self.stop_ingress();
-        while let Ok(request) = self.ingress.try_recv() {
-            request.delivery_live.store(false, Ordering::Release);
-            let _ = request
-                .reply
-                .try_send(BridgeResponse::Rejected(Rejection::Submit(
-                    SubmitError::Closed,
-                )));
-            drop(request);
-        }
         debug_assert!(
             self.pending.is_empty(),
             "owner shutdown must consume accepted completions before dropping"
@@ -902,14 +953,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cm_app_service::{NativeCommandBackend, ShutdownProgress};
+    use cm_app_service::{NativeApplication, NativeCommandBackend, ShutdownProgress};
     use cm_core::application::{ApplicationMailbox, ImportFormat};
     use cm_platform::{WorkspaceGuard, WorkspaceLockError};
     use std::{
         cell::{Cell, RefCell},
         path::PathBuf,
         rc::Rc,
-        sync::atomic::AtomicU64,
+        sync::atomic::{AtomicU64, AtomicUsize},
         sync::mpsc as std_mpsc,
         thread,
         time::{Duration, Instant},
@@ -962,9 +1013,35 @@ mod tests {
         }
     }
 
+    struct ObservedApplication {
+        inner: NativeApplication,
+        submitted: std_mpsc::SyncSender<()>,
+    }
+
+    impl Application for ObservedApplication {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            let request_id = self.inner.submit(command)?;
+            let _ = self.submitted.try_send(());
+            Ok(request_id)
+        }
+
+        fn try_recv(&self) -> Option<AppEvent> {
+            self.inner.try_recv()
+        }
+    }
+
     struct ImmediateBackend;
     impl NativeCommandBackend for ImmediateBackend {
         fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+            Ok(AppResult::SessionClosed)
+        }
+    }
+
+    struct CountingBackend(Arc<AtomicUsize>);
+
+    impl NativeCommandBackend for CountingBackend {
+        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
             Ok(AppResult::SessionClosed)
         }
     }
@@ -1086,6 +1163,86 @@ mod tests {
         assert_eq!(sender.command_pool.used(), 0);
         assert_eq!(sender.frame_pool.used(), 0);
         assert!(lock(&sender.credits.active).is_empty());
+    }
+
+    #[test]
+    fn shutdown_closes_ingress_rejects_queued_requests_and_suppresses_late_receipts() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(71, app).unwrap();
+        let mut queued = admit(&sender, 71, 1);
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        assert!(sender.command_pool.used() > 0);
+
+        owner.stop_ingress();
+        assert!(
+            sender
+                .try_admit(key(71, 2), AppCommand::RequestControl)
+                .is_err()
+        );
+        assert!(matches!(
+            queued.response.try_recv(),
+            Ok(BridgeResponse::Rejected(Rejection::Submit(
+                SubmitError::Closed
+            )))
+        ));
+        drop(queued.delivery);
+        assert_eq!(owner.process_wake_turn(), 0);
+        assert!(owner.pending.is_empty());
+        assert!(owner.ingress.is_empty());
+        assert!(owner.receipts.is_empty());
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+    }
+
+    #[test]
+    fn concurrent_ingress_close_settles_every_successful_admission() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(72, app).unwrap();
+        let first = admit(&sender, 72, 99);
+        let concurrent_sender = sender.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let thread_barrier = Arc::clone(&barrier);
+        let (submission_tx, submission_rx) = std_mpsc::channel();
+        let producer = thread::spawn(move || {
+            thread_barrier.wait();
+            for index in 1..=32u128 {
+                if let Ok(submission) =
+                    concurrent_sender.try_admit(key(72, index), AppCommand::RequestControl)
+                {
+                    submission_tx
+                        .send(submission)
+                        .expect("test receiver remains available");
+                } else {
+                    break;
+                }
+            }
+        });
+
+        barrier.wait();
+        owner.stop_ingress();
+        producer.join().expect("producer exits after close race");
+        let mut accepted = vec![first];
+        accepted.extend(submission_rx);
+        assert!(!accepted.is_empty());
+        for submission in &mut accepted {
+            assert!(matches!(
+                submission.response.try_recv(),
+                Ok(BridgeResponse::Rejected(Rejection::Submit(
+                    SubmitError::Closed
+                )))
+            ));
+        }
+        drop(accepted); // stale delivery capabilities cannot enqueue receipts
+        assert_eq!(owner.process_wake_turn(), 0);
+        assert!(owner.pending.is_empty());
+        assert!(owner.ingress.is_empty());
+        assert!(owner.receipts.is_empty());
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
     }
 
     #[test]
@@ -1243,6 +1400,150 @@ mod tests {
         assert_eq!(report.bridge_operations, 0);
         assert_eq!(report.total_operations(), REQUEST_CREDITS);
         drop(queued);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingress_and_writer_receipts_wake_before_the_next_service_tick() {
+        let workspace = TempWorkspace::new();
+        let guard = WorkspaceGuard::acquire(&workspace.canonical())
+            .expect("acquire isolated test workspace");
+        let mut service = NativeApplicationService::start(guard, || Ok(ImmediateBackend))
+            .expect("start test service");
+        let (submitted_tx, submitted_rx) = std_mpsc::sync_channel(1);
+        let app = ObservedApplication {
+            inner: service.application(),
+            submitted: submitted_tx,
+        };
+        let (sender, mut owner) = bridge_channel(21, app).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let local = tokio::task::LocalSet::new();
+
+        local
+            .run_until(async move {
+                let owner_task = tokio::task::spawn_local(async move {
+                    owner.pump_interval_loop(&mut service, stop_rx).await;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !owner.is_drained() && Instant::now() < deadline {
+                        owner.pump(&mut service);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(owner.is_drained());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match service.poll_shutdown() {
+                            ShutdownProgress::WorkerFinished | ShutdownProgress::Finished => break,
+                            ShutdownProgress::Running if Instant::now() < deadline => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            ShutdownProgress::Running => panic!("service did not stop"),
+                        }
+                    }
+                    service.finish_shutdown().expect("finish service shutdown");
+                });
+
+                // Let the loop consume its immediate first tick; the next one
+                // is 16 ms away. Admission must reach Application::submit on
+                // the coalesced wake path before that cadence boundary.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let mut submission = admit(&sender, 21, 1);
+                tokio::time::timeout(OWNER_PUMP_INTERVAL / 2, async {
+                    loop {
+                        if submitted_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("ingress wake submits before the next service tick");
+
+                let response =
+                    tokio::time::timeout(OWNER_PUMP_INTERVAL * 4, submission.response.recv())
+                        .await
+                        .expect("service ticks continue while the request completes")
+                        .expect("completion is delivered");
+                let BridgeResponse::Completed { writer_receipt, .. } = response else {
+                    panic!("request should complete through C1");
+                };
+                assert!(submission.delivery.written(writer_receipt));
+                tokio::time::timeout(OWNER_PUMP_INTERVAL / 2, async {
+                    while !lock(&sender.credits.active).is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("writer receipt settles before the next service tick");
+                assert_eq!(sender.frame_pool.used(), 0);
+
+                let _ = stop_tx.send(());
+                owner_task.await.expect("owner loop and shutdown complete");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn continuous_coalesced_wakes_do_not_starve_service_ticks() {
+        let workspace = TempWorkspace::new();
+        let owner_path = workspace.canonical();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let observed_executions = Arc::clone(&executions);
+        let guard = WorkspaceGuard::acquire(&owner_path).expect("acquire isolated test workspace");
+        let mut service = NativeApplicationService::start(guard, move || {
+            Ok(CountingBackend(observed_executions))
+        })
+        .expect("start counting test backend");
+        let (sender, mut owner) = bridge_channel(22, service.application()).unwrap();
+        let wake_storm = Arc::clone(&owner.wake);
+        let observed_executions = Arc::clone(&executions);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let local = tokio::task::LocalSet::new();
+
+        local
+            .run_until(async move {
+                let storm = tokio::task::spawn_local(async move {
+                    loop {
+                        wake_storm.notify_one();
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let owner_task = tokio::task::spawn_local(async move {
+                    owner.pump_interval_loop(&mut service, stop_rx).await;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !owner.is_drained() && Instant::now() < deadline {
+                        let report = owner.pump(&mut service);
+                        assert!(report.total_operations() <= REQUEST_CREDITS);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(owner.is_drained());
+                    let shutdown_deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match service.poll_shutdown() {
+                            ShutdownProgress::WorkerFinished | ShutdownProgress::Finished => break,
+                            ShutdownProgress::Running if Instant::now() < shutdown_deadline => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            ShutdownProgress::Running => panic!("service did not stop"),
+                        }
+                    }
+                    service.finish_shutdown().expect("finish service shutdown");
+                });
+
+                let submission = admit(&sender, 22, 1);
+                drop(submission); // exercise a receipt wake while C1 work remains tick-driven
+                tokio::time::timeout(Duration::from_millis(250), async {
+                    while observed_executions.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("coalesced wake traffic does not starve the 16 ms service tick");
+
+                storm.abort();
+                let _ = stop_tx.send(());
+                owner_task.await.expect("owner loop and shutdown complete");
+            })
+            .await;
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
     }
 
     #[test]
