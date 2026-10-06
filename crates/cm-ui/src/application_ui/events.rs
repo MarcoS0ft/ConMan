@@ -7,10 +7,20 @@ use super::PendingUiAction;
 
 pub(super) const MAX_EVENTS_PER_TICK: usize = 64;
 
+#[cfg(test)]
 pub(super) fn drain_events(
     application: &dyn cm_core::application::Application,
     state: &super::SharedUiState,
     weak: &slint::Weak<crate::AppWindow>,
+) {
+    drain_events_with_observer(application, state, weak, None);
+}
+
+pub(super) fn drain_events_with_observer(
+    application: &dyn cm_core::application::Application,
+    state: &super::SharedUiState,
+    weak: &slint::Weak<crate::AppWindow>,
+    preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
     let Some(ui) = weak.upgrade() else { return };
     for _ in 0..MAX_EVENTS_PER_TICK {
@@ -19,7 +29,7 @@ pub(super) fn drain_events(
         };
         match event {
             AppEvent::Completed { request_id, result } => {
-                handle_completion(&ui, state, request_id, result);
+                handle_completion(&ui, state, request_id, result, preferences_observer);
             }
             AppEvent::Notification(notification) => handle_notification(&ui, state, notification),
         }
@@ -31,13 +41,14 @@ pub(super) fn handle_completion(
     shared: &super::state::SharedUiState,
     request_id: RequestId,
     result: Result<AppResult, AppError>,
+    preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
     let action = shared.borrow_mut().pending.remove(&request_id);
     let Some(action) = action else { return };
     // Keep the query wrapper until its result is classified. It carries the
     // original ID needed to settle the request, and a query failure must not
     // be mistaken for another transport failure of the original operation.
-    handle_action(ui, shared, request_id, action, result);
+    handle_action(ui, shared, request_id, action, result, preferences_observer);
 }
 
 fn handle_action(
@@ -46,10 +57,11 @@ fn handle_action(
     request_id: RequestId,
     action: PendingUiAction,
     result: Result<AppResult, AppError>,
+    preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
     match (action, result) {
         (PendingUiAction::Bootstrap, Ok(AppResult::Bootstrap(value))) => {
-            install_bootstrap(ui, shared, value);
+            install_bootstrap(ui, shared, value, preferences_observer);
         }
         (PendingUiAction::RefreshWorkspace, Ok(AppResult::Workspace(value))) => {
             install_workspace(ui, shared, value);
@@ -179,26 +191,28 @@ fn handle_action(
             PendingUiAction::SetPreferences { generation },
             Ok(AppResult::MutationCommitted { revision, result }),
         ) => {
-            super::preferences::settled(
+            settle_preferences(
                 ui,
                 shared,
                 request_id,
                 generation,
                 Ok(result),
                 Some(revision),
+                preferences_observer,
             );
         }
         (
             PendingUiAction::SetPreferences { generation },
             Ok(AppResult::MutationOutcome(MutationOutcome::Committed { revision, result })),
         ) => {
-            super::preferences::settled(
+            settle_preferences(
                 ui,
                 shared,
                 request_id,
                 generation,
                 Ok(result),
                 Some(revision),
+                preferences_observer,
             );
         }
         (
@@ -214,13 +228,14 @@ fn handle_action(
             ) {
                 require_refresh(ui, shared);
             }
-            super::preferences::settled(
+            settle_preferences(
                 ui,
                 shared,
                 request_id,
                 generation,
                 Err(error),
                 Some(current_revision),
+                preferences_observer,
             );
         }
         (
@@ -239,13 +254,14 @@ fn handle_action(
             Ok(AppResult::MutationOutcome(MutationOutcome::Unknown { .. })),
         ) => {
             require_refresh(ui, shared);
-            super::preferences::settled(
+            settle_preferences(
                 ui,
                 shared,
                 request_id,
                 generation,
                 Err(AppError::TransportUncertain { request_id }),
                 None,
+                preferences_observer,
             );
         }
         (
@@ -268,7 +284,15 @@ fn handle_action(
             ) {
                 require_refresh(ui, shared);
             }
-            super::preferences::settled(ui, shared, request_id, generation, Err(error), None);
+            settle_preferences(
+                ui,
+                shared,
+                request_id,
+                generation,
+                Err(error),
+                None,
+                preferences_observer,
+            );
         }
         (
             PendingUiAction::Mutation { editor },
@@ -359,7 +383,7 @@ fn handle_action(
             Ok(AppResult::MutationCommitted { .. })
             | Ok(AppResult::MutationOutcome(MutationOutcome::Committed { .. }))
             | Ok(AppResult::MutationOutcome(MutationOutcome::Failed { .. })) => {
-                handle_action(ui, shared, original, *action, result);
+                handle_action(ui, shared, original, *action, result, preferences_observer);
             }
             _ => settle_uncertain_action(
                 ui,
@@ -450,16 +474,18 @@ fn settle_uncertain_action(
         PendingUiAction::MoveOrderedItem { .. } => {
             super::workspace::stop_order_plan(ui, shared);
         }
-        PendingUiAction::SetPreferences { generation } => super::preferences::settled(
-            ui,
-            shared,
-            original,
-            generation,
-            Err(AppError::TransportUncertain {
-                request_id: original,
-            }),
-            None,
-        ),
+        PendingUiAction::SetPreferences { generation } => {
+            let _ = super::preferences::settled(
+                ui,
+                shared,
+                original,
+                generation,
+                Err(AppError::TransportUncertain {
+                    request_id: original,
+                }),
+                None,
+            );
+        }
         PendingUiAction::Bootstrap | PendingUiAction::RefreshWorkspace => {
             super::push_toast(ui, shared, message);
         }
@@ -526,6 +552,7 @@ fn install_bootstrap(
     ui: &crate::AppWindow,
     shared: &super::state::SharedUiState,
     value: cm_core::application::BootstrapDto,
+    preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
     let workspace = value.workspace.clone();
     let preferences = value.preferences.clone();
@@ -539,11 +566,31 @@ fn install_bootstrap(
     }
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
+    if let Some(observer) = preferences_observer {
+        observer(&preferences);
+    }
     ui.set_workspace_loading(false);
     ui.set_workspace_load_error("".into());
     ui.set_workspace_refresh_required(false);
     ui.set_workspace_refresh_pending(false);
     super::preferences::after_workspace_refresh(ui, shared);
+}
+
+fn settle_preferences(
+    ui: &crate::AppWindow,
+    shared: &super::state::SharedUiState,
+    request_id: RequestId,
+    generation: u64,
+    result: Result<MutationResult, AppError>,
+    revision: Option<cm_core::application::WorkspaceRevision>,
+    preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
+) {
+    if let Some(value) =
+        super::preferences::settled(ui, shared, request_id, generation, result, revision)
+        && let Some(observer) = preferences_observer
+    {
+        observer(&value);
+    }
 }
 
 fn install_workspace(
@@ -816,6 +863,35 @@ mod tests {
         }
     }
 
+    fn bootstrap(preferences: GatewayPreferences) -> cm_core::application::BootstrapDto {
+        cm_core::application::BootstrapDto {
+            workspace_revision: WorkspaceRevision(3),
+            capabilities: vec![],
+            workspace: WorkspaceDto {
+                revision: WorkspaceRevision(3),
+                connections: vec![],
+                groups: vec![],
+                credentials: vec![],
+                credential_folders: vec![],
+            },
+            preferences,
+            sessions: vec![],
+            limits: cm_core::application::EffectiveLimits {
+                max_sessions: 8,
+                max_rdp_sessions: 2,
+                max_rdp_width: 4096,
+                max_rdp_height: 2160,
+                max_rdp_aggregate_pixels: 32_000_000,
+                max_terminal_cols: 400,
+                max_terminal_rows: 200,
+                max_terminal_history_bytes: 1_000_000,
+                max_import_bytes: 1_000_000,
+                max_clipboard_bytes: 1_000_000,
+                max_secret_bytes: 64_000,
+            },
+        }
+    }
+
     fn submit_action(
         app: &TestApplication,
         state: &super::super::SharedUiState,
@@ -888,6 +964,21 @@ mod tests {
             .enqueue_completion(request, result)
             .unwrap();
         drain_events(app, state, &ui.as_weak());
+    }
+
+    fn deliver_with_observer(
+        app: &TestApplication,
+        ui: &crate::AppWindow,
+        state: &super::super::SharedUiState,
+        request: RequestId,
+        result: Result<AppResult, AppError>,
+        observer: &dyn Fn(&GatewayPreferences),
+    ) {
+        app.mailbox
+            .borrow_mut()
+            .enqueue_completion(request, result)
+            .unwrap();
+        drain_events_with_observer(app, state, &ui.as_weak(), Some(observer));
     }
 
     #[test]
@@ -1406,7 +1497,14 @@ mod tests {
             state.preference_generation = 2;
             state.preferences_in_flight = Some((first, 1));
         }
-        deliver(
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_values = observed.clone();
+        let state_for_observer = shared.clone();
+        let observer = move |value: &GatewayPreferences| {
+            assert!(state_for_observer.try_borrow_mut().is_ok());
+            observed_values.borrow_mut().push(value.clone());
+        };
+        deliver_with_observer(
             &app,
             &ui,
             &shared,
@@ -1415,6 +1513,7 @@ mod tests {
                 revision: WorkspaceRevision(2),
                 result: MutationResult::Preferences(older),
             })),
+            &observer,
         );
         let state = shared.borrow();
         assert_eq!(state.preferences.as_ref().unwrap().font_size, 12);
@@ -1426,6 +1525,140 @@ mod tests {
                 .values()
                 .any(|action| matches!(action, PendingUiAction::SetPreferences { generation: 2 }))
         );
+        drop(state);
+        assert_eq!(observed.borrow().len(), 1);
+        assert_eq!(observed.borrow()[0].font_size, 12);
+    }
+
+    #[test]
+    fn preference_observer_ignores_failures_and_workspace_refreshes() {
+        let (ui, app, shared) = setup();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_values = observed.clone();
+        let observer = move |value: &GatewayPreferences| {
+            observed_values.borrow_mut().push(value.clone());
+        };
+        let request = submit_action(
+            &app,
+            &shared,
+            PendingUiAction::SetPreferences { generation: 1 },
+        );
+        {
+            let mut state = shared.borrow_mut();
+            state.preferences = Some(prefs());
+            state.desired_preferences = Some(prefs());
+            state.preference_generation = 1;
+            state.preferences_in_flight = Some((request, 1));
+        }
+        deliver_with_observer(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Err(AppError::PersistenceFailed),
+            &observer,
+        );
+        let refresh = submit_action(&app, &shared, PendingUiAction::RefreshWorkspace);
+        deliver_with_observer(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(WorkspaceDto {
+                revision: WorkspaceRevision(2),
+                connections: vec![],
+                groups: vec![],
+                credentials: vec![],
+                credential_folders: vec![],
+            })),
+            &observer,
+        );
+        assert!(observed.borrow().is_empty());
+    }
+
+    #[test]
+    fn preference_observer_receives_bootstrap_after_state_borrow_ends() {
+        let (ui, app, shared) = setup();
+        let request = submit_action(&app, &shared, PendingUiAction::Bootstrap);
+        let expected = prefs();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_values = observed.clone();
+        let state_for_observer = shared.clone();
+        let observer = move |value: &GatewayPreferences| {
+            assert!(state_for_observer.try_borrow_mut().is_ok());
+            observed_values.borrow_mut().push(value.clone());
+        };
+        deliver_with_observer(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Ok(AppResult::Bootstrap(bootstrap(expected.clone()))),
+            &observer,
+        );
+        assert_eq!(observed.borrow().as_slice(), &[expected]);
+    }
+
+    #[test]
+    fn preference_observer_runs_for_query_confirmed_committed_value() {
+        let (ui, app, shared) = setup();
+        let request = submit_action(
+            &app,
+            &shared,
+            PendingUiAction::SetPreferences { generation: 1 },
+        );
+        let mut submitted = prefs();
+        submitted.font_size = 12;
+        let mut newer_draft = prefs();
+        newer_draft.font_size = 19;
+        {
+            let mut state = shared.borrow_mut();
+            state.preferences = Some(prefs());
+            state.desired_preferences = Some(newer_draft.clone());
+            state.preference_generation = 2;
+            state.preferences_in_flight = Some((request, 1));
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_values = observed.clone();
+        let state_for_observer = shared.clone();
+        let observer = move |value: &GatewayPreferences| {
+            assert!(state_for_observer.try_borrow_mut().is_ok());
+            observed_values.borrow_mut().push(value.clone());
+        };
+        deliver_with_observer(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Err(AppError::TransportUncertain {
+                request_id: request,
+            }),
+            &observer,
+        );
+        let query = shared
+            .borrow()
+            .pending
+            .iter()
+            .find_map(|(id, action)| {
+                matches!(action, PendingUiAction::QueryOutcome { original, .. } if *original == request)
+                    .then_some(*id)
+            })
+            .unwrap();
+        deliver_with_observer(
+            &app,
+            &ui,
+            &shared,
+            query,
+            Ok(AppResult::MutationOutcome(MutationOutcome::Committed {
+                revision: WorkspaceRevision(2),
+                result: MutationResult::Preferences(submitted.clone()),
+            })),
+            &observer,
+        );
+        assert_eq!(observed.borrow().as_slice(), &[submitted.clone()]);
+        assert_eq!(shared.borrow().preferences, Some(submitted));
+        assert_eq!(shared.borrow().desired_preferences, Some(newer_draft));
+        assert_eq!(shared.borrow().preferences_in_flight.unwrap().1, 2);
     }
 
     #[test]

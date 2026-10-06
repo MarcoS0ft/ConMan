@@ -153,28 +153,30 @@ pub(super) fn settled(
     generation: u64,
     result: Result<MutationResult, AppError>,
     revision: Option<cm_core::application::WorkspaceRevision>,
-) {
+) -> Option<GatewayPreferences> {
     let mut authoritative = None;
     let mut next_value = None;
     let mut error_text = None;
     {
         let mut state = shared.borrow_mut();
         if state.preferences_in_flight != Some((request_id, generation)) {
-            return;
+            return None;
         }
         state.preferences_in_flight = None;
         if let Some(revision) = revision {
             state.revision = Some(revision);
         }
         match result {
-            Ok(MutationResult::Preferences(value)) if generation == state.preference_generation => {
+            Ok(MutationResult::Preferences(value)) => {
                 state.preferences = Some(value.clone());
-                state.desired_preferences = None;
                 authoritative = Some(value);
+                if generation == state.preference_generation {
+                    state.desired_preferences = None;
+                } else {
+                    next_value = state.desired_preferences.clone();
+                }
             }
-            Ok(MutationResult::Preferences(_)) | Ok(_)
-                if generation != state.preference_generation =>
-            {
+            Ok(_) if generation != state.preference_generation => {
                 next_value = state.desired_preferences.clone();
             }
             Err(error) if generation != state.preference_generation => {
@@ -206,8 +208,8 @@ pub(super) fn settled(
         }
     }
     ui.set_preferences_saving(false);
-    if let Some(value) = authoritative {
-        install_preferences(ui, &value, shared);
+    if let Some(value) = authoritative.as_ref() {
+        install_preferences(ui, value, shared);
     }
     if let Some(error) = error_text {
         ui.set_preferences_save_error(error.into());
@@ -215,6 +217,7 @@ pub(super) fn settled(
     if let Some(value) = next_value {
         submit_latest(ui, shared, value);
     }
+    authoritative
 }
 
 pub(super) fn after_workspace_refresh(ui: &crate::AppWindow, shared: &SharedUiState) {

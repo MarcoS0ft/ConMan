@@ -2,10 +2,10 @@
 //!
 //! This module contains only UI-owned state and port commands. It does not
 //! name repositories, machine configuration, sessions, or platform adapters.
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc};
 
-use cm_core::application::{AppCommand, Application, RequestId, SubmitError};
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use cm_core::application::{AppCommand, Application, GatewayPreferences, RequestId, SubmitError};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
 
@@ -17,7 +17,7 @@ mod workspace;
 use state::{EditorCorrelation, SharedUiState, UiState};
 
 const MAX_ACCEPTED: usize = 64;
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(16);
+type PreferencesObserver = Rc<dyn Fn(&GatewayPreferences)>;
 
 /// Platform-neutral inputs for common workspace and preference UI.
 #[derive(Clone)]
@@ -38,6 +38,7 @@ impl std::fmt::Debug for CommonApplicationUiConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAttachError {
     BootstrapSubmit(SubmitError),
+    PreferencesObserverRegistrationClosed,
 }
 
 #[derive(Debug, Clone)]
@@ -67,13 +68,14 @@ pub(super) struct CommittedEditor {
     pub result: cm_core::application::MutationResult,
 }
 
-/// Keeps the shared port state, event timer and Toast model alive for a window.
+/// Keeps the shared port state and Toast model alive for a window.
 pub struct ApplicationUiController {
     _config: CommonApplicationUiConfig,
     pub(super) state: SharedUiState,
     _ui: slint::Weak<AppWindow>,
-    _timer: Timer,
     _toast_model: Rc<VecModel<ToastEntry>>,
+    preferences_observer: Option<PreferencesObserver>,
+    first_poll_started: bool,
 }
 
 impl std::fmt::Debug for ApplicationUiController {
@@ -113,24 +115,13 @@ pub fn attach_application_ui(
         .pending
         .insert(bootstrap_id, PendingUiAction::Bootstrap);
 
-    let weak = window.as_weak();
-    let event_config = config.clone();
-    let event_state = state.clone();
-    let timer = Timer::default();
-    timer.start(TimerMode::Repeated, UI_POLL_INTERVAL, move || {
-        let Some(window) = weak.upgrade() else { return };
-        // The controller's normal timer retains this `Application`; the event
-        // drain handles at most 64 completions/notifications per UI tick.
-        events::drain_events(event_config.application.as_ref(), &event_state, &weak);
-        let _ = window;
-    });
-
     Ok(ApplicationUiController {
         _config: config,
         state,
         _ui: window.as_weak(),
-        _timer: timer,
         _toast_model: toast_model,
+        preferences_observer: None,
+        first_poll_started: false,
     })
 }
 
@@ -216,6 +207,32 @@ pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
 }
 
 impl ApplicationUiController {
+    /// Register one observer for authoritative common preference installs.
+    /// Registration is closed when the first poll begins so bootstrap results
+    /// cannot be applied before native projection is ready.
+    pub fn observe_preferences(
+        &mut self,
+        observer: Rc<dyn Fn(&GatewayPreferences)>,
+    ) -> Result<(), UiAttachError> {
+        if self.first_poll_started {
+            return Err(UiAttachError::PreferencesObserverRegistrationClosed);
+        }
+        self.preferences_observer = Some(observer);
+        Ok(())
+    }
+
+    /// Apply at most 64 queued C1 events. The owning root calls this from its
+    /// UI timer; the common controller does not create or retain a timer.
+    pub fn poll(&mut self) {
+        self.first_poll_started = true;
+        events::drain_events_with_observer(
+            self._config.application.as_ref(),
+            &self.state,
+            &self._ui,
+            self.preferences_observer.as_deref(),
+        );
+    }
+
     /// Current revision, useful to diagnostics and focused controller tests.
     pub fn workspace_revision(&self) -> Option<cm_core::application::WorkspaceRevision> {
         self.state.borrow().revision
@@ -223,5 +240,93 @@ impl ApplicationUiController {
 
     pub fn pending_requests(&self) -> usize {
         self.state.borrow().pending.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use cm_core::application::{
+        AppCommand, AppEvent, AppNotification, Application, ApplicationMailbox, RequestId,
+        ResultClass, SubmitError,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TestApplication(RefCell<ApplicationMailbox>);
+
+    impl Application for TestApplication {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            let result_class = if matches!(
+                command,
+                AppCommand::Bootstrap | AppCommand::ListWorkspace | AppCommand::QueryOutcome { .. }
+            ) {
+                ResultClass::Workspace
+            } else {
+                ResultClass::Standard
+            };
+            let mut mailbox = self.0.borrow_mut();
+            let id = mailbox.accept(command)?;
+            mailbox.reserve_result(id, result_class)?;
+            Ok(id)
+        }
+
+        fn try_recv(&self) -> Option<AppEvent> {
+            self.0.borrow_mut().try_recv()
+        }
+    }
+
+    fn attach_for_test() -> (Rc<TestApplication>, AppWindow, ApplicationUiController) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let window = AppWindow::new().expect("AppWindow::new");
+        let controller = attach_application_ui(
+            &window,
+            CommonApplicationUiConfig {
+                application: app.clone(),
+                build_identity: BuildIdentity::default(),
+            },
+        )
+        .expect("application bootstrap is accepted");
+        (app, window, controller)
+    }
+
+    #[test]
+    fn poll_is_explicit_bounded_and_closes_observer_registration() {
+        let (app, _window, mut controller) = attach_for_test();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_values = observed.clone();
+        controller
+            .observe_preferences(Rc::new(move |value| {
+                observed_values.borrow_mut().push(value.clone());
+            }))
+            .unwrap();
+
+        for _ in 0..65 {
+            app.0
+                .borrow_mut()
+                .enqueue_notification(AppNotification::ApplicationFailure {
+                    reason: cm_core::application::ApplicationFailureKind::ServiceStopping,
+                })
+                .unwrap();
+        }
+        // The attached controller has no private timer that consumes queued
+        // events behind the root's back.
+        assert_eq!(controller.state.borrow().toast_next_id, 1);
+        assert_eq!(controller.pending_requests(), 1); // Bootstrap remains pending.
+        assert!(observed.borrow().is_empty());
+
+        controller.poll();
+        assert_eq!(controller.state.borrow().toast_next_id, 65);
+        assert_eq!(controller.pending_requests(), 1);
+        assert_eq!(
+            controller.observe_preferences(Rc::new(|_| {})),
+            Err(UiAttachError::PreferencesObserverRegistrationClosed)
+        );
+
+        controller.poll();
+        assert_eq!(controller.state.borrow().toast_next_id, 66);
     }
 }
