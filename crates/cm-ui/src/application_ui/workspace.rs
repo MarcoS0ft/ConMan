@@ -645,93 +645,6 @@ fn profile_settings(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cm_core::LocalSettings;
-
-    fn profile_form() -> ConnProfile {
-        ConnProfile {
-            id: "41".into(),
-            name: "Renamed local profile".into(),
-            group_id: "".into(),
-            kind: 3,
-            host: "".into(),
-            port: "22".into(),
-            username: "".into(),
-            auth_method: 0,
-            selected_cred_idx: 0,
-            effective_cred_name: "".into(),
-            effective_cred_username: "".into(),
-            effective_inherited: false,
-            selected_group_idx: 0,
-            rdp_domain: "".into(),
-            rdp_resolution: "1280x720".into(),
-            cred_mode: 0,
-            inline_password: "".into(),
-            inline_has_secret: false,
-        }
-    }
-
-    #[test]
-    fn renaming_local_profile_preserves_program_args_working_dir_and_env() {
-        let original = LocalSettings {
-            program: Some("/opt/tools/diagnostic-shell".into()),
-            args: vec!["--profile".into(), "production".into()],
-            working_dir: Some("/srv/workspace".into()),
-            env: vec![("TERM".into(), "xterm-256color".into())],
-        };
-        let existing = Connection::new(
-            ConnectionId::new(41),
-            None,
-            "Old name".into(),
-            ConnectionKind::LocalTerminal,
-            ConnectionSettings::Local(original.clone()),
-            None,
-            0,
-            10,
-            11,
-        )
-        .unwrap();
-
-        let updated = profile_settings(
-            &profile_form(),
-            ConnectionKind::LocalTerminal,
-            Some(&existing),
-        )
-        .unwrap();
-        assert_eq!(updated, ConnectionSettings::Local(original));
-
-        // A new Local profile or a kind change starts with fresh local
-        // settings rather than borrowing another profile's launch behavior.
-        assert_eq!(
-            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, None).unwrap(),
-            ConnectionSettings::Local(LocalSettings::default())
-        );
-        let ssh = Connection::new(
-            ConnectionId::new(42),
-            None,
-            "SSH".into(),
-            ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "host".into(),
-                port: 22,
-                username: "user".into(),
-                auth_method: SshAuthMethod::Password,
-            }),
-            None,
-            0,
-            10,
-            11,
-        )
-        .unwrap();
-        assert_eq!(
-            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, Some(&ssh),).unwrap(),
-            ConnectionSettings::Local(LocalSettings::default())
-        );
-    }
-}
-
 fn wire_new_group(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let state = shared.clone();
@@ -1600,4 +1513,91 @@ fn _shared_names_model(items: Vec<String>) -> ModelRc<SharedString> {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_core::LocalSettings;
+
+    fn profile_form() -> ConnProfile {
+        ConnProfile {
+            id: "41".into(),
+            name: "Renamed local profile".into(),
+            group_id: "".into(),
+            kind: 3,
+            host: "".into(),
+            port: "22".into(),
+            username: "".into(),
+            auth_method: 0,
+            selected_cred_idx: 0,
+            effective_cred_name: "".into(),
+            effective_cred_username: "".into(),
+            effective_inherited: false,
+            selected_group_idx: 0,
+            rdp_domain: "".into(),
+            rdp_resolution: "1280x720".into(),
+            cred_mode: 0,
+            inline_password: "".into(),
+            inline_has_secret: false,
+        }
+    }
+
+    #[test]
+    fn renaming_local_profile_preserves_program_args_working_dir_and_env() {
+        let original = LocalSettings {
+            program: Some("/opt/tools/diagnostic-shell".into()),
+            args: vec!["--profile".into(), "production".into()],
+            working_dir: Some("/srv/workspace".into()),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+        };
+        let existing = Connection::new(
+            ConnectionId::new(41),
+            None,
+            "Old name".into(),
+            ConnectionKind::LocalTerminal,
+            ConnectionSettings::Local(original.clone()),
+            None,
+            0,
+            10,
+            11,
+        )
+        .unwrap();
+
+        let updated = profile_settings(
+            &profile_form(),
+            ConnectionKind::LocalTerminal,
+            Some(&existing),
+        )
+        .unwrap();
+        assert_eq!(updated, ConnectionSettings::Local(original));
+
+        // A new Local profile or a kind change starts with fresh local
+        // settings rather than borrowing another profile's launch behavior.
+        assert_eq!(
+            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, None).unwrap(),
+            ConnectionSettings::Local(LocalSettings::default())
+        );
+        let ssh = Connection::new(
+            ConnectionId::new(42),
+            None,
+            "SSH".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings {
+                host: "host".into(),
+                port: 22,
+                username: "user".into(),
+                auth_method: SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            10,
+            11,
+        )
+        .unwrap();
+        assert_eq!(
+            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, Some(&ssh),).unwrap(),
+            ConnectionSettings::Local(LocalSettings::default())
+        );
+    }
 }
