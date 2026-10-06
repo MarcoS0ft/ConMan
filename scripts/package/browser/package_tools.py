@@ -11,15 +11,17 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 import stamp
 
 MAX_ROUTE_BYTES = 1024
 MAX_ASSETS = 512
+MAX_GENERATED_FILES = 1024
+MAX_TREE_ENTRIES = 2048
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_PACKAGE_BYTES = 128 * 1024 * 1024
+MAX_SCANNER_OUTPUT_BYTES = 512 * 1024 + 16 * 1024
 MAX_PRIVATE_INDEX_BYTES = 128 * 1024
 MAX_PUBLIC_MANIFEST_BYTES = 64 * 1024
 MAX_PUBLIC_DIGESTS = 513
@@ -165,7 +167,7 @@ def read_regular(root: Path, relative: str, limit: int = MAX_FILE_BYTES) -> byte
         os.close(fd)
 
 
-def regular_tree_files(root_input: Path) -> set[str]:
+def regular_tree_inventory(root_input: Path, *, generated: bool = False) -> dict[str, int]:
     try:
         root_stat = os.lstat(root_input)
     except OSError as exc:
@@ -173,21 +175,70 @@ def regular_tree_files(root_input: Path) -> set[str]:
     if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
         fail("generated package directory must be a real directory")
     root = root_input.resolve(strict=True)
-    found: set[str] = set()
-    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        directory_path = Path(directory)
-        for name in list(dirnames):
-            path = directory_path / name
-            mode = os.lstat(path).st_mode
-            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-                fail(f"generated output contains a symlink or special directory: {path}")
-        for name in filenames:
-            path = directory_path / name
-            mode = os.lstat(path).st_mode
-            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-                fail(f"generated output contains a symlink or special file: {path}")
-            found.add(path.relative_to(root).as_posix())
+    found: dict[str, int] = {}
+    pending: list[tuple[Path, str]] = [(root, "")]
+    entries_seen = 0
+    generated_bytes = 0
+    runtime_files = 0
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    entries_seen += 1
+                    if entries_seen > MAX_TREE_ENTRIES:
+                        fail(f"package input inventory exceeds {MAX_TREE_ENTRIES} entries")
+                    relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                    if not valid_rel_file(relative):
+                        fail(f"package input path is not canonical: {relative!r}")
+                    if generated and not valid_route("/assets/pkg/" + relative):
+                        fail(f"generated route exceeds the frozen path policy: {relative!r}")
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISLNK(mode):
+                        fail(f"package input contains a symlink: {relative}")
+                    if stat.S_ISDIR(mode):
+                        pending.append((Path(entry.path), relative))
+                        continue
+                    if not stat.S_ISREG(mode):
+                        fail(f"package input contains a special file: {relative}")
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_size > MAX_FILE_BYTES:
+                        fail(f"package input exceeds the 64 MiB file cap: {relative}")
+                    if len(found) >= (MAX_GENERATED_FILES if generated else MAX_ASSETS + 3):
+                        fail("generated output file inventory exceeds its finite count bound" if generated else "package contains too many files")
+                    found[relative] = info.st_size
+                    if generated:
+                        generated_bytes += info.st_size
+                        if generated_bytes > MAX_PACKAGE_BYTES:
+                            fail("generated output exceeds the 128 MiB aggregate input bound")
+                        if not relative.endswith(".d.ts") and not relative.endswith(".map"):
+                            runtime_files += 1
+                            if runtime_files > MAX_ASSETS:
+                                fail("generated runtime asset/module count exceeds 512")
+        except OSError as exc:
+            fail(f"cannot inventory package input directory {directory}: {exc}")
     return found
+
+
+def regular_tree_files(root_input: Path) -> set[str]:
+    return set(regular_tree_inventory(root_input))
+
+
+def regular_file_size(root: Path, relative: str) -> int:
+    fd, file_stat = _open_beneath(root, relative)
+    try:
+        if file_stat.st_size > MAX_FILE_BYTES:
+            fail(f"package input exceeds the 64 MiB file cap: {relative}")
+        return file_stat.st_size
+    finally:
+        os.close(fd)
+
+
+def preflight_input_budget(generated_sizes: dict[str, int], static_sizes: list[int], gateway_size: int) -> int:
+    total = sum(generated_sizes.values()) + sum(static_sizes) + gateway_size
+    if total > MAX_PACKAGE_BYTES:
+        fail("generated, static, and gateway inputs exceed the 128 MiB aggregate input bound")
+    return total
 
 
 def write_new_file(root: Path, relative: str, data: bytes, mode: int = 0o644) -> None:
@@ -219,21 +270,31 @@ def assert_external_directory(source_root: Path, output: Path) -> Path:
 
 def run_module_scanner(generated_root: Path, scanner: Path) -> list[str]:
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             ["node", str(scanner), "--root", str(generated_root)],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-            text=True,
-            encoding="utf-8",
+            stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
         fail(f"cannot run the pinned Acorn module scanner: {exc}")
-    if result.returncode != 0:
-        fail(f"generated module graph is invalid: {result.stderr.strip()}")
+    assert process.stdout is not None
     try:
-        value = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
+        output = process.stdout.read(MAX_SCANNER_OUTPUT_BYTES + 1)
+        if len(output) > MAX_SCANNER_OUTPUT_BYTES:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait()
+            fail(f"module scanner output exceeds {MAX_SCANNER_OUTPUT_BYTES} bytes")
+        return_code = process.wait()
+    finally:
+        process.stdout.close()
+    if return_code != 0:
+        fail("generated module graph scanner failed")
+    try:
+        value = json.loads(output.decode("utf-8", errors="strict"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
         fail(f"module scanner returned malformed output: {exc}")
     if not isinstance(value, dict) or set(value) != {"modules", "wasm"} or value["wasm"] != "conman_web_bg.wasm":
         fail("module scanner returned an unsupported result shape")
@@ -328,9 +389,25 @@ def assemble(args: argparse.Namespace) -> None:
     if staging.exists() or staging.is_symlink():
         fail("staging path must not exist; use a fresh package directory")
     generated_root = Path(args.wasm_bindgen_dir)
-    generated_files = regular_tree_files(generated_root)
+    generated_inventory = regular_tree_inventory(generated_root, generated=True)
+    generated_files = set(generated_inventory)
     ignored_generated = {name for name in generated_files if name.endswith(".d.ts") or name.endswith(".map")}
     runtime_generated = generated_files - ignored_generated
+    source_assets = source_root / "crates/conman-web/assets"
+    bootstrap_template = read_regular(source_assets, "bootstrap.js")
+    ensure_bootstrap_template(bootstrap_template)
+    bootstrap = bootstrap_template.replace(PLACEHOLDER, build_id.encode("ascii"))
+    ensure_substituted_bootstrap(bootstrap, build_id)
+    static_sizes = [
+        regular_file_size(source_assets, "index.html"),
+        len(bootstrap),
+        regular_file_size(source_assets, "bootstrap.css"),
+    ]
+    gateway_source = Path(args.gateway_binary)
+    gateway_source_root = gateway_source.parent
+    gateway_source_rel = gateway_source.name
+    gateway_size = regular_file_size(gateway_source_root, gateway_source_rel)
+    preflight_input_budget(generated_inventory, static_sizes, gateway_size)
     generated_modules = run_module_scanner(generated_root, SCANNER)
     expected_generated = set(generated_modules) | {"conman_web_bg.wasm"}
     if runtime_generated != expected_generated:
@@ -338,19 +415,10 @@ def assemble(args: argparse.Namespace) -> None:
         missing = sorted(expected_generated - runtime_generated)
         fail(f"generated outputs do not exactly match the module graph (extra={extra}, missing={missing})")
 
-    source_assets = source_root / "crates/conman-web/assets"
     source_index = read_regular(source_assets, "index.html")
-    bootstrap_template = read_regular(source_assets, "bootstrap.js")
     bootstrap_css = read_regular(source_assets, "bootstrap.css")
-    ensure_bootstrap_template(bootstrap_template)
-    bootstrap = bootstrap_template.replace(PLACEHOLDER, build_id.encode("ascii"))
-    ensure_substituted_bootstrap(bootstrap, build_id)
-
-    gateway_source = Path(args.gateway_binary)
-    gateway_source_root = gateway_source.parent
-    gateway_source_rel = gateway_source.name
     gateway_bytes = read_regular(gateway_source_root, gateway_source_rel)
-    generated_bytes = {relative: read_regular(generated_root.resolve(strict=True), relative) for relative in sorted(expected_generated)}
+    generated_bytes = {relative: read_regular(generated_root, relative) for relative in sorted(expected_generated)}
     generated_root_resolved = generated_root.resolve(strict=True)
 
     output_parent = staging.parent

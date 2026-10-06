@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, opendirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
@@ -8,7 +8,66 @@ export class GraphError extends Error {}
 
 const PACKAGE_ROUTE_PREFIX = '/assets/pkg/';
 const WASM_FILE = 'conman_web_bg.wasm';
+const MAX_ROUTE_BYTES = 1024;
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_GENERATED_BYTES = 128 * 1024 * 1024;
+const MAX_RUNTIME_FILES = 512;
+const MAX_INVENTORY_FILES = 1024;
+const MAX_INVENTORY_ENTRIES = 2048;
+const MAX_SCANNER_OUTPUT_BYTES = 512 * 1024 + 16 * 1024;
 const isStringLiteral = (node) => node?.type === 'Literal' && typeof node.value === 'string';
+
+function routeFor(relativePath) {
+  const route = `${PACKAGE_ROUTE_PREFIX}${relativePath}`;
+  if (Buffer.byteLength(route, 'ascii') > MAX_ROUTE_BYTES || !/^[A-Za-z0-9/._~-]+$/.test(route) ||
+      route.includes('//') || route.split('/').some((part) => part === '.' || part === '..')) {
+    throw new GraphError(`module route violates the public asset path policy: ${route}`);
+  }
+  return route;
+}
+
+function inventoryGenerated(root) {
+  const files = new Map();
+  const directories = [''];
+  let entriesSeen = 0;
+  let totalBytes = 0;
+  let runtimeFiles = 0;
+  while (directories.length) {
+    const relativeDirectory = directories.pop();
+    const directory = relativeDirectory ? path.join(root, relativeDirectory) : root;
+    const dir = opendirSync(directory);
+    try {
+      for (;;) {
+        const entry = dir.readSync();
+        if (entry === null) break;
+        entriesSeen += 1;
+        if (entriesSeen > MAX_INVENTORY_ENTRIES) throw new GraphError('generated output inventory exceeds 2048 entries');
+        const relative = relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name;
+        routeFor(relative);
+        const fullPath = path.join(root, relative);
+        const stat = lstatSync(fullPath);
+        if (stat.isSymbolicLink()) throw new GraphError(`generated output contains a symlink: ${relative}`);
+        if (stat.isDirectory()) {
+          directories.push(relative);
+          continue;
+        }
+        if (!stat.isFile()) throw new GraphError(`generated output contains a special file: ${relative}`);
+        if (stat.size > MAX_FILE_BYTES) throw new GraphError(`generated output file exceeds 64 MiB: ${relative}`);
+        totalBytes += stat.size;
+        if (totalBytes > MAX_GENERATED_BYTES) throw new GraphError('generated output exceeds the 128 MiB aggregate bound');
+        if (files.size >= MAX_INVENTORY_FILES) throw new GraphError('generated output inventory exceeds 1024 files');
+        files.set(relative, stat.size);
+        if (!relative.endsWith('.d.ts') && !relative.endsWith('.map')) {
+          runtimeFiles += 1;
+          if (runtimeFiles > MAX_RUNTIME_FILES) throw new GraphError('generated runtime file count exceeds 512');
+        }
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+  return files;
+}
 
 function assertNoSymlinkPath(root, relativePath) {
   const rootStat = lstatSync(root);
@@ -31,11 +90,7 @@ function assertNoSymlinkPath(root, relativePath) {
 }
 
 function moduleRoute(relativePath) {
-  const route = `${PACKAGE_ROUTE_PREFIX}${relativePath}`;
-  if (!/^[A-Za-z0-9/._~-]+$/.test(route) || route.includes('//') || route.split('/').some((part) => part === '.' || part === '..')) {
-    throw new GraphError(`module route violates the public asset path policy: ${route}`);
-  }
-  return route;
+  return routeFor(relativePath);
 }
 
 function resolveSpecifier(importer, specifier) {
@@ -109,6 +164,7 @@ export function scanModuleGraph({ rootDir, entry = 'conman_web.js' }) {
   const rootInput = path.resolve(rootDir);
   if (lstatSync(rootInput).isSymbolicLink()) throw new GraphError('module root must not be a symbolic link');
   const root = realpathSync(rootInput);
+  const inventory = inventoryGenerated(root);
   const files = new Set();
   const routes = new Map();
   const pending = [entry];
@@ -116,6 +172,8 @@ export function scanModuleGraph({ rootDir, entry = 'conman_web.js' }) {
   while (pending.length) {
     const relative = pending.pop();
     if (files.has(relative)) continue;
+    if (!inventory.has(relative)) throw new GraphError(`generated module is missing (ENOENT from bounded inventory): ${relative}`);
+    if (files.size >= MAX_RUNTIME_FILES) throw new GraphError('generated module graph exceeds 512 modules');
     const file = assertNoSymlinkPath(root, relative);
     let source;
     try {
@@ -152,7 +210,11 @@ function main(argv) {
     throw new GraphError('usage: scan-module-graph.mjs --root <generated-package-directory>');
   }
   const result = scanModuleGraph({ rootDir: args[1] });
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  const output = `${JSON.stringify(result)}\n`;
+  if (Buffer.byteLength(output, 'utf8') > MAX_SCANNER_OUTPUT_BYTES) {
+    throw new GraphError(`module scanner output exceeds ${MAX_SCANNER_OUTPUT_BYTES} bytes`);
+  }
+  process.stdout.write(output);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

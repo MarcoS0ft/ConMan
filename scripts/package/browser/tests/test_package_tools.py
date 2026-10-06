@@ -1,11 +1,13 @@
+import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-import os
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent.parent
@@ -132,6 +134,83 @@ class PackageToolTests(unittest.TestCase):
             with self.assertRaisesRegex(stamp.StampError, "regular file"):
                 stamp.atomic_write(link, b"replace")
             self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_generated_inventory_rejects_more_than_512_runtime_files_without_reading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "conman_web.js").write_text("invalid JavaScript (")
+            for index in range(512):
+                (root / f"module-{index}.js").write_text("invalid JavaScript (")
+            with self.assertRaisesRegex(pt.PackageError, "runtime asset/module count exceeds 512"):
+                pt.regular_tree_inventory(root, generated=True)
+
+    def test_combined_input_budget_counts_gateway_and_static_bytes(self):
+        generated = {"conman_web_bg.wasm": pt.MAX_PACKAGE_BYTES}
+        with self.assertRaisesRegex(pt.PackageError, "128 MiB aggregate input bound"):
+            pt.preflight_input_budget(generated, [1, 1, 1], 1)
+
+    def test_aggregate_preflight_precedes_remaining_reads_and_scanner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            assets = source / "crates/conman-web/assets"
+            assets.mkdir(parents=True)
+            (assets / "index.html").write_bytes(b"index")
+            (assets / "bootstrap.css").write_bytes(b"css")
+            (assets / "bootstrap.js").write_bytes(
+                b'const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";\n'
+                b'const MAX_ASSET_HASHES = 513;\n'
+            )
+            binary = root / "conman-gateway"
+            binary.write_bytes(b"gateway")
+            stamp_path = root / "stamp.json"
+            stamp_path.write_bytes(b"test stamp")
+            generated = root / "wasm-bindgen"
+            generated.mkdir()
+            wasm = generated / "conman_web_bg.wasm"
+            wasm.write_bytes(b"")
+            with wasm.open("r+b") as stream:
+                stream.truncate(64 * 1024 * 1024)
+            module = generated / "conman_web.js"
+            module.write_bytes(b"")
+            with module.open("r+b") as stream:
+                stream.truncate(64 * 1024 * 1024)
+            args = argparse.Namespace(
+                source_root=str(source), stamp=str(stamp_path),
+                gateway_binary=str(binary), wasm_bindgen_dir=str(generated),
+                staging=str(root / "package"),
+            )
+            original_read_regular = pt.read_regular
+            reads = []
+
+            def tracking_read(*read_args, **read_kwargs):
+                reads.append((read_args[0], read_args[1]))
+                return original_read_regular(*read_args, **read_kwargs)
+
+            with patch.object(pt, "verify_source_stamp", return_value=({}, "a" * 64)), \
+                 patch.object(pt, "read_regular", side_effect=tracking_read), \
+                 patch.object(pt, "run_module_scanner", side_effect=AssertionError("scanner reached")):
+                with self.assertRaisesRegex(pt.PackageError, "128 MiB aggregate input bound"):
+                    pt.assemble(args)
+            self.assertEqual([relative for _, relative in reads], ["bootstrap.js"])
+
+    def test_scanner_capture_stops_before_json_parse_when_output_is_oversized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_node = fake_bin / "node"
+            fake_node.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"sys.stdout.buffer.write(b'x' * {pt.MAX_SCANNER_OUTPUT_BYTES + 1})\n"
+            )
+            fake_node.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{fake_bin}:{environment.get('PATH', '')}"
+            with patch.dict(os.environ, environment), patch.object(pt.json, "loads", side_effect=AssertionError("JSON parse reached")):
+                with self.assertRaisesRegex(pt.PackageError, "scanner output exceeds"):
+                    pt.run_module_scanner(root, root / "scanner.mjs")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,13 @@ all package bytes and hashes, bounds, paths, generated module closure and
 public DTO projection. These checks do not establish gateway startup behavior,
 HTTP delivery, or release acceptance.
 
+The package tool inventories generated inputs before invoking the scanner and
+checks per-file, route, file-count, and combined generated/static/gateway byte
+bounds before reading the remaining artifacts. The scanner independently
+bounds its generated-tree inventory and output capture. The package's final
+output-size checks remain authoritative; these artifact limits do not claim a
+process-memory bound.
+
 Focused tooling tests:
 
 ```sh
