@@ -417,6 +417,7 @@ pub enum AppField {
     Domain,
     Group,
     Credential,
+    Settings,
     Preference,
     Import,
 }

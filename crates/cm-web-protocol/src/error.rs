@@ -74,6 +74,7 @@ pub enum AppFieldDto {
     Domain,
     Group,
     Credential,
+    Settings,
     Preference,
     Import,
 }

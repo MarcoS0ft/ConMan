@@ -168,6 +168,24 @@ fn frozen_reply_and_notification_goldens_parse_and_serialize_canonically() {
 }
 
 #[test]
+fn settings_validation_field_round_trips_and_unknown_field_stays_invalid() {
+    let valid = br#"{"request_id":"00000000-0000-4000-8000-000000000001","gateway_epoch":"49d2f963-2bc2-4b47-95f0-7dce77e973f0","lease_generation":"2","result":null,"error":{"code":"validation_failed","message":"Invalid connection settings.","retry":"never","details":{"type":"validation","field":"settings"}}}"#;
+    let reply = cm_web_protocol::parse_reply(valid).expect("settings validation fixture parses");
+    let error = reply.error.0.as_ref().expect("validation error is present");
+    assert_eq!(error.code, cm_web_protocol::WireErrorCode::ValidationFailed);
+    assert_eq!(
+        error.details.0.as_ref(),
+        Some(&cm_web_protocol::ErrorDetailsDto::Validation {
+            field: cm_web_protocol::AppFieldDto::Settings,
+        })
+    );
+    assert_eq!(cm_web_protocol::serialize_control(&reply).unwrap(), valid);
+
+    let unknown = br#"{"request_id":"00000000-0000-4000-8000-000000000001","gateway_epoch":"49d2f963-2bc2-4b47-95f0-7dce77e973f0","lease_generation":"2","result":null,"error":{"code":"validation_failed","message":"Invalid connection settings.","retry":"never","details":{"type":"validation","field":"connection_kind"}}}"#;
+    assert!(cm_web_protocol::parse_reply(unknown).is_err());
+}
+
+#[test]
 fn error_code_retry_hints_are_exact_and_enforced() {
     use cm_web_protocol::{ErrorDto, RequiredNullable, RetryHint, WireErrorCode as C};
 
