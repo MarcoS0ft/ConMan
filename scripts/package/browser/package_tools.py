@@ -41,6 +41,7 @@ MIME_BY_ROUTE = {
 INDEX_REL = "private/package-index.json"
 PUBLIC_REL = "private/public-manifest.json"
 GATEWAY_REL = "bin/conman-gateway"
+SCANNER = Path(__file__).with_name("scan-module-graph.mjs")
 
 
 class PackageError(Exception):
@@ -330,7 +331,7 @@ def assemble(args: argparse.Namespace) -> None:
     generated_files = regular_tree_files(generated_root)
     ignored_generated = {name for name in generated_files if name.endswith(".d.ts") or name.endswith(".map")}
     runtime_generated = generated_files - ignored_generated
-    generated_modules = run_module_scanner(generated_root, Path(args.scanner).resolve(strict=True))
+    generated_modules = run_module_scanner(generated_root, SCANNER)
     expected_generated = set(generated_modules) | {"conman_web_bg.wasm"}
     if runtime_generated != expected_generated:
         extra = sorted(runtime_generated - expected_generated)
@@ -393,7 +394,7 @@ def assemble(args: argparse.Namespace) -> None:
         public_bytes = canonical_json(public)
         write_new_file(staging, INDEX_REL, index_bytes)
         write_new_file(staging, PUBLIC_REL, public_bytes)
-        verify_package(staging, scanner=Path(args.scanner).resolve(strict=True))
+        verify_package(staging, scanner=SCANNER)
     except BaseException:
         # Only remove the fresh output directory created by this invocation.
         import shutil
@@ -528,14 +529,14 @@ def command_assemble(args: argparse.Namespace) -> None:
 
 
 def command_verify(args: argparse.Namespace) -> None:
-    public, body = verify_package(Path(args.package_root), scanner=Path(args.scanner).resolve(strict=True))
+    public, body = verify_package(Path(args.package_root), scanner=SCANNER)
     print(f"verified package {Path(args.package_root).resolve()}")
     print(f"build_id={public['build_id']}")
     print(f"routes={len(public['asset_hashes']) - 1} public_digests={len(public['asset_hashes'])} public_bytes={len(body)}")
 
 
 def command_public_manifest(args: argparse.Namespace) -> None:
-    public, body = verify_package(Path(args.package_root), scanner=Path(args.scanner).resolve(strict=True))
+    public, body = verify_package(Path(args.package_root), scanner=SCANNER)
     requested_output = Path(args.output).absolute()
     output = requested_output.parent.resolve(strict=False) / requested_output.name
     package = Path(args.package_root).resolve(strict=True)
@@ -558,16 +559,13 @@ def main() -> int:
     assemble_parser.add_argument("--gateway-binary", required=True)
     assemble_parser.add_argument("--wasm-bindgen-dir", required=True)
     assemble_parser.add_argument("--staging", required=True)
-    assemble_parser.add_argument("--scanner", default=str(Path(__file__).with_name("scan-module-graph.mjs")))
     assemble_parser.set_defaults(func=command_assemble)
     verify_parser = subs.add_parser("verify", help="verify private index, all package bytes, and public manifest")
     verify_parser.add_argument("--package-root", required=True)
-    verify_parser.add_argument("--scanner", default=str(Path(__file__).with_name("scan-module-graph.mjs")))
     verify_parser.set_defaults(func=command_verify)
     public_parser = subs.add_parser("public-manifest", help="write only the frozen public WIRE1 projection")
     public_parser.add_argument("--package-root", required=True)
     public_parser.add_argument("--output", required=True)
-    public_parser.add_argument("--scanner", default=str(Path(__file__).with_name("scan-module-graph.mjs")))
     public_parser.set_defaults(func=command_public_manifest)
     args = parser.parse_args()
     try:
