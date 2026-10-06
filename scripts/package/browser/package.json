@@ -1,0 +1,14 @@
+{
+  "name": "@conman/browser-package-tools",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "acorn": "8.19.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
