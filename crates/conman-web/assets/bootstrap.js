@@ -6,7 +6,7 @@ const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
 // before the immutable bundle is served. There is intentionally no dev value.
 const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_ASSET_HASHES = 256;
+const MAX_ASSET_HASHES = 513;
 
 function showFailure(message) {
   if (document.documentElement.dataset.browserState === "context-lost") return;
@@ -36,6 +36,14 @@ function isJsonContentType(value) {
   if (typeof value !== "string") return false;
   const mediaType = value.split(";", 1)[0].trim();
   return mediaType.toLowerCase() === "application/json";
+}
+
+function hasValidAssetHashes(assetHashes) {
+  return (
+    Array.isArray(assetHashes) &&
+    assetHashes.length <= MAX_ASSET_HASHES &&
+    assetHashes.every((hash) => typeof hash === "string" && BUILD_ID_PATTERN.test(hash))
+  );
 }
 
 function observeCanvas(canvas) {
@@ -102,9 +110,7 @@ async function readManifest() {
     manifest.schema !== 1 ||
     typeof manifest.build_id !== "string" ||
     !BUILD_ID_PATTERN.test(manifest.build_id) ||
-    !Array.isArray(manifest.asset_hashes) ||
-    manifest.asset_hashes.length > MAX_ASSET_HASHES ||
-    manifest.asset_hashes.some((hash) => typeof hash !== "string" || !BUILD_ID_PATTERN.test(hash))
+    !hasValidAssetHashes(manifest.asset_hashes)
   ) {
     throw new Error("The gateway manifest has an unsupported schema or invalid identity.");
   }
