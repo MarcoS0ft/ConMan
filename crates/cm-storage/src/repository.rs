@@ -7,6 +7,7 @@ use cm_core::{
     GroupId, RepositoryError,
 };
 use rusqlite::OptionalExtension as _;
+use rusqlite::types::ValueRef;
 
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
@@ -129,6 +130,33 @@ impl SqliteRepository {
         self.conn
             .lock()
             .map_err(|e| RepositoryError::Backend(format!("mutex poisoned: {e}")))
+    }
+
+    /// Reads only the closed connection-kind tag for a saved connection.
+    /// Stored text is borrowed from SQLite and is never copied into an error.
+    pub fn get_connection_kind(
+        &self,
+        id: ConnectionId,
+    ) -> Result<Option<ConnectionKind>, RepositoryError> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare("SELECT kind FROM connections WHERE id = ?1")
+            .map_err(map_err)?;
+        let mut rows = statement.query([id.get()]).map_err(map_err)?;
+        let Some(row) = rows.next().map_err(map_err)? else {
+            return Ok(None);
+        };
+        let kind = match row.get_ref(0).map_err(map_err)? {
+            ValueRef::Text(bytes) => match std::str::from_utf8(bytes).ok() {
+                Some("rdp") => ConnectionKind::Rdp,
+                Some("ssh") => ConnectionKind::Ssh,
+                Some("telnet") => ConnectionKind::Telnet,
+                Some("local") => ConnectionKind::LocalTerminal,
+                _ => return Err(invalid_stored_connection_kind()),
+            },
+            _ => return Err(invalid_stored_connection_kind()),
+        };
+        Ok(Some(kind))
     }
 
     fn cleanup_connection_secrets(&self, ids: impl IntoIterator<Item = ConnectionId>) {
@@ -1100,6 +1128,10 @@ fn parse_connection_kind(s: &str) -> Result<ConnectionKind, RepositoryError> {
     }
 }
 
+fn invalid_stored_connection_kind() -> RepositoryError {
+    RepositoryError::Backend("invalid stored connection kind".to_owned())
+}
+
 fn credential_kind_str(kind: CredentialKind) -> &'static str {
     match kind {
         CredentialKind::Password => "password",
@@ -1230,6 +1262,99 @@ fn would_create_folder_cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_connection_kind_lookup_maps_all_supported_tags_and_missing_ids() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let expected = [
+            ("rdp", ConnectionKind::Rdp),
+            ("ssh", ConnectionKind::Ssh),
+            ("telnet", ConnectionKind::Telnet),
+            ("local", ConnectionKind::LocalTerminal),
+        ];
+        for (index, (tag, kind)) in expected.into_iter().enumerate() {
+            let id = ConnectionId::new(index as i64 + 1);
+            repo.lock()
+                .expect("repository lock")
+                .execute(
+                    "INSERT INTO connections(id, kind, name, settings_json) VALUES (?1, ?2, 'x', '{}')",
+                    rusqlite::params![id.get(), tag],
+                )
+                .expect("insert kind");
+            assert_eq!(
+                repo.get_connection_kind(id).expect("lookup kind"),
+                Some(kind)
+            );
+        }
+        assert_eq!(
+            repo.get_connection_kind(ConnectionId::new(100))
+                .expect("missing lookup"),
+            None
+        );
+    }
+
+    #[test]
+    fn saved_connection_kind_rejects_corrupt_tags_without_echoing_values() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        {
+            let conn = repo.lock().expect("repository lock");
+            conn.execute(
+                "INSERT INTO connections(id, kind, name, settings_json) VALUES (1, 'secret-tag', 'x', '{}')",
+                [],
+            )
+            .expect("insert unknown tag");
+            conn.execute(
+                "INSERT INTO connections(id, kind, name, settings_json) VALUES (2, X'FF', 'x', '{}')",
+                [],
+            )
+            .expect("insert invalid utf8");
+            conn.execute(
+                "INSERT INTO connections(id, kind, name, settings_json) VALUES (3, 9, 'x', '{}')",
+                [],
+            )
+            .expect("insert non-text kind");
+        }
+
+        for id in 1..=3 {
+            let error = repo
+                .get_connection_kind(ConnectionId::new(id))
+                .expect_err("corrupt stored kind must fail");
+            assert_eq!(
+                error.to_string(),
+                "storage backend error: invalid stored connection kind"
+            );
+            assert!(!error.to_string().contains("secret-tag"));
+        }
+    }
+
+    #[test]
+    fn saved_connection_kind_lookup_ignores_settings_json_and_uses_primary_key_index() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        {
+            let conn = repo.lock().expect("repository lock");
+            conn.execute(
+                "INSERT INTO connections(id, kind, name, settings_json) VALUES (1, 'ssh', 'x', ?1)",
+                ["not valid JSON".repeat(32_768)],
+            )
+            .expect("insert malformed oversized settings");
+            let plan: String = conn
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT kind FROM connections WHERE id = ?1",
+                    [1],
+                    |row| row.get(3),
+                )
+                .expect("query plan");
+            assert!(
+                plan.contains("INTEGER PRIMARY KEY"),
+                "unexpected lookup plan: {plan}"
+            );
+        }
+        assert_eq!(
+            repo.get_connection_kind(ConnectionId::new(1))
+                .expect("lookup kind"),
+            Some(ConnectionKind::Ssh)
+        );
+    }
 
     /// Write a group + connection + credential + setting to a file-backed DB,
     /// drop the repository, reopen the same file, and assert all data is still
