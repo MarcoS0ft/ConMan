@@ -18,6 +18,10 @@ use cm_core::application::{
 };
 use cm_platform::WorkspaceGuard;
 
+mod workspace_backend;
+
+pub use workspace_backend::prepare_workspace_backend;
+
 const CHANNEL_CAPACITY: usize = 64;
 const PUMP_BUDGET: usize = 64;
 
