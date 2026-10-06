@@ -1395,6 +1395,7 @@ dependencies = [
  "cm-web-protocol",
  "argon2 0.5.3",
  "axum",
+ "cm-platform",
  "getrandom 0.4.3",
  "png",
  "serde",

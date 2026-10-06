@@ -1,0 +1,1335 @@
+//! Bounded, move-only bridge between Send transport tasks and the local C1
+//! owner. This module deliberately contains no WIRE conversion or fanout.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    io,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+use cm_app_service::{NativeApplicationService, PumpReport};
+use cm_core::application::{
+    AppCommand, AppError, AppEvent, AppResult, Application, RequestId, ResultClass, SubmitError,
+};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+const REQUEST_CREDITS: usize = 64;
+const BRIDGE_COMMAND_BYTES: usize = 32 * 1024 * 1024;
+const GATEWAY_RESULT_BYTES: usize = 32 * 1024 * 1024;
+const GATEWAY_FRAME_SLOTS: usize = 64;
+const FRAME_SLOT_BYTES: usize = 1024 * 1024;
+const WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+const OWNER_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
+static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RequestOwnerKey {
+    Wire {
+        gateway_epoch: u64,
+        socket_instance: u64,
+        auth_session: u64,
+        request_id: Uuid,
+    },
+    Bootstrap {
+        gateway_epoch: u64,
+        socket_instance: u64,
+        auth_session: u64,
+        handshake_id: u64,
+    },
+}
+
+impl std::fmt::Debug for RequestOwnerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestOwnerKey([socket, session and request redacted])")
+    }
+}
+
+impl RequestOwnerKey {
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Wire { gateway_epoch, .. } | Self::Bootstrap { gateway_epoch, .. } => {
+                gateway_epoch
+            }
+        }
+    }
+
+    fn valid_for(self, command: &AppCommand) -> bool {
+        match self {
+            Self::Wire { .. } => !matches!(command, AppCommand::Bootstrap),
+            Self::Bootstrap { .. } => matches!(command, AppCommand::Bootstrap),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionError {
+    WrongEpoch,
+    WrongRequestKind,
+    Duplicate,
+    Capacity,
+    ResourceLimit,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rejection {
+    Submit(SubmitError),
+}
+
+enum BridgeResponse {
+    Rejected(Rejection),
+    Completed {
+        result: Box<Result<AppResult, AppError>>,
+        writer_receipt: WriterReceipt,
+    },
+}
+
+impl std::fmt::Debug for BridgeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(_) => f.write_str("BridgeResponse::Rejected([details redacted])"),
+            Self::Completed { .. } => f
+                .debug_struct("BridgeResponse::Completed")
+                .field("result", &"[redacted]")
+                .field("writer_receipt", &"[bound]")
+                .finish(),
+        }
+    }
+}
+
+struct BridgeRequest {
+    key: RequestOwnerKey,
+    binding: u64,
+    delivery_live: Arc<AtomicBool>,
+    command: AppCommand,
+    credit: RequestCredit,
+    command_reservation: ByteReservation,
+    result_reservation: ByteReservation,
+    frame_reservation: SlotReservation,
+    reply: mpsc::Sender<BridgeResponse>,
+}
+
+impl std::fmt::Debug for BridgeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BridgeRequest([command, payload, owner details redacted])")
+    }
+}
+
+/// Send-only ingress handle. The channel is bounded to the same global
+/// request-credit ceiling; admission is nonblocking.
+#[derive(Clone)]
+struct BridgeSender {
+    epoch: u64,
+    issuer: u64,
+    ingress: mpsc::Sender<BridgeRequest>,
+    receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    credits: Arc<CreditPool>,
+    command_pool: BytePool,
+    result_pool: BytePool,
+    frame_pool: SlotPool,
+    closed: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for BridgeSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BridgeSender([bounded])")
+    }
+}
+
+struct BridgeSubmission {
+    response: mpsc::Receiver<BridgeResponse>,
+    delivery: DeliveryHandle,
+}
+
+impl std::fmt::Debug for BridgeSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BridgeSubmission([bounded, receipt-bound])")
+    }
+}
+
+impl BridgeSender {
+    fn try_admit(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AdmissionError::Closed);
+        }
+        if key.epoch() != self.epoch {
+            return Err(AdmissionError::WrongEpoch);
+        }
+        if !key.valid_for(&command) {
+            return Err(AdmissionError::WrongRequestKind);
+        }
+
+        let command_bytes = command
+            .capacity_bytes()
+            .map_err(|_| AdmissionError::ResourceLimit)?;
+        let result_bytes = result_reservation_bytes(command.result_class())
+            .ok_or(AdmissionError::ResourceLimit)?;
+        let credit = self.credits.acquire(key)?;
+        let command_reservation = self
+            .command_pool
+            .reserve(command_bytes)
+            .ok_or(AdmissionError::ResourceLimit)?;
+        let result_reservation = self
+            .result_pool
+            .reserve(result_bytes)
+            .ok_or(AdmissionError::ResourceLimit)?;
+        let frame_reservation = self
+            .frame_pool
+            .reserve()
+            .ok_or(AdmissionError::ResourceLimit)?;
+        let binding = next_binding().ok_or(AdmissionError::Capacity)?;
+        let delivery_live = Arc::new(AtomicBool::new(true));
+        let (reply, response) = mpsc::channel(1);
+        let (key, credit) = (key, credit);
+        let request = BridgeRequest {
+            key,
+            binding,
+            delivery_live: Arc::clone(&delivery_live),
+            command,
+            credit,
+            command_reservation,
+            result_reservation,
+            frame_reservation,
+            reply,
+        };
+
+        match self.ingress.try_send(request) {
+            Ok(()) => Ok(BridgeSubmission {
+                response,
+                delivery: DeliveryHandle {
+                    issuer: self.issuer,
+                    key,
+                    binding,
+                    delivery_live,
+                    receipt_sender: self.receipt_sender.clone(),
+                    armed: true,
+                },
+            }),
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                drop(request);
+                Err(AdmissionError::Capacity)
+            }
+            Err(mpsc::error::TrySendError::Closed(request)) => {
+                drop(request);
+                Err(AdmissionError::Closed)
+            }
+        }
+    }
+}
+
+fn result_reservation_bytes(class: ResultClass) -> Option<usize> {
+    let transfer = if matches!(class, ResultClass::Workspace) {
+        WORKSPACE_TRANSFER_BYTES
+    } else {
+        0
+    };
+    class.limit().checked_add(transfer)
+}
+
+fn next_binding() -> Option<u64> {
+    NEXT_BINDING
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .ok()
+}
+
+struct CreditPool {
+    issuer: u64,
+    active: Mutex<HashSet<RequestOwnerKey>>,
+}
+
+impl CreditPool {
+    fn acquire(self: &Arc<Self>, key: RequestOwnerKey) -> Result<RequestCredit, AdmissionError> {
+        let mut active = lock(&self.active);
+        if active.contains(&key) {
+            return Err(AdmissionError::Duplicate);
+        }
+        if active.len() >= REQUEST_CREDITS {
+            return Err(AdmissionError::Capacity);
+        }
+        active.insert(key);
+        Ok(RequestCredit {
+            pool: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+struct RequestCredit {
+    pool: Arc<CreditPool>,
+    key: RequestOwnerKey,
+}
+
+impl std::fmt::Debug for RequestCredit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestCredit([issuer and owner bound])")
+    }
+}
+
+impl Drop for RequestCredit {
+    fn drop(&mut self) {
+        let removed = lock(&self.pool.active).remove(&self.key);
+        debug_assert!(removed, "request credit is released exactly once");
+    }
+}
+
+#[derive(Clone)]
+struct BytePool {
+    used: Arc<Mutex<usize>>,
+    limit: usize,
+}
+
+impl BytePool {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::new(Mutex::new(0)),
+            limit,
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<ByteReservation> {
+        let mut used = lock(&self.used);
+        let next = used.checked_add(bytes)?;
+        if next > self.limit {
+            return None;
+        }
+        *used = next;
+        Some(ByteReservation {
+            pool: self.clone(),
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *lock(&self.used)
+    }
+}
+
+struct ByteReservation {
+    pool: BytePool,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ByteReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ByteReservation([bounded])")
+    }
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        let mut used = lock(&self.pool.used);
+        debug_assert!(
+            *used >= self.bytes,
+            "reservation accounting cannot underflow"
+        );
+        *used = used.saturating_sub(self.bytes);
+    }
+}
+
+#[derive(Clone)]
+struct SlotPool {
+    used: Arc<Mutex<usize>>,
+    limit: usize,
+}
+
+impl SlotPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::new(Mutex::new(0)),
+            limit,
+        }
+    }
+
+    fn reserve(&self) -> Option<SlotReservation> {
+        let mut used = lock(&self.used);
+        let next = used.checked_add(FRAME_SLOT_BYTES)?;
+        if next > self.limit {
+            return None;
+        }
+        *used = next;
+        Some(SlotReservation {
+            pool: self.clone(),
+            bytes: FRAME_SLOT_BYTES,
+        })
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *lock(&self.used)
+    }
+}
+
+struct SlotReservation {
+    pool: SlotPool,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for SlotReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameReservation([bounded])")
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        let mut used = lock(&self.pool.used);
+        debug_assert!(
+            *used >= self.bytes,
+            "frame-slot accounting cannot underflow"
+        );
+        *used = used.saturating_sub(self.bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryOutcome {
+    Written,
+    Disconnected,
+    Expired,
+}
+
+struct BoundWriterReceipt {
+    issuer: u64,
+    key: RequestOwnerKey,
+    binding: u64,
+    outcome: DeliveryOutcome,
+}
+
+impl std::fmt::Debug for BoundWriterReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoundWriterReceipt([issuer, socket, session and request bound])")
+    }
+}
+
+/// Socket-lifetime capability returned only to the trusted server task. Drop
+/// settles a live or pending request as disconnected; browser input cannot
+/// construct or submit this receipt.
+struct DeliveryHandle {
+    issuer: u64,
+    key: RequestOwnerKey,
+    binding: u64,
+    delivery_live: Arc<AtomicBool>,
+    receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    armed: bool,
+}
+
+impl std::fmt::Debug for DeliveryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeliveryHandle([server-only, bound])")
+    }
+}
+
+impl DeliveryHandle {
+    fn written(mut self, receipt: WriterReceipt) -> bool {
+        if self.issuer != receipt.issuer
+            || self.key != receipt.key
+            || self.binding != receipt.binding
+            || !Arc::ptr_eq(&self.delivery_live, &receipt.delivery_live)
+        {
+            return false;
+        }
+        self.armed = false;
+        receipt.send(DeliveryOutcome::Written);
+        true
+    }
+
+    fn expire(mut self) {
+        self.armed = false;
+        self.send(DeliveryOutcome::Expired);
+    }
+
+    fn disconnect(mut self) {
+        self.armed = false;
+        self.send(DeliveryOutcome::Disconnected);
+    }
+
+    fn send(&self, outcome: DeliveryOutcome) {
+        if self
+            .delivery_live
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        send_receipt(
+            &self.receipt_sender,
+            BoundWriterReceipt {
+                issuer: self.issuer,
+                key: self.key,
+                binding: self.binding,
+                outcome,
+            },
+        );
+    }
+}
+
+impl Drop for DeliveryHandle {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send(DeliveryOutcome::Disconnected);
+        }
+    }
+}
+
+/// One-use capability created for a completion and delivered only to its
+/// trusted socket writer. It is minted after C1 completion and therefore
+/// cannot settle a request before it is actually writable.
+struct WriterReceipt {
+    issuer: u64,
+    key: RequestOwnerKey,
+    binding: u64,
+    delivery_live: Arc<AtomicBool>,
+    receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+}
+
+impl std::fmt::Debug for WriterReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriterReceipt([server-only, bound])")
+    }
+}
+
+impl WriterReceipt {
+    fn send(self, outcome: DeliveryOutcome) {
+        if self
+            .delivery_live
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        send_receipt(
+            &self.receipt_sender,
+            BoundWriterReceipt {
+                issuer: self.issuer,
+                key: self.key,
+                binding: self.binding,
+                outcome,
+            },
+        );
+    }
+}
+
+fn send_receipt(sender: &mpsc::Sender<BoundWriterReceipt>, receipt: BoundWriterReceipt) {
+    match sender.try_send(receipt) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug_assert!(false, "bounded receipt capacity covers one per credit");
+        }
+    }
+}
+
+struct PendingRequest {
+    key: RequestOwnerKey,
+    binding: u64,
+    delivery_live: Arc<AtomicBool>,
+    request_id: RequestId,
+    state: PendingState,
+    credit: RequestCredit,
+    result_reservation: ByteReservation,
+    frame_reservation: SlotReservation,
+    reply: mpsc::Sender<BridgeResponse>,
+}
+
+impl std::fmt::Debug for PendingRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingRequest([command/result/owner details redacted])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingState {
+    C1Accepted,
+    DisconnectedAwaitingCompletion,
+    Writing,
+}
+
+/// Event-loop-local bridge owner. The `Rc` marker deliberately keeps this
+/// value (and its native application facade) on its construction thread.
+struct BridgeOwner<A: Application> {
+    epoch: u64,
+    issuer: u64,
+    application: A,
+    ingress: mpsc::Receiver<BridgeRequest>,
+    receipts: mpsc::Receiver<BoundWriterReceipt>,
+    receipt_sender: mpsc::Sender<BoundWriterReceipt>,
+    closed: Arc<AtomicBool>,
+    pending: HashMap<RequestOwnerKey, PendingRequest>,
+    by_request_id: HashMap<RequestId, RequestOwnerKey>,
+    _local: PhantomData<Rc<()>>,
+}
+
+impl<A: Application> std::fmt::Debug for BridgeOwner<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BridgeOwner([local, owner-bound state redacted])")
+    }
+}
+
+fn bridge_channel<A: Application>(
+    gateway_epoch: u64,
+    application: A,
+) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
+    let issuer = NEXT_ISSUER
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| AdmissionError::Capacity)?;
+    let credits = Arc::new(CreditPool {
+        issuer,
+        active: Mutex::new(HashSet::with_capacity(REQUEST_CREDITS)),
+    });
+    let command_pool = BytePool::new(BRIDGE_COMMAND_BYTES);
+    let result_pool = BytePool::new(GATEWAY_RESULT_BYTES);
+    let frame_pool = SlotPool::new(GATEWAY_FRAME_SLOTS * FRAME_SLOT_BYTES);
+    let closed = Arc::new(AtomicBool::new(false));
+    let (ingress_tx, ingress_rx) = mpsc::channel(REQUEST_CREDITS);
+    let (receipt_tx, receipt_rx) = mpsc::channel(REQUEST_CREDITS);
+
+    Ok((
+        BridgeSender {
+            epoch: gateway_epoch,
+            issuer,
+            ingress: ingress_tx,
+            receipt_sender: receipt_tx.clone(),
+            credits: Arc::clone(&credits),
+            command_pool,
+            result_pool,
+            frame_pool,
+            closed: Arc::clone(&closed),
+        },
+        BridgeOwner {
+            epoch: gateway_epoch,
+            issuer,
+            application,
+            ingress: ingress_rx,
+            receipts: receipt_rx,
+            receipt_sender: receipt_tx,
+            closed,
+            pending: HashMap::with_capacity(REQUEST_CREDITS),
+            by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
+            _local: PhantomData,
+        },
+    ))
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BridgePumpReport {
+    service: PumpReport,
+    bridge_operations: usize,
+    requests_submitted: usize,
+    completions_delivered: usize,
+    receipts_settled: usize,
+}
+
+impl BridgePumpReport {
+    fn total_operations(self) -> usize {
+        self.service.dispatched + self.service.completed + self.bridge_operations
+    }
+}
+
+impl<A: Application> BridgeOwner<A> {
+    fn begin_shutdown(&mut self, service: &mut NativeApplicationService) {
+        self.stop_ingress();
+        service.begin_shutdown();
+    }
+
+    fn stop_ingress(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Run on the local application owner thread. The caller owns service
+    /// finalization after the stop signal; this loop never starts a second
+    /// service pump within a tick.
+    async fn pump_interval_loop(
+        &mut self,
+        service: &mut NativeApplicationService,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut interval = tokio::time::interval(OWNER_PUMP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => {
+                    self.begin_shutdown(service);
+                    return;
+                }
+                _ = interval.tick() => {
+                    self.pump(service);
+                }
+            }
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        self.pending.is_empty() && self.ingress.is_empty()
+    }
+
+    /// Run one bounded owner turn. G2a's service and this bridge share a
+    /// 64-operation ceiling; service work is charged first, then at most the
+    /// remaining operations are spent on bridge admission, receipts, and C1
+    /// event consumption.
+    fn pump(&mut self, service: &mut NativeApplicationService) -> BridgePumpReport {
+        self.pump_after(service.pump())
+    }
+
+    fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
+        let used = (service_report.dispatched + service_report.completed).min(REQUEST_CREDITS);
+        let mut remaining = REQUEST_CREDITS - used;
+        let mut report = BridgePumpReport {
+            service: service_report,
+            ..BridgePumpReport::default()
+        };
+
+        while remaining > 0 {
+            if let Ok(request) = self.ingress.try_recv() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                self.submit_request(request, &mut report);
+                continue;
+            }
+            if let Ok(receipt) = self.receipts.try_recv() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                if self.settle_receipt(receipt) {
+                    report.receipts_settled += 1;
+                }
+                continue;
+            }
+            if let Some(event) = self.application.try_recv() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                self.consume_event(event, &mut report);
+                continue;
+            }
+            break;
+        }
+        debug_assert!(report.total_operations() <= REQUEST_CREDITS);
+        report
+    }
+
+    fn submit_request(&mut self, request: BridgeRequest, report: &mut BridgePumpReport) {
+        let BridgeRequest {
+            key,
+            binding,
+            delivery_live,
+            command,
+            credit,
+            command_reservation,
+            result_reservation,
+            frame_reservation,
+            reply,
+        } = request;
+        debug_assert_eq!(key.epoch(), self.epoch);
+        debug_assert_eq!(credit.pool.issuer, self.issuer);
+        let submitted = self.application.submit(command);
+        drop(command_reservation);
+        match submitted {
+            Ok(request_id) => {
+                let previous = self.pending.insert(
+                    key,
+                    PendingRequest {
+                        key,
+                        binding,
+                        delivery_live,
+                        request_id,
+                        state: PendingState::C1Accepted,
+                        credit,
+                        result_reservation,
+                        frame_reservation,
+                        reply,
+                    },
+                );
+                debug_assert!(previous.is_none());
+                let previous = self.by_request_id.insert(request_id, key);
+                debug_assert!(previous.is_none());
+                report.requests_submitted += 1;
+            }
+            Err(error) => {
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Submit(error)));
+                drop((credit, result_reservation, frame_reservation));
+            }
+        }
+    }
+
+    fn consume_event(&mut self, event: AppEvent, report: &mut BridgePumpReport) {
+        let receipt_sender = self.receipt_sender.clone();
+        match event {
+            AppEvent::Completed { request_id, result } => {
+                let Some(key) = self.by_request_id.get(&request_id).copied() else {
+                    drop(result);
+                    return;
+                };
+                let Some(pending) = self.pending.get_mut(&key) else {
+                    drop(result);
+                    self.by_request_id.remove(&request_id);
+                    return;
+                };
+                if pending.request_id != request_id
+                    || pending.state == PendingState::DisconnectedAwaitingCompletion
+                {
+                    drop(result);
+                    self.remove_pending(key);
+                    return;
+                }
+
+                pending.state = PendingState::Writing;
+                let response = BridgeResponse::Completed {
+                    result: Box::new(result),
+                    writer_receipt: WriterReceipt {
+                        issuer: self.issuer,
+                        key,
+                        binding: pending.binding,
+                        delivery_live: Arc::clone(&pending.delivery_live),
+                        receipt_sender: receipt_sender.clone(),
+                    },
+                };
+                match pending.reply.try_send(response) {
+                    Ok(()) => report.completions_delivered += 1,
+                    Err(error) => {
+                        drop(error.into_inner());
+                        self.remove_pending(key);
+                    }
+                }
+            }
+            // G3a owns no notification fanout. Consuming and dropping a
+            // bounded notification is explicit until the separate delivery
+            // lease/overflow contract is implemented.
+            AppEvent::Notification(notification) => drop(notification),
+        }
+    }
+
+    fn settle_receipt(&mut self, receipt: BoundWriterReceipt) -> bool {
+        if receipt.issuer != self.issuer || receipt.key.epoch() != self.epoch {
+            return false;
+        }
+        let Some(pending) = self.pending.get_mut(&receipt.key) else {
+            return false;
+        };
+        if pending.binding != receipt.binding || pending.key != receipt.key {
+            return false;
+        }
+
+        match (pending.state, receipt.outcome) {
+            (
+                PendingState::C1Accepted,
+                DeliveryOutcome::Disconnected | DeliveryOutcome::Expired,
+            ) => {
+                pending.state = PendingState::DisconnectedAwaitingCompletion;
+                true
+            }
+            (PendingState::Writing, _) => {
+                self.remove_pending(receipt.key);
+                true
+            }
+            (PendingState::DisconnectedAwaitingCompletion, _) => false,
+            (PendingState::C1Accepted, DeliveryOutcome::Written) => false,
+        }
+    }
+
+    fn remove_pending(&mut self, key: RequestOwnerKey) {
+        if let Some(pending) = self.pending.remove(&key) {
+            pending.delivery_live.store(false, Ordering::Release);
+            self.by_request_id.remove(&pending.request_id);
+            drop(pending);
+        }
+    }
+}
+
+impl<A: Application> Drop for BridgeOwner<A> {
+    fn drop(&mut self) {
+        self.stop_ingress();
+        while let Ok(request) = self.ingress.try_recv() {
+            request.delivery_live.store(false, Ordering::Release);
+            let _ = request
+                .reply
+                .try_send(BridgeResponse::Rejected(Rejection::Submit(
+                    SubmitError::Closed,
+                )));
+            drop(request);
+        }
+        debug_assert!(
+            self.pending.is_empty(),
+            "owner shutdown must consume accepted completions before dropping"
+        );
+    }
+}
+
+/// Spawn a dedicated current-thread Tokio runtime and LocalSet. The future is
+/// constructed inside that thread and need not be `Send`, allowing it to own
+/// the native application facade and bridge actor locally.
+fn spawn_owner_thread<F, Fut>(
+    name: &'static str,
+    make_local_future: F,
+) -> io::Result<JoinHandle<()>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    thread::Builder::new().name(name.to_owned()).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("create owner current-thread runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, make_local_future());
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_app_service::{NativeCommandBackend, ShutdownProgress};
+    use cm_core::application::{ApplicationMailbox, ImportFormat};
+    use cm_platform::{WorkspaceGuard, WorkspaceLockError};
+    use std::{
+        cell::{Cell, RefCell},
+        path::PathBuf,
+        rc::Rc,
+        sync::atomic::AtomicU64,
+        sync::mpsc as std_mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone)]
+    struct LocalApplication {
+        mailbox: Rc<RefCell<ApplicationMailbox>>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    impl LocalApplication {
+        fn new() -> Self {
+            Self {
+                mailbox: Rc::new(RefCell::new(ApplicationMailbox::default())),
+                closed: Rc::new(Cell::new(false)),
+            }
+        }
+
+        fn complete_one(&self, backend: &mut impl NativeCommandBackend) -> Option<PumpReport> {
+            let (id, command) = self.mailbox.borrow_mut().take_command()?;
+            self.mailbox
+                .borrow_mut()
+                .reserve_result(id, command.result_class())
+                .expect("reserve C1 result before execution");
+            let result = backend.execute(id, command);
+            self.mailbox
+                .borrow_mut()
+                .enqueue_completion(id, result)
+                .expect("complete C1 request");
+            Some(PumpReport {
+                dispatched: 1,
+                completed: 1,
+                closed: false,
+            })
+        }
+    }
+
+    impl Application for LocalApplication {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            if self.closed.get() {
+                return Err(SubmitError::Closed);
+            }
+            self.mailbox.borrow_mut().accept(command)
+        }
+        fn try_recv(&self) -> Option<AppEvent> {
+            self.mailbox.borrow_mut().try_recv()
+        }
+    }
+
+    struct ImmediateBackend;
+    impl NativeCommandBackend for ImmediateBackend {
+        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+            Ok(AppResult::SessionClosed)
+        }
+    }
+
+    struct BlockingBackend {
+        started: std_mpsc::SyncSender<()>,
+        release: std_mpsc::Receiver<()>,
+    }
+
+    impl NativeCommandBackend for BlockingBackend {
+        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+            let _ = self.started.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(10));
+            Ok(AppResult::SessionClosed)
+        }
+    }
+
+    struct TempWorkspace(PathBuf);
+
+    impl TempWorkspace {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "conman-g3a-guard-{}",
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("create test workspace");
+            Self(path)
+        }
+
+        fn canonical(&self) -> PathBuf {
+            std::fs::canonicalize(&self.0).expect("canonical workspace")
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(epoch: u64, n: u128) -> RequestOwnerKey {
+        RequestOwnerKey::Wire {
+            gateway_epoch: epoch,
+            socket_instance: 17,
+            auth_session: 23,
+            request_id: Uuid::from_u128(n),
+        }
+    }
+    fn admit(sender: &BridgeSender, epoch: u64, n: u128) -> BridgeSubmission {
+        sender
+            .try_admit(key(epoch, n), AppCommand::RequestControl)
+            .expect("admit request")
+    }
+    fn pump(owner: &mut BridgeOwner<LocalApplication>) -> BridgePumpReport {
+        owner.pump_after(PumpReport::default())
+    }
+
+    #[test]
+    fn send_ingress_is_send_and_native_owner_is_rc_local() {
+        fn assert_send<T: Send>() {}
+        assert_send::<BridgeSender>();
+        let app = LocalApplication::new();
+        let (_sender, owner) = bridge_channel(1, app).unwrap();
+        let _owner = owner; // LocalApplication and BridgeOwner contain Rc markers.
+    }
+
+    #[test]
+    fn owner_runtime_is_dedicated_current_thread_and_accepts_local_tasks() {
+        let main_thread = thread::current().id();
+        let (observed_tx, observed_rx) = std_mpsc::sync_channel(1);
+        let owner_thread = spawn_owner_thread("g3a-local-owner-test", move || async move {
+            let local_thread = thread::current().id();
+            let local_state = Rc::new(Cell::new(73));
+            tokio::task::spawn_local(async move {
+                observed_tx
+                    .send((local_thread, local_state.get()))
+                    .expect("return local-task evidence");
+            })
+            .await
+            .expect("join local task");
+        })
+        .expect("spawn local owner runtime");
+        let (owner_thread_id, value) = observed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("local task ran");
+        owner_thread.join().expect("owner thread exits");
+        assert_ne!(owner_thread_id, main_thread);
+        assert_eq!(value, 73);
+    }
+
+    #[test]
+    fn workspace_reservation_is_32_mib_and_frame_is_reserved_before_ingress() {
+        let app = LocalApplication::new();
+        let (sender, owner) = bridge_channel(7, app).unwrap();
+        let command = AppCommand::Bootstrap;
+        let command_bytes = command.capacity_bytes().unwrap();
+        let submission = sender
+            .try_admit(
+                RequestOwnerKey::Bootstrap {
+                    gateway_epoch: 7,
+                    socket_instance: 17,
+                    auth_session: 23,
+                    handshake_id: 1,
+                },
+                command,
+            )
+            .unwrap();
+        assert_eq!(
+            result_reservation_bytes(ResultClass::Workspace),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(sender.result_pool.used(), 32 * 1024 * 1024);
+        assert_eq!(sender.command_pool.used(), command_bytes);
+        assert_eq!(sender.frame_pool.used(), FRAME_SLOT_BYTES);
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        drop(submission);
+        drop(owner); // queued, unsubmitted request releases all owned reservations
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+        assert!(lock(&sender.credits.active).is_empty());
+    }
+
+    #[test]
+    fn command_bytes_are_checked_and_aggregate_budget_rejects_without_leaks() {
+        let app = LocalApplication::new();
+        let (sender, owner) = bridge_channel(8, app).unwrap();
+        let oversized = AppCommand::ImportPreview {
+            format: ImportFormat::ConManJson,
+            filename: "large.json".into(),
+            bytes: vec![0; 17 * 1024 * 1024],
+        };
+        assert_eq!(
+            sender.try_admit(key(8, 1), oversized).unwrap_err(),
+            AdmissionError::ResourceLimit
+        );
+        assert_eq!(sender.command_pool.used(), 0);
+        assert!(lock(&sender.credits.active).is_empty());
+        let import = || AppCommand::ImportPreview {
+            format: ImportFormat::ConManJson,
+            filename: "bounded.json".into(),
+            bytes: vec![0; 16 * 1024 * 1024],
+        };
+        let first = sender.try_admit(key(8, 2), import()).unwrap();
+        let charged = sender.command_pool.used();
+        assert!(charged > 16 * 1024 * 1024);
+        assert_eq!(
+            sender.try_admit(key(8, 3), import()).unwrap_err(),
+            AdmissionError::ResourceLimit
+        );
+        assert_eq!(sender.command_pool.used(), charged);
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        drop(first);
+        drop(owner);
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert!(lock(&sender.credits.active).is_empty());
+    }
+
+    #[test]
+    fn one_global_pool_spans_bridge_queued_c1_accepted_completed_and_disconnected() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(9, app.clone()).unwrap();
+        let mut backend = ImmediateBackend;
+
+        let completed = admit(&sender, 9, 1);
+        let BridgeSubmission {
+            mut response,
+            delivery: completed_delivery,
+        } = completed;
+        pump(&mut owner); // submit first request
+        let work = app.complete_one(&mut backend).unwrap();
+        owner.pump_after(work);
+        let writer_receipt = match response.try_recv().unwrap() {
+            BridgeResponse::Completed { writer_receipt, .. } => writer_receipt,
+            BridgeResponse::Rejected(_) => panic!("first request should be accepted"),
+        };
+        let completed_key = key(9, 1);
+        let completed_binding = owner.pending[&completed_key].binding;
+        assert_eq!(owner.pending[&completed_key].state, PendingState::Writing);
+
+        let disconnected = admit(&sender, 9, 2);
+        let BridgeSubmission {
+            response: disconnected_response,
+            delivery: disconnected_delivery,
+        } = disconnected;
+        pump(&mut owner); // C1 accepts second request
+        disconnected_delivery.disconnect();
+        pump(&mut owner);
+        let disconnected_key = key(9, 2);
+        assert_eq!(
+            owner.pending[&disconnected_key].state,
+            PendingState::DisconnectedAwaitingCompletion
+        );
+        drop(disconnected_response);
+
+        let accepted = admit(&sender, 9, 3);
+        let BridgeSubmission {
+            response: accepted_response,
+            delivery: accepted_delivery,
+        } = accepted;
+        pump(&mut owner); // C1 accepts third request
+        let accepted_key = key(9, 3);
+        assert_eq!(owner.pending[&accepted_key].state, PendingState::C1Accepted);
+        let queued = (4..=REQUEST_CREDITS as u128)
+            .map(|n| admit(&sender, 9, n))
+            .collect::<Vec<_>>();
+        assert_eq!(owner.ingress.len(), REQUEST_CREDITS - 3);
+        assert_eq!(lock(&sender.credits.active).len(), REQUEST_CREDITS);
+        assert_eq!(sender.frame_pool.used(), REQUEST_CREDITS * FRAME_SLOT_BYTES);
+        assert_eq!(
+            sender
+                .try_admit(key(9, 1000), AppCommand::RequestControl)
+                .unwrap_err(),
+            AdmissionError::Capacity
+        );
+
+        assert!(!owner.settle_receipt(BoundWriterReceipt {
+            issuer: owner.issuer + 1,
+            key: completed_key,
+            binding: completed_binding,
+            outcome: DeliveryOutcome::Written
+        }));
+        assert!(!owner.settle_receipt(BoundWriterReceipt {
+            issuer: owner.issuer,
+            key: completed_key,
+            binding: completed_binding + 1,
+            outcome: DeliveryOutcome::Written
+        }));
+        assert!(completed_delivery.written(writer_receipt));
+        pump(&mut owner);
+        assert!(!owner.settle_receipt(BoundWriterReceipt {
+            issuer: owner.issuer,
+            key: completed_key,
+            binding: completed_binding,
+            outcome: DeliveryOutcome::Written
+        }));
+
+        owner.stop_ingress();
+        app.closed.set(true);
+        drop(accepted_delivery);
+        drop(accepted_response);
+        drop(queued);
+        drop(response);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !owner.is_drained() && Instant::now() < deadline {
+            let mut work = PumpReport::default();
+            if let Some(completed) = app.complete_one(&mut backend) {
+                work.dispatched += completed.dispatched;
+                work.completed += completed.completed;
+            }
+            let report = owner.pump_after(work);
+            assert!(report.total_operations() <= REQUEST_CREDITS);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(owner.is_drained());
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+    }
+
+    #[test]
+    fn service_and_bridge_share_the_64_operation_pump_ceiling() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(10, app).unwrap();
+        let queued = (1..=REQUEST_CREDITS as u128)
+            .map(|n| admit(&sender, 10, n))
+            .collect::<Vec<_>>();
+        let report = owner.pump_after(PumpReport {
+            dispatched: 40,
+            completed: 24,
+            closed: false,
+        });
+        assert_eq!(report.bridge_operations, 0);
+        assert_eq!(report.total_operations(), REQUEST_CREDITS);
+        drop(queued);
+    }
+
+    #[test]
+    fn native_service_keeps_real_workspace_guard_through_disconnect_and_backend_teardown() {
+        let workspace = TempWorkspace::new();
+        let canonical = workspace.canonical();
+        let (started_tx, started_rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let (locked_tx, locked_rx) = std_mpsc::sync_channel(1);
+        let (released_tx, released_rx) = std_mpsc::sync_channel(1);
+        let owner_path = canonical.clone();
+        let owner_thread = spawn_owner_thread("g3a-guard-owner-test", move || async move {
+            tokio::task::spawn_local(async move {
+                let guard = WorkspaceGuard::acquire(&owner_path)
+                    .expect("host acquires workspace guard on owner thread");
+                let mut service = NativeApplicationService::start(guard, move || {
+                    Ok(BlockingBackend {
+                        started: started_tx,
+                        release: release_rx,
+                    })
+                })
+                .expect("start test-only fake backend");
+                let (sender, mut owner) = bridge_channel(12, service.application()).unwrap();
+                let submission = admit(&sender, 12, 1);
+                let _ = owner.pump(&mut service); // move bridge request into C1
+                let _ = owner.pump(&mut service); // dispatch to blocking test backend
+                started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("native worker entered test backend");
+
+                drop(submission); // server-side lifetime capability reports disconnect
+                let _ = owner.pump(&mut service);
+                assert_eq!(
+                    owner.pending[&key(12, 1)].state,
+                    PendingState::DisconnectedAwaitingCompletion
+                );
+                owner.begin_shutdown(&mut service);
+                let locked = matches!(
+                    WorkspaceGuard::acquire(&owner_path),
+                    Err(WorkspaceLockError::AlreadyOwned)
+                );
+                locked_tx.send(locked).expect("report held guard state");
+
+                // The test coordinator releases the fake native operation only
+                // after it observes the real workspace lock still held.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !owner.is_drained() && Instant::now() < deadline {
+                    let report = owner.pump(&mut service);
+                    assert!(report.total_operations() <= REQUEST_CREDITS);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    owner.is_drained(),
+                    "late completion is consumed after disconnect"
+                );
+
+                let shutdown_deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match service.poll_shutdown() {
+                        ShutdownProgress::WorkerFinished | ShutdownProgress::Finished => break,
+                        ShutdownProgress::Running if Instant::now() < shutdown_deadline => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        ShutdownProgress::Running => panic!("native worker did not stop"),
+                    }
+                }
+                service.finish_shutdown().expect("finish native shutdown");
+                released_tx
+                    .send(WorkspaceGuard::acquire(&owner_path).is_ok())
+                    .expect("report released guard state");
+            })
+            .await
+            .expect("local owner test completed");
+        })
+        .expect("spawn dedicated owner runtime");
+
+        assert!(
+            locked_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("owner reports in-flight guard")
+        );
+        release_tx.send(()).expect("allow fake backend to return");
+        assert!(
+            released_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("owner reports final guard release")
+        );
+        owner_thread.join().expect("owner thread exits cleanly");
+    }
+}
