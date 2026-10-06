@@ -133,6 +133,13 @@ pub enum AppCommand {
     },
 }
 impl AppCommand {
+    /// Measure this command's owned capacity using the mailbox's checked policy.
+    ///
+    /// Transport bridges use this before admission; overflow is a resource limit.
+    pub fn capacity_bytes(&self) -> Result<usize, SubmitError> {
+        command_capacity(self)
+    }
+
     /// Return the shared reservation class for this command.
     ///
     /// Native runtimes and transport bridges must derive this from the owned
@@ -722,7 +729,7 @@ impl ApplicationMailbox {
         if is_import && self.accepted.values().any(|state| state.import_pending) {
             return Err(SubmitError::ResourceLimit);
         }
-        let command_bytes = command_capacity(&command)?;
+        let command_bytes = command.capacity_bytes()?;
         let used = self.ingress_bytes()?;
         if used
             .checked_add(command_bytes)

@@ -10,6 +10,9 @@ name = "conman-gateway"
 path = "src/main.rs"
 
 [dependencies]
+cm-core = { path = "../cm-core" }
+cm-app-service = { path = "../cm-app-service" }
+cm-web-protocol = { path = "../cm-web-protocol" }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "ws"] }
 getrandom = { version = "=0.4.3", default-features = false }

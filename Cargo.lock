@@ -1390,6 +1390,9 @@ dependencies = [
 name = "conman-gateway"
 version = "0.2.0"
 dependencies = [
+ "cm-app-service",
+ "cm-core",
+ "cm-web-protocol",
  "argon2 0.5.3",
  "axum",
  "getrandom 0.4.3",
