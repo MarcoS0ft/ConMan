@@ -6,7 +6,7 @@ use cm_core::application::{
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
     CredentialFolderId, CredentialId, CredentialKind, CredentialSource, Group, GroupId,
-    LocalSettings, RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
+    RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -474,6 +474,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
         };
         let workspace = state.borrow().workspace.clone();
         let Some(workspace) = workspace else { return };
+        let existing = workspace.connections.iter().find(|conn| conn.id == id);
         let group_id = group_at_index(form.selected_group_idx, &workspace.groups);
         if form.selected_group_idx > 0 && group_id.is_none() {
             super::push_toast(&ui, &state, "The selected group no longer exists.");
@@ -485,7 +486,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             3 => ConnectionKind::LocalTerminal,
             _ => ConnectionKind::Ssh,
         };
-        let settings = match profile_settings(&form, kind) {
+        let settings = match profile_settings(&form, kind, existing) {
             Ok(value) => value,
             Err(error) => {
                 super::push_toast(&ui, &state, &error);
@@ -574,6 +575,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
 fn profile_settings(
     form: &ConnProfile,
     kind: ConnectionKind,
+    existing: Option<&Connection>,
 ) -> Result<ConnectionSettings, String> {
     let port = form
         .port
@@ -631,8 +633,103 @@ fn profile_settings(
             host: form.host.trim().to_owned(),
             port,
         }),
-        ConnectionKind::LocalTerminal => ConnectionSettings::Local(LocalSettings::default()),
+        ConnectionKind::LocalTerminal => ConnectionSettings::Local(
+            existing
+                .filter(|connection| connection.kind == kind)
+                .and_then(|connection| match &connection.settings {
+                    ConnectionSettings::Local(settings) => Some(settings.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_core::LocalSettings;
+
+    fn profile_form() -> ConnProfile {
+        ConnProfile {
+            id: "41".into(),
+            name: "Renamed local profile".into(),
+            group_id: "".into(),
+            kind: 3,
+            host: "".into(),
+            port: "22".into(),
+            username: "".into(),
+            auth_method: 0,
+            selected_cred_idx: 0,
+            effective_cred_name: "".into(),
+            effective_cred_username: "".into(),
+            effective_inherited: false,
+            selected_group_idx: 0,
+            rdp_domain: "".into(),
+            rdp_resolution: "1280x720".into(),
+            cred_mode: 0,
+            inline_password: "".into(),
+            inline_has_secret: false,
+        }
+    }
+
+    #[test]
+    fn renaming_local_profile_preserves_program_args_working_dir_and_env() {
+        let original = LocalSettings {
+            program: Some("/opt/tools/diagnostic-shell".into()),
+            args: vec!["--profile".into(), "production".into()],
+            working_dir: Some("/srv/workspace".into()),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+        };
+        let existing = Connection::new(
+            ConnectionId::new(41),
+            None,
+            "Old name".into(),
+            ConnectionKind::LocalTerminal,
+            ConnectionSettings::Local(original.clone()),
+            None,
+            0,
+            10,
+            11,
+        )
+        .unwrap();
+
+        let updated = profile_settings(
+            &profile_form(),
+            ConnectionKind::LocalTerminal,
+            Some(&existing),
+        )
+        .unwrap();
+        assert_eq!(updated, ConnectionSettings::Local(original));
+
+        // A new Local profile or a kind change starts with fresh local
+        // settings rather than borrowing another profile's launch behavior.
+        assert_eq!(
+            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, None).unwrap(),
+            ConnectionSettings::Local(LocalSettings::default())
+        );
+        let ssh = Connection::new(
+            ConnectionId::new(42),
+            None,
+            "SSH".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings {
+                host: "host".into(),
+                port: 22,
+                username: "user".into(),
+                auth_method: SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            10,
+            11,
+        )
+        .unwrap();
+        assert_eq!(
+            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, Some(&ssh),).unwrap(),
+            ConnectionSettings::Local(LocalSettings::default())
+        );
+    }
 }
 
 fn wire_new_group(ui: &crate::AppWindow, shared: &SharedUiState) {
