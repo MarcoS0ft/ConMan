@@ -356,11 +356,17 @@ impl WorkspaceCommandBackend {
             generation: allocation.generation,
         };
         let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+        let effective_settings = effective_ssh_settings(
+            connection,
+            &snapshot.groups,
+            settings,
+            &snapshot.credentials,
+        );
         let auth = match self.resolve_ssh_auth(
             connection,
             &snapshot.groups,
             &snapshot.credentials,
-            settings,
+            &effective_settings,
         ) {
             Ok(auth) => auth,
             Err(error) => {
@@ -376,7 +382,7 @@ impl WorkspaceCommandBackend {
             }
         };
         let provider_result = self.dependencies.session_provider.connect_ssh(
-            settings,
+            &effective_settings,
             target,
             auth,
             verifier,
@@ -1293,6 +1299,29 @@ fn is_replace(change: &cm_core::application::SecretChange) -> bool {
     matches!(change, cm_core::application::SecretChange::Replace(_))
 }
 
+fn effective_ssh_settings(
+    connection: &Connection,
+    groups: &[Group],
+    settings: &SshSettings,
+    credentials: &[Credential],
+) -> SshSettings {
+    let mut effective = settings.clone();
+    if let Some(CredentialSource::Inline { username, .. }) = &connection.credential_source
+        && !username.is_empty()
+    {
+        effective.username.clone_from(username);
+        return effective;
+    }
+    let credential_username = cm_core::resolve_effective_credential(connection, groups)
+        .and_then(|id| credentials.iter().find(|credential| credential.id == id))
+        .and_then(|credential| credential.username.as_deref())
+        .filter(|username| !username.is_empty());
+    if let Some(username) = credential_username {
+        effective.username = username.to_owned();
+    }
+    effective
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,6 +1336,10 @@ mod tests {
         TelnetSettings, ThemeMode,
     };
     use cm_platform::TextConfigStore;
+
+    #[cfg(unix)]
+    #[path = "../../../../../crates/cm-session/tests/support/mod.rs"]
+    mod ssh_support;
 
     static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
 
@@ -1351,6 +1384,7 @@ mod tests {
     #[derive(Debug)]
     struct TestSessionProvider {
         calls: Arc<AtomicUsize>,
+        fail_ssh: bool,
     }
 
     struct TestSession {
@@ -1433,6 +1467,9 @@ mod tests {
                 cm_core::SessionNetworkTarget::ApprovedAddresses(_)
             ));
             self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_ssh {
+                return Err(cm_core::SessionSetupError::new("test setup failure"));
+            }
             Ok(Box::new(TestSession::new()))
         }
 
@@ -1482,7 +1519,10 @@ mod tests {
 
     fn test_dependencies(deny: bool, calls: Arc<AtomicUsize>) -> WorkspaceBackendDependencies {
         WorkspaceBackendDependencies {
-            session_provider: Arc::new(TestSessionProvider { calls }),
+            session_provider: Arc::new(TestSessionProvider {
+                calls,
+                fail_ssh: false,
+            }),
             credentials: Arc::new(TestCredentialStore),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
             challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
@@ -1601,6 +1641,361 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn ssh_settings_use_effective_credential_username_for_object_and_group_sources() {
+        let credential_id = CredentialId::new(41);
+        let credential = Credential {
+            id: credential_id,
+            name: "ssh identity".to_owned(),
+            kind: CredentialKind::SshKey,
+            folder_id: None,
+            username: Some("credential-user".to_owned()),
+        };
+        let mut connection = new_connection("saved", None);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!();
+        };
+        settings.username = "inline-user".to_owned();
+        let settings = settings.clone();
+        connection.credential_source = Some(CredentialSource::Object(credential_id));
+        assert_eq!(
+            effective_ssh_settings(
+                &connection,
+                &[],
+                &settings,
+                std::slice::from_ref(&credential)
+            )
+            .username,
+            "credential-user"
+        );
+
+        connection.credential_source = None;
+        let groups = [Group {
+            id: GroupId::new(7),
+            parent_id: None,
+            name: "parent".to_owned(),
+            sort: 0,
+            default_credential: Some(credential_id),
+        }];
+        connection.group_id = Some(groups[0].id);
+        assert_eq!(
+            effective_ssh_settings(
+                &connection,
+                &groups,
+                &settings,
+                std::slice::from_ref(&credential)
+            )
+            .username,
+            "credential-user"
+        );
+
+        connection.credential_source = Some(CredentialSource::Inline {
+            username: "inline-override".to_owned(),
+            domain: None,
+            has_secret: false,
+        });
+        assert_eq!(
+            effective_ssh_settings(&connection, &groups, &settings, &[credential]).username,
+            "inline-override"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_backend_uses_credential_username_for_real_loopback_ssh_auth() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        use cm_core::application::{
+            ApplicationMailbox, ChallengeResponse, SessionId, SessionTarget,
+        };
+        use cm_core::{CredentialPurpose, CredentialRef, CredentialStore, Secret};
+        use russh::keys::ssh_key::{HashAlg, PublicKey};
+        use ssh_support::{LoopbackSshServer, SshServerConfig};
+
+        fn generate_key(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, String) {
+            let path = dir.join(name);
+            let status = Command::new("ssh-keygen")
+                .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+                .arg(&path)
+                .status()
+                .expect("run ssh-keygen");
+            assert!(status.success());
+            let pem = fs::read_to_string(&path).expect("read private key");
+            (path, pem)
+        }
+
+        let key_dir = std::env::temp_dir().join(format!(
+            "conman-backend-ssh-keys-{}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&key_dir).unwrap();
+        let (host_key_path, _) = generate_key(&key_dir, "host");
+        let (user_key_path, key_pem) = generate_key(&key_dir, "user");
+        let host_private = russh::keys::load_secret_key(&host_key_path, None).unwrap();
+        let user_public = PublicKey::from_openssh(
+            &fs::read_to_string(user_key_path.with_extension("pub")).unwrap(),
+        )
+        .unwrap();
+        let fingerprint = user_public.fingerprint(HashAlg::Sha256).to_string();
+        let mut server_config = SshServerConfig::new(host_private);
+        server_config.accept_pubkey_fingerprint = Some(fingerprint);
+        let observed_usernames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        server_config.observed_publickey_usernames = Some(Arc::clone(&observed_usernames));
+        let mut server = LoopbackSshServer::spawn(server_config);
+
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let credential_id = CredentialId::UNSAVED;
+        repository
+            .upsert_credential(&Credential {
+                id: credential_id,
+                name: "loopback key".to_owned(),
+                kind: CredentialKind::SshKey,
+                folder_id: None,
+                username: Some("credential-login".to_owned()),
+            })
+            .unwrap();
+        let credential = repository.list_credentials().unwrap().remove(0);
+        let connection_id = repository
+            .upsert_connection(&Connection {
+                id: ConnectionId::UNSAVED,
+                group_id: None,
+                name: "loopback ssh".to_owned(),
+                kind: ConnectionKind::Ssh,
+                settings: ConnectionSettings::Ssh(SshSettings {
+                    host: "ssh-target.example.invalid".to_owned(),
+                    port: server.port,
+                    username: "settings-login".to_owned(),
+                    auth_method: SshAuthMethod::PublicKey {
+                        key_ref: CredentialRef::new(credential.id, CredentialPurpose::SshKey),
+                    },
+                }),
+                credential_source: Some(CredentialSource::Object(credential.id)),
+                sort: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let credential_store = Arc::new(ssh_support::InMemoryCredentialStore::new());
+        credential_store
+            .store(
+                &CredentialRef::new(credential.id, CredentialPurpose::SshKey),
+                &Secret::from_string(key_pem),
+            )
+            .unwrap();
+        let config_path = key_dir.join("prefs.ini");
+        let config = Arc::new(TextConfigStore::new(&config_path));
+        let trust = key_dir.join("known_hosts");
+        let provider = Arc::new(cm_session::SessionProviderImpl::new(
+            None,
+            cm_session::SessionTrustStorePaths::new(trust, None, key_dir.join("rdp-trust.json")),
+        ));
+        let dependencies = WorkspaceBackendDependencies {
+            session_provider: provider,
+            credentials: credential_store,
+            destination_authorizer: Arc::new(TestDestinationAuthorizer { deny: false }),
+            challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
+        };
+        let mut backend = prepare_workspace_backend(repository, config, dependencies)
+            .expect("prepare actual provider backend");
+        let mut mailbox = ApplicationMailbox::default();
+        let request_id = mailbox.accept(AppCommand::Bootstrap).unwrap();
+        mailbox.take_command().unwrap();
+        let allocation = NativeSessionAllocation {
+            session_id: SessionId(40),
+            generation: 3,
+        };
+        let opened = backend.execute(
+            request_id,
+            Some(allocation),
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            },
+        );
+        assert!(
+            matches!(opened, Ok(AppResult::SessionOpened(_))),
+            "{opened:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut trust_answered = false;
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            if let Some(notification) = backend.try_recv_notification() {
+                match notification {
+                    AppNotification::ChallengeIssued { challenge } => {
+                        assert!(matches!(
+                            challenge.kind,
+                            cm_core::application::ChallengeKind::SshHost { .. }
+                        ));
+                        let mut mailbox = ApplicationMailbox::default();
+                        let id = mailbox.accept(AppCommand::Bootstrap).unwrap();
+                        mailbox.take_command().unwrap();
+                        assert_eq!(
+                            backend.execute(
+                                id,
+                                None,
+                                AppCommand::RespondChallenge {
+                                    session_id: allocation.session_id,
+                                    session_generation: allocation.generation,
+                                    challenge_id: challenge.challenge_id,
+                                    response: ChallengeResponse::AcceptSshHostKey,
+                                },
+                            ),
+                            Ok(AppResult::ChallengeResponded)
+                        );
+                        trust_answered = true;
+                    }
+                    AppNotification::SessionChanged {
+                        status: cm_core::application::ApplicationSessionStatus::Connected,
+                        ..
+                    } => {
+                        connected = true;
+                    }
+                    AppNotification::SessionFailed { reason, .. } => {
+                        panic!("real SSH session failed: {reason:?}");
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(trust_answered, "host trust challenge was never published");
+        assert!(connected, "SSH session never connected");
+        assert!(
+            observed_usernames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|username| username == "credential-login")
+        );
+        assert!(
+            observed_usernames
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|username| username == "credential-login")
+        );
+
+        let input_id = {
+            let mut mailbox = ApplicationMailbox::default();
+            let id = mailbox.accept(AppCommand::Bootstrap).unwrap();
+            mailbox.take_command().unwrap();
+            id
+        };
+        assert!(matches!(
+            backend.execute(
+                input_id,
+                None,
+                AppCommand::SessionInput {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    input: cm_core::SessionInput::Paste(b"loopback-echo".to_vec()),
+                },
+            ),
+            Ok(AppResult::SessionInputAccepted { .. })
+        ));
+        let echo_deadline = Instant::now() + Duration::from_secs(10);
+        let mut echo_seen = false;
+        let mut echo_offset = None;
+        while Instant::now() < echo_deadline && !echo_seen {
+            if let Some(AppNotification::TerminalSurface { surface, .. }) =
+                backend.try_recv_notification()
+            {
+                let rendered: String = surface
+                    .cells
+                    .iter()
+                    .map(|cell| cell.grapheme.as_str())
+                    .collect();
+                echo_seen = rendered.contains("loopback-echo");
+                if echo_seen {
+                    echo_offset = Some(surface.scroll_offset);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(echo_seen, "real SSH echo did not reach terminal surface");
+
+        let same_viewport = echo_offset.expect("echo has a surface snapshot");
+        let viewport_id = {
+            let mut mailbox = ApplicationMailbox::default();
+            let id = mailbox.accept(AppCommand::Bootstrap).unwrap();
+            mailbox.take_command().unwrap();
+            id
+        };
+        assert_eq!(
+            backend.execute(
+                viewport_id,
+                None,
+                AppCommand::SetViewport {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    offset: same_viewport,
+                },
+            ),
+            Ok(AppResult::ViewportSet)
+        );
+        let resync_deadline = Instant::now() + Duration::from_secs(5);
+        let mut refreshed = false;
+        while Instant::now() < resync_deadline && !refreshed {
+            if let Some(AppNotification::TerminalSurface { surface, .. }) =
+                backend.try_recv_notification()
+            {
+                refreshed = surface.scroll_offset == same_viewport
+                    && surface
+                        .cells
+                        .iter()
+                        .map(|cell| cell.grapheme.as_str())
+                        .collect::<String>()
+                        .contains("loopback-echo");
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            refreshed,
+            "same-offset viewport did not publish a fresh full surface"
+        );
+
+        server.shutdown();
+        let close_id = {
+            let mut mailbox = ApplicationMailbox::default();
+            let id = mailbox.accept(AppCommand::Bootstrap).unwrap();
+            mailbox.take_command().unwrap();
+            id
+        };
+        assert_eq!(
+            backend.execute(
+                close_id,
+                None,
+                AppCommand::CloseSession {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                },
+            ),
+            Ok(AppResult::SessionClosed)
+        );
+        let retirement_deadline = Instant::now() + Duration::from_secs(10);
+        let mut retired = false;
+        while Instant::now() < retirement_deadline && !retired {
+            retired = backend.try_recv_retired_session() == Some(allocation);
+            if !retired {
+                let _ = backend.try_recv_notification();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            retired,
+            "provider worker was not retired after cancellation"
+        );
+        let _ = fs::remove_dir_all(key_dir);
     }
 
     trait WithConnectionId {
@@ -2859,6 +3254,48 @@ mod tests {
             })
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.actor.occupied_slots(), 0);
+        assert!(backend.sessions.iter().all(Option::is_none));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn failed_ssh_setup_aborts_reserved_actor_slot_before_returning_error() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("setup failure", None);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut dependencies = test_dependencies(false, Arc::clone(&calls));
+        dependencies.session_provider = Arc::new(TestSessionProvider {
+            calls: Arc::clone(&calls),
+            fail_ssh: true,
+        });
+        let mut backend = backend_with_dependencies(repository, config, dependencies);
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(3),
+            generation: 9,
+        };
+
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(backend.actor.occupied_slots(), 0);
         assert!(backend.sessions.iter().all(Option::is_none));
         remove_config(&path);

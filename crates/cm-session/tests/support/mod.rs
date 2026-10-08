@@ -104,6 +104,9 @@ pub(crate) struct SshServerConfig {
     /// presented key has this fingerprint; `None` rejects all publickey
     /// attempts.
     pub accept_pubkey_fingerprint: Option<String>,
+    /// Optional record of usernames presented to public-key authentication.
+    /// This observes the actual SSH request without changing acceptance.
+    pub observed_publickey_usernames: Option<Arc<Mutex<Vec<String>>>>,
     /// When true, the shell request handler aborts the connection instead of
     /// granting a shell — simulates a server-side abrupt close after auth.
     pub abrupt_close: bool,
@@ -119,6 +122,7 @@ impl SshServerConfig {
             host_key,
             accept_password: None,
             accept_pubkey_fingerprint: None,
+            observed_publickey_usernames: None,
             abrupt_close: false,
             kbd_interactive: None,
         }
@@ -250,7 +254,13 @@ impl Handler for TestHandler {
         }
     }
 
-    async fn auth_publickey(&mut self, _user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+        if let Some(observed) = &self.cfg.observed_publickey_usernames {
+            observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(user.to_owned());
+        }
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         match &self.cfg.accept_pubkey_fingerprint {
             Some(expected) if *expected == fp => Ok(Auth::Accept),

@@ -11,5 +11,10 @@ cm-platform = { path = "../cm-platform" }
 cm-session = { path = "../cm-session", default-features = false }
 cm-storage = { path = "../cm-storage" }
 
+[dev-dependencies]
+cm-session = { path = "../cm-session", features = ["engine-libghostty"] }
+russh = { version = "0.61", default-features = false, features = ["ring", "rsa", "flate2"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
+
 [lints]
 workspace = true
