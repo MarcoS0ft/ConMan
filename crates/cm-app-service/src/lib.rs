@@ -39,6 +39,12 @@ pub trait NativeCommandBackend: Send + 'static {
     ///
     /// `request_id` is local C1 correlation and is available for the
     /// service-epoch outcome map. It is never a wire UUID.
+    /// For `OpenSession`, `session` is the owner-issued identity and is
+    /// present only for that command. Returning `Err` certifies that the
+    /// matching actor reservation, provider handles, and provider workers
+    /// have all been rolled back or retired. If a live provider handle exists,
+    /// the backend must commit and return `SessionOpened`; later failures are
+    /// reported through session events and its explicit retirement signal.
     fn execute(
         &mut self,
         request_id: RequestId,
@@ -783,6 +789,8 @@ impl NativeApplicationService {
         };
         match result {
             Err(error) => {
+                // The backend contract makes Err a proof that all partial
+                // provider/actor state is gone before freeing C1's marker.
                 let session_id = allocation.session_id;
                 shared.sessions.iter_mut().for_each(|entry| {
                     if entry.is_some_and(|candidate| candidate.allocation == allocation) {
@@ -1070,6 +1078,7 @@ mod tests {
         started: SyncSender<NativeSessionAllocation>,
         replies: Receiver<OpenReply>,
         retired: Receiver<NativeSessionAllocation>,
+        rollback_complete: Arc<AtomicBool>,
     }
 
     impl NativeCommandBackend for SessionLifecycleBackend {
@@ -1088,9 +1097,12 @@ mod tests {
             let allocation = allocation.expect("service assigns every open");
             self.started.send(allocation).unwrap();
             match self.replies.recv().unwrap() {
-                OpenReply::Fail => Err(AppError::SessionFailed {
-                    reason: cm_core::application::SessionFailureKind::Setup,
-                }),
+                OpenReply::Fail => {
+                    self.rollback_complete.store(true, Ordering::Release);
+                    Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    })
+                }
                 OpenReply::Commit => {
                     Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                         id: allocation.session_id,
@@ -1136,22 +1148,33 @@ mod tests {
         Receiver<NativeSessionAllocation>,
         SyncSender<OpenReply>,
         SyncSender<NativeSessionAllocation>,
+        Arc<AtomicBool>,
     ) {
         let workspace = TempDir::new();
         let path = workspace.canonical();
         let (started_tx, started_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let (reply_tx, reply_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let (retired_tx, retired_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let rollback_complete = Arc::new(AtomicBool::new(false));
+        let backend_rollback_complete = Arc::clone(&rollback_complete);
         let service =
             NativeApplicationService::start(WorkspaceGuard::acquire(&path).unwrap(), move || {
                 Ok(SessionLifecycleBackend {
                     started: started_tx,
                     replies: reply_rx,
                     retired: retired_rx,
+                    rollback_complete: backend_rollback_complete,
                 })
             })
             .unwrap();
-        (workspace, service, started_rx, reply_tx, retired_tx)
+        (
+            workspace,
+            service,
+            started_rx,
+            reply_tx,
+            retired_tx,
+            rollback_complete,
+        )
     }
 
     fn wait_for_completion(
@@ -1179,7 +1202,7 @@ mod tests {
 
     #[test]
     fn open_allocates_marker_before_dispatch_and_failed_open_releases_slot() {
-        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, rollback) = lifecycle_service();
         let application = service.application();
         let request_id = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1203,6 +1226,7 @@ mod tests {
             wait_for_completion(&mut service, request_id),
             Err(AppError::SessionFailed { .. })
         ));
+        assert!(rollback.load(Ordering::Acquire));
         assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
 
         // Logical opening failure burned ID 1 but released the bounded slot.
@@ -1224,7 +1248,7 @@ mod tests {
 
     #[test]
     fn eighth_open_is_last_and_only_backend_retirement_releases_committed_slot() {
-        let (_workspace, mut service, started, replies, retired) = lifecycle_service();
+        let (_workspace, mut service, started, replies, retired, _rollback) = lifecycle_service();
         let application = service.application();
         let mut allocations = Vec::new();
         for expected in 1..=MAX_SERVICE_SESSIONS as u64 {
@@ -1308,7 +1332,7 @@ mod tests {
 
     #[test]
     fn stale_retirement_fails_closed_without_releasing_another_generation() {
-        let (_workspace, mut service, started, replies, retired) = lifecycle_service();
+        let (_workspace, mut service, started, replies, retired, _rollback) = lifecycle_service();
         let application = service.application();
         let request = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1346,7 +1370,7 @@ mod tests {
 
     #[test]
     fn failed_open_releases_marker_capacity_for_all_eight_new_sessions() {
-        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, _rollback) = lifecycle_service();
         let application = service.application();
         let failed = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1380,7 +1404,7 @@ mod tests {
 
     #[test]
     fn mismatched_open_completion_fails_closed_without_freeing_another_session() {
-        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, _rollback) = lifecycle_service();
         let application = service.application();
         let first_request = application.submit(open_session_command()).unwrap();
         service.pump();
