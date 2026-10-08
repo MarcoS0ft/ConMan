@@ -32,16 +32,16 @@ const TERMINAL_CELL_HEADER_BYTES: usize = 14;
 /// The HTTP/bridge caller passes the crate-private gateway `SessionOwner`
 /// fields unchanged, followed by its exact wire binding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct TerminalSessionKey {
-    pub(super) auth_session_id: Uuid,
-    pub(super) socket_instance: u64,
-    pub(super) lease_generation: u64,
-    pub(super) wire_session_id: CanonicalUuid,
-    pub(super) session_generation: u64,
+pub(crate) struct TerminalSessionKey {
+    pub(crate) auth_session_id: Uuid,
+    pub(crate) socket_instance: u64,
+    pub(crate) lease_generation: u64,
+    pub(crate) wire_session_id: CanonicalUuid,
+    pub(crate) session_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TerminalStreamError {
+pub(crate) enum TerminalStreamError {
     Capacity,
     DuplicateSession,
     UnknownSession,
@@ -58,35 +58,35 @@ pub(super) enum TerminalStreamError {
 /// Payload handoff for `TransferRegistry::queue_outbound_owned`.
 ///
 /// The bytes are moved exactly once. The credit represents that exact Vec's
-/// actual capacity and must move with it into the transfer permit; retaining
-/// the credit beside a second allocation would undercount memory.
+/// actual capacity and moves with it into the transfer permit. The native
+/// snapshot has a separate receipt-held credit for its own body capacity.
 #[derive(Debug)]
-pub(super) struct TerminalTransferPayload {
-    pub(super) bytes: Vec<u8>,
-    pub(super) credit: StagingCredit,
+pub(crate) struct TerminalTransferPayload {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) credit: StagingCredit,
 }
 
 impl TerminalTransferPayload {
-    pub(super) fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    pub(super) fn into_parts(self) -> (Vec<u8>, StagingCredit) {
+    pub(crate) fn into_parts(self) -> (Vec<u8>, StagingCredit) {
         (self.bytes, self.credit)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TerminalAnnouncement {
-    pub(super) key: TerminalSessionKey,
-    pub(super) surface_sequence: u64,
-    pub(super) transfer_id: CanonicalUuid,
+pub(crate) struct TerminalAnnouncement {
+    pub(crate) key: TerminalSessionKey,
+    pub(crate) surface_sequence: u64,
+    pub(crate) transfer_id: CanonicalUuid,
 }
 
 /// Actions are descriptions for the gateway owner to perform through its
 /// actual session actor and transfer registry ports.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TerminalRecoveryAction {
+pub(crate) enum TerminalRecoveryAction {
     CancelTransfer {
         key: TerminalSessionKey,
         transfer_id: CanonicalUuid,
@@ -107,6 +107,9 @@ struct PendingSurface {
     payload: Option<TerminalTransferPayload>,
     /// The C1 receipt is retained until the exact transfer ACK is validated.
     receipt: Option<NotificationDelivery>,
+    /// Counts the native snapshot's actual owned body capacity until its C1
+    /// receipt is settled, separately from the encoded transfer allocation.
+    _source_credit: StagingCredit,
     announced_at: Option<Instant>,
     queued: bool,
     cancel_requested: bool,
@@ -124,14 +127,14 @@ struct SessionSlot {
 
 /// Process-wide bounded staging owner for terminal surfaces. Construct it
 /// with one clone of the path owner's `StreamStagingBudget::native_gateway()`.
-pub(super) struct TerminalStreamRegistry {
+pub(crate) struct TerminalStreamRegistry {
     budget: StreamStagingBudget,
     slots: [Option<SessionSlot>; MAX_SESSIONS],
     round_robin: usize,
 }
 
 impl TerminalStreamRegistry {
-    pub(super) fn new(budget: StreamStagingBudget) -> Self {
+    pub(crate) fn new(budget: StreamStagingBudget) -> Self {
         Self {
             budget,
             slots: array::from_fn(|_| None),
@@ -140,7 +143,7 @@ impl TerminalStreamRegistry {
     }
 
     /// Bind one actor-backed native generation to its exact socket/wire key.
-    pub(super) fn register(
+    pub(crate) fn register(
         &mut self,
         key: TerminalSessionKey,
         session_id: SessionId,
@@ -168,7 +171,7 @@ impl TerminalStreamRegistry {
     /// Retain a full surface from the exact native generation. There is one
     /// in-flight surface and one replaceable latest surface per registered
     /// session; replacing latest drops its receipt and staging credit.
-    pub(super) fn enqueue(
+    pub(crate) fn enqueue(
         &mut self,
         key: &TerminalSessionKey,
         sequence: u64,
@@ -211,6 +214,12 @@ impl TerminalStreamRegistry {
         if slot.in_flight.is_some() {
             slot.latest.take();
         }
+        let source_credit = match delivery.notification() {
+            AppNotification::TerminalSurface { surface, .. } => {
+                reserve_grid_snapshot(&self.budget, surface)?
+            }
+            _ => return Err(TerminalStreamError::InvalidSurface),
+        };
         let payload = match delivery.notification() {
             AppNotification::TerminalSurface { surface, .. } => {
                 encode_grid_snapshot(&self.budget, surface)?
@@ -222,6 +231,7 @@ impl TerminalStreamRegistry {
             transfer_id,
             payload: Some(payload),
             receipt: Some(delivery),
+            _source_credit: source_credit,
             announced_at: None,
             queued: false,
             cancel_requested: false,
@@ -238,7 +248,7 @@ impl TerminalStreamRegistry {
     /// Return the next unsent control announcement in round-robin order.
     /// The caller must invoke `announcement_sent` only after its actual
     /// awaited WebSocket write succeeds.
-    pub(super) fn next_announcement(&mut self) -> Option<TerminalAnnouncement> {
+    pub(crate) fn next_announcement(&mut self) -> Option<TerminalAnnouncement> {
         for step in 0..MAX_SESSIONS {
             let index = (self.round_robin + step) % MAX_SESSIONS;
             let Some(slot) = self.slots[index].as_ref() else {
@@ -261,7 +271,7 @@ impl TerminalStreamRegistry {
     }
 
     /// Start the ACK deadline after the notification really reaches the peer.
-    pub(super) fn announcement_sent(
+    pub(crate) fn announcement_sent(
         &mut self,
         announcement: &TerminalAnnouncement,
         now: Instant,
@@ -273,6 +283,9 @@ impl TerminalStreamRegistry {
             .in_flight
             .as_mut()
             .ok_or(TerminalStreamError::NotReady)?;
+        if slot.closed || pending.cancel_requested {
+            return Err(TerminalStreamError::Closed);
+        }
         if pending.sequence != announcement.surface_sequence
             || pending.transfer_id != announcement.transfer_id
             || pending.announced_at.is_some()
@@ -285,7 +298,7 @@ impl TerminalStreamRegistry {
 
     /// Move the encoded Vec into the transfer registry. Its credit and C1
     /// receipt remain retained here until the exact transfer ACK/cancel result.
-    pub(super) fn take_transfer_payload(
+    pub(crate) fn take_transfer_payload(
         &mut self,
         key: &TerminalSessionKey,
         transfer_id: &CanonicalUuid,
@@ -293,10 +306,16 @@ impl TerminalStreamRegistry {
         let slot = self
             .slot_mut(key)
             .ok_or(TerminalStreamError::UnknownSession)?;
+        if slot.closed {
+            return Err(TerminalStreamError::Closed);
+        }
         let pending = slot
             .in_flight
             .as_mut()
             .ok_or(TerminalStreamError::NotReady)?;
+        if pending.cancel_requested {
+            return Err(TerminalStreamError::Closed);
+        }
         if pending.announced_at.is_none() || &pending.transfer_id != transfer_id || pending.queued {
             return Err(TerminalStreamError::TransferMismatch);
         }
@@ -305,7 +324,7 @@ impl TerminalStreamRegistry {
     }
 
     /// Settle a surface only after `TransferRegistry` returns `Acknowledged`.
-    pub(super) fn acknowledged(
+    pub(crate) fn acknowledged(
         &mut self,
         key: &TerminalSessionKey,
         transfer_id: &CanonicalUuid,
@@ -329,11 +348,11 @@ impl TerminalStreamRegistry {
     /// Settle a payload whose move-only queue operation was rejected before a
     /// transfer permit became live. The caller must have dropped the consumed
     /// `TransferPayload` first so its staging guard has released.
-    pub(super) fn transfer_rejected(
+    pub(crate) fn transfer_rejected(
         &mut self,
         key: &TerminalSessionKey,
         transfer_id: &CanonicalUuid,
-    ) -> Result<TerminalRecoveryAction, TerminalStreamError> {
+    ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
         let slot = self
             .slot_mut(key)
             .ok_or(TerminalStreamError::UnknownSession)?;
@@ -344,27 +363,31 @@ impl TerminalStreamRegistry {
         if !pending.queued || pending.payload.is_some() || &pending.transfer_id != transfer_id {
             return Err(TerminalStreamError::TransferMismatch);
         }
+        let cancel_requested = pending.cancel_requested;
         slot.in_flight.take();
+        if slot.closed || cancel_requested {
+            return Ok(None);
+        }
         slot.failures = slot.failures.saturating_add(1);
         if slot.failures >= MAX_RESYNC_FAILURES {
             slot.closed = true;
             slot.latest.take();
-            Ok(TerminalRecoveryAction::CancelSession {
+            Ok(Some(TerminalRecoveryAction::CancelSession {
                 session_id: slot.session_id,
                 generation: slot.key.session_generation,
-            })
+            }))
         } else {
             Self::promote_latest(slot);
-            Ok(TerminalRecoveryAction::ResyncSurface {
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
                 session_id: slot.session_id,
                 generation: slot.key.session_generation,
-            })
+            }))
         }
     }
 
     /// Record the transfer registry's actual cancellation/close settlement.
     /// This is the only timeout path which releases the in-flight receipt.
-    pub(super) fn transfer_cancelled(
+    pub(crate) fn transfer_cancelled(
         &mut self,
         key: &TerminalSessionKey,
         transfer_id: &CanonicalUuid,
@@ -388,7 +411,7 @@ impl TerminalStreamRegistry {
 
     /// Mark one exact generation closed and return the transfer cancellation
     /// the gateway must execute before dropping a queued payload's credit.
-    pub(super) fn close(
+    pub(crate) fn close(
         &mut self,
         key: &TerminalSessionKey,
     ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
@@ -411,7 +434,7 @@ impl TerminalStreamRegistry {
     }
 
     /// Remove a closed session after its transfer permit has been settled.
-    pub(super) fn unregister(
+    pub(crate) fn unregister(
         &mut self,
         key: &TerminalSessionKey,
     ) -> Result<(), TerminalStreamError> {
@@ -426,7 +449,7 @@ impl TerminalStreamRegistry {
 
     /// Poll each timed-out session at most once. The gateway executes returned
     /// transfer/session actions through its real owner ports.
-    pub(super) fn timeouts(&mut self, now: Instant) -> Vec<TerminalRecoveryAction> {
+    pub(crate) fn timeouts(&mut self, now: Instant) -> Vec<TerminalRecoveryAction> {
         let mut actions = Vec::with_capacity(MAX_SESSIONS * 2);
         for slot in self.slots.iter_mut().flatten() {
             let Some(pending) = slot.in_flight.as_mut() else {
@@ -507,6 +530,33 @@ fn encode_grid_snapshot(
         .map_err(map_budget_error)?;
     let credit = reservation.commit();
     Ok(TerminalTransferPayload { bytes, credit })
+}
+
+/// Reserve the native snapshot's retained body using the allocation owners
+/// that stay reachable through `NotificationDelivery`. The budget deliberately
+/// charges every receipt independently; shared `Arc` pointer identity is not
+/// used to discount this conservative per-receipt accounting.
+fn reserve_grid_snapshot(
+    budget: &StreamStagingBudget,
+    grid: &GridSnapshot,
+) -> Result<StagingCredit, TerminalStreamError> {
+    let cells_bytes = grid
+        .cells
+        .capacity()
+        .checked_mul(std::mem::size_of::<Cell>())
+        .ok_or(TerminalStreamError::ResourceLimit)?;
+    let grapheme_bytes = grid.cells.iter().try_fold(0usize, |total, cell| {
+        total
+            .checked_add(cell.grapheme.capacity())
+            .ok_or(TerminalStreamError::ResourceLimit)
+    })?;
+    let actual = std::mem::size_of::<GridSnapshot>()
+        .checked_add(cells_bytes)
+        .and_then(|n| n.checked_add(grapheme_bytes))
+        .ok_or(TerminalStreamError::ResourceLimit)?;
+    let mut reservation = budget.try_reserve(actual).map_err(map_budget_error)?;
+    reservation.reconcile(actual).map_err(map_budget_error)?;
+    Ok(reservation.commit())
 }
 
 fn snapshot_upper_bound(grid: &GridSnapshot) -> Result<usize, TerminalStreamError> {
@@ -650,6 +700,16 @@ mod tests {
         }
     }
 
+    fn grid_owned_capacity(grid: &GridSnapshot) -> usize {
+        std::mem::size_of::<GridSnapshot>()
+            + grid.cells.capacity() * std::mem::size_of::<Cell>()
+            + grid
+                .cells
+                .iter()
+                .map(|cell| cell.grapheme.capacity())
+                .sum::<usize>()
+    }
+
     fn delivery(
         budget: &NotificationBudget,
         id: SessionId,
@@ -745,7 +805,8 @@ mod tests {
         let (wire, credit) = payload.into_parts();
         assert_eq!(wire, encode_terminal_snapshot(&expected_grid()).unwrap());
         assert_eq!(credit.bytes(), wire.capacity());
-        assert_eq!(staging.used_bytes(), wire.capacity());
+        let source_bytes = grid_owned_capacity(&grid());
+        assert_eq!(staging.used_bytes(), source_bytes + wire.capacity());
         assert_eq!(notifications.retained_records(), 1);
 
         // This call represents TransferRegistry's validated Acknowledged
@@ -783,20 +844,22 @@ mod tests {
             .unwrap();
         let (bytes, credit) = payload.into_parts();
         let capacity = bytes.capacity();
-        assert_eq!(staging.used_bytes(), capacity);
+        let source_bytes = grid_owned_capacity(&grid());
+        assert_eq!(staging.used_bytes(), source_bytes + capacity);
 
         // Models a queue API which consumes and drops a rejected payload. The
         // module then releases the matching delivery receipt without waiting
         // for a browser ACK that can never arrive.
         drop((bytes, credit));
-        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(staging.used_bytes(), source_bytes);
         assert_eq!(
             stream.transfer_rejected(&key, &transfer_id(200)),
-            Ok(TerminalRecoveryAction::ResyncSurface {
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
                 session_id,
                 generation: 10,
-            })
+            }))
         );
+        assert_eq!(staging.used_bytes(), 0);
         assert_eq!(notifications.retained_records(), 0);
     }
 
@@ -858,6 +921,113 @@ mod tests {
         drop((first_bytes, first_credit, latest_bytes, latest_credit));
         assert_eq!(staging.used_bytes(), 0);
         assert!(stream.next_announcement().is_none());
+    }
+
+    #[test]
+    fn close_invalidates_selected_announcement_and_delayed_payload_take() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(8, 17);
+        let session_id = SessionId(88);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(801),
+                delivery(&notifications, session_id, 17),
+            )
+            .unwrap();
+        let stale = stream.next_announcement().unwrap();
+        let held = staging.used_bytes();
+        assert!(held > 0);
+
+        assert!(matches!(
+            stream.close(&key),
+            Ok(Some(TerminalRecoveryAction::CancelTransfer { .. }))
+        ));
+        assert_eq!(
+            stream.announcement_sent(&stale, Instant::now()),
+            Err(TerminalStreamError::Closed)
+        );
+        assert!(matches!(
+            stream.take_transfer_payload(&key, &transfer_id(801)),
+            Err(TerminalStreamError::Closed)
+        ));
+        assert_eq!(staging.used_bytes(), held);
+        stream.transfer_cancelled(&key, &transfer_id(801)).unwrap();
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(notifications.retained_records(), 0);
+    }
+
+    #[test]
+    fn timeout_invalidates_delayed_payload_take_until_transfer_settles() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(9, 18);
+        let session_id = SessionId(99);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(901),
+                delivery(&notifications, session_id, 18),
+            )
+            .unwrap();
+        let announcement = stream.next_announcement().unwrap();
+        let sent_at = Instant::now();
+        stream.announcement_sent(&announcement, sent_at).unwrap();
+        let held = staging.used_bytes();
+        let actions = stream.timeouts(sent_at + ACK_TIMEOUT);
+        assert!(matches!(
+            actions.first(),
+            Some(TerminalRecoveryAction::CancelTransfer { .. })
+        ));
+        assert!(matches!(
+            stream.take_transfer_payload(&key, &transfer_id(901)),
+            Err(TerminalStreamError::Closed)
+        ));
+        assert_eq!(staging.used_bytes(), held);
+        stream.transfer_cancelled(&key, &transfer_id(901)).unwrap();
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(notifications.retained_records(), 0);
+    }
+
+    #[test]
+    fn rejected_queue_after_close_releases_without_recovering_closed_session() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(10, 19);
+        let session_id = SessionId(100);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(1001),
+                delivery(&notifications, session_id, 19),
+            )
+            .unwrap();
+        let announcement = stream.next_announcement().unwrap();
+        stream
+            .announcement_sent(&announcement, Instant::now())
+            .unwrap();
+        let payload = stream
+            .take_transfer_payload(&key, &transfer_id(1001))
+            .unwrap();
+        assert!(stream.close(&key).unwrap().is_some());
+
+        // A queue operation can reject after close requested cancellation.
+        // The payload owner drops its encoded credit before this settlement.
+        drop(payload);
+        assert_eq!(stream.transfer_rejected(&key, &transfer_id(1001)), Ok(None));
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(notifications.retained_records(), 0);
+        assert!(stream.timeouts(Instant::now() + ACK_TIMEOUT).is_empty());
     }
 
     #[test]
