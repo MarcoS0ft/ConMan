@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 cm-core = { path = "../cm-core" }
 cm-platform = { path = "../cm-platform" }
+cm-session = { path = "../cm-session", default-features = false }
 cm-storage = { path = "../cm-storage" }
 
 [lints]

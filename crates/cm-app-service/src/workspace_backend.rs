@@ -1,5 +1,5 @@
-//! Prepared, private G2c-A backend for bounded workspace access and the
-//! reviewed metadata/preferences subset.
+//! Prepared native workspace backend for bounded profile/preferences access
+//! and the currently supported saved-SSH session subset.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -13,13 +13,18 @@ use cm_core::application::{
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
-    ConnectionSettings, Credential, CredentialKind, CredentialSource, DEFAULT_TERMINAL_FONT_FAMILY,
-    DomainError, Group, GroupId, RepositoryError, SettingKey, SettingsService,
-    WorkspaceResultOverhead,
+    ConnectionSettings, Credential, CredentialKind, CredentialPurpose, CredentialSource,
+    DEFAULT_TERMINAL_FONT_FAMILY, DestinationError, DomainError, Group, GroupId, RepositoryError,
+    SessionCommand, SessionDestinationAuthorizer, SessionProvider, SessionStatus, SettingKey,
+    SettingsService, SshAuthMethod, SshSettings, TerminalOptions, WorkspaceResultOverhead,
+};
+use cm_session::{
+    ChallengeClock, ChallengeIdAllocator, ChallengeRouterError, SessionActor, SessionActorError,
+    SessionActorEvent, SessionActorSurface, SessionKey,
 };
 use cm_storage::{SqliteRepository, WorkspaceSnapshotError};
 
-use crate::{BackendInitError, NativeCommandBackend};
+use crate::{BackendInitError, NativeCommandBackend, NativeSessionAllocation};
 
 const OUTCOME_CAPACITY: usize = 1_024;
 const OUTCOME_RETENTION: Duration = Duration::from_secs(10 * 60);
@@ -33,9 +38,34 @@ struct RetainedOutcome {
 struct WorkspaceCommandBackend {
     repository: SqliteRepository,
     config: Arc<dyn AppConfigStore>,
+    dependencies: WorkspaceBackendDependencies,
+    actor: SessionActor,
+    sessions: [Option<SessionKey>; cm_session::MAX_SESSION_ACTOR_SLOTS],
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
     outcomes: VecDeque<RetainedOutcome>,
+}
+
+/// Required native session adapters. The gateway supplies an authorizer that
+/// resolves exactly once and returns the complete approved address set; the
+/// provider must consume those addresses without resolving the host again.
+pub struct WorkspaceBackendDependencies {
+    pub session_provider: Arc<dyn SessionProvider>,
+    pub credentials: Arc<dyn cm_core::CredentialStore>,
+    pub destination_authorizer: Arc<dyn SessionDestinationAuthorizer>,
+    pub challenge_clock: Arc<dyn ChallengeClock>,
+}
+
+impl std::fmt::Debug for WorkspaceBackendDependencies {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceBackendDependencies")
+            .field("session_provider", &"<injected>")
+            .field("credentials", &"<injected>")
+            .field("destination_authorizer", &"<injected>")
+            .field("challenge_clock", &"<injected>")
+            .finish()
+    }
 }
 
 /// Prepares the shared native workspace backend from already-open dependencies.
@@ -44,9 +74,12 @@ struct WorkspaceCommandBackend {
 pub fn prepare_workspace_backend(
     repository: SqliteRepository,
     config: Arc<dyn AppConfigStore>,
+    dependencies: WorkspaceBackendDependencies,
 ) -> Result<Box<dyn NativeCommandBackend>, BackendInitError> {
     Ok(Box::new(WorkspaceCommandBackend::prepare(
-        repository, config,
+        repository,
+        config,
+        dependencies,
     )?))
 }
 
@@ -54,6 +87,7 @@ impl WorkspaceCommandBackend {
     fn prepare(
         repository: SqliteRepository,
         config: Arc<dyn AppConfigStore>,
+        dependencies: WorkspaceBackendDependencies,
     ) -> Result<Self, BackendInitError> {
         let settings = SettingsService::new(config.as_ref())
             .load()
@@ -73,6 +107,12 @@ impl WorkspaceCommandBackend {
         Ok(WorkspaceCommandBackend {
             repository,
             config,
+            actor: SessionActor::new(
+                Arc::new(ChallengeIdAllocator::default()),
+                Arc::clone(&dependencies.challenge_clock),
+            ),
+            sessions: [None; cm_session::MAX_SESSION_ACTOR_SLOTS],
+            dependencies,
             preferences,
             revision: WorkspaceRevision(0),
             outcomes,
@@ -144,35 +184,349 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             }
             AppCommand::ImportPreview { .. } => Err(unavailable(Capability::Import)),
             AppCommand::ExportSecretFree => Err(unavailable(Capability::Export)),
-            AppCommand::OpenSession { target, .. } => self.open_session_unavailable(target),
-            AppCommand::CloseSession { .. }
-            | AppCommand::DetachSession { .. }
-            | AppCommand::AttachSession { .. }
-            | AppCommand::SessionInput { .. }
-            | AppCommand::ResizeSession { .. }
-            | AppCommand::SetViewport { .. } => Err(AppError::NotFound),
+            AppCommand::OpenSession { target, size } => self.open_session(
+                session.expect("service allocates session opens"),
+                target,
+                size,
+            ),
+            AppCommand::CloseSession {
+                session_id,
+                session_generation,
+            } => self.close_session(SessionKey {
+                id: session_id,
+                generation: session_generation,
+            }),
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input,
+            } => self.admit_session(
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                SessionCommand::Input(input),
+            ),
+            AppCommand::ResizeSession {
+                session_id,
+                session_generation,
+                cols,
+                rows,
+            } => self.resize_session(
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                cols,
+                rows,
+            ),
+            AppCommand::SetViewport {
+                session_id,
+                session_generation,
+                offset,
+            } => self.set_viewport(
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                offset,
+            ),
+            AppCommand::DetachSession { .. } | AppCommand::AttachSession { .. } => {
+                Err(unavailable(Capability::ControlTransfer))
+            }
             AppCommand::SearchTerminal { .. } => Err(unavailable(Capability::Search)),
             AppCommand::ClipboardPasteText { .. } => Err(unavailable(Capability::TextClipboard)),
-            AppCommand::RespondChallenge { .. } => Err(AppError::NotFound),
+            command @ AppCommand::RespondChallenge { .. } => self
+                .actor
+                .respond_challenge(command)
+                .map(|()| AppResult::ChallengeResponded)
+                .map_err(map_challenge_error),
         }
     }
 
     fn try_recv_notification(&mut self) -> Option<AppNotification> {
-        None
+        let event = self.actor.try_poll_event()?;
+        Some(match event {
+            SessionActorEvent::Surface { key, surface } => match surface {
+                SessionActorSurface::Terminal(surface) => AppNotification::TerminalSurface {
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    surface: Arc::new(surface),
+                },
+                SessionActorSurface::Framebuffer(frame) => AppNotification::RdpFrame {
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    frame: Arc::new(frame),
+                },
+            },
+            SessionActorEvent::Status { key, status } => AppNotification::SessionChanged {
+                session_id: key.id,
+                session_generation: key.generation,
+                status: status_to_application(status),
+            },
+            SessionActorEvent::Challenge { challenge, .. } => {
+                AppNotification::ChallengeIssued { challenge }
+            }
+        })
     }
 
     fn try_recv_retired_session(&mut self) -> Option<crate::NativeSessionAllocation> {
-        None
+        let key = self.actor.try_recv_retired_session()?;
+        if let Some(slot) = self.sessions.iter_mut().find(|slot| **slot == Some(key)) {
+            *slot = None;
+        }
+        Some(NativeSessionAllocation {
+            session_id: key.id,
+            generation: key.generation,
+        })
     }
 
-    fn handle_notification_overflow(&mut self, _overflow: cm_core::application::CriticalOverflow) {}
+    fn handle_notification_overflow(&mut self, overflow: cm_core::application::CriticalOverflow) {
+        let key = SessionKey {
+            id: overflow.session_id,
+            generation: overflow.generation,
+        };
+        match overflow.action {
+            cm_core::application::OverflowAction::CancelChallenge
+            | cm_core::application::OverflowAction::CancelSession => {
+                let _ = self.actor.cancel(key);
+            }
+            // The actor consumes only the provider's latest snapshot. It will
+            // publish the next complete snapshot when the provider advances.
+            // Gateway resync remains disabled until the surface codec lands.
+            cm_core::application::OverflowAction::ResyncSurface => {}
+        }
+    }
 
     fn fail_closed_notification_overflow(&mut self) {
-        // G2c-A has no live session or challenge provider to cancel.
+        for key in self.sessions.iter().flatten().copied() {
+            let _ = self.actor.cancel(key);
+        }
     }
 }
 
 impl WorkspaceCommandBackend {
+    fn open_session(
+        &mut self,
+        allocation: NativeSessionAllocation,
+        target: SessionTarget,
+        size: cm_core::TerminalSize,
+    ) -> Result<AppResult, AppError> {
+        let connection_id = match target {
+            SessionTarget::Saved(connection_id) => connection_id,
+            SessionTarget::QuickConnect(connection) => {
+                connection.validate().map_err(map_connection_validation)?;
+                return Err(unavailable(capability_for_kind(connection.kind)));
+            }
+            SessionTarget::GatewayTerminal => {
+                return Err(unavailable(Capability::GatewayTerminal));
+            }
+        };
+        let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace)?;
+        let connection = snapshot
+            .connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .ok_or(AppError::NotFound)?;
+        if connection.kind != ConnectionKind::Ssh {
+            return Err(AppError::CapabilityUnavailable {
+                capability: capability_for_kind(connection.kind),
+            });
+        }
+        let ConnectionSettings::Ssh(settings) = &connection.settings else {
+            return Err(AppError::PersistenceFailed);
+        };
+        if matches!(&settings.auth_method, SshAuthMethod::Password) {
+            return Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Authentication,
+            });
+        }
+        let authorized = self
+            .dependencies
+            .destination_authorizer
+            .resolve(ConnectionKind::Ssh, &settings.host, settings.port)
+            .map_err(map_destination_error)?;
+        let target = authorized.into_network_target();
+        target
+            .validate_for_port(settings.port)
+            .map_err(map_destination_error)?;
+
+        let key = SessionKey {
+            id: allocation.session_id,
+            generation: allocation.generation,
+        };
+        let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+        let auth = match self.resolve_ssh_auth(
+            connection,
+            &snapshot.groups,
+            &snapshot.credentials,
+            settings,
+        ) {
+            Ok(auth) => auth,
+            Err(error) => {
+                let _ = self.actor.abort(reservation);
+                return Err(error);
+            }
+        };
+        let verifier = match self.actor.challenge_router(reservation) {
+            Ok(router) => router.host_key_verifier(),
+            Err(error) => {
+                let _ = self.actor.abort(reservation);
+                return Err(map_actor_error(error));
+            }
+        };
+        let provider_result = self.dependencies.session_provider.connect_ssh(
+            settings,
+            target,
+            auth,
+            verifier,
+            size,
+            TerminalOptions {
+                max_scrollback: self.preferences.scrollback_limit as usize,
+            },
+        );
+        let session = match provider_result {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = self.actor.abort(reservation);
+                return Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Setup,
+                });
+            }
+        };
+        let status = status_to_application(session.status());
+        match self.actor.commit(reservation, session) {
+            Ok(()) => {
+                let slot = self
+                    .sessions
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .expect("service and actor share the fixed eight-session bound");
+                *slot = Some(key);
+                Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Ssh,
+                    status,
+                }))
+            }
+            Err(error) => {
+                let session = error.session;
+                session.cancel_handle().cancel();
+                session.shutdown();
+                let _ = self.actor.abort(reservation);
+                Err(map_actor_error(error.reason))
+            }
+        }
+    }
+
+    fn resolve_ssh_auth(
+        &self,
+        connection: &Connection,
+        groups: &[Group],
+        credentials: &[Credential],
+        settings: &SshSettings,
+    ) -> Result<cm_core::ssh::SshAuthInput, AppError> {
+        match &settings.auth_method {
+            SshAuthMethod::Agent => Ok(cm_core::ssh::SshAuthInput::Agent),
+            // Password auth has no independent driver-side password prompt
+            // bridge yet. Do not route it through keyboard-interactive.
+            SshAuthMethod::Password => Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Authentication,
+            }),
+            SshAuthMethod::PublicKey { .. } => {
+                let key = cm_core::resolve_connection_auth(
+                    connection,
+                    groups,
+                    credentials,
+                    self.dependencies.credentials.as_ref(),
+                    CredentialPurpose::SshKey,
+                )
+                .map_err(|_| AppError::SecretStoreUnavailable)?
+                .secret
+                .ok_or(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Authentication,
+                })?;
+                let passphrase = cm_core::resolve_connection_auth(
+                    connection,
+                    groups,
+                    credentials,
+                    self.dependencies.credentials.as_ref(),
+                    CredentialPurpose::SshPassphrase,
+                )
+                .map_err(|_| AppError::SecretStoreUnavailable)?
+                .secret;
+                Ok(cm_core::ssh::SshAuthInput::KeyMaterial {
+                    key_pem: key,
+                    passphrase,
+                })
+            }
+        }
+    }
+
+    fn close_session(&mut self, key: SessionKey) -> Result<AppResult, AppError> {
+        self.actor.cancel(key).map_err(map_actor_error)?;
+        Ok(AppResult::SessionClosed)
+    }
+
+    fn admit_session(
+        &mut self,
+        key: SessionKey,
+        command: SessionCommand,
+    ) -> Result<AppResult, AppError> {
+        match self.actor.try_admit(key, command) {
+            cm_core::AdmissionResult::Accepted { sequence } => {
+                Ok(AppResult::SessionInputAccepted { sequence })
+            }
+            cm_core::AdmissionResult::Full
+            | cm_core::AdmissionResult::ResourceLimit { .. }
+            | cm_core::AdmissionResult::SequenceExhausted => Err(AppError::ResourceLimit),
+            cm_core::AdmissionResult::Unsupported { .. } => Err(AppError::Validation {
+                field: AppField::Input,
+            }),
+            cm_core::AdmissionResult::Closed => Err(AppError::StaleSession),
+        }
+    }
+
+    fn resize_session(
+        &mut self,
+        key: SessionKey,
+        cols: u16,
+        rows: u16,
+    ) -> Result<AppResult, AppError> {
+        match self
+            .actor
+            .try_admit(key, SessionCommand::ResizeCells { cols, rows })
+        {
+            cm_core::AdmissionResult::Accepted { .. } => {
+                Ok(AppResult::SessionResized { cols, rows })
+            }
+            cm_core::AdmissionResult::Full
+            | cm_core::AdmissionResult::ResourceLimit { .. }
+            | cm_core::AdmissionResult::SequenceExhausted => Err(AppError::ResourceLimit),
+            cm_core::AdmissionResult::Unsupported { .. } => Err(AppError::Validation {
+                field: AppField::Input,
+            }),
+            cm_core::AdmissionResult::Closed => Err(AppError::StaleSession),
+        }
+    }
+
+    fn set_viewport(&mut self, key: SessionKey, offset: u32) -> Result<AppResult, AppError> {
+        match self.actor.try_admit(
+            key,
+            SessionCommand::Input(cm_core::SessionInput::Scroll(offset)),
+        ) {
+            cm_core::AdmissionResult::Accepted { .. } => Ok(AppResult::ViewportSet),
+            cm_core::AdmissionResult::Full
+            | cm_core::AdmissionResult::ResourceLimit { .. }
+            | cm_core::AdmissionResult::SequenceExhausted => Err(AppError::ResourceLimit),
+            cm_core::AdmissionResult::Unsupported { .. } => Err(AppError::Validation {
+                field: AppField::Input,
+            }),
+            cm_core::AdmissionResult::Closed => Err(AppError::StaleSession),
+        }
+    }
+
     fn reserve_outcome(&mut self, request_id: RequestId) {
         self.expire_outcomes(Instant::now());
         if self.outcomes.len() == OUTCOME_CAPACITY {
@@ -655,29 +1009,66 @@ impl WorkspaceCommandBackend {
     fn bump_revision(&mut self) {
         self.revision.0 += 1;
     }
-
-    fn open_session_unavailable(&self, target: SessionTarget) -> Result<AppResult, AppError> {
-        let kind = match target {
-            SessionTarget::Saved(id) => self
-                .repository
-                .get_connection_kind(id)
-                .map_err(map_repository_error)?
-                .ok_or(AppError::NotFound)?,
-            SessionTarget::QuickConnect(connection) => {
-                connection.validate().map_err(map_connection_validation)?;
-                connection.kind
-            }
-            SessionTarget::GatewayTerminal => ConnectionKind::LocalTerminal,
-        };
-        let capability = capability_for_kind(kind);
-        Err(unavailable(capability))
-    }
 }
 
 fn map_snapshot_error(error: WorkspaceSnapshotError) -> AppError {
     match error {
         WorkspaceSnapshotError::ResourceLimit => AppError::ResourceLimit,
         WorkspaceSnapshotError::Persistence(_) => AppError::PersistenceFailed,
+    }
+}
+
+fn status_to_application(status: SessionStatus) -> cm_core::application::ApplicationSessionStatus {
+    use cm_core::application::{ApplicationSessionStatus as Status, SessionFailureKind};
+    match status {
+        SessionStatus::Connecting => Status::Connecting,
+        SessionStatus::Connected => Status::Connected,
+        SessionStatus::Disconnected => Status::Disconnected,
+        SessionStatus::Exited(exit) => Status::Exited(exit),
+        SessionStatus::Failed(_) => Status::Failed(SessionFailureKind::Setup),
+    }
+}
+
+fn map_actor_error(error: SessionActorError) -> AppError {
+    match error {
+        SessionActorError::Capacity | SessionActorError::GenerationExhausted => {
+            AppError::ResourceLimit
+        }
+        SessionActorError::Duplicate
+        | SessionActorError::StaleGeneration
+        | SessionActorError::ReservationExpired => AppError::StaleSession,
+        SessionActorError::InvalidKey | SessionActorError::ReaperUnavailable => {
+            AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            }
+        }
+    }
+}
+
+fn map_destination_error(error: DestinationError) -> AppError {
+    use cm_core::application::SessionFailureKind;
+    match error {
+        DestinationError::Denied => AppError::SessionFailed {
+            reason: SessionFailureKind::DestinationDenied,
+        },
+        DestinationError::Timeout => AppError::SessionFailed {
+            reason: SessionFailureKind::Timeout,
+        },
+        DestinationError::ResourceLimit => AppError::ResourceLimit,
+    }
+}
+
+fn map_challenge_error(error: ChallengeRouterError) -> AppError {
+    match error {
+        ChallengeRouterError::StaleSession => AppError::StaleSession,
+        ChallengeRouterError::NotFound => AppError::NotFound,
+        ChallengeRouterError::ChallengeExpired | ChallengeRouterError::ChallengeAlreadyAnswered => {
+            AppError::NotFound
+        }
+        ChallengeRouterError::Validation => AppError::Validation {
+            field: AppField::Settings,
+        },
+        ChallengeRouterError::ResourceLimit => AppError::ResourceLimit,
     }
 }
 
@@ -907,7 +1298,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use cm_core::application::{ApplicationMailbox, SecretChange, UnknownOutcomeReason};
     use cm_core::{
@@ -933,11 +1324,189 @@ mod tests {
         Arc::new(TextConfigStore::new(path))
     }
 
+    #[derive(Debug)]
+    struct TestCredentialStore;
+
+    impl cm_core::CredentialStore for TestCredentialStore {
+        fn store(
+            &self,
+            _key: &cm_core::CredentialRef,
+            _secret: &cm_core::Secret,
+        ) -> Result<(), cm_core::CredentialError> {
+            unreachable!("metadata tests do not write secrets")
+        }
+
+        fn get(
+            &self,
+            _key: &cm_core::CredentialRef,
+        ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            Ok(None)
+        }
+
+        fn delete(&self, _key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            unreachable!("metadata tests do not delete secrets")
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestSessionProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    struct TestSession {
+        surface: cm_core::Surface,
+        cancel: cm_core::SessionCancelHandle,
+        admitted: AtomicU64,
+    }
+
+    impl cm_core::Session for TestSession {
+        fn surface(&self) -> &cm_core::Surface {
+            &self.surface
+        }
+
+        fn status(&self) -> cm_core::SessionStatus {
+            cm_core::SessionStatus::Connecting
+        }
+
+        fn shutdown(&self) {
+            self.cancel.cancel();
+        }
+
+        fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+            &self.cancel
+        }
+
+        fn try_admit(&self, _: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            cm_core::AdmissionResult::Accepted {
+                sequence: self.admitted.fetch_add(1, Ordering::Relaxed) + 1,
+            }
+        }
+    }
+
+    impl TestSession {
+        fn new() -> Self {
+            let (sender, receiver) = cm_core::latest::latest_channel();
+            sender
+                .publish(cm_core::GridSnapshot {
+                    size: cm_core::TerminalSize { cols: 2, rows: 1 },
+                    cells: vec![cm_core::Cell::default(); 2],
+                    cursor: cm_core::CursorState {
+                        row: 0,
+                        col: 0,
+                        visible: true,
+                        shape: cm_core::CursorShape::Block,
+                    },
+                    scrollback_len: 0,
+                    scroll_offset: 0,
+                    mouse_tracking: false,
+                })
+                .expect("publish test surface");
+            Self {
+                surface: cm_core::Surface::TerminalGrid(receiver),
+                cancel: cm_core::SessionCancelHandle::new(|| {}),
+                admitted: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl cm_core::SessionProvider for TestSessionProvider {
+        fn spawn_local(
+            &self,
+            _: &cm_core::LocalSettings,
+            _: cm_core::TerminalSize,
+            _: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            unreachable!("workspace backend tests only exercise saved SSH")
+        }
+
+        fn connect_ssh(
+            &self,
+            _: &SshSettings,
+            target: cm_core::SessionNetworkTarget,
+            _: cm_core::ssh::SshAuthInput,
+            _: Arc<dyn cm_core::ssh::HostKeyVerifier>,
+            _: cm_core::TerminalSize,
+            _: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            assert!(matches!(
+                target,
+                cm_core::SessionNetworkTarget::ApprovedAddresses(_)
+            ));
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(TestSession::new()))
+        }
+
+        fn connect_telnet(
+            &self,
+            _: &cm_core::TelnetSettings,
+            _: cm_core::SessionNetworkTarget,
+            _: cm_core::TerminalSize,
+            _: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            unreachable!("workspace backend tests do not open Telnet")
+        }
+
+        fn connect_rdp(
+            &self,
+            _: &cm_core::RdpSettings,
+            _: cm_core::SessionNetworkTarget,
+            _: cm_core::rdp::RdpAuthInput,
+            _: Arc<dyn cm_core::rdp::CertVerifier>,
+            _: cm_core::SessionEndpointId,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            unreachable!("workspace backend tests do not open RDP")
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestDestinationAuthorizer {
+        deny: bool,
+    }
+
+    impl cm_core::SessionDestinationAuthorizer for TestDestinationAuthorizer {
+        fn resolve(
+            &self,
+            _: ConnectionKind,
+            host: &str,
+            port: u16,
+        ) -> Result<cm_core::AuthorizedDestination, cm_core::DestinationError> {
+            if self.deny {
+                return Err(cm_core::DestinationError::Denied);
+            }
+            let address = format!("127.0.0.1:{port}")
+                .parse()
+                .expect("valid test address");
+            cm_core::AuthorizedDestination::new(host.to_owned(), vec![address].into_boxed_slice())
+        }
+    }
+
+    fn test_dependencies(deny: bool, calls: Arc<AtomicUsize>) -> WorkspaceBackendDependencies {
+        WorkspaceBackendDependencies {
+            session_provider: Arc::new(TestSessionProvider { calls }),
+            credentials: Arc::new(TestCredentialStore),
+            destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
+            challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
+        }
+    }
+
     fn backend_with(
         repository: SqliteRepository,
         config: Arc<TextConfigStore>,
     ) -> WorkspaceCommandBackend {
-        WorkspaceCommandBackend::prepare(repository, config).expect("prepare backend")
+        WorkspaceCommandBackend::prepare(
+            repository,
+            config,
+            test_dependencies(true, Arc::new(AtomicUsize::new(0))),
+        )
+        .expect("prepare backend")
+    }
+
+    fn backend_with_dependencies(
+        repository: SqliteRepository,
+        config: Arc<TextConfigStore>,
+        dependencies: WorkspaceBackendDependencies,
+    ) -> WorkspaceCommandBackend {
+        WorkspaceCommandBackend::prepare(repository, config, dependencies).expect("prepare backend")
     }
 
     fn backend() -> (WorkspaceCommandBackend, PathBuf, Arc<TextConfigStore>) {
@@ -2127,7 +2696,7 @@ mod tests {
                     response: cm_core::ChallengeResponse::Cancel,
                 }
             ),
-            Err(AppError::NotFound)
+            Err(AppError::StaleSession)
         );
         assert_eq!(
             backend.execute(
@@ -2215,7 +2784,13 @@ mod tests {
                         size: cm_core::TerminalSize { cols: 80, rows: 24 },
                     }
                 ),
-                Err(unavailable(expected_capability))
+                if kind == ConnectionKind::Ssh {
+                    Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Authentication,
+                    })
+                } else {
+                    Err(unavailable(expected_capability))
+                }
             );
         }
         assert_eq!(
@@ -2243,8 +2818,221 @@ mod tests {
                     }),
                 }
             ),
-            Err(AppError::NotFound)
+            Err(AppError::StaleSession)
         );
+        remove_config(&path);
+    }
+
+    #[test]
+    fn denied_saved_ssh_destination_does_not_reserve_actor_or_call_provider() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("blocked", None);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend_with_dependencies(
+            repository,
+            config,
+            test_dependencies(true, Arc::clone(&calls)),
+        );
+        let request_id = request_ids(1)[0];
+
+        assert_eq!(
+            backend.execute(
+                request_id,
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(1),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::DestinationDenied,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.actor.occupied_slots(), 0);
+        assert!(backend.sessions.iter().all(Option::is_none));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn saved_ssh_commits_before_open_and_routes_input_surface_and_retirement() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("agent", None);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend_with_dependencies(
+            repository,
+            config,
+            test_dependencies(false, Arc::clone(&calls)),
+        );
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(1),
+            generation: 1,
+        };
+        let request_id = request_ids(5);
+
+        assert_eq!(
+            backend.execute(
+                request_id[0],
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: allocation.session_id,
+                generation: allocation.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connecting,
+            }))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            backend.try_recv_notification(),
+            Some(AppNotification::TerminalSurface {
+                session_id: cm_core::SessionId(1),
+                session_generation: 1,
+                surface,
+            }) if surface.size == cm_core::TerminalSize { cols: 2, rows: 1 }
+        ));
+        assert_eq!(
+            backend.execute(
+                request_id[1],
+                None,
+                AppCommand::SessionInput {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    input: cm_core::SessionInput::Key(cm_core::KeyEvent {
+                        key: cm_core::Key::Enter,
+                        mods: cm_core::KeyModifiers::default(),
+                    }),
+                },
+            ),
+            Ok(AppResult::SessionInputAccepted { sequence: 1 })
+        );
+        assert_eq!(
+            backend.execute(
+                request_id[3],
+                None,
+                AppCommand::ResizeSession {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    cols: 100,
+                    rows: 30,
+                },
+            ),
+            Ok(AppResult::SessionResized {
+                cols: 100,
+                rows: 30
+            })
+        );
+        assert_eq!(
+            backend.execute(
+                request_id[4],
+                None,
+                AppCommand::SetViewport {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    offset: 12,
+                },
+            ),
+            Ok(AppResult::ViewportSet)
+        );
+
+        let stale_allocation = crate::NativeSessionAllocation {
+            generation: 2,
+            ..allocation
+        };
+        assert_eq!(
+            backend.execute(
+                request_id[2],
+                Some(stale_allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::StaleSession)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::CloseSession {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                },
+            ),
+            Ok(AppResult::SessionClosed)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut retired = None;
+        while Instant::now() < deadline {
+            retired = backend.try_recv_retired_session();
+            if retired.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(retired, Some(allocation));
+    }
+
+    #[test]
+    fn critical_challenge_overflow_cancels_exact_session_generation() {
+        let (mut backend, path, _) = backend();
+        let key = SessionKey {
+            id: cm_core::SessionId(1),
+            generation: 7,
+        };
+        let reservation = backend.actor.reserve(key).unwrap();
+        backend
+            .actor
+            .commit(reservation, Box::new(TestSession::new()))
+            .unwrap();
+        backend.sessions[0] = Some(key);
+
+        backend.handle_notification_overflow(cm_core::application::CriticalOverflow {
+            session_id: key.id,
+            generation: key.generation,
+            action: cm_core::application::OverflowAction::CancelChallenge,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut retired = None;
+        while Instant::now() < deadline {
+            retired = backend.try_recv_retired_session();
+            if retired.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            retired,
+            Some(crate::NativeSessionAllocation {
+                session_id: key.id,
+                generation: key.generation,
+            })
+        );
+        assert!(backend.sessions.iter().all(Option::is_none));
         remove_config(&path);
     }
 
