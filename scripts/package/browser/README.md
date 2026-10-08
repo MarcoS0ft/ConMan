@@ -1,9 +1,8 @@
 # Browser package build tools
 
-These private build tools create and verify the finite P13.5 runtime package.
-They do not compile Rust, start a gateway, install a service, or deploy a
-package. Run them from a clean checkout after the coordinator's release build
-has produced its gateway executable and `wasm-bindgen --target web` output.
+These private build tools compile, assemble and verify the finite P13.5 runtime
+package. They do not start a gateway, install a service, or deploy a package.
+Run them from a clean checkout.
 
 Install only the pinned parser dependency with `npm ci --ignore-scripts` from
 this directory (Node.js 22 or newer). The graph scanner uses Acorn 8.19.0 and
@@ -13,6 +12,24 @@ standard-library-only stamp and package commands.
 The scanner dependency is Acorn 8.19.0 (MIT); its registry tarball URL and
 integrity digest are pinned in `package-lock.json`. The tooling package is
 private and adds no runtime browser, Rust, or workspace dependency.
+
+Build the gateway and browser from one source stamp, with the identical compiled
+identity, then assemble and verify the package:
+
+```sh
+python3 scripts/package/browser/build.py \
+  --source-root . \
+  --ghostty-source /path/to/clean/pinned-ghostty-checkout \
+  --zig /path/to/zig \
+  --wasm-bindgen /path/to/wasm-bindgen \
+  --output /path/to/fresh/external/build-directory
+```
+
+The output directory's parent must exist. Build artifacts, temporary files,
+the stamp, generated modules and the verified `package` remain there. Failed
+builds leave their output available for diagnosis; a retry uses a fresh directory.
+Install the pinned parser dependency before building. This command verifies the
+source identity again after compilation and does not make a deployment claim.
 
 Create the canonical source stamp once, before either release binary is built:
 
