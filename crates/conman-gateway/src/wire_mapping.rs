@@ -25,9 +25,8 @@ use cm_web_protocol::{
     DensityDto, ErrorDetailsDto, ErrorDto, GatewayPreferencesDto, GroupDto, InlineCredentialDto,
     InlineSecretIntentDto, LocalSettingsDto, MutationOutcomeDto, MutationResultDto, ProtocolError,
     RequiredNullable, ResultDto, SecretChangeDto, SecretOwnerDto, SecretPurposeDto,
-    SessionTargetDto, SshAuthMethodDto, SshSettingsDto, TerminalThemeDto, ThemeModeDto,
-    WireErrorCode, WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload,
-    validate_command_authority,
+    SshAuthMethodDto, SshSettingsDto, TerminalThemeDto, ThemeModeDto, WireErrorCode,
+    WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload, validate_command_authority,
 };
 use uuid::Uuid;
 
@@ -113,23 +112,7 @@ pub(crate) fn map_command(
             return Err(unavailable(Capability::TextClipboard));
         }
         CommandDto::RespondChallenge { .. } => return Err(unavailable(Capability::SecretStore)),
-        CommandDto::OpenSession { target, size } => AppCommand::OpenSession {
-            target: match target {
-                SessionTargetDto::Saved { connection_id } => {
-                    cm_core::application::SessionTarget::Saved(ConnectionId::new(connection_id.0))
-                }
-                SessionTargetDto::QuickConnect { connection } => {
-                    cm_core::application::SessionTarget::QuickConnect(map_connection(connection)?)
-                }
-                SessionTargetDto::GatewayTerminal {} => {
-                    cm_core::application::SessionTarget::GatewayTerminal
-                }
-            },
-            size: cm_core::TerminalSize {
-                cols: size.cols,
-                rows: size.rows,
-            },
-        },
+        CommandDto::OpenSession { .. } => return Err(unavailable(Capability::GatewayTerminal)),
         CommandDto::CloseSession { .. }
         | CommandDto::DetachSession { .. }
         | CommandDto::AttachSession { .. }
@@ -1051,6 +1034,7 @@ fn map_limits(value: cm_core::application::EffectiveLimits) -> cm_web_protocol::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cm_web_protocol::SessionTargetDto;
 
     fn uuid(value: u128) -> CanonicalUuid {
         CanonicalUuid(Uuid::from_u128(value))
@@ -1145,6 +1129,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(denied, MappingError::Protocol(ProtocolError::LeaseRevoked));
+    }
+
+    #[test]
+    fn saved_open_session_is_rejected_before_core_command_translation() {
+        let command = CommandEnvelope {
+            expected_revision: RequiredNullable(None),
+            idempotency_id: RequiredNullable(None),
+            command: CommandDto::OpenSession {
+                target: SessionTargetDto::Saved {
+                    connection_id: DecimalI64(42),
+                },
+                size: cm_web_protocol::TerminalSizeDto { cols: 80, rows: 24 },
+            },
+            ..envelope(CommandDto::Bootstrap {})
+        };
+
+        let error = map_command(command, context(ControlStateDto::ControlledByThisBrowser))
+            .expect_err("session route is not enabled in this gateway slice");
+        assert!(matches!(
+            error,
+            MappingError::Application(AppError::CapabilityUnavailable {
+                capability: Capability::GatewayTerminal
+            })
+        ));
     }
 
     #[test]
