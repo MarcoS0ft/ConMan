@@ -21,7 +21,7 @@ use crate::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
     CredentialFolder, CredentialFolderId, CredentialId, CredentialPurpose, CredentialSource,
     Density, ExitStatus, FrameUpdate, GridSnapshot, Group, GroupId, Secret, SessionInput,
-    TerminalSize, TerminalTheme, ThemeMode,
+    StagingCredit, StreamStagingBudget, TerminalSize, TerminalTheme, ThemeMode,
 };
 
 pub const MAX_ACCEPTED_REQUESTS: usize = 64;
@@ -39,7 +39,7 @@ const REQUEST_TABLE_BYTES: usize =
 const INGRESS_BASE_BYTES: usize =
     EVENT_RING_BYTES + COMMAND_RING_BYTES + REQUEST_TABLE_BYTES + size_of::<ApplicationMailbox>();
 const NOTIFICATION_FIXED_BYTES: usize =
-    16 * size_of::<(SessionId, MarkerSlot)>() + 512 * size_of::<(usize, (usize, usize))>();
+    16 * size_of::<(SessionId, MarkerSlot)>() + 512 * size_of::<(usize, NotificationAllocation)>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(NonZeroU64);
@@ -585,6 +585,7 @@ pub enum NotificationError {
 #[derive(Debug, Clone)]
 pub struct NotificationBudget {
     state: Arc<Mutex<NotificationBudgetState>>,
+    stream_staging_budget: Option<StreamStagingBudget>,
 }
 
 #[derive(Debug)]
@@ -592,9 +593,16 @@ struct NotificationBudgetState {
     bytes: usize,
     records: usize,
     record_limit: usize,
-    allocations: HashMap<usize, (usize, usize)>,
+    allocations: HashMap<usize, NotificationAllocation>,
     reserved_session_deliveries: [Option<SessionId>; 8],
     reserved_global_delivery: bool,
+}
+
+#[derive(Debug)]
+struct NotificationAllocation {
+    references: usize,
+    bytes: usize,
+    stream_credit: Option<StagingCredit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -620,6 +628,23 @@ impl NotificationBudget {
     }
 
     fn with_record_limit(record_limit: usize) -> Self {
+        Self::with_record_limit_and_stream_budget(record_limit, None)
+    }
+
+    /// Creates a source budget whose retained notifications also charge the
+    /// caller-owned terminal path budget. Shared Arc backing is charged once;
+    /// each delivery's inline bytes are charged for that delivery's lifetime.
+    pub fn with_stream_staging_budget(stream_budget: StreamStagingBudget) -> Self {
+        Self::with_record_limit_and_stream_budget(
+            NOTIFICATION_DELIVERY_RECORDS,
+            Some(stream_budget),
+        )
+    }
+
+    fn with_record_limit_and_stream_budget(
+        record_limit: usize,
+        stream_staging_budget: Option<StreamStagingBudget>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(NotificationBudgetState {
                 bytes: NOTIFICATION_FIXED_BYTES,
@@ -629,6 +654,7 @@ impl NotificationBudget {
                 reserved_session_deliveries: [None; 8],
                 reserved_global_delivery: false,
             })),
+            stream_staging_budget,
         }
     }
 
@@ -673,14 +699,47 @@ impl NotificationBudget {
                 NotificationError::CriticalOverflow,
             ));
         };
+        let overflow_error = || {
+            critical_overflow_for(&notification).map_or(
+                NotificationError::ResourceLimit,
+                NotificationError::CriticalOverflow,
+            )
+        };
+        let stream_owned_credit = if let Some(budget) = &self.stream_staging_budget {
+            Some(
+                budget
+                    .try_reserve(owned)
+                    .map_err(|_| overflow_error())?
+                    .commit(),
+            )
+        } else {
+            None
+        };
+        let stream_allocation_credit = if allocation_is_new {
+            match (self.stream_staging_budget.as_ref(), allocation) {
+                (Some(budget), Some((_, allocation_bytes))) => Some(
+                    budget
+                        .try_reserve(allocation_bytes)
+                        .map_err(|_| overflow_error())?
+                        .commit(),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
         state.bytes = bytes;
         state.records += 1;
         if let Some((ptr, bytes)) = allocation {
             state
                 .allocations
                 .entry(ptr)
-                .and_modify(|entry| entry.0 += 1)
-                .or_insert((1, bytes));
+                .and_modify(|entry| entry.references += 1)
+                .or_insert(NotificationAllocation {
+                    references: 1,
+                    bytes,
+                    stream_credit: stream_allocation_credit,
+                });
         }
         drop(state);
         Ok(NotificationDelivery {
@@ -689,6 +748,7 @@ impl NotificationBudget {
             _credit: NotificationCredit {
                 state: Arc::clone(&self.state),
                 owned,
+                _stream_owned_credit: stream_owned_credit,
                 allocation,
                 record_charged: true,
                 reserved_key: None,
@@ -733,6 +793,7 @@ impl NotificationBudget {
             _credit: NotificationCredit {
                 state: Arc::clone(&self.state),
                 owned: 0,
+                _stream_owned_credit: None,
                 allocation: None,
                 record_charged: false,
                 reserved_key: Some(key),
@@ -772,6 +833,7 @@ impl NotificationBudget {
 struct NotificationCredit {
     state: Arc<Mutex<NotificationBudgetState>>,
     owned: usize,
+    _stream_owned_credit: Option<StagingCredit>,
     allocation: Option<(usize, usize)>,
     record_charged: bool,
     reserved_key: Option<ReservedDeliveryKey>,
@@ -801,9 +863,9 @@ impl Drop for NotificationCredit {
             }
         }
         if let Some((ptr, _)) = self.allocation {
-            let released = if let Some((refs, bytes)) = state.allocations.get_mut(&ptr) {
-                *refs = refs.saturating_sub(1);
-                (*refs == 0).then_some(*bytes)
+            let released = if let Some(allocation) = state.allocations.get_mut(&ptr) {
+                allocation.references = allocation.references.saturating_sub(1);
+                (allocation.references == 0).then_some(allocation.bytes)
             } else {
                 None
             };
@@ -843,6 +905,23 @@ impl NotificationDelivery {
     #[must_use]
     pub const fn critical_overflow(&self) -> Option<CriticalOverflow> {
         self.critical_overflow
+    }
+
+    /// Clones the shared path credit for immutable Arc backing, when this
+    /// delivery contains such backing and a path budget was supplied.
+    ///
+    /// The receipt itself retains its per-delivery inline-byte credit until
+    /// drop. Consumers retaining the shared Arc after dropping the receipt
+    /// must retain this returned credit for the same lifetime.
+    #[must_use]
+    pub fn staging_credit(&self) -> Option<StagingCredit> {
+        let (ptr, _) = self._credit.allocation?;
+        let state = self
+            ._credit
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.allocations.get(&ptr)?.stream_credit.clone()
     }
 }
 
@@ -2274,6 +2353,70 @@ mod tests {
         ));
         assert_eq!(budget.retained_records(), 1);
         drop(detached);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn path_credit_deduplicates_shared_surface_and_lives_through_detached_receipts() {
+        let path = StreamStagingBudget::with_limit(1024 * 1024);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        let surface = Arc::new(empty_grid());
+        let notification = |session_id| AppNotification::TerminalSurface {
+            session_id,
+            session_generation: 4,
+            surface: Arc::clone(&surface),
+        };
+        let (owned, allocation) = notification_cost(&notification(SessionId(12))).unwrap();
+        let allocation_bytes = allocation.unwrap().1;
+
+        let first = budget.prepare(notification(SessionId(12))).unwrap();
+        let second = budget.prepare(notification(SessionId(13))).unwrap();
+        assert_eq!(path.used_bytes(), 2 * owned + allocation_bytes);
+        let first_credit = first.staging_credit().unwrap();
+        let second_credit = second.staging_credit().unwrap();
+        assert!(first_credit.belongs_to(&path));
+        assert!(second_credit.belongs_to(&path));
+        assert_eq!(first_credit.bytes(), allocation_bytes);
+        assert_eq!(second_credit.bytes(), allocation_bytes);
+
+        mailbox.enqueue_delivery(first).unwrap();
+        mailbox.enqueue_delivery(second).unwrap();
+        let first = mailbox.try_recv_delivery().unwrap();
+        let second = mailbox.try_recv_delivery().unwrap();
+        assert_eq!(path.used_bytes(), 2 * owned + allocation_bytes);
+        drop(first);
+        assert_eq!(path.used_bytes(), owned + allocation_bytes);
+        drop(second);
+        assert_eq!(path.used_bytes(), allocation_bytes);
+        drop(first_credit);
+        assert_eq!(path.used_bytes(), allocation_bytes);
+        drop(second_credit);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn path_exhaustion_rejects_surface_without_leaking_partial_credit() {
+        let surface = Arc::new(empty_grid());
+        let notification = AppNotification::TerminalSurface {
+            session_id: SessionId(18),
+            session_generation: 2,
+            surface,
+        };
+        let (owned, allocation) = notification_cost(&notification).unwrap();
+        let allocation_bytes = allocation.unwrap().1;
+        let path = StreamStagingBudget::with_limit(owned + allocation_bytes - 1);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+
+        assert_eq!(
+            budget.prepare(notification).unwrap_err(),
+            NotificationError::CriticalOverflow(CriticalOverflow {
+                session_id: SessionId(18),
+                generation: 2,
+                action: OverflowAction::ResyncSurface,
+            })
+        );
+        assert_eq!(path.used_bytes(), 0);
         assert_eq!(budget.retained_records(), 0);
     }
 

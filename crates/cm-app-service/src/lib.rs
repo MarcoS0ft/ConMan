@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
+use cm_core::StreamStagingBudget;
 use cm_core::application::SessionId;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
@@ -361,9 +362,12 @@ pub struct NativeApplicationService {
 impl NativeApplicationService {
     /// Start from workspace ownership acquired by the host before it opens any
     /// mutable workspace resource. The factory may consume prepared resources
-    /// captured by the host while that guard remains held.
+    /// captured by the host while that guard remains held. The caller supplies
+    /// the shared process/path staging budget so the worker and later stream
+    /// owners charge the same immutable allocations.
     pub fn start<B, F>(
         workspace_guard: WorkspaceGuard,
+        stream_staging_budget: StreamStagingBudget,
         backend_factory: F,
     ) -> Result<Self, ServiceStartError>
     where
@@ -376,7 +380,8 @@ impl NativeApplicationService {
             workspace_guard: Some(workspace_guard),
         };
 
-        let notification_budget = NotificationBudget::new();
+        let notification_budget =
+            NotificationBudget::with_stream_staging_budget(stream_staging_budget);
         let shared = Rc::new(RefCell::new(Shared::with_notification_budget(
             notification_budget.clone(),
         )));
@@ -1106,6 +1111,7 @@ mod tests {
         Capability, CriticalOverflow, ImportFormat, SearchCursor, SearchDirection, SessionId,
     };
     use cm_platform::WorkspaceLockError;
+    use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
@@ -1113,6 +1119,10 @@ mod tests {
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     type CompletionEvents = Vec<(RequestId, Result<AppResult, AppError>)>;
+
+    fn test_stream_staging_budget() -> StreamStagingBudget {
+        StreamStagingBudget::with_limit(32 * 1024 * 1024)
+    }
 
     struct TempDir(PathBuf);
 
@@ -1168,6 +1178,33 @@ mod tests {
 
     struct NotificationBackend {
         pending: bool,
+    }
+
+    struct SurfaceNotificationBackend {
+        notifications: VecDeque<AppNotification>,
+    }
+
+    impl NativeCommandBackend for SurfaceNotificationBackend {
+        fn execute(
+            &mut self,
+            _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+        ) -> Result<AppResult, AppError> {
+            Err(AppError::NotFound)
+        }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            self.notifications.pop_front()
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
+        }
+
+        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1267,8 +1304,10 @@ mod tests {
         let (cancellation_tx, cancellation_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let rollback_complete = Arc::new(AtomicBool::new(false));
         let backend_rollback_complete = Arc::clone(&rollback_complete);
-        let service =
-            NativeApplicationService::start(WorkspaceGuard::acquire(&path).unwrap(), move || {
+        let service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&path).unwrap(),
+            test_stream_staging_budget(),
+            move || {
                 Ok(SessionLifecycleBackend {
                     started: started_tx,
                     replies: reply_rx,
@@ -1276,8 +1315,9 @@ mod tests {
                     cancellations: cancellation_tx,
                     rollback_complete: backend_rollback_complete,
                 })
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         (
             workspace,
             service,
@@ -1354,6 +1394,187 @@ mod tests {
         );
         replies.send(OpenReply::Fail).unwrap();
         let _ = wait_for_completion(&mut service, next);
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_mailbox_and_detached_receipts_share_one_path_charge_per_surface() {
+        let workspace = TempDir::new();
+        let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let surface = Arc::new(cm_core::GridSnapshot {
+            size: cm_core::TerminalSize { rows: 1, cols: 1 },
+            cells: vec![cm_core::Cell::default()],
+            cursor: cm_core::CursorState {
+                row: 0,
+                col: 0,
+                visible: false,
+                shape: cm_core::CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        });
+        let surface_weak = Arc::downgrade(&surface);
+        let surface_ptr = Arc::as_ptr(&surface);
+        let notifications = (0..2)
+            .map(|index| AppNotification::TerminalSurface {
+                session_id: SessionId(12 + index),
+                session_generation: 4,
+                surface: Arc::clone(&surface),
+            })
+            .collect();
+        drop(surface);
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            path_budget.clone(),
+            move || Ok(SurfaceNotificationBackend { notifications }),
+        )
+        .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(12))
+            .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(13))
+            .unwrap();
+        let source = service.delivery_source();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut receipts = Vec::new();
+        while receipts.len() < 2 && Instant::now() < deadline {
+            service.pump();
+            while let Some(event) = source.try_recv_delivery() {
+                if let ApplicationDeliveryEvent::Notification(delivery) = event {
+                    receipts.push(delivery);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(receipts.len(), 2, "worker notifications reach C1 mailbox");
+        let expected_body_bytes = receipts[0].staging_credit().unwrap().bytes();
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.staging_credit().unwrap().belongs_to(&path_budget))
+        );
+        assert!(matches!(
+            receipts[0].notification(),
+            AppNotification::TerminalSurface { surface: first, .. }
+                if Arc::as_ptr(first) == surface_ptr
+        ));
+        assert!(matches!(
+            receipts[1].notification(),
+            AppNotification::TerminalSurface { surface: second, .. }
+                if Arc::as_ptr(second) == surface_ptr
+        ));
+        assert_eq!(
+            path_budget.used_bytes(),
+            2 * std::mem::size_of::<AppNotification>() + expected_body_bytes,
+            "the shared backing is charged once while each receipt's inline record is charged"
+        );
+
+        let retained_path_credit = receipts[0].staging_credit().unwrap();
+        let retained_surface = match receipts[0].notification() {
+            AppNotification::TerminalSurface { surface, .. } => Arc::clone(surface),
+            _ => unreachable!("receipt was asserted to contain a terminal surface"),
+        };
+        drop(receipts);
+        assert_eq!(path_budget.used_bytes(), expected_body_bytes);
+        assert!(surface_weak.upgrade().is_some());
+        drop(retained_surface);
+        drop(retained_path_credit);
+        assert_eq!(path_budget.used_bytes(), 0);
+        assert!(surface_weak.upgrade().is_none());
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn path_exhaustion_publishes_reserved_resync_marker_and_keeps_completion() {
+        let workspace = TempDir::new();
+        let path_budget = StreamStagingBudget::with_limit(1);
+        let notification = AppNotification::TerminalSurface {
+            session_id: SessionId(27),
+            session_generation: 5,
+            surface: Arc::new(cm_core::GridSnapshot {
+                size: cm_core::TerminalSize { rows: 1, cols: 1 },
+                cells: vec![cm_core::Cell::default()],
+                cursor: cm_core::CursorState {
+                    row: 0,
+                    col: 0,
+                    visible: false,
+                    shape: cm_core::CursorShape::Block,
+                },
+                scrollback_len: 0,
+                scroll_offset: 0,
+                mouse_tracking: false,
+            }),
+        };
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            path_budget.clone(),
+            move || {
+                Ok(SurfaceNotificationBackend {
+                    notifications: VecDeque::from([notification]),
+                })
+            },
+        )
+        .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(27))
+            .unwrap();
+        let source = service.delivery_source();
+        let request = source.submit(request_control()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut completed = false;
+        let mut resync = false;
+        while !(completed && resync) && Instant::now() < deadline {
+            service.pump();
+            while let Some(event) = source.try_recv_delivery() {
+                match event {
+                    ApplicationDeliveryEvent::Completed { request_id, result } => {
+                        assert_eq!(request_id, request);
+                        assert_eq!(result, Err(AppError::NotFound));
+                        completed = true;
+                    }
+                    ApplicationDeliveryEvent::Notification(delivery) => {
+                        if matches!(
+                            delivery.notification(),
+                            AppNotification::SurfaceResyncRequired {
+                                session_id: SessionId(27),
+                                session_generation: 5,
+                            }
+                        ) {
+                            resync = true;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            completed,
+            "path exhaustion must not suppress completion delivery"
+        );
+        assert!(
+            resync,
+            "path exhaustion must retain the fixed resync marker"
+        );
+        assert_eq!(
+            path_budget.used_bytes(),
+            0,
+            "rejected backing is not published"
+        );
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
         service.finish_shutdown().unwrap();
@@ -1824,6 +2045,7 @@ mod tests {
         let workspace = TempDir::new();
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             || Ok(NotificationBackend { pending: true }),
         )
         .unwrap();
@@ -1868,6 +2090,7 @@ mod tests {
         let (calls_tx, calls_rx) = mpsc::sync_channel(16);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             move || {
                 Ok(BlockedOverflowBackend {
                     started: started_tx,
@@ -1919,7 +2142,8 @@ mod tests {
 
     fn start_failure_service(workspace: &Path) -> NativeApplicationService {
         let guard = WorkspaceGuard::acquire(workspace).unwrap();
-        NativeApplicationService::start(guard, || Ok(FailureBackend)).unwrap()
+        NativeApplicationService::start(guard, test_stream_staging_budget(), || Ok(FailureBackend))
+            .unwrap()
     }
 
     fn request_control() -> AppCommand {
@@ -1983,7 +2207,7 @@ mod tests {
         let canonical = workspace.canonical();
         let mut invoked = false;
         let guard = WorkspaceGuard::acquire(&canonical).unwrap();
-        let service = NativeApplicationService::start(guard, || {
+        let service = NativeApplicationService::start(guard, test_stream_staging_budget(), || {
             assert!(matches!(
                 WorkspaceGuard::acquire(&canonical),
                 Err(WorkspaceLockError::AlreadyOwned)
@@ -2029,6 +2253,7 @@ mod tests {
 
         let result: Result<NativeApplicationService, _> = NativeApplicationService::start(
             WorkspaceGuard::acquire(&canonical).unwrap(),
+            test_stream_staging_budget(),
             move || {
                 std::hint::black_box(&prepared);
                 Err::<FailureBackend, _>(BackendInitError::new("prepared backend rejected"))
@@ -2088,6 +2313,7 @@ mod tests {
             let backend_workspace = canonical.clone();
             let mut service = NativeApplicationService::start(
                 WorkspaceGuard::acquire(&canonical).unwrap(),
+                test_stream_staging_budget(),
                 move || {
                     Ok(DropOrderBackend {
                         workspace: backend_workspace,
@@ -2284,6 +2510,7 @@ mod tests {
         let workspace = TempDir::new();
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             || Ok(PanicBackend),
         )
         .unwrap();
@@ -2370,6 +2597,7 @@ mod tests {
         let worker_release = Arc::clone(&release);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             || {
                 Ok(SuccessThenPanicBackend {
                     calls: 0,
@@ -2477,6 +2705,7 @@ mod tests {
         let worker_release = Arc::clone(&release);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&canonical).unwrap(),
+            test_stream_staging_budget(),
             move || {
                 Ok(BlockingBackend {
                     entered_tx,
@@ -2537,6 +2766,7 @@ mod tests {
         let worker_release = Arc::clone(&release);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             move || {
                 Ok(BlockingBackend {
                     entered_tx,
@@ -2581,6 +2811,7 @@ mod tests {
         let worker_release = Arc::clone(&release);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            test_stream_staging_budget(),
             move || {
                 Ok(BlockingBackend {
                     entered_tx,

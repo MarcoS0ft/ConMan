@@ -181,6 +181,12 @@ impl StagingCredit {
     pub fn bytes(&self) -> usize {
         self.0.bytes
     }
+
+    /// Returns whether this credit belongs to the supplied shared ledger.
+    #[must_use]
+    pub fn belongs_to(&self, budget: &StreamStagingBudget) -> bool {
+        Arc::ptr_eq(&self.0.ledger, &budget.0)
+    }
 }
 
 /// An allocation owned by this wrapper and paired with its staging credit.
