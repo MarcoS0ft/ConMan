@@ -1,7 +1,8 @@
 use cm_web_protocol::{
     BinaryRecordHeader, BinaryRecordType, CanonicalUuid, TransferConsumer, TransferDirection,
-    TransferKindDto, TransferPayload, TransferPermit, TransferProgress, TransferRegistry,
-    TransferSocketContext, encode_binary_record_header, parse_binary_record,
+    TransferEndpoint, TransferKindDto, TransferPayload, TransferPermit, TransferProgress,
+    TransferRegistry, TransferSessionBinding, TransferSocketContext, encode_binary_record_header,
+    parse_binary_record,
 };
 use uuid::Uuid;
 
@@ -19,7 +20,10 @@ fn permit(id: u128, direction: TransferDirection) -> TransferPermit {
         consumer: TransferConsumer::TerminalPaste,
         request_id: Some(uuid(id + 100_000)),
         lease_generation: 1,
-        session: None,
+        session: Some(TransferSessionBinding {
+            session_id: uuid(700_000),
+            generation: 1,
+        }),
     }
 }
 
@@ -50,9 +54,16 @@ fn frame(
 }
 
 fn registry() -> (TransferRegistry, cm_web_protocol::TransferSocketId) {
+    registry_for(TransferEndpoint::Gateway)
+}
+
+fn registry_for(
+    endpoint: TransferEndpoint,
+) -> (TransferRegistry, cm_web_protocol::TransferSocketId) {
     let mut registry = TransferRegistry::new();
     let socket = registry
         .open_connection(TransferSocketContext {
+            endpoint,
             gateway_epoch: uuid(EPOCH),
             lease_generation: 1,
         })
@@ -102,7 +113,7 @@ fn complete_empty_clipboard(
 
 #[test]
 fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
-    let (mut registry, socket) = registry();
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     let id = uuid(1);
     registry
         .register_permit(socket, permit(1, TransferDirection::GatewayToBrowser), 0)
@@ -177,6 +188,8 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
     let completed = registry
         .acknowledge_received(socket, id.clone(), 3)
         .unwrap();
+    let current = completed.context().clone();
+    let completed = completed.validate(&current).unwrap();
     assert_eq!(completed.as_bytes().len(), MAX_BINARY_PAYLOAD_BYTES + 1);
     assert_eq!(completed.as_bytes()[0], b'a');
     assert_eq!(completed.as_bytes().last(), Some(&b'z'));
@@ -227,12 +240,12 @@ fn wrong_sequence_closes_socket_and_drops_partial_payload() {
 fn oversized_total_is_rejected_before_reserving_or_delivering() {
     let (mut registry, socket) = registry();
     registry
-        .register_permit(socket, permit(7, TransferDirection::GatewayToBrowser), 0)
+        .register_permit(socket, permit(7, TransferDirection::BrowserToGateway), 0)
         .unwrap();
     let mut oversized = frame(
         TransferKindDto::ClipboardText,
         BinaryRecordType::Data { final_chunk: true },
-        TransferDirection::GatewayToBrowser,
+        TransferDirection::BrowserToGateway,
         0,
         uuid(7),
         0,
@@ -244,7 +257,7 @@ fn oversized_total_is_rejected_before_reserving_or_delivering() {
     assert_eq!(
         registry.receive_binary(
             socket,
-            TransferDirection::GatewayToBrowser,
+            TransferDirection::BrowserToGateway,
             &mut oversized,
             1
         ),
@@ -328,22 +341,38 @@ fn outbound_cancel_releases_retained_bytes_after_control_send() {
     let (mut registry, socket) = registry();
     let id = uuid(11);
     registry
-        .queue_outbound(
-            socket,
-            permit(11, TransferDirection::GatewayToBrowser),
-            b"cancel me",
-            0,
-        )
+        .register_permit(socket, permit(11, TransferDirection::BrowserToGateway), 0)
         .unwrap();
-    assert_eq!(registry.usage().reserved_transfer_bytes, 9);
+    let mut partial = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Data { final_chunk: false },
+        TransferDirection::BrowserToGateway,
+        0,
+        id.clone(),
+        0,
+        2,
+        (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+        &vec![b'c'; MAX_BINARY_PAYLOAD_BYTES],
+    );
+    assert_eq!(
+        registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut partial, 1),
+        Ok(TransferProgress::AcceptedChunk {
+            next_chunk: 1,
+            chunk_count: 2
+        })
+    );
+    assert_eq!(
+        registry.usage().reserved_transfer_bytes,
+        MAX_BINARY_PAYLOAD_BYTES + 1
+    );
     let cancel = registry
-        .prepare_cancel(socket, id.clone(), TransferDirection::BrowserToGateway)
+        .prepare_cancel(socket, id.clone(), TransferDirection::GatewayToBrowser)
         .unwrap();
     assert_eq!(registry.usage().outbound_frame_staging_bytes, 60);
     assert_eq!(
         parse_binary_record(
             registry.outbound_record_bytes(&cancel),
-            TransferDirection::BrowserToGateway
+            TransferDirection::GatewayToBrowser
         )
         .unwrap()
         .header
@@ -399,6 +428,8 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
     let ack = registry.prepare_ack(socket, id.clone()).unwrap();
     registry.outbound_record_sent(ack, 2).unwrap();
     let completed = registry.acknowledge_received(socket, id, 2).unwrap();
+    let current = completed.context().clone();
+    let completed = completed.validate(&current).unwrap();
     assert_eq!(completed.as_bytes(), b"pw");
     let diagnostics = format!("{completed:?}");
     assert!(!diagnostics.contains("pw"));
@@ -409,7 +440,7 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
 
 #[test]
 fn held_zero_length_handoffs_keep_fixed_permit_credits() {
-    let (mut registry, socket) = registry();
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     let mut completed = Vec::new();
     for id in 100..100 + cm_web_protocol::MAX_CONNECTION_PERMITS as u128 {
         completed.push(complete_empty_clipboard(&mut registry, socket, id));
@@ -451,6 +482,7 @@ fn held_zero_length_handoffs_keep_process_permit_credits() {
     {
         let socket = registry
             .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
                 gateway_epoch: uuid(EPOCH),
                 lease_generation: 1,
             })
@@ -489,8 +521,267 @@ fn held_zero_length_handoffs_keep_process_permit_credits() {
 }
 
 #[test]
-fn timeout_releases_active_assembly_and_tombstones_the_id() {
+fn endpoint_role_gates_data_and_secret_outbound() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
+    let secret_id = uuid(20_001);
+    let secret_permit = TransferPermit {
+        transfer_id: secret_id.clone(),
+        kind: TransferKindDto::SecretPassword,
+        direction: TransferDirection::BrowserToGateway,
+        consumer: TransferConsumer::SecretPassword,
+        request_id: None,
+        lease_generation: 1,
+        session: None,
+    };
+    registry
+        .queue_secret_outbound(
+            socket,
+            secret_permit,
+            TransferPayload::new(b"browser-owned-secret".to_vec()),
+            0,
+        )
+        .unwrap();
+    let prepared = registry
+        .prepare_outbound_record(socket, secret_id.clone())
+        .unwrap();
+    assert_eq!(
+        parse_binary_record(
+            registry.outbound_record_bytes(&prepared),
+            TransferDirection::BrowserToGateway,
+        )
+        .unwrap()
+        .header
+        .record_type,
+        BinaryRecordType::Data { final_chunk: true }
+    );
+    registry.outbound_record_sent(prepared, 1).unwrap();
+    let mut ack = frame(
+        TransferKindDto::SecretPassword,
+        BinaryRecordType::Ack,
+        TransferDirection::GatewayToBrowser,
+        0,
+        secret_id,
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut ack, 2),
+        Ok(TransferProgress::Acknowledged)
+    );
+}
+
+#[test]
+fn gateway_endpoint_rejects_forged_browser_outbound() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Gateway);
+    assert_eq!(
+        registry.queue_outbound(
+            socket,
+            permit(20_000, TransferDirection::BrowserToGateway),
+            b"forged browser secret path",
+            0,
+        ),
+        Err(cm_web_protocol::TransferError::InvalidPermit)
+    );
+    assert_eq!(registry.usage().live_permits, 0);
+    assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+}
+
+#[test]
+fn session_bound_handoff_must_match_current_session_generation() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
+    let completed = complete_empty_clipboard(&mut registry, socket, 21_000);
+    let current = completed.context().clone();
+    let validated = completed.validate(&current).unwrap();
+    assert_eq!(validated.as_bytes(), b"");
+    assert_eq!(validated.context().session.as_ref().unwrap().generation, 1);
+
+    let completed = complete_empty_clipboard(&mut registry, socket, 21_001);
+    let mut stale = completed.context().clone();
+    stale.session.as_mut().unwrap().generation = 2;
+    let rejected = completed.validate(&stale).unwrap_err();
+    assert_eq!(rejected.context().session.as_ref().unwrap().generation, 1);
+    assert_eq!(registry.usage().pending_handoffs, 2);
+    drop(rejected);
+    assert_eq!(registry.usage().pending_handoffs, 1);
+}
+
+#[test]
+fn permit_session_binding_matches_consumer_scope() {
     let (mut registry, socket) = registry();
+    let mut missing_session = permit(22_000, TransferDirection::BrowserToGateway);
+    missing_session.session = None;
+    assert_eq!(
+        registry.register_permit(socket, missing_session, 0),
+        Err(cm_web_protocol::TransferError::InvalidPermit)
+    );
+
+    let mut non_session = TransferPermit {
+        transfer_id: uuid(22_001),
+        kind: TransferKindDto::Import,
+        direction: TransferDirection::BrowserToGateway,
+        consumer: TransferConsumer::ImportPreview,
+        request_id: Some(uuid(122_001)),
+        lease_generation: 1,
+        session: None,
+    };
+    registry
+        .register_permit(socket, non_session.clone(), 0)
+        .unwrap();
+    non_session.transfer_id = uuid(22_002);
+    non_session.session = Some(TransferSessionBinding {
+        session_id: uuid(722_002),
+        generation: 1,
+    });
+    assert_eq!(
+        registry.register_permit(socket, non_session, 0),
+        Err(cm_web_protocol::TransferError::InvalidPermit)
+    );
+}
+
+#[test]
+fn session_generation_change_invalidates_active_session_transfer() {
+    let (mut registry, socket) = registry();
+    let session_id = uuid(730_000);
+    let mut session_permit = permit(22_003, TransferDirection::BrowserToGateway);
+    session_permit.session = Some(TransferSessionBinding {
+        session_id: session_id.clone(),
+        generation: 1,
+    });
+    registry.register_permit(socket, session_permit, 0).unwrap();
+    assert_eq!(
+        registry
+            .update_session_generation(socket, &session_id, Some(2), 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(registry.usage().live_permits, 0);
+    assert_eq!(
+        registry.register_permit(
+            socket,
+            permit(22_003, TransferDirection::BrowserToGateway),
+            2,
+        ),
+        Err(cm_web_protocol::TransferError::DuplicateTransferId)
+    );
+}
+
+#[test]
+fn cancel_record_with_data_direction_is_rejected_and_closes_socket() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
+    registry
+        .register_permit(
+            socket,
+            permit(22_004, TransferDirection::GatewayToBrowser),
+            0,
+        )
+        .unwrap();
+    let mut cancel = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Cancel,
+        TransferDirection::GatewayToBrowser,
+        0,
+        uuid(22_004),
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut cancel, 1),
+        Err(cm_web_protocol::TransferError::ProtocolViolation)
+    );
+    assert_eq!(registry.usage().live_permits, 0);
+    assert_eq!(
+        registry.register_permit(
+            socket,
+            permit(22_005, TransferDirection::GatewayToBrowser),
+            2,
+        ),
+        Err(cm_web_protocol::TransferError::UnknownConnection)
+    );
+}
+
+#[test]
+fn receive_resource_exhaustion_closes_connection_and_releases_all_credits() {
+    let mut registry = TransferRegistry::new();
+    let mut sockets = Vec::new();
+    let chunk = vec![b'x'; MAX_BINARY_PAYLOAD_BYTES];
+    let total = TransferKindDto::WorkspaceSnapshot.max_total_bytes();
+    for index in 0..3 {
+        let socket = registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: uuid(EPOCH),
+                lease_generation: 1,
+            })
+            .unwrap();
+        let id = 23_000 + index as u128;
+        let mut workspace_permit = permit(id, TransferDirection::GatewayToBrowser);
+        workspace_permit.kind = TransferKindDto::WorkspaceSnapshot;
+        workspace_permit.consumer = TransferConsumer::WorkspaceSnapshot;
+        workspace_permit.session = None;
+        registry
+            .register_permit(socket, workspace_permit, 0)
+            .unwrap();
+        let mut data = frame(
+            TransferKindDto::WorkspaceSnapshot,
+            BinaryRecordType::Data { final_chunk: false },
+            TransferDirection::GatewayToBrowser,
+            0,
+            uuid(id),
+            0,
+            total.div_ceil(MAX_BINARY_PAYLOAD_BYTES) as u32,
+            total as u32,
+            &chunk,
+        );
+        if index < 2 {
+            assert!(matches!(
+                registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut data, 1,),
+                Ok(TransferProgress::AcceptedChunk { .. })
+            ));
+            sockets.push(socket);
+        } else {
+            assert_eq!(
+                registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut data, 1,),
+                Err(cm_web_protocol::TransferError::ResourceLimit)
+            );
+            assert_eq!(
+                registry.register_permit(
+                    socket,
+                    permit(24_000, TransferDirection::GatewayToBrowser),
+                    2,
+                ),
+                Err(cm_web_protocol::TransferError::UnknownConnection)
+            );
+        }
+    }
+    assert_eq!(registry.usage().active_assemblers_by_direction, [0, 2]);
+    assert_eq!(
+        registry.usage().reserved_transfer_bytes,
+        cm_web_protocol::MAX_PROCESS_RESERVED_BYTES
+    );
+    for socket in sockets {
+        registry.close_connection(socket, 3).unwrap();
+    }
+    assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+    assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    assert_eq!(registry.usage().live_permits, 0);
+    assert!(
+        registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: uuid(EPOCH),
+                lease_generation: 1,
+            })
+            .is_ok()
+    );
+}
+
+#[test]
+fn timeout_releases_active_assembly_and_tombstones_the_id() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     registry
         .register_permit(socket, permit(4, TransferDirection::GatewayToBrowser), 10)
         .unwrap();
@@ -585,7 +876,7 @@ fn outbound_sender_retains_until_ack_and_cancellation_releases() {
 
 #[test]
 fn permit_cap_refuses_without_evicting_existing_entries() {
-    let (mut registry, socket) = registry();
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     for id in 1..=32 {
         registry
             .register_permit(socket, permit(id, TransferDirection::GatewayToBrowser), 0)

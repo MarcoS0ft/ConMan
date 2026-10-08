@@ -362,8 +362,34 @@ pub const TOMBSTONE_TTL_MS: u64 = 600_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransferSocketId(u64);
 
+/// Local role of a WIRE2 socket. Transfer directions remain relative to the
+/// gateway; the endpoint role determines which direction may carry DATA out
+/// of or into this registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferEndpoint {
+    Gateway,
+    Browser,
+}
+
+impl TransferEndpoint {
+    const fn outbound_direction(self) -> TransferDirection {
+        match self {
+            Self::Gateway => TransferDirection::GatewayToBrowser,
+            Self::Browser => TransferDirection::BrowserToGateway,
+        }
+    }
+
+    const fn inbound_direction(self) -> TransferDirection {
+        match self {
+            Self::Gateway => TransferDirection::BrowserToGateway,
+            Self::Browser => TransferDirection::GatewayToBrowser,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferSocketContext {
+    pub endpoint: TransferEndpoint,
     pub gateway_epoch: CanonicalUuid,
     pub lease_generation: u64,
 }
@@ -404,12 +430,35 @@ impl TransferConsumer {
                 | (Self::WorkspaceSnapshot, TransferKindDto::WorkspaceSnapshot)
         )
     }
+
+    const fn requires_session(self) -> bool {
+        matches!(
+            self,
+            Self::TerminalPaste
+                | Self::ClipboardPaste
+                | Self::RdpClipboardPublish
+                | Self::RemoteClipboardOffer
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferSessionBinding {
     pub session_id: CanonicalUuid,
     pub generation: u64,
+}
+
+/// Immutable authority scope captured with a completed handoff. The consumer
+/// must compare it with current socket/lease/session authority immediately
+/// before dispatching the payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferHandoffContext {
+    pub endpoint: TransferEndpoint,
+    pub socket: TransferSocketId,
+    pub gateway_epoch: CanonicalUuid,
+    pub lease_generation: u64,
+    pub direction: TransferDirection,
+    pub session: Option<TransferSessionBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,6 +579,7 @@ pub struct CompletedTransfer {
     pub kind: TransferKindDto,
     pub consumer: TransferConsumer,
     pub request_id: Option<CanonicalUuid>,
+    context: TransferHandoffContext,
     bytes: TransferPayload,
     _reservation: TransferReservation,
     _handoff: HandoffLease,
@@ -548,8 +598,22 @@ impl Drop for HandoffLease {
 }
 
 impl CompletedTransfer {
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_bytes()
+    pub fn context(&self) -> &TransferHandoffContext {
+        &self.context
+    }
+
+    /// Consume the handoff only when the caller supplies current authority
+    /// matching the exact socket, epoch, lease, direction and optional session
+    /// generation that authorized the transfer.
+    pub fn validate(
+        self,
+        current: &TransferHandoffContext,
+    ) -> Result<ValidatedCompletedTransfer, Box<Self>> {
+        if &self.context == current {
+            Ok(ValidatedCompletedTransfer { transfer: self })
+        } else {
+            Err(Box::new(self))
+        }
     }
 }
 
@@ -560,10 +624,51 @@ impl fmt::Debug for CompletedTransfer {
             .field("kind", &self.kind)
             .field("consumer", &self.consumer)
             .field("request_id", &self.request_id)
+            .field("context", &self.context)
             .field(
                 "bytes",
                 &format_args!("<redacted: {} bytes>", self.bytes.len()),
             )
+            .finish()
+    }
+}
+
+/// A completed payload whose authority scope has been checked at dispatch.
+/// Secret and workspace bytes are accessible only through this validated type.
+pub struct ValidatedCompletedTransfer {
+    transfer: CompletedTransfer,
+}
+
+impl ValidatedCompletedTransfer {
+    pub fn transfer_id(&self) -> &CanonicalUuid {
+        &self.transfer.transfer_id
+    }
+
+    pub fn kind(&self) -> TransferKindDto {
+        self.transfer.kind
+    }
+
+    pub fn consumer(&self) -> TransferConsumer {
+        self.transfer.consumer
+    }
+
+    pub fn request_id(&self) -> Option<&CanonicalUuid> {
+        self.transfer.request_id.as_ref()
+    }
+
+    pub fn context(&self) -> &TransferHandoffContext {
+        &self.transfer.context
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.transfer.bytes.as_bytes()
+    }
+}
+
+impl fmt::Debug for ValidatedCompletedTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ValidatedCompletedTransfer")
+            .field(&self.transfer)
             .finish()
     }
 }
@@ -840,6 +945,7 @@ impl TransferRegistry {
         if !permit.consumer.accepts(permit.kind)
             || permit.lease_generation != socket_state.context.lease_generation
             || validate_direction(permit.kind, permit.direction).is_err()
+            || permit.consumer.requires_session() != permit.session.is_some()
             || permit
                 .session
                 .as_ref()
@@ -901,15 +1007,13 @@ impl TransferRegistry {
         now_ms: u64,
     ) -> Result<TransferProgress, TransferError> {
         let result = self.receive_binary_inner(socket, direction, bytes, now_ms);
-        if result == Err(TransferError::ProtocolViolation) {
-            let _ = self.close_connection(socket, now_ms);
-        } else if matches!(
+        if matches!(
             result,
-            Err(TransferError::ResourceLimit | TransferError::AllocationFailed)
-        ) && let Ok(record) = parse_binary_record(bytes, direction)
-            && let Some(index) = self.find_permit(socket, &record.header.transfer_id)
-        {
-            let _ = self.release_permit(index, now_ms);
+            Err(TransferError::ProtocolViolation
+                | TransferError::ResourceLimit
+                | TransferError::AllocationFailed)
+        ) {
+            let _ = self.close_connection(socket, now_ms);
         }
         if bytes
             .get(4)
@@ -951,6 +1055,7 @@ impl TransferRegistry {
         match record.header.record_type {
             BinaryRecordType::Data { .. } => {
                 if entry.permit.direction != direction
+                    || direction != socket_state.context.endpoint.inbound_direction()
                     || entry.permit.lease_generation != socket_state.context.lease_generation
                 {
                     return Err(TransferError::ProtocolViolation);
@@ -1038,6 +1143,11 @@ impl TransferRegistry {
                 Ok(outcome)
             }
             BinaryRecordType::Cancel => {
+                if direction != opposite_direction(entry.permit.direction)
+                    || direction != socket_state.context.endpoint.inbound_direction()
+                {
+                    return Err(TransferError::ProtocolViolation);
+                }
                 let sequence = &mut self
                     .socket_mut(socket)
                     .ok_or(TransferError::UnknownConnection)?
@@ -1050,6 +1160,8 @@ impl TransferRegistry {
             }
             BinaryRecordType::Ack => {
                 if entry.permit.direction == direction
+                    || direction != opposite_direction(entry.permit.direction)
+                    || direction != socket_state.context.endpoint.inbound_direction()
                     || entry.state != PermitState::CompleteAwaitingAck
                     || entry.next_chunk != entry.chunk_count
                 {
@@ -1090,6 +1202,11 @@ impl TransferRegistry {
         self.add_tombstone(transfer_id.clone(), now_ms)?;
         let payload = entry.payload.ok_or(TransferError::ProtocolViolation)?;
         let reservation = entry.reservation.ok_or(TransferError::ProtocolViolation)?;
+        let socket_context = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?
+            .context
+            .clone();
         self.pending_handoffs.fetch_add(1, Ordering::Relaxed);
         let connection_handoffs = self
             .socket(socket)
@@ -1102,6 +1219,14 @@ impl TransferRegistry {
             kind: entry.permit.kind,
             consumer: entry.permit.consumer,
             request_id: entry.permit.request_id,
+            context: TransferHandoffContext {
+                endpoint: socket_context.endpoint,
+                socket,
+                gateway_epoch: socket_context.gateway_epoch,
+                lease_generation: socket_context.lease_generation,
+                direction: entry.permit.direction,
+                session: entry.permit.session,
+            },
             bytes: payload,
             _reservation: reservation,
             _handoff: HandoffLease {
@@ -1120,6 +1245,12 @@ impl TransferRegistry {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<(), TransferError> {
+        if self
+            .socket(socket)
+            .is_none_or(|state| state.context.endpoint.outbound_direction() != permit.direction)
+        {
+            return Err(TransferError::InvalidPermit);
+        }
         if payload.len() > permit.kind.max_total_bytes()
             || payload.len() > u32::MAX as usize
             || (payload.is_empty() && !permit.kind.allows_empty())
@@ -1150,6 +1281,9 @@ impl TransferRegistry {
     ) -> Result<(), TransferError> {
         if !permit.kind.is_secret()
             || permit.direction != TransferDirection::BrowserToGateway
+            || self
+                .socket(socket)
+                .is_none_or(|state| state.context.endpoint != TransferEndpoint::Browser)
             || payload.len() > permit.kind.max_total_bytes()
             || payload.len() > u32::MAX as usize
             || (payload.is_empty() && !permit.kind.allows_empty())
@@ -1168,6 +1302,12 @@ impl TransferRegistry {
     ) -> Result<(), TransferError> {
         if self.socket(socket).is_none() {
             return Err(TransferError::UnknownConnection);
+        }
+        if self
+            .socket(socket)
+            .is_none_or(|state| state.context.endpoint.outbound_direction() != permit.direction)
+        {
+            return Err(TransferError::InvalidPermit);
         }
         let size = payload.len();
         if size > permit.kind.max_total_bytes()
@@ -1222,6 +1362,9 @@ impl TransferRegistry {
             .ok_or(TransferError::NotReady)?;
         if entry.next_chunk >= entry.chunk_count {
             return Err(TransferError::NotReady);
+        }
+        if entry.permit.direction != socket_state.context.endpoint.outbound_direction() {
+            return Err(TransferError::InvalidPermit);
         }
         let send_direction = direction_index(entry.permit.direction);
         if socket_state.send_pending[send_direction].load(Ordering::Relaxed) {
@@ -1315,7 +1458,8 @@ impl TransferRegistry {
             let socket_state = self
                 .socket(record.socket)
                 .ok_or(TransferError::UnknownConnection)?;
-            if record.direction != expected_direction
+            if record.direction != socket_state.context.endpoint.outbound_direction()
+                || record.direction != expected_direction
                 || socket_state.send_seq[direction_index] != record.record_seq
                 || !socket_state.send_pending[direction_index].load(Ordering::Relaxed)
                 || (record.record_type == BinaryRecordType::Ack
@@ -1401,6 +1545,9 @@ impl TransferRegistry {
             return Err(TransferError::NotReady);
         }
         let send_direction = opposite_direction(entry.permit.direction);
+        if send_direction != socket_state.context.endpoint.outbound_direction() {
+            return Err(TransferError::InvalidPermit);
+        }
         let direction = direction_index(send_direction);
         if socket_state.send_pending[direction].load(Ordering::Relaxed) {
             return Err(TransferError::NotReady);
@@ -1443,7 +1590,7 @@ impl TransferRegistry {
         })
     }
 
-    /// Prepare a local cancellation record in either WIRE2 direction.
+    /// Prepare a local cancellation record in the endpoint's outbound control direction.
     pub fn prepare_cancel(
         &mut self,
         socket: TransferSocketId,
@@ -1461,6 +1608,11 @@ impl TransferRegistry {
             .ok_or(TransferError::ProtocolViolation)?;
         if entry.state == PermitState::AckSentAwaitingConsumer {
             return Err(TransferError::NotReady);
+        }
+        if direction != socket_state.context.endpoint.outbound_direction()
+            || direction != opposite_direction(entry.permit.direction)
+        {
+            return Err(TransferError::InvalidPermit);
         }
         let direction_slot = direction_index(direction);
         if socket_state.send_pending[direction_slot].load(Ordering::Relaxed) {
