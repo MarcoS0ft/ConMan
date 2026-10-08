@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cm_core::application::{
-    AppCommand, AppError, AppField, AppResult, ApplicationControl, BundledFont, Capability,
-    CredentialSecretIntent, GatewayPreferences, InlineSecretIntent, LocalSettingsIntent,
-    MutationMeta, MutationOutcome, MutationResult, RequestId, SessionTarget, WorkspaceDto,
-    WorkspaceMutation, WorkspaceRevision,
+    AppCommand, AppError, AppField, AppNotification, AppResult, ApplicationControl, BundledFont,
+    Capability, CredentialSecretIntent, GatewayPreferences, InlineSecretIntent,
+    LocalSettingsIntent, MutationMeta, MutationOutcome, MutationResult, RequestId, SessionTarget,
+    WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
@@ -150,6 +150,12 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             AppCommand::RespondChallenge { .. } => Err(AppError::NotFound),
         }
     }
+
+    fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        None
+    }
+
+    fn handle_notification_overflow(&mut self, _overflow: cm_core::application::CriticalOverflow) {}
 }
 
 impl WorkspaceCommandBackend {
