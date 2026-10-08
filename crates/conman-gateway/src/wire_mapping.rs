@@ -1,0 +1,1406 @@
+//! Typed conversions at the WIRE2/Core boundary.
+//!
+//! The adapter owns no session, transfer, authentication, or idempotency state.
+//! It only carries caller-owned identities through and converts bounded DTOs.
+
+use std::io::{self, Write};
+
+use cm_core::application::{
+    AppCommand, AppError, AppField, AppResult, ApplicationControl, BootstrapDto, BundledFont,
+    Capability, CredentialSecretIntent, GatewayPreferences, InlineSecretIntent,
+    LocalSettingsIntent, MutationOutcome, MutationResult, SecretChange, SecretRefId,
+    UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+};
+use cm_core::{
+    AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
+    CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
+    CredentialRef, CredentialSource, Density, Group, GroupId, LocalSettings, RdpSettings,
+    SshAuthMethod, SshSettings, TelnetSettings, TerminalTheme, ThemeMode,
+};
+use cm_web_protocol::{
+    AccentColorDto, AppFieldDto, AuthenticatedDto, BootstrapResultDto, BuildId, BundledFontDto,
+    CanonicalUuid, CapabilityDto, CommandDto, CommandEnvelope, ConnectionDto, ConnectionKindDto,
+    ConnectionSettingsDto, ControlStateDto, CredentialDto, CredentialFolderDto, CredentialKindDto,
+    CredentialRefDto, CredentialSecretIntentDto, CredentialSourceDto, DecimalI64, DecimalU64,
+    DensityDto, ErrorDetailsDto, ErrorDto, GatewayPreferencesDto, GroupDto, InlineCredentialDto,
+    InlineSecretIntentDto, LocalSettingsDto, MutationOutcomeDto, MutationResultDto, ProtocolError,
+    RequiredNullable, ResultDto, SecretChangeDto, SecretOwnerDto, SecretPurposeDto,
+    SessionTargetDto, SshAuthMethodDto, SshSettingsDto, TerminalThemeDto, ThemeModeDto,
+    WireErrorCode, WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload,
+    validate_command_authority,
+};
+use uuid::Uuid;
+
+const MAX_WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct CommandContext {
+    pub expected_epoch: CanonicalUuid,
+    pub current_lease_generation: u64,
+    pub control_state: ControlStateDto,
+    pub socket_instance: u64,
+    pub auth_session_id: Uuid,
+    /// Resolved by the actor's idempotency registry. Required only for QueryOutcome.
+    pub query_request_id: Option<cm_core::RequestId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MappedCommand {
+    pub envelope: CommandEnvelope,
+    pub command: AppCommand,
+    pub socket_instance: u64,
+    pub auth_session_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MappingError {
+    Protocol(ProtocolError),
+    Application(AppError),
+    InternalContract,
+}
+
+impl From<ProtocolError> for MappingError {
+    fn from(value: ProtocolError) -> Self {
+        Self::Protocol(value)
+    }
+}
+
+pub(crate) fn map_command(
+    envelope: CommandEnvelope,
+    context: CommandContext,
+) -> Result<MappedCommand, MappingError> {
+    envelope.validate().map_err(MappingError::Protocol)?;
+    validate_command_authority(
+        &envelope,
+        &context.expected_epoch,
+        context.current_lease_generation,
+        context.control_state == ControlStateDto::ControlledByThisBrowser,
+    )
+    .map_err(MappingError::Protocol)?;
+
+    let expected_revision = envelope
+        .expected_revision
+        .0
+        .map(|revision| WorkspaceRevision(revision.0));
+    let command = match envelope.command.clone() {
+        CommandDto::Bootstrap {} => AppCommand::Bootstrap,
+        CommandDto::ListWorkspace {} => AppCommand::ListWorkspace,
+        CommandDto::QueryOutcome { .. } => AppCommand::QueryOutcome {
+            original_request_id: context
+                .query_request_id
+                .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?,
+        },
+        CommandDto::RequestControl {} => AppCommand::RequestControl,
+        CommandDto::Mutate { operation } => AppCommand::Mutate {
+            meta: cm_core::MutationMeta {
+                expected_revision: expected_revision
+                    .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?,
+            },
+            operation: map_mutation(operation)?,
+        },
+        CommandDto::ImportPreview { .. } => {
+            return Err(unavailable(Capability::Import));
+        }
+        CommandDto::ExportSecretFree {} => return Err(unavailable(Capability::Export)),
+        CommandDto::SearchTerminal { .. } => return Err(unavailable(Capability::Search)),
+        CommandDto::ClipboardPasteText { .. } => {
+            return Err(unavailable(Capability::TextClipboard));
+        }
+        CommandDto::RespondChallenge { .. } => return Err(unavailable(Capability::SecretStore)),
+        CommandDto::OpenSession { target, size } => AppCommand::OpenSession {
+            target: match target {
+                SessionTargetDto::Saved { connection_id } => {
+                    cm_core::application::SessionTarget::Saved(ConnectionId::new(connection_id.0))
+                }
+                SessionTargetDto::QuickConnect { connection } => {
+                    cm_core::application::SessionTarget::QuickConnect(map_connection(connection)?)
+                }
+                SessionTargetDto::GatewayTerminal {} => {
+                    cm_core::application::SessionTarget::GatewayTerminal
+                }
+            },
+            size: cm_core::TerminalSize {
+                cols: size.cols,
+                rows: size.rows,
+            },
+        },
+        CommandDto::CloseSession { .. }
+        | CommandDto::DetachSession { .. }
+        | CommandDto::AttachSession { .. }
+        | CommandDto::SessionInput { .. }
+        | CommandDto::ResizeSession { .. }
+        | CommandDto::SetViewport { .. } => {
+            return Err(MappingError::Application(AppError::NotFound));
+        }
+    };
+
+    Ok(MappedCommand {
+        envelope,
+        command,
+        socket_instance: context.socket_instance,
+        auth_session_id: context.auth_session_id,
+    })
+}
+
+fn map_mutation(
+    value: cm_web_protocol::WorkspaceMutationDto,
+) -> Result<WorkspaceMutation, MappingError> {
+    use cm_web_protocol::WorkspaceMutationDto as W;
+    Ok(match value {
+        W::UpsertConnection {
+            value,
+            secret_intent,
+        } => WorkspaceMutation::UpsertConnection {
+            value: map_connection(value)?,
+            secret_intent: match secret_intent {
+                InlineSecretIntentDto::Keep {} => InlineSecretIntent::Keep,
+                InlineSecretIntentDto::Replace { .. } | InlineSecretIntentDto::Clear {} => {
+                    return Err(unavailable(Capability::SecretStore));
+                }
+            },
+            local_settings_intent: LocalSettingsIntent::Preserve,
+        },
+        W::DeleteConnection { id } => WorkspaceMutation::DeleteConnection {
+            id: ConnectionId::new(id.0),
+        },
+        W::MoveConnection { id, group_id, sort } => WorkspaceMutation::MoveConnection {
+            id: ConnectionId::new(id.0),
+            group_id: group_id.0.map(|id| GroupId::new(id.0)),
+            sort: sort.0,
+        },
+        W::UpsertGroup { value } => WorkspaceMutation::UpsertGroup {
+            value: map_group(value),
+        },
+        W::DeleteGroup { id } => WorkspaceMutation::DeleteGroup {
+            id: GroupId::new(id.0),
+        },
+        W::MoveGroup {
+            id,
+            parent_id,
+            sort,
+        } => WorkspaceMutation::MoveGroup {
+            id: GroupId::new(id.0),
+            parent_id: parent_id.0.map(|id| GroupId::new(id.0)),
+            sort: sort.0,
+        },
+        W::UpsertCredential {
+            value,
+            secret_intent,
+        } => WorkspaceMutation::UpsertCredential {
+            value: map_credential(value),
+            secret_intent: map_credential_secret_intent(secret_intent)?,
+        },
+        W::DeleteCredential { id } => WorkspaceMutation::DeleteCredential {
+            id: CredentialId::new(id.0),
+        },
+        W::UpsertCredentialFolder { value } => WorkspaceMutation::UpsertCredentialFolder {
+            value: map_credential_folder(value),
+        },
+        W::DeleteCredentialFolder { id } => WorkspaceMutation::DeleteCredentialFolder {
+            id: CredentialFolderId::new(id.0),
+        },
+        W::MoveCredentialFolder {
+            id,
+            parent_id,
+            sort,
+        } => WorkspaceMutation::MoveCredentialFolder {
+            id: CredentialFolderId::new(id.0),
+            parent_id: parent_id.0.map(|id| CredentialFolderId::new(id.0)),
+            sort: sort.0,
+        },
+        W::SetPreferences { value } => WorkspaceMutation::SetPreferences {
+            value: map_preferences(value),
+        },
+        W::ImportCommit { .. } => return Err(unavailable(Capability::Import)),
+    })
+}
+
+fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
+    let settings = match value.settings {
+        ConnectionSettingsDto::Rdp(value) => ConnectionSettings::Rdp(RdpSettings {
+            host: value.host,
+            port: value.port,
+            domain: value.domain.0,
+            username: value.username.0,
+            width: value.width,
+            height: value.height,
+            color_depth: value.color_depth,
+        }),
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings {
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            auth_method: match value.auth_method {
+                SshAuthMethodDto::Password {} => SshAuthMethod::Password,
+                SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
+                SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
+                    key_ref: map_credential_ref(key_ref)?,
+                },
+            },
+        }),
+        ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
+            host: value.host,
+            port: value.port,
+        }),
+        ConnectionSettingsDto::Local(_) => ConnectionSettings::Local(LocalSettings::default()),
+    };
+    let kind = connection_kind_from_wire(value.kind);
+    let source = value
+        .credential_source
+        .0
+        .map(map_credential_source)
+        .transpose()?;
+    Connection::new(
+        ConnectionId::new(value.id.0),
+        value.group_id.0.map(|id| GroupId::new(id.0)),
+        value.name,
+        kind,
+        settings,
+        source,
+        value.sort.0,
+        value.created_at.0,
+        value.updated_at.0,
+    )
+    .map_err(|_| {
+        MappingError::Application(AppError::Validation {
+            field: AppField::Settings,
+        })
+    })
+}
+
+fn map_credential_source(value: CredentialSourceDto) -> Result<CredentialSource, MappingError> {
+    Ok(match value {
+        CredentialSourceDto::Object(id) => CredentialSource::Object(CredentialId::new(id.0)),
+        CredentialSourceDto::Prompt => CredentialSource::Prompt,
+        CredentialSourceDto::Inline(value) => CredentialSource::Inline {
+            username: value.username,
+            domain: value.domain.0,
+            has_secret: value.has_secret,
+        },
+    })
+}
+
+fn map_credential_ref(value: CredentialRefDto) -> Result<CredentialRef, MappingError> {
+    if value.purpose != SecretPurposeDto::SshKey {
+        return Err(MappingError::Application(AppError::Validation {
+            field: AppField::Credential,
+        }));
+    }
+    let purpose = match value.purpose {
+        SecretPurposeDto::Password => CredentialPurpose::Password,
+        SecretPurposeDto::SshKey => CredentialPurpose::SshKey,
+        SecretPurposeDto::SshPassphrase => CredentialPurpose::SshPassphrase,
+    };
+    Ok(match value.owner {
+        SecretOwnerDto::Connection => {
+            CredentialRef::for_connection(ConnectionId::new(value.entity_id.0), purpose)
+        }
+        SecretOwnerDto::Credential => {
+            CredentialRef::new(CredentialId::new(value.entity_id.0), purpose)
+        }
+    })
+}
+
+fn map_group(value: GroupDto) -> Group {
+    Group {
+        id: GroupId::new(value.id.0),
+        parent_id: value.parent_id.0.map(|id| GroupId::new(id.0)),
+        name: value.name,
+        sort: value.sort.0,
+        default_credential: value.default_credential.0.map(|id| CredentialId::new(id.0)),
+    }
+}
+
+fn map_credential(value: CredentialDto) -> Credential {
+    Credential {
+        id: CredentialId::new(value.id.0),
+        name: value.name,
+        kind: match value.kind {
+            CredentialKindDto::Password => CredentialKind::Password,
+            CredentialKindDto::SshKey => CredentialKind::SshKey,
+            CredentialKindDto::SshKeyWithPassphrase => CredentialKind::SshKeyWithPassphrase,
+        },
+        folder_id: value.folder_id.0.map(|id| CredentialFolderId::new(id.0)),
+        username: value.username.0,
+    }
+}
+
+fn map_credential_folder(value: CredentialFolderDto) -> CredentialFolder {
+    CredentialFolder {
+        id: CredentialFolderId::new(value.id.0),
+        parent_id: value.parent_id.0.map(|id| CredentialFolderId::new(id.0)),
+        name: value.name,
+        sort: value.sort.0,
+    }
+}
+
+fn map_secret_change(value: SecretChangeDto) -> Result<SecretChange, MappingError> {
+    match value {
+        SecretChangeDto::Keep {} => Ok(SecretChange::Keep),
+        SecretChangeDto::Clear {} => Ok(SecretChange::Clear),
+        SecretChangeDto::Replace { .. } => Err(unavailable(Capability::SecretStore)),
+    }
+}
+
+fn map_credential_secret_intent(
+    value: CredentialSecretIntentDto,
+) -> Result<CredentialSecretIntent, MappingError> {
+    Ok(CredentialSecretIntent {
+        password: map_secret_change(value.password)?,
+        ssh_key: map_secret_change(value.ssh_key)?,
+        ssh_passphrase: map_secret_change(value.ssh_passphrase)?,
+    })
+}
+
+fn map_preferences(value: GatewayPreferencesDto) -> GatewayPreferences {
+    GatewayPreferences {
+        theme: match value.theme {
+            ThemeModeDto::System => ThemeMode::System,
+            ThemeModeDto::Dark => ThemeMode::Dark,
+            ThemeModeDto::Light => ThemeMode::Light,
+        },
+        accent_color: match value.accent_color {
+            AccentColorDto::Blue => AccentColor::Blue,
+            AccentColorDto::Teal => AccentColor::Teal,
+            AccentColorDto::Green => AccentColor::Green,
+            AccentColorDto::Purple => AccentColor::Purple,
+            AccentColorDto::System => AccentColor::System,
+        },
+        density: match value.density {
+            DensityDto::Compact => Density::Compact,
+            DensityDto::Cosy => Density::Cosy,
+        },
+        terminal_theme: match value.terminal_theme {
+            TerminalThemeDto::Dark => TerminalTheme::Dark,
+            TerminalThemeDto::Light => TerminalTheme::Light,
+        },
+        bundled_font: match value.bundled_font {
+            BundledFontDto::JetBrainsMonoNerdFontMono => BundledFont::JetBrainsMonoNerdFontMono,
+        },
+        font_size: value.font_size,
+        scrollback_limit: value.scrollback_limit,
+        always_show_scrollbar: value.always_show_scrollbar,
+        plain_copy_paste_shortcuts: value.plain_copy_paste_shortcuts,
+        copy_on_select: value.copy_on_select,
+        confirm_close_active_tab: value.confirm_close_active_tab,
+    }
+}
+
+fn unavailable(capability: Capability) -> MappingError {
+    MappingError::Application(AppError::CapabilityUnavailable { capability })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultDelivery {
+    Reply,
+    InitialAuthentication,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResultContext {
+    pub build_id: BuildId,
+    pub gateway_epoch: CanonicalUuid,
+    pub lease_generation: u64,
+    pub control_state: ControlStateDto,
+    /// Generated by the live TransferRegistry owner; required for a real workspace payload.
+    pub transfer_id: Option<CanonicalUuid>,
+    pub delivery: ResultDelivery,
+    pub original_request_id: CanonicalUuid,
+}
+
+#[derive(Debug)]
+pub(crate) enum MappedResult {
+    Inline(ResultDto),
+    WorkspaceTransfer {
+        result: ResultDto,
+        transfer_id: CanonicalUuid,
+        revision: u64,
+        payload: Vec<u8>,
+    },
+    AuthenticatedBootstrap {
+        value: AuthenticatedDto,
+        transfer_id: CanonicalUuid,
+        revision: u64,
+        payload: Vec<u8>,
+    },
+}
+
+pub(crate) fn map_result(
+    result: AppResult,
+    context: ResultContext,
+) -> Result<MappedResult, MappingError> {
+    use AppResult as A;
+    Ok(match result {
+        A::Bootstrap(value) => {
+            let transfer_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
+            if !value.sessions.is_empty() || value.workspace.revision != value.workspace_revision {
+                return Err(MappingError::InternalContract);
+            }
+            let revision = value.workspace_revision.0;
+            let payload = serialize_workspace(value.workspace)?;
+            let bootstrap = BootstrapResultDto {
+                build_id: context.build_id,
+                schema: cm_web_protocol::SCHEMA_VERSION,
+                gateway_epoch: context.gateway_epoch,
+                lease_generation: DecimalU64(context.lease_generation),
+                workspace_revision: DecimalU64(revision),
+                capabilities: value.capabilities.into_iter().map(map_capability).collect(),
+                workspace_transfer_id: transfer_id.clone(),
+                preferences: map_preferences_to_wire(value.preferences),
+                sessions: Vec::new(),
+                limits: map_limits(value.limits),
+                control_state: context.control_state,
+            };
+            match context.delivery {
+                ResultDelivery::InitialAuthentication => MappedResult::AuthenticatedBootstrap {
+                    value: AuthenticatedDto { bootstrap },
+                    transfer_id,
+                    revision,
+                    payload,
+                },
+                ResultDelivery::Reply => MappedResult::WorkspaceTransfer {
+                    result: ResultDto::Bootstrap { value: bootstrap },
+                    transfer_id,
+                    revision,
+                    payload,
+                },
+            }
+        }
+        A::Workspace(value) => {
+            if context.delivery == ResultDelivery::InitialAuthentication {
+                return Err(MappingError::InternalContract);
+            }
+            let transfer_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
+            let revision = value.revision.0;
+            let payload = serialize_workspace(value)?;
+            MappedResult::WorkspaceTransfer {
+                result: ResultDto::Workspace {
+                    transfer_id: transfer_id.clone(),
+                    revision: DecimalU64(revision),
+                },
+                transfer_id,
+                revision,
+                payload,
+            }
+        }
+        A::MutationCommitted { revision, result } => {
+            if context.delivery == ResultDelivery::InitialAuthentication {
+                return Err(MappingError::InternalContract);
+            }
+            MappedResult::Inline(ResultDto::MutationCommitted {
+                revision: DecimalU64(revision.0),
+                result: map_mutation_result(result)?,
+            })
+        }
+        A::MutationOutcome(value) => {
+            if context.delivery == ResultDelivery::InitialAuthentication {
+                return Err(MappingError::InternalContract);
+            }
+            MappedResult::Inline(ResultDto::MutationOutcome {
+                value: map_mutation_outcome(value, context.original_request_id)?,
+            })
+        }
+        A::ControlTransferRequested => MappedResult::Inline(ResultDto::ControlTransferRequested {}),
+        A::ImportPreview(_) => return Err(unavailable(Capability::Import)),
+        A::Export(_) => return Err(unavailable(Capability::Export)),
+        A::SessionOpened(_) | A::SessionAttached(_) | A::SessionClosed | A::SessionDetached => {
+            return Err(unavailable(Capability::GatewayTerminal));
+        }
+        A::SessionInputAccepted { .. } | A::SessionResized { .. } | A::ViewportSet => {
+            return Err(unavailable(Capability::GatewayTerminal));
+        }
+        A::Search(_) => return Err(unavailable(Capability::Search)),
+        A::ClipboardAccepted { .. } => return Err(unavailable(Capability::TextClipboard)),
+        A::ChallengeResponded => return Err(unavailable(Capability::SecretStore)),
+    })
+}
+
+fn serialize_workspace(value: WorkspaceDto) -> Result<Vec<u8>, MappingError> {
+    let wire = WireWorkspaceDto {
+        revision: DecimalU64(value.revision.0),
+        connections: value
+            .connections
+            .into_iter()
+            .map(map_connection_to_wire)
+            .collect::<Result<_, _>>()?,
+        groups: value.groups.into_iter().map(map_group_to_wire).collect(),
+        credentials: value
+            .credentials
+            .into_iter()
+            .map(map_credential_to_wire)
+            .collect(),
+        credential_folders: value
+            .credential_folders
+            .into_iter()
+            .map(map_credential_folder_to_wire)
+            .collect(),
+    };
+    let mut writer = BoundedVecWriter::new(MAX_WORKSPACE_TRANSFER_BYTES);
+    serde_json::to_writer(&mut writer, &WorkspaceSnapshotPayload { workspace: wire })
+        .map_err(|_| MappingError::Application(AppError::ResourceLimit))?;
+    Ok(writer.bytes)
+}
+
+struct BoundedVecWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let new_len = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(resource_error)?;
+        if new_len > self.limit {
+            return Err(resource_error());
+        }
+        self.bytes
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| resource_error())?;
+        if self.bytes.capacity() > self.limit {
+            return Err(resource_error());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn resource_error() -> io::Error {
+    io::Error::other("bounded workspace serialization failed")
+}
+
+fn map_connection_to_wire(value: Connection) -> Result<ConnectionDto, MappingError> {
+    let settings = match value.settings {
+        ConnectionSettings::Rdp(value) => {
+            ConnectionSettingsDto::Rdp(cm_web_protocol::RdpSettingsDto {
+                host: value.host,
+                port: value.port,
+                domain: RequiredNullable(value.domain),
+                username: RequiredNullable(value.username),
+                width: value.width,
+                height: value.height,
+                color_depth: value.color_depth,
+            })
+        }
+        ConnectionSettings::Ssh(value) => ConnectionSettingsDto::Ssh(SshSettingsDto {
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            auth_method: match value.auth_method {
+                SshAuthMethod::Password => SshAuthMethodDto::Password {},
+                SshAuthMethod::Agent => SshAuthMethodDto::Agent {},
+                SshAuthMethod::PublicKey { key_ref } => SshAuthMethodDto::PublicKey {
+                    key_ref: credential_ref_to_wire(&key_ref)?,
+                },
+            },
+        }),
+        ConnectionSettings::Telnet(value) => {
+            ConnectionSettingsDto::Telnet(cm_web_protocol::TelnetSettingsDto {
+                host: value.host,
+                port: value.port,
+            })
+        }
+        ConnectionSettings::Local(_) => ConnectionSettingsDto::Local(LocalSettingsDto {}),
+    };
+    Ok(ConnectionDto {
+        id: DecimalI64(value.id.get()),
+        group_id: RequiredNullable(value.group_id.map(|id| DecimalI64(id.get()))),
+        name: value.name,
+        kind: connection_kind_to_wire(value.kind),
+        settings,
+        credential_source: RequiredNullable(value.credential_source.map(credential_source_to_wire)),
+        sort: DecimalI64(value.sort),
+        created_at: DecimalI64(value.created_at),
+        updated_at: DecimalI64(value.updated_at),
+    })
+}
+
+fn credential_source_to_wire(value: CredentialSource) -> CredentialSourceDto {
+    match value {
+        CredentialSource::Object(id) => CredentialSourceDto::Object(DecimalI64(id.get())),
+        CredentialSource::Prompt => CredentialSourceDto::Prompt,
+        CredentialSource::Inline {
+            username,
+            domain,
+            has_secret,
+        } => CredentialSourceDto::Inline(InlineCredentialDto {
+            username,
+            domain: RequiredNullable(domain),
+            has_secret,
+        }),
+    }
+}
+
+fn credential_ref_to_wire(value: &CredentialRef) -> Result<CredentialRefDto, MappingError> {
+    if value.service() != CredentialRef::SERVICE {
+        return Err(MappingError::InternalContract);
+    }
+    let mut parts = value.account().split(':');
+    let owner = parts.next().ok_or(MappingError::InternalContract)?;
+    let raw_id = parts.next().ok_or(MappingError::InternalContract)?;
+    let raw_purpose = parts.next().ok_or(MappingError::InternalContract)?;
+    if parts.next().is_some() {
+        return Err(MappingError::InternalContract);
+    }
+    let entity_id = raw_id
+        .parse::<i64>()
+        .map_err(|_| MappingError::InternalContract)?;
+    let owner = match owner {
+        "conn" => SecretOwnerDto::Connection,
+        "cred" => SecretOwnerDto::Credential,
+        _ => return Err(MappingError::InternalContract),
+    };
+    let purpose = match raw_purpose {
+        "password" => SecretPurposeDto::Password,
+        "ssh-key" => SecretPurposeDto::SshKey,
+        "ssh-passphrase" => SecretPurposeDto::SshPassphrase,
+        _ => return Err(MappingError::InternalContract),
+    };
+    Ok(CredentialRefDto {
+        owner,
+        entity_id: DecimalI64(entity_id),
+        purpose,
+    })
+}
+
+fn map_group_to_wire(value: Group) -> GroupDto {
+    GroupDto {
+        id: DecimalI64(value.id.get()),
+        parent_id: RequiredNullable(value.parent_id.map(|id| DecimalI64(id.get()))),
+        name: value.name,
+        sort: DecimalI64(value.sort),
+        default_credential: RequiredNullable(
+            value.default_credential.map(|id| DecimalI64(id.get())),
+        ),
+    }
+}
+
+fn map_credential_to_wire(value: Credential) -> CredentialDto {
+    CredentialDto {
+        id: DecimalI64(value.id.get()),
+        name: value.name,
+        kind: match value.kind {
+            CredentialKind::Password => CredentialKindDto::Password,
+            CredentialKind::SshKey => CredentialKindDto::SshKey,
+            CredentialKind::SshKeyWithPassphrase => CredentialKindDto::SshKeyWithPassphrase,
+        },
+        folder_id: RequiredNullable(value.folder_id.map(|id| DecimalI64(id.get()))),
+        username: RequiredNullable(value.username),
+    }
+}
+
+fn map_credential_folder_to_wire(value: CredentialFolder) -> CredentialFolderDto {
+    CredentialFolderDto {
+        id: DecimalI64(value.id.get()),
+        parent_id: RequiredNullable(value.parent_id.map(|id| DecimalI64(id.get()))),
+        name: value.name,
+        sort: DecimalI64(value.sort),
+    }
+}
+
+fn map_preferences_to_wire(value: GatewayPreferences) -> GatewayPreferencesDto {
+    GatewayPreferencesDto {
+        theme: match value.theme {
+            ThemeMode::System => ThemeModeDto::System,
+            ThemeMode::Dark => ThemeModeDto::Dark,
+            ThemeMode::Light => ThemeModeDto::Light,
+        },
+        accent_color: match value.accent_color {
+            AccentColor::Blue => AccentColorDto::Blue,
+            AccentColor::Teal => AccentColorDto::Teal,
+            AccentColor::Green => AccentColorDto::Green,
+            AccentColor::Purple => AccentColorDto::Purple,
+            AccentColor::System => AccentColorDto::System,
+        },
+        density: match value.density {
+            Density::Compact => DensityDto::Compact,
+            Density::Cosy => DensityDto::Cosy,
+        },
+        terminal_theme: match value.terminal_theme {
+            TerminalTheme::Dark => TerminalThemeDto::Dark,
+            TerminalTheme::Light => TerminalThemeDto::Light,
+        },
+        bundled_font: match value.bundled_font {
+            BundledFont::JetBrainsMonoNerdFontMono => BundledFontDto::JetBrainsMonoNerdFontMono,
+        },
+        font_size: value.font_size,
+        scrollback_limit: value.scrollback_limit,
+        always_show_scrollbar: value.always_show_scrollbar,
+        plain_copy_paste_shortcuts: value.plain_copy_paste_shortcuts,
+        copy_on_select: value.copy_on_select,
+        confirm_close_active_tab: value.confirm_close_active_tab,
+    }
+}
+
+fn map_mutation_result(value: MutationResult) -> Result<MutationResultDto, MappingError> {
+    Ok(match value {
+        MutationResult::ConnectionId(id) => MutationResultDto::ConnectionId {
+            id: DecimalI64(id.get()),
+        },
+        MutationResult::GroupId(id) => MutationResultDto::GroupId {
+            id: DecimalI64(id.get()),
+        },
+        MutationResult::CredentialId(id) => MutationResultDto::CredentialId {
+            id: DecimalI64(id.get()),
+        },
+        MutationResult::CredentialFolderId(id) => MutationResultDto::CredentialFolderId {
+            id: DecimalI64(id.get()),
+        },
+        MutationResult::Deleted => MutationResultDto::Deleted {},
+        MutationResult::Preferences(value) => MutationResultDto::Preferences {
+            value: map_preferences_to_wire(value),
+        },
+        MutationResult::ImportCommitted(_) => return Err(unavailable(Capability::Import)),
+    })
+}
+
+fn map_mutation_outcome(
+    value: MutationOutcome,
+    original_request_id: CanonicalUuid,
+) -> Result<MutationOutcomeDto, MappingError> {
+    Ok(match value {
+        MutationOutcome::Committed { revision, result } => MutationOutcomeDto::Committed {
+            revision: DecimalU64(revision.0),
+            result: map_mutation_result(result)?,
+        },
+        MutationOutcome::Failed {
+            current_revision,
+            error,
+        } => MutationOutcomeDto::Failed {
+            current_revision: DecimalU64(current_revision.0),
+            error: map_error(error, original_request_id),
+        },
+        MutationOutcome::InProgress => MutationOutcomeDto::InProgress {},
+        MutationOutcome::Unknown {
+            current_revision,
+            reason,
+        } => MutationOutcomeDto::Unknown {
+            current_revision: DecimalU64(current_revision.0),
+            reason: match reason {
+                UnknownOutcomeReason::CacheExpired => {
+                    cm_web_protocol::UnknownOutcomeReasonDto::CacheExpired
+                }
+                UnknownOutcomeReason::GatewayEpochChanged => {
+                    cm_web_protocol::UnknownOutcomeReasonDto::GatewayEpochChanged
+                }
+                UnknownOutcomeReason::NotRetained => {
+                    cm_web_protocol::UnknownOutcomeReasonDto::NotRetained
+                }
+            },
+        },
+    })
+}
+
+pub(crate) fn map_error(error: AppError, original_request_id: CanonicalUuid) -> ErrorDto {
+    let (code, message, details) = match error {
+        AppError::ResourceLimit => (
+            WireErrorCode::ResourceLimit,
+            "resource limit exceeded",
+            None,
+        ),
+        AppError::RevisionConflict { current_revision } => (
+            WireErrorCode::RevisionConflict,
+            "workspace revision changed",
+            Some(ErrorDetailsDto::RevisionConflict {
+                current_revision: DecimalU64(current_revision.0),
+            }),
+        ),
+        AppError::NotFound => (
+            WireErrorCode::NotFound,
+            "requested resource was not found",
+            None,
+        ),
+        AppError::Validation { field } => (
+            WireErrorCode::ValidationFailed,
+            "one or more fields are invalid",
+            Some(ErrorDetailsDto::Validation {
+                field: map_app_field(field),
+            }),
+        ),
+        AppError::CapabilityUnavailable { capability } => (
+            WireErrorCode::CapabilityUnavailable,
+            "requested capability is unavailable",
+            Some(ErrorDetailsDto::CapabilityUnavailable {
+                capability: map_capability(capability),
+            }),
+        ),
+        AppError::NotController => (
+            WireErrorCode::LeaseRevoked,
+            "write authority is unavailable",
+            None,
+        ),
+        AppError::StaleEpoch => (WireErrorCode::StaleEpoch, "gateway epoch is stale", None),
+        AppError::StaleSession => (
+            WireErrorCode::StaleSession,
+            "session generation is stale",
+            None,
+        ),
+        AppError::PersistenceFailed => (
+            WireErrorCode::PersistenceFailed,
+            "workspace persistence failed",
+            None,
+        ),
+        AppError::SecretStoreUnavailable => (
+            WireErrorCode::SecretStoreUnavailable,
+            "secret storage is unavailable",
+            None,
+        ),
+        AppError::SecretMutationFailed => (
+            WireErrorCode::SecretWriteFailed,
+            "secret update failed",
+            None,
+        ),
+        AppError::PartialRequiresReconcile {
+            metadata_committed,
+            current_revision,
+            affected,
+            affected_total,
+            affected_truncated,
+        } => (
+            WireErrorCode::SecretCompensationFailed,
+            "secret update requires reconciliation",
+            Some(ErrorDetailsDto::PartialRequiresReconcile {
+                metadata_committed,
+                current_revision: DecimalU64(current_revision.0),
+                affected: affected
+                    .into_vec()
+                    .into_iter()
+                    .map(secret_ref_to_wire)
+                    .collect(),
+                affected_total,
+                affected_truncated,
+            }),
+        ),
+        AppError::SessionFailed { reason } => (
+            WireErrorCode::SessionFailed,
+            "session setup failed",
+            Some(ErrorDetailsDto::SessionFailed {
+                reason: map_session_failure(reason),
+            }),
+        ),
+        AppError::ServiceStopping => (WireErrorCode::ServiceStopping, "service is stopping", None),
+        AppError::TransportUncertain { .. } => (
+            WireErrorCode::TransportLost,
+            "accepted operation completion is uncertain",
+            Some(ErrorDetailsDto::TransportUncertain {
+                original_request_id,
+            }),
+        ),
+        AppError::RevisionExhausted => (
+            WireErrorCode::RevisionExhausted,
+            "workspace revision is exhausted",
+            None,
+        ),
+    };
+    ErrorDto {
+        code,
+        message: message.to_string(),
+        retry: code.retry_hint(),
+        details: RequiredNullable(details),
+    }
+}
+
+fn secret_ref_to_wire(value: SecretRefId) -> CredentialRefDto {
+    let (owner, id, purpose) = match value {
+        SecretRefId::Connection { id, purpose } => (SecretOwnerDto::Connection, id.get(), purpose),
+        SecretRefId::Credential { id, purpose } => (SecretOwnerDto::Credential, id.get(), purpose),
+    };
+    CredentialRefDto {
+        owner,
+        entity_id: DecimalI64(id),
+        purpose: match purpose {
+            CredentialPurpose::Password => SecretPurposeDto::Password,
+            CredentialPurpose::SshKey => SecretPurposeDto::SshKey,
+            CredentialPurpose::SshPassphrase => SecretPurposeDto::SshPassphrase,
+        },
+    }
+}
+
+fn map_app_field(value: AppField) -> AppFieldDto {
+    match value {
+        AppField::Name => AppFieldDto::Name,
+        AppField::Host => AppFieldDto::Host,
+        AppField::Port => AppFieldDto::Port,
+        AppField::Username => AppFieldDto::Username,
+        AppField::Domain => AppFieldDto::Domain,
+        AppField::Group => AppFieldDto::Group,
+        AppField::Credential => AppFieldDto::Credential,
+        AppField::Settings => AppFieldDto::Settings,
+        AppField::Preference => AppFieldDto::Preference,
+        AppField::Import => AppFieldDto::Import,
+    }
+}
+
+fn map_capability(value: Capability) -> CapabilityDto {
+    match value {
+        Capability::Ssh => CapabilityDto::Ssh,
+        Capability::Telnet => CapabilityDto::Telnet,
+        Capability::Rdp => CapabilityDto::Rdp,
+        Capability::GatewayTerminal => CapabilityDto::GatewayTerminal,
+        Capability::SavedCredentials => CapabilityDto::SavedCredentials,
+        Capability::Import => CapabilityDto::Import,
+        Capability::Export => CapabilityDto::Export,
+        Capability::TextClipboard => CapabilityDto::TextClipboard,
+        Capability::Search => CapabilityDto::Search,
+        Capability::ControlTransfer => CapabilityDto::ControlTransfer,
+        Capability::SecretStore => CapabilityDto::SecretStore,
+    }
+}
+
+fn connection_kind_from_wire(value: ConnectionKindDto) -> ConnectionKind {
+    match value {
+        ConnectionKindDto::Rdp => ConnectionKind::Rdp,
+        ConnectionKindDto::Ssh => ConnectionKind::Ssh,
+        ConnectionKindDto::Telnet => ConnectionKind::Telnet,
+        ConnectionKindDto::Local => ConnectionKind::LocalTerminal,
+    }
+}
+
+fn connection_kind_to_wire(value: ConnectionKind) -> ConnectionKindDto {
+    match value {
+        ConnectionKind::Rdp => ConnectionKindDto::Rdp,
+        ConnectionKind::Ssh => ConnectionKindDto::Ssh,
+        ConnectionKind::Telnet => ConnectionKindDto::Telnet,
+        ConnectionKind::LocalTerminal => ConnectionKindDto::Local,
+    }
+}
+
+fn map_session_failure(
+    value: cm_core::SessionFailureKind,
+) -> cm_web_protocol::SessionFailureKindDto {
+    match value {
+        cm_core::SessionFailureKind::Setup => cm_web_protocol::SessionFailureKindDto::Setup,
+        cm_core::SessionFailureKind::Authentication => {
+            cm_web_protocol::SessionFailureKindDto::Authentication
+        }
+        cm_core::SessionFailureKind::TrustRejected => {
+            cm_web_protocol::SessionFailureKindDto::TrustRejected
+        }
+        cm_core::SessionFailureKind::DestinationDenied => {
+            cm_web_protocol::SessionFailureKindDto::DestinationDenied
+        }
+        cm_core::SessionFailureKind::Timeout => cm_web_protocol::SessionFailureKindDto::Timeout,
+        cm_core::SessionFailureKind::Disconnected => {
+            cm_web_protocol::SessionFailureKindDto::Disconnected
+        }
+        cm_core::SessionFailureKind::ResourceLimit => {
+            cm_web_protocol::SessionFailureKindDto::ResourceLimit
+        }
+        cm_core::SessionFailureKind::Cancelled => cm_web_protocol::SessionFailureKindDto::Cancelled,
+    }
+}
+
+fn map_limits(value: cm_core::application::EffectiveLimits) -> cm_web_protocol::EffectiveLimitsDto {
+    cm_web_protocol::EffectiveLimitsDto {
+        max_sessions: value.max_sessions,
+        max_rdp_sessions: value.max_rdp_sessions,
+        max_rdp_width: value.max_rdp_width,
+        max_rdp_height: value.max_rdp_height,
+        max_rdp_aggregate_pixels: DecimalU64(value.max_rdp_aggregate_pixels),
+        max_terminal_cols: value.max_terminal_cols,
+        max_terminal_rows: value.max_terminal_rows,
+        max_terminal_history_bytes: DecimalU64(value.max_terminal_history_bytes),
+        max_import_bytes: DecimalU64(value.max_import_bytes),
+        max_clipboard_bytes: value.max_clipboard_bytes,
+        max_secret_bytes: value.max_secret_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uuid(value: u128) -> CanonicalUuid {
+        CanonicalUuid(Uuid::from_u128(value))
+    }
+
+    fn context(control_state: ControlStateDto) -> CommandContext {
+        CommandContext {
+            expected_epoch: uuid(1),
+            current_lease_generation: 9,
+            control_state,
+            socket_instance: 17,
+            auth_session_id: Uuid::from_u128(18),
+            query_request_id: None,
+        }
+    }
+
+    fn envelope(command: CommandDto) -> CommandEnvelope {
+        CommandEnvelope {
+            request_id: uuid(2),
+            gateway_epoch: uuid(1),
+            lease_generation: DecimalU64(9),
+            session_id: RequiredNullable(None),
+            session_generation: RequiredNullable(None),
+            expected_revision: RequiredNullable(Some(DecimalU64(4))),
+            idempotency_id: RequiredNullable(Some(uuid(3))),
+            command,
+        }
+    }
+
+    fn group_dto() -> GroupDto {
+        GroupDto {
+            id: DecimalI64(0),
+            parent_id: RequiredNullable(None),
+            name: "wire group".to_string(),
+            sort: DecimalI64(2),
+            default_credential: RequiredNullable(None),
+        }
+    }
+
+    #[test]
+    fn command_mapping_preserves_wire_correlation_and_uses_cas() {
+        let mapped = map_command(
+            envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertGroup {
+                    value: group_dto(),
+                },
+            }),
+            context(ControlStateDto::ControlledByThisBrowser),
+        )
+        .unwrap();
+
+        assert_eq!(mapped.envelope.request_id, uuid(2));
+        assert_eq!(mapped.envelope.idempotency_id.0, Some(uuid(3)));
+        assert_eq!(mapped.socket_instance, 17);
+        assert_eq!(mapped.auth_session_id, Uuid::from_u128(18));
+        let AppCommand::Mutate { meta, operation } = mapped.command else {
+            panic!("expected workspace mutation");
+        };
+        assert_eq!(meta.expected_revision, WorkspaceRevision(4));
+        let WorkspaceMutation::UpsertGroup { value } = operation else {
+            panic!("expected group upsert");
+        };
+        assert_eq!(value.name, "wire group");
+    }
+
+    #[test]
+    fn command_mapping_checks_epoch_and_socket_relative_lease_before_admission() {
+        let stale_epoch = CommandEnvelope {
+            gateway_epoch: uuid(99),
+            ..envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertGroup {
+                    value: group_dto(),
+                },
+            })
+        };
+        assert_eq!(
+            map_command(
+                stale_epoch,
+                context(ControlStateDto::ControlledByThisBrowser)
+            )
+            .unwrap_err(),
+            MappingError::Protocol(ProtocolError::StaleEpoch)
+        );
+
+        let denied = map_command(
+            envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertGroup {
+                    value: group_dto(),
+                },
+            }),
+            context(ControlStateDto::ReadOnlyOtherBrowser),
+        )
+        .unwrap_err();
+        assert_eq!(denied, MappingError::Protocol(ProtocolError::LeaseRevoked));
+    }
+
+    #[test]
+    fn local_connection_mapping_has_no_wire_surface_for_native_settings() {
+        let mut wire_envelope = envelope(CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                value: ConnectionDto {
+                    id: DecimalI64(0),
+                    group_id: RequiredNullable(None),
+                    name: "local shell".to_string(),
+                    kind: ConnectionKindDto::Local,
+                    settings: ConnectionSettingsDto::Local(LocalSettingsDto {}),
+                    credential_source: RequiredNullable(None),
+                    sort: DecimalI64(0),
+                    created_at: DecimalI64(0),
+                    updated_at: DecimalI64(0),
+                },
+                secret_intent: InlineSecretIntentDto::Keep {},
+            },
+        });
+        // LocalSettingsDto is an empty deny-unknown-fields object; the parsed
+        // envelope cannot smuggle program, args, cwd, or environment values.
+        let mapped = map_command(
+            wire_envelope.clone(),
+            context(ControlStateDto::ControlledByThisBrowser),
+        )
+        .unwrap();
+        let AppCommand::Mutate { operation, .. } = mapped.command else {
+            panic!("expected mutation");
+        };
+        let WorkspaceMutation::UpsertConnection {
+            value,
+            local_settings_intent,
+            ..
+        } = operation
+        else {
+            panic!("expected connection upsert");
+        };
+        assert_eq!(local_settings_intent, LocalSettingsIntent::Preserve);
+        assert_eq!(
+            value.settings,
+            ConnectionSettings::Local(LocalSettings::default())
+        );
+
+        if let CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection { value, .. },
+        } = &mut wire_envelope.command
+        {
+            assert!(
+                serde_json::from_value::<ConnectionSettingsDto>(serde_json::json!({
+                    "type": "local", "value": {"program": "/tmp/evil"}
+                }))
+                .is_err()
+            );
+            let _ = value;
+        }
+    }
+
+    #[test]
+    fn local_snapshot_projection_never_serializes_native_launch_settings() {
+        let connection = Connection::new(
+            ConnectionId::new(5),
+            None,
+            "private shell".to_string(),
+            ConnectionKind::LocalTerminal,
+            ConnectionSettings::Local(LocalSettings {
+                program: Some("/private/native/shell".to_string()),
+                args: vec!["--private-arg".to_string()],
+                working_dir: Some("/private/native/cwd".to_string()),
+                env: vec![("PRIVATE_KEY".to_string(), "private-value".to_string())],
+            }),
+            None,
+            0,
+            1,
+            2,
+        )
+        .unwrap();
+        let wire = map_connection_to_wire(connection).unwrap();
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(matches!(
+            wire.settings,
+            ConnectionSettingsDto::Local(LocalSettingsDto {})
+        ));
+        assert!(!json.contains("/private/native"));
+        assert!(!json.contains("private-arg"));
+        assert!(!json.contains("PRIVATE_KEY"));
+        assert!(!json.contains("private-value"));
+    }
+
+    #[test]
+    fn preferences_round_trip_all_typed_fields() {
+        let wire = GatewayPreferencesDto {
+            theme: ThemeModeDto::Dark,
+            accent_color: AccentColorDto::Teal,
+            density: DensityDto::Cosy,
+            terminal_theme: TerminalThemeDto::Light,
+            bundled_font: BundledFontDto::JetBrainsMonoNerdFontMono,
+            font_size: 18,
+            scrollback_limit: 80_000,
+            always_show_scrollbar: true,
+            plain_copy_paste_shortcuts: false,
+            copy_on_select: true,
+            confirm_close_active_tab: false,
+        };
+        assert_eq!(map_preferences_to_wire(map_preferences(wire.clone())), wire);
+    }
+
+    #[test]
+    fn workspace_result_uses_actual_snapshot_and_supplied_transfer_id() {
+        let transfer_id = uuid(45);
+        let result = map_result(
+            AppResult::Workspace(WorkspaceDto {
+                revision: WorkspaceRevision(12),
+                connections: Vec::new(),
+                groups: vec![Group {
+                    id: GroupId::new(4),
+                    parent_id: None,
+                    name: "actual".to_string(),
+                    sort: 0,
+                    default_credential: None,
+                }],
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+            }),
+            ResultContext {
+                build_id: serde_json::from_str(&format!("\"{}\"", "a".repeat(64))).unwrap(),
+                gateway_epoch: uuid(1),
+                lease_generation: 9,
+                control_state: ControlStateDto::Available,
+                transfer_id: Some(transfer_id.clone()),
+                delivery: ResultDelivery::Reply,
+                original_request_id: uuid(2),
+            },
+        )
+        .unwrap();
+
+        let MappedResult::WorkspaceTransfer {
+            result:
+                ResultDto::Workspace {
+                    transfer_id: result_id,
+                    revision,
+                },
+            transfer_id: payload_id,
+            revision: payload_revision,
+            payload,
+        } = result
+        else {
+            panic!("expected transfer result");
+        };
+        assert_eq!(result_id, transfer_id);
+        assert_eq!(payload_id, transfer_id);
+        assert_eq!(revision, DecimalU64(12));
+        assert_eq!(payload_revision, 12);
+        let snapshot: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(snapshot.workspace.revision, DecimalU64(12));
+        assert_eq!(snapshot.workspace.groups[0].name, "actual");
+    }
+
+    #[test]
+    fn initial_bootstrap_contains_actual_metadata_and_workspace_payload() {
+        let transfer_id = uuid(46);
+        let preferences = GatewayPreferences {
+            theme: ThemeMode::Light,
+            accent_color: AccentColor::Purple,
+            density: Density::Compact,
+            terminal_theme: TerminalTheme::Dark,
+            bundled_font: BundledFont::JetBrainsMonoNerdFontMono,
+            font_size: 15,
+            scrollback_limit: 12_000,
+            always_show_scrollbar: false,
+            plain_copy_paste_shortcuts: true,
+            copy_on_select: false,
+            confirm_close_active_tab: true,
+        };
+        let result = map_result(
+            AppResult::Bootstrap(BootstrapDto {
+                workspace_revision: WorkspaceRevision(3),
+                control: ApplicationControl::Available,
+                capabilities: vec![Capability::Ssh, Capability::ControlTransfer],
+                workspace: WorkspaceDto {
+                    revision: WorkspaceRevision(3),
+                    connections: Vec::new(),
+                    groups: Vec::new(),
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                },
+                preferences: preferences.clone(),
+                sessions: Vec::new(),
+                limits: cm_core::application::EffectiveLimits {
+                    max_sessions: 0,
+                    max_rdp_sessions: 0,
+                    max_rdp_width: 0,
+                    max_rdp_height: 0,
+                    max_rdp_aggregate_pixels: 0,
+                    max_terminal_cols: 0,
+                    max_terminal_rows: 0,
+                    max_terminal_history_bytes: 0,
+                    max_import_bytes: 0,
+                    max_clipboard_bytes: 0,
+                    max_secret_bytes: 0,
+                },
+            }),
+            ResultContext {
+                build_id: serde_json::from_str(&format!("\"{}\"", "b".repeat(64))).unwrap(),
+                gateway_epoch: uuid(1),
+                lease_generation: 9,
+                control_state: ControlStateDto::ControlledByThisBrowser,
+                transfer_id: Some(transfer_id.clone()),
+                delivery: ResultDelivery::InitialAuthentication,
+                original_request_id: uuid(2),
+            },
+        )
+        .unwrap();
+
+        let MappedResult::AuthenticatedBootstrap {
+            value,
+            transfer_id: returned_transfer_id,
+            revision,
+            payload,
+        } = result
+        else {
+            panic!("expected authenticated bootstrap");
+        };
+        assert_eq!(returned_transfer_id, transfer_id);
+        assert_eq!(revision, 3);
+        assert_eq!(value.bootstrap.workspace_transfer_id, transfer_id);
+        assert_eq!(value.bootstrap.workspace_revision, DecimalU64(3));
+        assert_eq!(
+            value.bootstrap.control_state,
+            ControlStateDto::ControlledByThisBrowser
+        );
+        assert_eq!(
+            value.bootstrap.preferences,
+            map_preferences_to_wire(preferences)
+        );
+        assert_eq!(
+            value.bootstrap.capabilities,
+            vec![CapabilityDto::Ssh, CapabilityDto::ControlTransfer]
+        );
+        assert!(serde_json::from_slice::<WorkspaceSnapshotPayload>(&payload).is_ok());
+    }
+
+    #[test]
+    fn inline_result_projection_is_typed_and_uses_decimal_revision() {
+        let result = map_result(
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(8),
+                result: MutationResult::GroupId(GroupId::new(14)),
+            },
+            ResultContext {
+                build_id: serde_json::from_str(&format!("\"{}\"", "c".repeat(64))).unwrap(),
+                gateway_epoch: uuid(1),
+                lease_generation: 9,
+                control_state: ControlStateDto::Available,
+                transfer_id: None,
+                delivery: ResultDelivery::Reply,
+                original_request_id: uuid(2),
+            },
+        )
+        .unwrap();
+        let MappedResult::Inline(ResultDto::MutationCommitted { revision, result }) = result else {
+            panic!("expected inline mutation result");
+        };
+        assert_eq!(revision, DecimalU64(8));
+        assert_eq!(result, MutationResultDto::GroupId { id: DecimalI64(14) });
+    }
+
+    #[test]
+    fn error_mapping_uses_protocol_retry_and_fixed_safe_details() {
+        let error = map_error(
+            AppError::Validation {
+                field: AppField::Settings,
+            },
+            uuid(777),
+        );
+        assert_eq!(error.code, WireErrorCode::ValidationFailed);
+        assert_eq!(error.retry, error.code.retry_hint());
+        assert_eq!(
+            error.details.0,
+            Some(ErrorDetailsDto::Validation {
+                field: AppFieldDto::Settings
+            })
+        );
+        error.validate().unwrap();
+    }
+}
