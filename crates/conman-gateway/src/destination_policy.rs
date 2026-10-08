@@ -199,7 +199,7 @@ impl ProtocolPolicy {
     }
 
     fn address_allowed(&self, ip: IpAddr) -> bool {
-        if ip.is_multicast() {
+        if ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
             return false;
         }
         let special = special_range(ip);
@@ -497,6 +497,7 @@ mod tests {
             "169.254.2.1",
             "0.0.0.0",
             "224.0.0.1",
+            "255.255.255.255",
             "::1",
             "fe80::1",
             "::",
@@ -504,6 +505,7 @@ mod tests {
             let result = broad.authorize(address, 3389, &[]);
             assert!(result.is_err(), "accepted special address {address}");
         }
+        assert!(broad.authorize("255.255.255.254", 3389, &[]).is_ok());
         let scoped = protocol(&["127.0.0.0/8", "fe80::/10"], &[], &[3389]);
         assert!(scoped.authorize("127.0.0.1", 3389, &[]).is_ok());
         assert!(scoped.authorize("fe80::1", 3389, &[]).is_ok());
