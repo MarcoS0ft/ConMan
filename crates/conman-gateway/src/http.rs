@@ -1,6 +1,7 @@
 //! HTTP/WSS transport for the finite browser package and WIRE1 endpoints.
 
 use std::{
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -22,12 +23,14 @@ use axum::{
 };
 use cm_core::application::AppCommand;
 use cm_web_protocol::{
-    AssetManifestDto, AuthFailureCodeDto, AuthFailureDto, CanonicalUuid, CommandEnvelope,
-    ControlStateDto, ErrorDto, LoginResponseDto, LogoutResponseDto, MAX_BINARY_PAYLOAD_BYTES,
-    ReplyEnvelope, RequiredNullable, ResultDto, SCHEMA_VERSION, SensitiveHexToken,
-    TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto, TransferPayload,
-    TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
-    WsTicketResponseDto, parse_login, parse_ws_authenticate, parse_ws_ticket_request,
+    AssetManifestDto, AuthFailureCodeDto, AuthFailureDto, BinaryRecordType, CanonicalUuid,
+    CommandEnvelope, ControlStateDto, DecimalU64, ErrorDto, LoginResponseDto, LogoutResponseDto,
+    MAX_BINARY_PAYLOAD_BYTES, NotificationDto, NotificationEnvelope, ReplyEnvelope,
+    RequiredNullable, ResultDto, SCHEMA_VERSION, SensitiveHexToken, TransferConsumer,
+    TransferDirection, TransferEndpoint, TransferKindDto, TransferPayload, TransferPermit,
+    TransferProgress, TransferRegistry, TransferSessionBinding, TransferSocketContext,
+    WireErrorCode, WsTicketResponseDto, parse_binary_record, parse_login, parse_ws_authenticate,
+    parse_ws_ticket_request,
 };
 use http_body_util::BodyExt;
 use hyper::server::conn::http1;
@@ -51,6 +54,7 @@ use crate::{
         AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
     },
     session_registry::SessionOwner,
+    streaming::terminal::{TerminalSessionKey, TerminalStreamRegistry},
 };
 
 pub(crate) const MAX_HTTP_CONNECTIONS: usize = 64;
@@ -69,6 +73,7 @@ pub(crate) struct HttpState {
     pub gateway_epoch: CanonicalUuid,
     pub lease: Arc<GatewayLease>,
     pub transfers: Arc<Mutex<TransferRegistry>>,
+    pub terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     pub bridge_epoch: u64,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) connection_permit: Option<ConnectionPermit>,
@@ -79,6 +84,11 @@ pub(crate) struct HttpState {
 #[derive(Clone)]
 pub(crate) struct ConnectionPermit {
     _permit: Arc<OwnedSemaphorePermit>,
+}
+
+struct PendingTerminalTransfer {
+    key: TerminalSessionKey,
+    remaining_chunks: usize,
 }
 
 impl std::fmt::Debug for ConnectionPermit {
@@ -786,8 +796,12 @@ async fn websocket_session(
         close_transfer_socket(&state, transfer_socket);
         return;
     }
+    let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
+        HashMap::with_capacity(8);
+    let mut terminal_send_order = VecDeque::with_capacity(8);
     loop {
         tokio::select! {
+            biased;
             reason = authenticated.revoked() => {
                 let _ = reason;
                 break;
@@ -849,11 +863,39 @@ async fn websocket_session(
                     }
                     Message::Binary(bytes) => {
                         let mut bytes = bytes.to_vec();
+                        let parsed = parse_binary_record(&bytes, TransferDirection::BrowserToGateway)
+                            .ok()
+                            .map(|record| (record.header.transfer_id, record.header.record_type));
                         let outcome = state.transfers.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .receive_binary(transfer_socket, TransferDirection::BrowserToGateway, &mut bytes, monotonic_ms());
-                        if outcome.is_err() {
-                            break;
+                        match outcome {
+                            Ok(TransferProgress::Acknowledged) => {
+                                let Some((transfer_id, BinaryRecordType::Ack)) = parsed else { break; };
+                                let Some(pending) = terminal_transfers.remove(&transfer_id) else { break; };
+                                let mut terminal = state.terminal_stream.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if terminal.acknowledged(&pending.key, &transfer_id).is_err() {
+                                    break;
+                                }
+                                let _ = terminal.unregister(&pending.key);
+                            }
+                            Ok(TransferProgress::Cancelled) => {
+                                let Some((transfer_id, BinaryRecordType::Cancel)) = parsed else { break; };
+                                if let Some(pending) = terminal_transfers.remove(&transfer_id) {
+                                    let mut terminal = state.terminal_stream.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let Ok(recovery) = terminal.peer_transfer_cancelled(&pending.key, &transfer_id) else { break; };
+                                    let _ = terminal.unregister(&pending.key);
+                                    if recovery.is_some() {
+                                        // Resync/cancel remains fail-closed until the actor
+                                        // exposes a dedicated surface-resync admission. Closing
+                                        // this exact owner socket triggers the real session cancel.
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => break,
                         }
                     }
                     Message::Ping(bytes) => {
@@ -863,9 +905,42 @@ async fn websocket_session(
                     Message::Close(_) => break,
                 }
             }
+            _ = async {
+                if terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0) {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {
+                if !service_terminal_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut terminal_transfers,
+                    &mut terminal_send_order,
+                ).await {
+                    break;
+                }
+            }
         }
     }
+    for pending in terminal_transfers.values() {
+        let _ = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close(&pending.key);
+    }
     close_transfer_socket(&state, transfer_socket);
+    for (transfer_id, pending) in terminal_transfers {
+        let mut terminal = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = terminal.transfer_cancelled(&pending.key, &transfer_id);
+        let _ = terminal.unregister(&pending.key);
+    }
     if !*state.shutdown.borrow() {
         let _ = socket.send(Message::Close(None)).await;
     }
@@ -1488,6 +1563,201 @@ async fn send_workspace_transfer(
     matches!(acknowledged, Ok(true))
 }
 
+async fn service_terminal_tick(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: Option<SessionOwner>,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if owner.is_some_and(|owner| {
+        state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_pending_cancel_for_owner(owner)
+    }) {
+        return false;
+    }
+    let timed_out = !state
+        .terminal_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .timeouts(std::time::Instant::now())
+        .is_empty();
+    if timed_out {
+        // The transfer registry owns exact permit release on connection close.
+        // The bridge observes the dropped writer and cancels the matching Core
+        // generations through its nonblocking lifecycle port.
+        return false;
+    }
+    if let Some(owner) = owner
+        && !send_terminal_announcement(socket, state, transfer_socket, owner, pending, send_order)
+            .await
+    {
+        return false;
+    }
+    send_one_terminal_record(socket, state, transfer_socket, pending, send_order).await
+}
+
+async fn send_terminal_announcement(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: SessionOwner,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if pending.len() >= 8 {
+        return true;
+    }
+    let announcement = state
+        .terminal_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .next_announcement_for_owner(owner);
+    let Some(announcement) = announcement else {
+        return true;
+    };
+    if pending.contains_key(&announcement.transfer_id) {
+        return false;
+    }
+    let envelope = NotificationEnvelope {
+        gateway_epoch: state.gateway_epoch.clone(),
+        lease_generation: DecimalU64(announcement.key.lease_generation),
+        notification: NotificationDto::TerminalSurface {
+            session_id: announcement.key.wire_session_id.clone(),
+            session_generation: DecimalU64(announcement.key.session_generation),
+            surface_sequence: DecimalU64(announcement.surface_sequence),
+            transfer_id: announcement.transfer_id.clone(),
+        },
+    };
+    let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    if socket.send(Message::Text(text.into())).await.is_err() {
+        return false;
+    }
+    {
+        let mut stream = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stream
+            .announcement_sent(&announcement, std::time::Instant::now())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let payload = state
+        .terminal_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_transfer_payload(&announcement.key, &announcement.transfer_id);
+    let Ok(payload) = payload else {
+        return false;
+    };
+    let (bytes, credit) = payload.into_parts();
+    let chunk_size = TransferKindDto::TerminalSnapshot.max_chunk_bytes();
+    let chunk_count = bytes.len().div_ceil(chunk_size).max(1);
+    let transfer_payload = TransferPayload::new_with_retention(bytes, Box::new(credit));
+    let permit = TransferPermit {
+        transfer_id: announcement.transfer_id.clone(),
+        kind: TransferKindDto::TerminalSnapshot,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::TerminalSurface,
+        request_id: None,
+        lease_generation: announcement.key.lease_generation,
+        session: Some(TransferSessionBinding {
+            session_id: announcement.key.wire_session_id.clone(),
+            generation: announcement.key.session_generation,
+        }),
+    };
+    let queued = state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue_outbound_owned(transfer_socket, permit, transfer_payload, monotonic_ms());
+    if queued.is_err() {
+        let _ = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transfer_rejected(&announcement.key, &announcement.transfer_id);
+        return false;
+    }
+    pending.insert(
+        announcement.transfer_id.clone(),
+        PendingTerminalTransfer {
+            key: announcement.key,
+            remaining_chunks: chunk_count,
+        },
+    );
+    send_order.push_back(announcement.transfer_id);
+    true
+}
+
+async fn send_one_terminal_record(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    let transfer_id = loop {
+        let Some(id) = send_order.pop_front() else {
+            return true;
+        };
+        if pending
+            .get(&id)
+            .is_some_and(|transfer| transfer.remaining_chunks > 0)
+        {
+            break id;
+        }
+    };
+    let record = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match transfers.prepare_outbound_record(transfer_socket, transfer_id.clone()) {
+            Ok(record) => {
+                let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
+                (record, bytes)
+            }
+            Err(_) => return false,
+        }
+    };
+    let (record, bytes) = record;
+    if socket.send(Message::Binary(bytes)).await.is_err() {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, monotonic_ms())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(transfer) = pending.get_mut(&transfer_id) else {
+        return false;
+    };
+    transfer.remaining_chunks = transfer.remaining_chunks.saturating_sub(1);
+    if transfer.remaining_chunks > 0 {
+        send_order.push_back(transfer_id);
+    }
+    true
+}
+
 fn close_transfer_socket(state: &HttpState, socket: cm_web_protocol::TransferSocketId) {
     let _ = state
         .transfers
@@ -1740,6 +2010,9 @@ mod authority_tests {
             gateway_epoch: CanonicalUuid(uuid::Uuid::from_u128(11)),
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
             bridge_epoch: 11,
             requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,

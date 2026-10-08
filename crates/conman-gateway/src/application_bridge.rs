@@ -16,6 +16,7 @@ use std::{
 
 use crate::auth::AuthSessionId;
 use crate::session_registry::{SessionOwner, SessionRegistry};
+use crate::streaming::terminal::{TerminalSessionKey, TerminalStreamRegistry};
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
     AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
@@ -975,6 +976,7 @@ struct PendingRequest {
     open_session: bool,
     state: PendingState,
     session: Option<(SessionId, u64)>,
+    closing_session: Option<(SessionId, u64)>,
     _credit: RequestCredit,
     _result_reservation: ByteReservation,
     _frame_reservation: SlotReservation,
@@ -1014,6 +1016,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
+    terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
     cancelled_preopen_overflow: bool,
@@ -1028,9 +1031,38 @@ impl<A: ApplicationDeliverySource> std::fmt::Debug for BridgeOwner<A> {
     }
 }
 
+fn terminal_session_key(
+    owner: SessionOwner,
+    wire_session_id: cm_web_protocol::CanonicalUuid,
+    session_generation: u64,
+) -> TerminalSessionKey {
+    TerminalSessionKey {
+        auth_session_id: owner.auth_session_id,
+        socket_instance: owner.socket_instance,
+        lease_generation: owner.lease_generation,
+        wire_session_id,
+        session_generation,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
     gateway_epoch: u64,
     delivery_source: A,
+) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
+    bridge_channel_with_terminal_stream(
+        gateway_epoch,
+        delivery_source,
+        Arc::new(Mutex::new(TerminalStreamRegistry::new(
+            cm_core::StreamStagingBudget::native_gateway(),
+        ))),
+    )
+}
+
+pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
+    gateway_epoch: u64,
+    delivery_source: A,
+    terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
 ) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
     let issuer = NEXT_ISSUER
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -1080,6 +1112,7 @@ pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
             idempotency,
             sessions,
             notification_writers,
+            terminal_stream,
             preopen_notifications: std::array::from_fn(|_| None),
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
             cancelled_preopen_overflow: false,
@@ -1230,7 +1263,21 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             if let Some(retirement) = self.delivery_source.try_recv_retired_session() {
                 remaining -= 1;
                 report.bridge_operations += 1;
-                lock(&self.sessions).retire(retirement.session_id, retirement.session_generation);
+                let session_key = {
+                    let mut sessions = lock(&self.sessions);
+                    let owner = sessions
+                        .owner_for_core(retirement.session_id, retirement.session_generation);
+                    let wire_id = sessions
+                        .wire_for_core(retirement.session_id, retirement.session_generation);
+                    sessions.retire(retirement.session_id, retirement.session_generation);
+                    owner.zip(wire_id)
+                };
+                if let Some((owner, wire_id)) = session_key {
+                    let key = terminal_session_key(owner, wire_id, retirement.session_generation);
+                    let mut stream = lock(&self.terminal_stream);
+                    let _ = stream.close(&key);
+                    let _ = stream.unregister(&key);
+                }
                 continue;
             }
             if self.flush_one_preopen_notification() {
@@ -1298,6 +1345,13 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             ));
             return;
         }
+        let closing_session = match &command {
+            AppCommand::CloseSession {
+                session_id,
+                session_generation,
+            } => Some((*session_id, *session_generation)),
+            _ => None,
+        };
         let submitted = self.delivery_source.submit(command);
         drop(command_reservation);
         match submitted {
@@ -1318,6 +1372,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         open_session,
                         state: PendingState::C1Accepted,
                         session: None,
+                        closing_session,
                         _credit: credit,
                         _result_reservation: result_reservation,
                         _frame_reservation: frame_reservation,
@@ -1387,24 +1442,38 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                                 .map(|_| owner)
                         });
                         let wire_id = wire_id.zip(crate::runtime::wire_uuid_from_random().ok());
-                        match wire_id {
-                            Some((owner, wire_id))
-                                if lock(&self.sessions)
-                                    .register(&wire_id, session.id, session.generation, owner)
-                                    .is_ok() =>
+                        let registered = wire_id.as_ref().is_some_and(|(owner, wire_id)| {
+                            if lock(&self.sessions)
+                                .register(wire_id, session.id, session.generation, *owner)
+                                .is_err()
                             {
-                                session_wire_id = Some(wire_id);
-                                if let Some(pending) = self.pending.get_mut(&key) {
-                                    pending.session = Some((session.id, session.generation));
-                                }
+                                return false;
                             }
-                            _ => {
-                                self.cancel_held_session(session.id, session.generation);
-                                self.cancel_session(session.id, session.generation);
-                                result = Err(AppError::ResourceLimit);
+                            let terminal_key =
+                                terminal_session_key(*owner, wire_id.clone(), session.generation);
+                            lock(&self.terminal_stream)
+                                .register(terminal_key, session.id)
+                                .is_ok()
+                        });
+                        if registered {
+                            session_wire_id = wire_id.map(|(_, wire_id)| wire_id);
+                            if let Some(pending) = self.pending.get_mut(&key) {
+                                pending.session = Some((session.id, session.generation));
                             }
+                        } else {
+                            self.cancel_held_session(session.id, session.generation);
+                            self.cancel_session(session.id, session.generation);
+                            result = Err(AppError::ResourceLimit);
                         }
                     }
+                }
+                if matches!(&result, Ok(AppResult::SessionClosed))
+                    && let Some((session_id, generation)) = self
+                        .pending
+                        .get(&key)
+                        .and_then(|pending| pending.closing_session)
+                {
+                    self.close_session_stream(session_id, generation);
                 }
 
                 let Some(pending) = self.pending.get_mut(&key) else {
@@ -1580,8 +1649,22 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     }
 
     fn cancel_session(&mut self, session_id: SessionId, generation: u64) {
-        lock(&self.sessions).invalidate(session_id, generation);
+        self.close_session_stream(session_id, generation);
         let _ = self.delivery_source.cancel_session(session_id, generation);
+    }
+
+    fn close_session_stream(&mut self, session_id: SessionId, generation: u64) {
+        let binding = {
+            let mut sessions = lock(&self.sessions);
+            let owner = sessions.owner_for_core(session_id, generation);
+            let wire_id = sessions.wire_for_core(session_id, generation);
+            sessions.invalidate(session_id, generation);
+            owner.zip(wire_id)
+        };
+        if let Some((owner, wire_id)) = binding {
+            let key = terminal_session_key(owner, wire_id, generation);
+            let _ = lock(&self.terminal_stream).close(&key);
+        }
     }
 
     fn cancel_sessions_for_closed_writers(&mut self) {
@@ -1612,6 +1695,36 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 self.cancel_session(session_id, generation);
                 return;
             }
+        }
+        if let AppNotification::TerminalSurface {
+            session_id,
+            session_generation,
+            ..
+        } = delivery.notification()
+        {
+            let (session_id, generation) = (*session_id, *session_generation);
+            let binding = {
+                let sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(session_id, generation);
+                let wire_id = sessions.wire_for_core(session_id, generation);
+                owner.zip(wire_id)
+            };
+            let Some((owner, wire_id)) = binding else {
+                self.cancel_session(session_id, generation);
+                return;
+            };
+            let Ok(transfer_id) = crate::runtime::wire_uuid_from_random() else {
+                self.cancel_session(session_id, generation);
+                return;
+            };
+            let key = terminal_session_key(owner, wire_id, generation);
+            if lock(&self.terminal_stream)
+                .enqueue(&key, transfer_id, delivery)
+                .is_err()
+            {
+                self.cancel_session(session_id, generation);
+            }
+            return;
         }
         let mut session_to_cancel = None;
         let mut session_to_invalidate = None;
@@ -1746,7 +1859,17 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         };
 
         if let Some((session_id, generation)) = session_to_invalidate {
-            lock(&self.sessions).invalidate(session_id, generation);
+            let binding = {
+                let mut sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(session_id, generation);
+                let wire_id = sessions.wire_for_core(session_id, generation);
+                sessions.invalidate(session_id, generation);
+                owner.zip(wire_id)
+            };
+            if let Some((owner, wire_id)) = binding {
+                let key = terminal_session_key(owner, wire_id, generation);
+                let _ = lock(&self.terminal_stream).close(&key);
+            }
         }
         let Some(owner) = owner else {
             if let Some((session_id, generation)) = session_to_cancel {

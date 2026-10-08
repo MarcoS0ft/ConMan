@@ -37,8 +37,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::streaming::terminal::TerminalStreamRegistry;
 use crate::{
-    application_bridge::{BridgeSender, bridge_channel, spawn_owner_thread},
+    application_bridge::{BridgeSender, bridge_channel_with_terminal_stream, spawn_owner_thread},
     assets::VerifiedPackage,
     auth::{AuthManager, PasswordVerifier, RevocationReason},
     config::GatewayConfig,
@@ -115,6 +116,7 @@ impl Drop for NativeOwnerHandle {
 pub(crate) fn spawn_native_owner<F>(
     gateway_epoch: u64,
     stream_staging_budget: StreamStagingBudget,
+    terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     factory: F,
 ) -> Result<NativeOwnerHandle, String>
 where
@@ -155,7 +157,11 @@ where
                     }
                 });
             }
-            let (bridge, owner) = match bridge_channel(gateway_epoch, service.delivery_source()) {
+            let (bridge, owner) = match bridge_channel_with_terminal_stream(
+                gateway_epoch,
+                service.delivery_source(),
+                terminal_stream,
+            ) {
                 Ok(value) => value,
                 Err(_) => {
                     let _ =
@@ -335,9 +341,15 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         let workspace = config.workspace_dir.clone();
         let destination_policy = config.destination_policy.clone();
         let stream_staging_budget = StreamStagingBudget::native_gateway();
-        let mut owner = spawn_native_owner(bridge_epoch, stream_staging_budget, move || {
-            prepare_guarded_workspace(&workspace, destination_policy)
-        })?;
+        let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(
+            stream_staging_budget.clone(),
+        )));
+        let mut owner = spawn_native_owner(
+            bridge_epoch,
+            stream_staging_budget,
+            Arc::clone(&terminal_stream),
+            move || prepare_guarded_workspace(&workspace, destination_policy),
+        )?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
             auth: auth.clone(),
@@ -349,6 +361,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             gateway_epoch,
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            terminal_stream,
             requests: Arc::new(Semaphore::new(crate::http::MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
             // Owner startup has already acquired the workspace, started the
