@@ -1375,6 +1375,8 @@ mod tests {
         }
 
         fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     struct CountingBackend(Arc<AtomicUsize>);
@@ -1390,6 +1392,8 @@ mod tests {
         }
 
         fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     struct BlockingBackend {
@@ -1409,6 +1413,8 @@ mod tests {
         }
 
         fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     struct TempWorkspace(PathBuf);

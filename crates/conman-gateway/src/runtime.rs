@@ -58,6 +58,10 @@ impl NativeCommandBackend for BoxedBackend {
     fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
         self.0.handle_notification_overflow(overflow);
     }
+
+    fn fail_closed_notification_overflow(&mut self) {
+        self.0.fail_closed_notification_overflow();
+    }
 }
 
 pub(crate) struct NativeOwnerHandle {
@@ -478,7 +482,10 @@ mod uuid_tests {
 
 #[cfg(test)]
 mod backend_adapter_tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use cm_core::application::{
         AppNotification, ApplicationFailureKind, CriticalOverflow, OverflowAction, SessionId,
@@ -489,6 +496,7 @@ mod backend_adapter_tests {
     struct NotificationBackend {
         notification: Option<AppNotification>,
         handled_overflow: Arc<Mutex<Option<CriticalOverflow>>>,
+        failed_closed: Arc<AtomicBool>,
     }
 
     impl NativeCommandBackend for NotificationBackend {
@@ -507,6 +515,10 @@ mod backend_adapter_tests {
         fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
             *self.handled_overflow.lock().expect("overflow test mutex") = Some(overflow);
         }
+
+        fn fail_closed_notification_overflow(&mut self) {
+            self.failed_closed.store(true, Ordering::Release);
+        }
     }
 
     #[test]
@@ -515,9 +527,11 @@ mod backend_adapter_tests {
             reason: ApplicationFailureKind::ServiceStopping,
         };
         let handled_overflow = Arc::new(Mutex::new(None));
+        let failed_closed = Arc::new(AtomicBool::new(false));
         let mut backend = BoxedBackend(Box::new(NotificationBackend {
             notification: Some(notification),
             handled_overflow: Arc::clone(&handled_overflow),
+            failed_closed: Arc::clone(&failed_closed),
         }));
 
         assert!(matches!(
@@ -538,5 +552,7 @@ mod backend_adapter_tests {
             *handled_overflow.lock().expect("overflow test mutex"),
             Some(overflow)
         );
+        backend.fail_closed_notification_overflow();
+        assert!(failed_closed.load(Ordering::Acquire));
     }
 }
