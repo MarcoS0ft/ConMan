@@ -213,25 +213,46 @@ function readWireRecord(frame) {
 function snapshotCollector() {
   const transfers = new Map();
   const receivedTypes = [];
+  let retainedBytes = 0;
   return {
     receivedTypes,
     push(base64, at) {
       const record = readWireRecord(Buffer.from(base64, 'base64'));
       if (!record) return;
-      receivedTypes.push(record.kind);
+      if (receivedTypes.length < 2048) receivedTypes.push(record.kind);
       if (record.kind !== 7 || record.flags > 1 || record.count < 1 || record.count > 64 || record.chunk >= record.count || record.total > 16 * 1024 * 1024) return;
       let value = transfers.get(record.transfer);
-      if (!value) { value = { count: record.count, total: record.total, chunks: new Array(record.count), createdAt: at }; transfers.set(record.transfer, value); }
-      if (value.count !== record.count || value.total !== record.total || value.chunks[record.chunk]) return;
+      if (!value) {
+        while (transfers.size >= 4) {
+          const oldest = transfers.keys().next().value;
+          const old = transfers.get(oldest);
+          if (old?.chunks) {
+            retainedBytes -= old.chunks.reduce((sum, chunk) => sum + (chunk?.length ?? 0), 0);
+          }
+          transfers.delete(oldest);
+        }
+        value = { count: record.count, total: record.total, chunks: new Array(record.count), createdAt: at, snapshot: null };
+        transfers.set(record.transfer, value);
+      }
+      if (value.count !== record.count || value.total !== record.total || !value.chunks || value.chunks[record.chunk]) return;
+      if (retainedBytes + record.payload.length > 32 * 1024 * 1024) return;
       value.chunks[record.chunk] = record.payload;
+      retainedBytes += record.payload.length;
     },
     complete(after) {
       const found = [];
       for (const value of transfers.values()) {
-        if (value.createdAt < after || value.chunks.some((chunk) => !chunk)) continue;
+        if (value.createdAt < after) continue;
+        if (value.snapshot) { found.push(value.snapshot); continue; }
+        if (!value.chunks || value.chunks.some((chunk) => !chunk)) continue;
         const bytes = Buffer.concat(value.chunks);
         if (bytes.length !== value.total) continue;
-        try { found.push(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); } catch {}
+        try {
+          value.snapshot = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+          value.chunks = null;
+          retainedBytes -= bytes.length;
+          found.push(value.snapshot);
+        } catch {}
       }
       return found;
     },
@@ -305,7 +326,7 @@ async function main() {
       try { responseBodies.set('ticket', await cdp.send('Network.getResponseBody', { requestId })); } catch {}
     });
     cdp.on('Network.webSocketHandshakeResponseReceived', ({ response }) => {
-      websocketStatuses.push(response.status);
+      if (websocketStatuses.length < 16) websocketStatuses.push(response.status);
     });
     cdp.on('Network.webSocketFrameReceived', ({ response }) => {
       if (response.opcode === 2) latestSnapshots.push(response.payloadData, Date.now());
