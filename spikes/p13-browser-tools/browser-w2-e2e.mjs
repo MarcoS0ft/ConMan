@@ -3,7 +3,7 @@
 // No gateway, bootstrap, workspace, or transfer data is synthesized here.
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -235,6 +235,12 @@ async function main() {
   const args = argumentsFrom(process.argv.slice(2));
   if (args.help) { console.log(usage()); return; }
   if (args.marker.length < 4 || args.marker.length > 128 || !/^[A-Za-z0-9 _.-]+$/.test(args.marker)) throw new Error('mutation group marker must be 4..128 simple ASCII characters');
+  const outputParent = await realpath(path.dirname(args.outDir));
+  const outputPath = path.join(outputParent, path.basename(args.outDir));
+  const relativeOutput = path.relative(root, outputPath);
+  if (!relativeOutput.startsWith(`..${path.sep}`) && relativeOutput !== '..' && relativeOutput !== '.') {
+    throw new Error('out-dir must resolve outside the source tree');
+  }
   if ((await stat(args.actionsFile)).size > 64 * 1024) throw new Error('actions file exceeds 64 KiB');
   const actions = parseActions(await readFile(args.actionsFile, 'utf8'));
   await mkdir(args.outDir, { mode: 0o700 });
