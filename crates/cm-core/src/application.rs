@@ -21,7 +21,7 @@ use crate::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
     CredentialFolder, CredentialFolderId, CredentialId, CredentialPurpose, CredentialSource,
     Density, ExitStatus, FrameUpdate, GridSnapshot, Group, GroupId, Secret, SessionInput,
-    StagingCredit, StreamStagingBudget, TerminalSize, TerminalTheme, ThemeMode,
+    StagedArc, StagingCredit, StreamStagingBudget, TerminalSize, TerminalTheme, ThemeMode,
 };
 
 pub const MAX_ACCEPTED_REQUESTS: usize = 64;
@@ -664,6 +664,34 @@ impl NotificationBudget {
         &self,
         notification: AppNotification,
     ) -> Result<NotificationDelivery, NotificationError> {
+        self.prepare_with_source_credit(notification, None)
+    }
+
+    /// Adopts the provider's credit for this exact immutable terminal surface.
+    /// The source allocation is already charged to the same path budget, so
+    /// Core charges only this receipt's inline bytes and delivery record.
+    pub fn prepare_staged_surface(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+        surface: StagedArc<GridSnapshot>,
+    ) -> Result<NotificationDelivery, NotificationError> {
+        let (surface, credit) = surface.into_parts();
+        self.prepare_with_source_credit(
+            AppNotification::TerminalSurface {
+                session_id,
+                session_generation,
+                surface,
+            },
+            Some(credit),
+        )
+    }
+
+    fn prepare_with_source_credit(
+        &self,
+        notification: AppNotification,
+        source_credit: Option<StagingCredit>,
+    ) -> Result<NotificationDelivery, NotificationError> {
         let (owned, allocation) = notification_cost(&notification).map_err(|_| {
             critical_overflow_for(&notification).map_or(
                 NotificationError::ResourceLimit,
@@ -682,6 +710,14 @@ impl NotificationBudget {
         }
         let allocation_is_new =
             allocation.is_some_and(|(ptr, _)| !state.allocations.contains_key(&ptr));
+        if let Some(credit) = &source_credit {
+            let Some(budget) = &self.stream_staging_budget else {
+                return Err(NotificationError::ResourceLimit);
+            };
+            if !credit.belongs_to(budget) || allocation.is_none() {
+                return Err(NotificationError::ResourceLimit);
+            }
+        }
         let charge = owned
             .checked_add(if allocation_is_new {
                 allocation.map_or(0, |(_, bytes)| bytes)
@@ -716,14 +752,19 @@ impl NotificationBudget {
             None
         };
         let stream_allocation_credit = if allocation_is_new {
-            match (self.stream_staging_budget.as_ref(), allocation) {
-                (Some(budget), Some((_, allocation_bytes))) => Some(
+            match (
+                source_credit,
+                self.stream_staging_budget.as_ref(),
+                allocation,
+            ) {
+                (Some(credit), Some(_), Some(_)) => Some(credit),
+                (None, Some(budget), Some((_, allocation_bytes))) => Some(
                     budget
                         .try_reserve(allocation_bytes)
                         .map_err(|_| overflow_error())?
                         .commit(),
                 ),
-                _ => None,
+                (None, None, _) | (Some(_), None, _) | (_, _, None) => None,
             }
         } else {
             None
@@ -2277,6 +2318,38 @@ fn notification_cost(
 mod tests {
     use super::*;
     use crate::{Cell, CellAttrs, Color, CredentialRef, CursorShape, CursorState, TerminalSize};
+
+    #[test]
+    fn staged_surface_adopts_source_credit_without_charging_backing_twice() {
+        let path = StreamStagingBudget::with_limit(4096);
+        let other_path = StreamStagingBudget::with_limit(4096);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let wrong_budget = NotificationBudget::with_stream_staging_budget(other_path.clone());
+        let snapshot_credit = path.try_reserve(2048).unwrap().commit();
+        let surface = StagedArc::new(empty_grid(), snapshot_credit);
+
+        assert_eq!(path.used_bytes(), 2048);
+        assert_eq!(
+            wrong_budget
+                .prepare_staged_surface(SessionId(8), 3, surface.clone())
+                .unwrap_err(),
+            NotificationError::ResourceLimit,
+            "a different path ledger must not accept this source credit",
+        );
+        // The rejected receipt consumed and dropped its clone, while this
+        // envelope still owns the source credit.
+        assert_eq!(path.used_bytes(), 2048);
+
+        let delivery = budget
+            .prepare_staged_surface(SessionId(8), 3, surface)
+            .unwrap();
+        let (inline, _) = notification_cost(delivery.notification()).unwrap();
+        assert_eq!(path.used_bytes(), 2048 + inline);
+        assert_eq!(delivery.staging_credit().unwrap().bytes(), 2048);
+        assert!(!delivery.staging_credit().unwrap().belongs_to(&other_path));
+        drop(delivery);
+        assert_eq!(path.used_bytes(), 0);
+    }
 
     #[test]
     fn notification_budget_counts_detached_receipts_across_clones_and_releases_on_drop() {

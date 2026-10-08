@@ -212,6 +212,11 @@ impl<T> StagedArc<T> {
     pub fn credit(&self) -> &StagingCredit {
         &self.credit
     }
+
+    /// Transfers the exact shared allocation and its credit to another owner.
+    pub fn into_parts(self) -> (Arc<T>, StagingCredit) {
+        (self.value, self.credit)
+    }
 }
 
 impl<T> Clone for StagedArc<T> {
