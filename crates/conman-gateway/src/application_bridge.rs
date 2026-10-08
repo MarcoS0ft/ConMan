@@ -14,12 +14,107 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use crate::auth::AuthSessionId;
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppResult, Application, RequestId, ResultClass, SubmitError,
 };
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
+
+const IDEMPOTENCY_CAPACITY: usize = 1024;
+const IDEMPOTENCY_TTL_MS: u64 = 600_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IdempotencyKey {
+    auth_session: Uuid,
+    id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IdempotencyEntry {
+    descriptor: [u8; 32],
+    created_ms: u64,
+    request_id: Option<RequestId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdempotencyLookup {
+    New,
+    InFlight,
+    Existing(RequestId),
+    DescriptorMismatch,
+    Capacity,
+}
+
+#[derive(Debug, Default)]
+struct IdempotencyTable {
+    entries: HashMap<IdempotencyKey, IdempotencyEntry>,
+}
+
+impl IdempotencyTable {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(IDEMPOTENCY_CAPACITY),
+        }
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        self.entries.retain(|_, entry| {
+            entry.request_id.is_none()
+                || now_ms.saturating_sub(entry.created_ms) < IDEMPOTENCY_TTL_MS
+        });
+    }
+
+    fn reserve(
+        &mut self,
+        key: IdempotencyKey,
+        descriptor: [u8; 32],
+        now_ms: u64,
+    ) -> IdempotencyLookup {
+        self.prune(now_ms);
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.descriptor != descriptor {
+                return IdempotencyLookup::DescriptorMismatch;
+            }
+            return entry
+                .request_id
+                .map_or(IdempotencyLookup::InFlight, IdempotencyLookup::Existing);
+        }
+        if self.entries.len() >= IDEMPOTENCY_CAPACITY {
+            return IdempotencyLookup::Capacity;
+        }
+        self.entries.insert(
+            key,
+            IdempotencyEntry {
+                descriptor,
+                created_ms: now_ms,
+                request_id: None,
+            },
+        );
+        IdempotencyLookup::New
+    }
+
+    fn assign(&mut self, key: IdempotencyKey, request_id: RequestId) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.request_id = Some(request_id);
+        }
+    }
+
+    fn remove(&mut self, key: IdempotencyKey) {
+        self.entries.remove(&key);
+    }
+
+    fn lookup(&mut self, key: IdempotencyKey, now_ms: u64) -> Option<RequestId> {
+        self.prune(now_ms);
+        self.entries.get(&key).and_then(|entry| entry.request_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IdempotencyReservation {
+    key: IdempotencyKey,
+}
 
 const REQUEST_CREDITS: usize = 64;
 const BRIDGE_COMMAND_BYTES: usize = 32 * 1024 * 1024;
@@ -34,17 +129,17 @@ static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum RequestOwnerKey {
+pub(crate) enum RequestOwnerKey {
     Wire {
         gateway_epoch: u64,
         socket_instance: u64,
-        auth_session: u64,
+        auth_session: AuthSessionId,
         request_id: Uuid,
     },
     Bootstrap {
         gateway_epoch: u64,
         socket_instance: u64,
-        auth_session: u64,
+        auth_session: AuthSessionId,
         handshake_id: u64,
     },
 }
@@ -56,6 +151,29 @@ impl std::fmt::Debug for RequestOwnerKey {
 }
 
 impl RequestOwnerKey {
+    pub(crate) fn wire(epoch: u64, socket: u64, session: AuthSessionId, request: Uuid) -> Self {
+        Self::Wire {
+            gateway_epoch: epoch,
+            socket_instance: socket,
+            auth_session: session,
+            request_id: request,
+        }
+    }
+
+    pub(crate) fn bootstrap(
+        epoch: u64,
+        socket: u64,
+        session: AuthSessionId,
+        handshake: u64,
+    ) -> Self {
+        Self::Bootstrap {
+            gateway_epoch: epoch,
+            socket_instance: socket,
+            auth_session: session,
+            handshake_id: handshake,
+        }
+    }
+
     fn epoch(self) -> u64 {
         match self {
             Self::Wire { gateway_epoch, .. } | Self::Bootstrap { gateway_epoch, .. } => {
@@ -73,26 +191,56 @@ impl RequestOwnerKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdmissionError {
+pub(crate) enum AdmissionError {
     WrongEpoch,
     WrongRequestKind,
     Duplicate,
     Capacity,
     ResourceLimit,
     Closed,
+    IdempotencyConflict,
+}
+
+pub(crate) enum IdempotentSubmission {
+    Submitted(BridgeSubmission),
+    Existing(RequestId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rejection {
+pub(crate) enum Rejection {
     Submit(SubmitError),
 }
 
-enum BridgeResponse {
+pub(crate) enum BridgeResponse {
     Rejected(Rejection),
     Completed {
         result: Box<Result<AppResult, AppError>>,
         writer_receipt: WriterReceipt,
     },
+}
+
+impl BridgeResponse {
+    pub(crate) fn into_completion(
+        self,
+    ) -> Result<(Box<Result<AppResult, AppError>>, CompletionReceipt), SubmitError> {
+        match self {
+            Self::Rejected(Rejection::Submit(error)) => Err(error),
+            Self::Completed {
+                result,
+                writer_receipt,
+            } => Ok((result, CompletionReceipt(Some(writer_receipt)))),
+        }
+    }
+}
+
+pub(crate) struct CompletionReceipt(Option<WriterReceipt>);
+
+impl CompletionReceipt {
+    pub(crate) fn written(mut self) {
+        if let Some(receipt) = self.0.take() {
+            receipt.send(DeliveryOutcome::Written);
+        }
+    }
 }
 
 impl std::fmt::Debug for BridgeResponse {
@@ -117,6 +265,7 @@ struct BridgeRequest {
     command_reservation: ByteReservation,
     result_reservation: ByteReservation,
     frame_reservation: SlotReservation,
+    idempotency: Option<IdempotencyReservation>,
     reply: mpsc::Sender<BridgeResponse>,
 }
 
@@ -129,7 +278,7 @@ impl std::fmt::Debug for BridgeRequest {
 /// Send-only ingress handle. The channel is bounded to the same global
 /// request-credit ceiling; admission is nonblocking.
 #[derive(Clone)]
-struct BridgeSender {
+pub(crate) struct BridgeSender {
     epoch: u64,
     issuer: u64,
     ingress: mpsc::Sender<BridgeRequest>,
@@ -140,6 +289,7 @@ struct BridgeSender {
     result_pool: BytePool,
     frame_pool: SlotPool,
     closed: Arc<AtomicBool>,
+    idempotency: Arc<Mutex<IdempotencyTable>>,
 }
 
 impl std::fmt::Debug for BridgeSender {
@@ -148,9 +298,9 @@ impl std::fmt::Debug for BridgeSender {
     }
 }
 
-struct BridgeSubmission {
-    response: mpsc::Receiver<BridgeResponse>,
-    delivery: DeliveryHandle,
+pub(crate) struct BridgeSubmission {
+    pub(crate) response: mpsc::Receiver<BridgeResponse>,
+    pub(crate) delivery: DeliveryHandle,
 }
 
 impl std::fmt::Debug for BridgeSubmission {
@@ -160,10 +310,72 @@ impl std::fmt::Debug for BridgeSubmission {
 }
 
 impl BridgeSender {
-    fn try_admit(
+    pub(crate) fn try_admit(
         &self,
         key: RequestOwnerKey,
         command: AppCommand,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        self.try_admit_inner(key, command, None)
+    }
+
+    pub(crate) fn resolve_idempotency(
+        &self,
+        auth_session: Uuid,
+        id: Uuid,
+        now_ms: u64,
+    ) -> Option<RequestId> {
+        self.idempotency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(IdempotencyKey { auth_session, id }, now_ms)
+    }
+
+    pub(crate) fn try_admit_mutation(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        auth_session: Uuid,
+        id: Uuid,
+        descriptor: [u8; 32],
+        now_ms: u64,
+    ) -> Result<IdempotentSubmission, AdmissionError> {
+        let idempotency_key = IdempotencyKey { auth_session, id };
+        let reservation = {
+            let mut table = self
+                .idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.reserve(idempotency_key, descriptor, now_ms) {
+                IdempotencyLookup::New => Some(IdempotencyReservation {
+                    key: idempotency_key,
+                }),
+                IdempotencyLookup::Existing(request_id) => {
+                    return Ok(IdempotentSubmission::Existing(request_id));
+                }
+                IdempotencyLookup::InFlight => return Err(AdmissionError::Capacity),
+                IdempotencyLookup::DescriptorMismatch => {
+                    return Err(AdmissionError::IdempotencyConflict);
+                }
+                IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
+            }
+        };
+        match self.try_admit_inner(key, command, reservation) {
+            Ok(submission) => Ok(IdempotentSubmission::Submitted(submission)),
+            Err(error) => {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(idempotency_key);
+                Err(error)
+            }
+        }
+    }
+
+    fn try_admit_inner(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        idempotency: Option<IdempotencyReservation>,
     ) -> Result<BridgeSubmission, AdmissionError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
@@ -206,6 +418,7 @@ impl BridgeSender {
             command_reservation,
             result_reservation,
             frame_reservation,
+            idempotency,
             reply,
         };
 
@@ -408,7 +621,6 @@ impl Drop for SlotReservation {
 enum DeliveryOutcome {
     Written,
     Disconnected,
-    Expired,
 }
 
 struct BoundWriterReceipt {
@@ -427,7 +639,7 @@ impl std::fmt::Debug for BoundWriterReceipt {
 /// Socket-lifetime capability returned only to the trusted server task. Drop
 /// settles a live or pending request as disconnected; browser input cannot
 /// construct or submit this receipt.
-struct DeliveryHandle {
+pub(crate) struct DeliveryHandle {
     issuer: u64,
     key: RequestOwnerKey,
     binding: u64,
@@ -444,6 +656,7 @@ impl std::fmt::Debug for DeliveryHandle {
 }
 
 impl DeliveryHandle {
+    #[cfg(test)]
     fn written(mut self, receipt: WriterReceipt) -> bool {
         if self.issuer != receipt.issuer
             || self.key != receipt.key
@@ -457,11 +670,7 @@ impl DeliveryHandle {
         true
     }
 
-    fn expire(mut self) {
-        self.armed = false;
-        self.send(DeliveryOutcome::Expired);
-    }
-
+    #[cfg(test)]
     fn disconnect(mut self) {
         self.armed = false;
         self.send(DeliveryOutcome::Disconnected);
@@ -499,7 +708,7 @@ impl Drop for DeliveryHandle {
 /// One-use capability created for a completion and delivered only to its
 /// trusted socket writer. It is minted after C1 completion and therefore
 /// cannot settle a request before it is actually writable.
-struct WriterReceipt {
+pub(crate) struct WriterReceipt {
     issuer: u64,
     key: RequestOwnerKey,
     binding: u64,
@@ -556,9 +765,9 @@ struct PendingRequest {
     delivery_live: Arc<AtomicBool>,
     request_id: RequestId,
     state: PendingState,
-    credit: RequestCredit,
-    result_reservation: ByteReservation,
-    frame_reservation: SlotReservation,
+    _credit: RequestCredit,
+    _result_reservation: ByteReservation,
+    _frame_reservation: SlotReservation,
     reply: mpsc::Sender<BridgeResponse>,
 }
 
@@ -577,7 +786,7 @@ enum PendingState {
 
 /// Event-loop-local bridge owner. The `Rc` marker deliberately keeps this
 /// value (and its native application facade) on its construction thread.
-struct BridgeOwner<A: Application> {
+pub(crate) struct BridgeOwner<A: Application> {
     epoch: u64,
     issuer: u64,
     application: A,
@@ -586,6 +795,7 @@ struct BridgeOwner<A: Application> {
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
     wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
+    idempotency: Arc<Mutex<IdempotencyTable>>,
     pending: HashMap<RequestOwnerKey, PendingRequest>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
     _local: PhantomData<Rc<()>>,
@@ -597,7 +807,7 @@ impl<A: Application> std::fmt::Debug for BridgeOwner<A> {
     }
 }
 
-fn bridge_channel<A: Application>(
+pub(crate) fn bridge_channel<A: Application>(
     gateway_epoch: u64,
     application: A,
 ) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
@@ -617,6 +827,7 @@ fn bridge_channel<A: Application>(
     let (ingress_tx, ingress_rx) = mpsc::channel(REQUEST_CREDITS);
     let (receipt_tx, receipt_rx) = mpsc::channel(REQUEST_CREDITS);
     let wake = Arc::new(Notify::new());
+    let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
 
     Ok((
         BridgeSender {
@@ -630,6 +841,7 @@ fn bridge_channel<A: Application>(
             result_pool,
             frame_pool,
             closed: Arc::clone(&closed),
+            idempotency: Arc::clone(&idempotency),
         },
         BridgeOwner {
             epoch: gateway_epoch,
@@ -640,6 +852,7 @@ fn bridge_channel<A: Application>(
             receipt_sender: receipt_tx,
             wake,
             closed,
+            idempotency,
             pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
             _local: PhantomData,
@@ -648,7 +861,7 @@ fn bridge_channel<A: Application>(
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct BridgePumpReport {
+pub(crate) struct BridgePumpReport {
     service: PumpReport,
     bridge_operations: usize,
     requests_submitted: usize,
@@ -663,7 +876,7 @@ impl BridgePumpReport {
 }
 
 impl<A: Application> BridgeOwner<A> {
-    fn begin_shutdown(&mut self, service: &mut NativeApplicationService) {
+    pub(crate) fn begin_shutdown(&mut self, service: &mut NativeApplicationService) {
         self.stop_ingress();
         service.begin_shutdown();
     }
@@ -685,7 +898,7 @@ impl<A: Application> BridgeOwner<A> {
     /// Run on the local application owner thread. The caller owns service
     /// finalization after the stop signal; this loop never starts a second
     /// service pump within a tick.
-    async fn pump_interval_loop(
+    pub(crate) async fn pump_interval_loop(
         &mut self,
         service: &mut NativeApplicationService,
         mut stop: tokio::sync::oneshot::Receiver<()>,
@@ -736,7 +949,7 @@ impl<A: Application> BridgeOwner<A> {
         processed
     }
 
-    fn is_drained(&self) -> bool {
+    pub(crate) fn is_drained(&self) -> bool {
         self.pending.is_empty() && self.ingress.is_empty()
     }
 
@@ -744,11 +957,11 @@ impl<A: Application> BridgeOwner<A> {
     /// 64-operation ceiling; service work is charged first, then at most the
     /// remaining operations are spent on bridge admission, receipts, and C1
     /// event consumption.
-    fn pump(&mut self, service: &mut NativeApplicationService) -> BridgePumpReport {
+    pub(crate) fn pump(&mut self, service: &mut NativeApplicationService) -> BridgePumpReport {
         self.pump_after(service.pump())
     }
 
-    fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
+    pub(crate) fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
         let used = (service_report.dispatched + service_report.completed).min(REQUEST_CREDITS);
         let mut remaining = REQUEST_CREDITS - used;
         let mut report = BridgePumpReport {
@@ -793,6 +1006,7 @@ impl<A: Application> BridgeOwner<A> {
             command_reservation,
             result_reservation,
             frame_reservation,
+            idempotency,
             reply,
         } = request;
         debug_assert_eq!(key.epoch(), self.epoch);
@@ -801,6 +1015,12 @@ impl<A: Application> BridgeOwner<A> {
         drop(command_reservation);
         match submitted {
             Ok(request_id) => {
+                if let Some(reservation) = idempotency {
+                    self.idempotency
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .assign(reservation.key, request_id);
+                }
                 let previous = self.pending.insert(
                     key,
                     PendingRequest {
@@ -809,9 +1029,9 @@ impl<A: Application> BridgeOwner<A> {
                         delivery_live,
                         request_id,
                         state: PendingState::C1Accepted,
-                        credit,
-                        result_reservation,
-                        frame_reservation,
+                        _credit: credit,
+                        _result_reservation: result_reservation,
+                        _frame_reservation: frame_reservation,
                         reply,
                     },
                 );
@@ -821,6 +1041,12 @@ impl<A: Application> BridgeOwner<A> {
                 report.requests_submitted += 1;
             }
             Err(error) => {
+                if let Some(reservation) = idempotency {
+                    self.idempotency
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(reservation.key);
+                }
                 delivery_live.store(false, Ordering::Release);
                 let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Submit(error)));
                 drop((credit, result_reservation, frame_reservation));
@@ -888,10 +1114,7 @@ impl<A: Application> BridgeOwner<A> {
         }
 
         match (pending.state, receipt.outcome) {
-            (
-                PendingState::C1Accepted,
-                DeliveryOutcome::Disconnected | DeliveryOutcome::Expired,
-            ) => {
+            (PendingState::C1Accepted, DeliveryOutcome::Disconnected) => {
                 pending.state = PendingState::DisconnectedAwaitingCompletion;
                 true
             }
@@ -926,7 +1149,7 @@ impl<A: Application> Drop for BridgeOwner<A> {
 /// Spawn a dedicated current-thread Tokio runtime and LocalSet. The future is
 /// constructed inside that thread and need not be `Send`, allowing it to own
 /// the native application facade and bridge actor locally.
-fn spawn_owner_thread<F, Fut>(
+pub(crate) fn spawn_owner_thread<F, Fut>(
     name: &'static str,
     make_local_future: F,
 ) -> io::Result<JoinHandle<()>>
@@ -1086,9 +1309,98 @@ mod tests {
         RequestOwnerKey::Wire {
             gateway_epoch: epoch,
             socket_instance: 17,
-            auth_session: 23,
+            auth_session: AuthSessionId::from_uuid(Uuid::from_u128(23)),
             request_id: Uuid::from_u128(n),
         }
+    }
+
+    #[test]
+    fn idempotency_table_is_session_bound_descriptor_checked_and_ttl_bounded() {
+        let mut table = IdempotencyTable::new();
+        let session = Uuid::from_u128(1);
+        let id = Uuid::from_u128(2);
+        let key = IdempotencyKey {
+            auth_session: session,
+            id,
+        };
+        let descriptor = [3; 32];
+        assert_eq!(table.reserve(key, descriptor, 10), IdempotencyLookup::New);
+        assert_eq!(
+            table.reserve(key, descriptor, 11),
+            IdempotencyLookup::InFlight
+        );
+        assert_eq!(
+            table.reserve(key, [4; 32], 12),
+            IdempotencyLookup::DescriptorMismatch
+        );
+        assert_eq!(
+            table.reserve(
+                IdempotencyKey {
+                    auth_session: Uuid::from_u128(9),
+                    id
+                },
+                descriptor,
+                12
+            ),
+            IdempotencyLookup::New
+        );
+
+        let application = LocalApplication::new();
+        let request_id = application.submit(AppCommand::RequestControl).unwrap();
+        table.assign(key, request_id);
+        assert_eq!(
+            table.reserve(key, descriptor, 13),
+            IdempotencyLookup::Existing(request_id)
+        );
+        assert_eq!(table.lookup(key, 600_010), None);
+        assert_eq!(
+            table.reserve(key, descriptor, 600_010),
+            IdempotencyLookup::New
+        );
+    }
+
+    #[test]
+    fn c1_acceptance_publishes_native_request_id_before_completion() {
+        let app = LocalApplication::new();
+        let native_app = app.clone();
+        let (sender, mut owner) = bridge_channel(31, app).unwrap();
+        let auth_session = Uuid::from_u128(23);
+        let idempotency_id = Uuid::from_u128(5);
+        let first_key = key(31, 101);
+        let submitted = sender
+            .try_admit_mutation(
+                first_key,
+                AppCommand::RequestControl,
+                auth_session,
+                idempotency_id,
+                [8; 32],
+                100,
+            )
+            .unwrap();
+        let IdempotentSubmission::Submitted(submission) = submitted else {
+            panic!("first idempotency tuple must reserve ingress");
+        };
+        owner.process_wake_turn();
+        let request_id = sender
+            .resolve_idempotency(auth_session, idempotency_id, 101)
+            .expect("owner-thread C1 acceptance publishes its native request ID");
+        let duplicate = sender
+            .try_admit_mutation(
+                key(31, 102),
+                AppCommand::RequestControl,
+                auth_session,
+                idempotency_id,
+                [8; 32],
+                102,
+            )
+            .unwrap();
+        assert!(matches!(duplicate, IdempotentSubmission::Existing(id) if id == request_id));
+        drop(submission);
+        let mut backend = ImmediateBackend;
+        native_app
+            .complete_one(&mut backend)
+            .expect("execute accepted C1 request");
+        owner.pump_after(PumpReport::default());
     }
     fn admit(sender: &BridgeSender, epoch: u64, n: u128) -> BridgeSubmission {
         sender
@@ -1143,7 +1455,7 @@ mod tests {
                 RequestOwnerKey::Bootstrap {
                     gateway_epoch: 7,
                     socket_instance: 17,
-                    auth_session: 23,
+                    auth_session: AuthSessionId::from_uuid(Uuid::from_u128(23)),
                     handshake_id: 1,
                 },
                 command,

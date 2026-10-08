@@ -1,0 +1,337 @@
+//! Dedicated non-Send owner thread for the gateway's C1 application bridge.
+
+use std::{
+    fs::{self, OpenOptions},
+    future::Future,
+    io,
+    path::Path,
+    pin::Pin,
+    sync::mpsc as std_mpsc,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use cm_app_service::{
+    BackendInitError, NativeApplicationService, NativeCommandBackend, ShutdownProgress,
+    prepare_workspace_backend,
+};
+use cm_core::AppConfigStore;
+use cm_core::application::{AppCommand, AppError, AppResult, RequestId};
+use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
+use cm_storage::SqliteRepository;
+use cm_web_protocol::{CanonicalUuid, TransferRegistry};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot, watch},
+    task::JoinSet,
+};
+use uuid::Uuid;
+
+use crate::{
+    application_bridge::{BridgeSender, bridge_channel, spawn_owner_thread},
+    assets::VerifiedPackage,
+    auth::{AuthManager, PasswordVerifier, RevocationReason},
+    config::GatewayConfig,
+    http::{GatewayLease, HttpState, router, serve_listener},
+};
+
+struct BoxedBackend(Box<dyn NativeCommandBackend>);
+
+impl NativeCommandBackend for BoxedBackend {
+    fn execute(
+        &mut self,
+        request_id: RequestId,
+        command: AppCommand,
+    ) -> Result<AppResult, AppError> {
+        self.0.execute(request_id, command)
+    }
+}
+
+pub(crate) struct NativeOwnerHandle {
+    pub(crate) bridge: BridgeSender,
+    pub(crate) gateway_epoch: u64,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for NativeOwnerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeOwnerHandle")
+            .field("gateway_epoch", &self.gateway_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeOwnerHandle {
+    pub(crate) fn request_shutdown(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    pub(crate) fn join(mut self) -> thread::Result<()> {
+        self.request_shutdown();
+        self.thread.take().expect("owner thread exists").join()
+    }
+}
+
+impl Drop for NativeOwnerHandle {
+    fn drop(&mut self) {
+        self.request_shutdown();
+    }
+}
+
+/// Build the guarded backend and C1 service on the owner thread, then expose
+/// only the bounded Send bridge. The factory is responsible for acquiring the
+/// workspace guard before opening any database or config file.
+pub(crate) fn spawn_native_owner<F>(
+    gateway_epoch: u64,
+    factory: F,
+) -> Result<NativeOwnerHandle, String>
+where
+    F: FnOnce() -> Result<(WorkspaceGuard, Box<dyn NativeCommandBackend>), String> + Send + 'static,
+{
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let thread = spawn_owner_thread(
+        "conman-gateway-owner",
+        move || -> Pin<Box<dyn Future<Output = ()>>> {
+            let (guard, backend) = match factory() {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return Box::pin(async {});
+                }
+            };
+            let service = NativeApplicationService::start(guard, || {
+                Ok::<_, BackendInitError>(BoxedBackend(backend))
+            });
+            let mut service = match service {
+                Ok(service) => service,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.to_string()));
+                    return Box::pin(async {});
+                }
+            };
+            let (bridge, owner) = match bridge_channel(gateway_epoch, service.application()) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ =
+                        ready_tx.send(Err("application bridge initialization failed".to_owned()));
+                    service.begin_shutdown();
+                    return Box::pin(async move {
+                        loop {
+                            if service.poll_shutdown() == ShutdownProgress::WorkerFinished {
+                                let _ = service.finish_shutdown();
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(16)).await;
+                        }
+                    });
+                }
+            };
+            let _ = ready_tx.send(Ok(bridge));
+            Box::pin(async move {
+                let mut owner = owner;
+                owner.pump_interval_loop(&mut service, stop_rx).await;
+                let mut interval = tokio::time::interval(Duration::from_millis(16));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let progress = service.poll_shutdown();
+                    owner.pump_after(cm_app_service::PumpReport::default());
+                    if owner.is_drained() && progress == ShutdownProgress::WorkerFinished {
+                        let _ = service.finish_shutdown();
+                        break;
+                    }
+                    interval.tick().await;
+                }
+            })
+        },
+    )
+    .map_err(|error| format!("could not start native owner: {error}"))?;
+    let bridge = ready_rx
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| "native owner startup did not complete".to_owned())??;
+    Ok(NativeOwnerHandle {
+        bridge,
+        gateway_epoch,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    })
+}
+
+pub(crate) fn bridge_epoch_from_random() -> Result<u64, io::Error> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    let value = u64::from_le_bytes(bytes);
+    Ok(value.max(1))
+}
+
+fn wire_epoch_from_random() -> Result<CanonicalUuid, io::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(CanonicalUuid(Uuid::from_bytes(bytes)))
+}
+
+/// Start the headless owner and loopback listeners using an exact operator
+/// config and assembled browser package. There is no development build-ID
+/// fallback or user-global workspace fallback.
+pub fn serve_from_config(path: &Path) -> Result<(), String> {
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+        if std::env::var_os(name).is_some() {
+            return Err("gateway must run without a display environment".to_owned());
+        }
+    }
+    let build_id = option_env!("CONMAN_BROWSER_BUILD_ID")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "gateway build has no packaged browser build identity".to_owned())?;
+    let config =
+        GatewayConfig::load(path).map_err(|_| "gateway configuration rejected".to_owned())?;
+    let executable =
+        std::env::current_exe().map_err(|_| "gateway executable path unavailable".to_owned())?;
+    let package = Arc::new(
+        VerifiedPackage::load(&config.package_dir, build_id, &executable)
+            .map_err(|_| "browser package rejected".to_owned())?,
+    );
+    let verifier = PasswordVerifier::load(&config.owner_verifier_file)
+        .map_err(|_| "owner verifier rejected".to_owned())?;
+    let auth = AuthManager::new(verifier);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| "gateway runtime unavailable".to_owned())?;
+    runtime.block_on(async move {
+        let mut listeners = Vec::with_capacity(config.listen_addresses.len());
+        for address in &config.listen_addresses {
+            listeners.push(TcpListener::bind(address).await
+                .map_err(|_| "gateway loopback listener could not bind".to_owned())?);
+        }
+        let bridge_epoch = bridge_epoch_from_random()
+            .map_err(|_| "gateway identity could not be initialized".to_owned())?;
+        let gateway_epoch = wire_epoch_from_random()
+            .map_err(|_| "gateway identity could not be initialized".to_owned())?;
+        let workspace = config.workspace_dir.clone();
+        let mut owner = spawn_native_owner(bridge_epoch, move || prepare_guarded_workspace(&workspace))?;
+        let state = HttpState {
+            auth: auth.clone(),
+            package,
+            external_origin: Arc::from(config.external_origin),
+            external_authority: Arc::from(config.external_authority),
+            bridge: owner.bridge.clone(),
+            bridge_epoch,
+            gateway_epoch,
+            lease: Arc::new(GatewayLease::new()),
+            transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            requests: Arc::new(Semaphore::new(32)),
+        };
+        let app = router(state);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut server_tasks = JoinSet::new();
+        let connections = Arc::new(Semaphore::new(crate::http::MAX_HTTP_CONNECTIONS));
+        for listener in listeners {
+            let app = app.clone();
+            let shutdown = shutdown_rx.clone();
+            let connections = Arc::clone(&connections);
+            server_tasks.spawn(async move {
+                serve_listener(listener, app, shutdown, connections).await
+            });
+        }
+        let (expiry_shutdown_tx, expiry_shutdown_rx) = watch::channel(false);
+        let expiry_auth = auth.clone();
+        let expiry_task = tokio::spawn(async move {
+            expiry_auth.run_expiry_task(expiry_shutdown_rx).await;
+        });
+
+        let outcome = tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal.map_err(|_| "gateway signal handler failed".to_owned()),
+            task = server_tasks.join_next() => match task {
+                Some(Ok(Ok(()))) => Err("gateway listener stopped unexpectedly".to_owned()),
+                Some(Ok(Err(_))) | Some(Err(_)) | None => Err("gateway listener failed".to_owned()),
+            }
+        };
+        auth.revoke_all(RevocationReason::Shutdown);
+        let _ = shutdown_tx.send(true);
+        let _ = expiry_shutdown_tx.send(true);
+        while let Some(task) = server_tasks.join_next().await {
+            if task.is_err() {
+                // Keep draining other listeners before owner teardown.
+            }
+        }
+        let _ = expiry_task.await;
+        owner.request_shutdown();
+        tokio::task::spawn_blocking(move || owner.join())
+            .await
+            .map_err(|_| "gateway owner thread failed".to_owned())?
+            .map_err(|_| "gateway owner thread panicked".to_owned())?;
+        outcome
+    })
+}
+
+/// Acquire the workspace identity before creating or opening either mutable
+/// native workspace file. These paths deliberately do not use desktop global
+/// configuration helpers: one configured gateway workspace is one isolated
+/// application identity.
+pub(crate) fn prepare_guarded_workspace(
+    workspace: &Path,
+) -> Result<(WorkspaceGuard, Box<dyn NativeCommandBackend>), String> {
+    let guard = WorkspaceGuard::acquire(workspace)
+        .map_err(|_| "could not acquire gateway workspace".to_owned())?;
+    let database_path = workspace.join("conman.sqlite");
+    let config_path = workspace.join("conman.ini");
+    ensure_private_workspace_file(&database_path)?;
+    ensure_private_workspace_file(&config_path)?;
+    let repository = SqliteRepository::open(&database_path)
+        .map_err(|_| "workspace database is unavailable".to_owned())?;
+    let config: Arc<dyn AppConfigStore> = Arc::new(TextConfigStore::new(&config_path));
+    let backend = prepare_workspace_backend(repository, config)
+        .map_err(|_| "workspace application backend is unavailable".to_owned())?;
+    Ok((guard, backend))
+}
+
+fn ensure_private_workspace_file(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err("workspace child is not a regular file".to_owned());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).read(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(path) {
+                Ok(file) => file
+                    .sync_all()
+                    .map_err(|_| "could not initialize workspace file".to_owned())?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("could not initialize workspace file".to_owned()),
+            }
+        }
+        Err(_) => return Err("workspace child is unavailable".to_owned()),
+    }
+
+    let file = open_regular_file_nofollow(path)
+        .map_err(|_| "workspace child is not a safe regular file".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "workspace child metadata is unavailable".to_owned())?;
+    if !metadata.is_file() {
+        return Err("workspace child is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0
+            || metadata.permissions().mode() & 0o600 != 0o600
+        {
+            return Err("workspace child permissions are not owner-only".to_owned());
+        }
+    }
+    Ok(())
+}

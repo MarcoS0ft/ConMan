@@ -6,10 +6,10 @@
 use std::io::{self, Write};
 
 use cm_core::application::{
-    AppCommand, AppError, AppField, AppResult, ApplicationControl, BootstrapDto, BundledFont,
-    Capability, CredentialSecretIntent, GatewayPreferences, InlineSecretIntent,
-    LocalSettingsIntent, MutationOutcome, MutationResult, SecretChange, SecretRefId,
-    UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+    AppCommand, AppError, AppField, AppResult, ApplicationControl, BundledFont, Capability,
+    CredentialSecretIntent, GatewayPreferences, InlineSecretIntent, LocalSettingsIntent,
+    MutationOutcome, MutationResult, SecretChange, SecretRefId, UnknownOutcomeReason, WorkspaceDto,
+    WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
@@ -50,6 +50,7 @@ pub(crate) struct MappedCommand {
     pub command: AppCommand,
     pub socket_instance: u64,
     pub auth_session_id: Uuid,
+    pub query_outcome_not_retained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +83,18 @@ pub(crate) fn map_command(
         .expected_revision
         .0
         .map(|revision| WorkspaceRevision(revision.0));
+    let mut query_outcome_not_retained = false;
     let command = match envelope.command.clone() {
         CommandDto::Bootstrap {} => AppCommand::Bootstrap,
         CommandDto::ListWorkspace {} => AppCommand::ListWorkspace,
-        CommandDto::QueryOutcome { .. } => AppCommand::QueryOutcome {
-            original_request_id: context
-                .query_request_id
-                .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?,
+        CommandDto::QueryOutcome { .. } => match context.query_request_id {
+            Some(original_request_id) => AppCommand::QueryOutcome {
+                original_request_id,
+            },
+            None => {
+                query_outcome_not_retained = true;
+                AppCommand::ListWorkspace
+            }
         },
         CommandDto::RequestControl {} => AppCommand::RequestControl,
         CommandDto::Mutate { operation } => AppCommand::Mutate {
@@ -139,6 +145,7 @@ pub(crate) fn map_command(
         command,
         socket_instance: context.socket_instance,
         auth_session_id: context.auth_session_id,
+        query_outcome_not_retained,
     })
 }
 
@@ -394,6 +401,7 @@ fn unavailable(capability: Capability) -> MappingError {
 pub(crate) enum ResultDelivery {
     Reply,
     InitialAuthentication,
+    UnknownOutcomeLookup,
 }
 
 #[derive(Debug)]
@@ -414,13 +422,11 @@ pub(crate) enum MappedResult {
     WorkspaceTransfer {
         result: ResultDto,
         transfer_id: CanonicalUuid,
-        revision: u64,
         payload: Vec<u8>,
     },
     AuthenticatedBootstrap {
         value: AuthenticatedDto,
         transfer_id: CanonicalUuid,
-        revision: u64,
         payload: Vec<u8>,
     },
 }
@@ -430,10 +436,21 @@ pub(crate) fn map_result(
     context: ResultContext,
 ) -> Result<MappedResult, MappingError> {
     use AppResult as A;
+    if context.delivery == ResultDelivery::UnknownOutcomeLookup
+        && !matches!(&result, A::Workspace(_))
+    {
+        return Err(MappingError::InternalContract);
+    }
     Ok(match result {
         A::Bootstrap(value) => {
             let transfer_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
-            if !value.sessions.is_empty() || value.workspace.revision != value.workspace_revision {
+            // A gateway-local browser lease may only project control when the
+            // underlying native application is still owned by this process.
+            // Do not let socket-local authority conceal a C1 ownership change.
+            if value.control != ApplicationControl::ControlledByThisApplication
+                || !value.sessions.is_empty()
+                || value.workspace.revision != value.workspace_revision
+            {
                 return Err(MappingError::InternalContract);
             }
             let revision = value.workspace_revision.0;
@@ -455,20 +472,30 @@ pub(crate) fn map_result(
                 ResultDelivery::InitialAuthentication => MappedResult::AuthenticatedBootstrap {
                     value: AuthenticatedDto { bootstrap },
                     transfer_id,
-                    revision,
                     payload,
                 },
                 ResultDelivery::Reply => MappedResult::WorkspaceTransfer {
                     result: ResultDto::Bootstrap { value: bootstrap },
                     transfer_id,
-                    revision,
                     payload,
                 },
+                ResultDelivery::UnknownOutcomeLookup => {
+                    return Err(MappingError::InternalContract);
+                }
             }
         }
         A::Workspace(value) => {
             if context.delivery == ResultDelivery::InitialAuthentication {
                 return Err(MappingError::InternalContract);
+            }
+            if context.delivery == ResultDelivery::UnknownOutcomeLookup {
+                let revision = value.revision.0;
+                return Ok(MappedResult::Inline(ResultDto::MutationOutcome {
+                    value: MutationOutcomeDto::Unknown {
+                        current_revision: DecimalU64(revision),
+                        reason: cm_web_protocol::UnknownOutcomeReasonDto::NotRetained,
+                    },
+                }));
             }
             let transfer_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
             let revision = value.revision.0;
@@ -479,7 +506,6 @@ pub(crate) fn map_result(
                     revision: DecimalU64(revision),
                 },
                 transfer_id,
-                revision,
                 payload,
             }
         }
@@ -1261,7 +1287,6 @@ mod tests {
                     revision,
                 },
             transfer_id: payload_id,
-            revision: payload_revision,
             payload,
         } = result
         else {
@@ -1270,7 +1295,6 @@ mod tests {
         assert_eq!(result_id, transfer_id);
         assert_eq!(payload_id, transfer_id);
         assert_eq!(revision, DecimalU64(12));
-        assert_eq!(payload_revision, 12);
         let snapshot: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
         assert_eq!(snapshot.workspace.revision, DecimalU64(12));
         assert_eq!(snapshot.workspace.groups[0].name, "actual");
@@ -1292,34 +1316,35 @@ mod tests {
             copy_on_select: false,
             confirm_close_active_tab: true,
         };
+        let mut bootstrap = cm_core::application::BootstrapDto {
+            workspace_revision: WorkspaceRevision(3),
+            control: ApplicationControl::ControlledByThisApplication,
+            capabilities: vec![Capability::Ssh, Capability::ControlTransfer],
+            workspace: WorkspaceDto {
+                revision: WorkspaceRevision(3),
+                connections: Vec::new(),
+                groups: Vec::new(),
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+            },
+            preferences: preferences.clone(),
+            sessions: Vec::new(),
+            limits: cm_core::application::EffectiveLimits {
+                max_sessions: 0,
+                max_rdp_sessions: 0,
+                max_rdp_width: 0,
+                max_rdp_height: 0,
+                max_rdp_aggregate_pixels: 0,
+                max_terminal_cols: 0,
+                max_terminal_rows: 0,
+                max_terminal_history_bytes: 0,
+                max_import_bytes: 0,
+                max_clipboard_bytes: 0,
+                max_secret_bytes: 0,
+            },
+        };
         let result = map_result(
-            AppResult::Bootstrap(BootstrapDto {
-                workspace_revision: WorkspaceRevision(3),
-                control: ApplicationControl::Available,
-                capabilities: vec![Capability::Ssh, Capability::ControlTransfer],
-                workspace: WorkspaceDto {
-                    revision: WorkspaceRevision(3),
-                    connections: Vec::new(),
-                    groups: Vec::new(),
-                    credentials: Vec::new(),
-                    credential_folders: Vec::new(),
-                },
-                preferences: preferences.clone(),
-                sessions: Vec::new(),
-                limits: cm_core::application::EffectiveLimits {
-                    max_sessions: 0,
-                    max_rdp_sessions: 0,
-                    max_rdp_width: 0,
-                    max_rdp_height: 0,
-                    max_rdp_aggregate_pixels: 0,
-                    max_terminal_cols: 0,
-                    max_terminal_rows: 0,
-                    max_terminal_history_bytes: 0,
-                    max_import_bytes: 0,
-                    max_clipboard_bytes: 0,
-                    max_secret_bytes: 0,
-                },
-            }),
+            AppResult::Bootstrap(bootstrap.clone()),
             ResultContext {
                 build_id: serde_json::from_str(&format!("\"{}\"", "b".repeat(64))).unwrap(),
                 gateway_epoch: uuid(1),
@@ -1335,14 +1360,12 @@ mod tests {
         let MappedResult::AuthenticatedBootstrap {
             value,
             transfer_id: returned_transfer_id,
-            revision,
             payload,
         } = result
         else {
             panic!("expected authenticated bootstrap");
         };
         assert_eq!(returned_transfer_id, transfer_id);
-        assert_eq!(revision, 3);
         assert_eq!(value.bootstrap.workspace_transfer_id, transfer_id);
         assert_eq!(value.bootstrap.workspace_revision, DecimalU64(3));
         assert_eq!(
@@ -1358,6 +1381,23 @@ mod tests {
             vec![CapabilityDto::Ssh, CapabilityDto::ControlTransfer]
         );
         assert!(serde_json::from_slice::<WorkspaceSnapshotPayload>(&payload).is_ok());
+
+        bootstrap.control = ApplicationControl::Available;
+        assert!(matches!(
+            map_result(
+                AppResult::Bootstrap(bootstrap),
+                ResultContext {
+                    build_id: serde_json::from_str(&format!("\"{}\"", "b".repeat(64))).unwrap(),
+                    gateway_epoch: uuid(1),
+                    lease_generation: 9,
+                    control_state: ControlStateDto::ControlledByThisBrowser,
+                    transfer_id: Some(uuid(46)),
+                    delivery: ResultDelivery::InitialAuthentication,
+                    original_request_id: uuid(2),
+                },
+            ),
+            Err(MappingError::InternalContract)
+        ));
     }
 
     #[test]
@@ -1383,6 +1423,48 @@ mod tests {
         };
         assert_eq!(revision, DecimalU64(8));
         assert_eq!(result, MutationResultDto::GroupId { id: DecimalI64(14) });
+    }
+
+    #[test]
+    fn missing_idempotency_lookup_projects_only_authoritative_revision() {
+        let mapped = map_result(
+            AppResult::Workspace(WorkspaceDto {
+                revision: WorkspaceRevision(42),
+                connections: vec![Connection {
+                    id: ConnectionId::new(9),
+                    group_id: None,
+                    name: "discarded".to_owned(),
+                    kind: ConnectionKind::LocalTerminal,
+                    settings: ConnectionSettings::Local(LocalSettings::default()),
+                    credential_source: None,
+                    sort: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                }],
+                groups: Vec::new(),
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+            }),
+            ResultContext {
+                build_id: serde_json::from_str(&format!("\"{}\"", "d".repeat(64))).unwrap(),
+                gateway_epoch: uuid(1),
+                lease_generation: 2,
+                control_state: ControlStateDto::Available,
+                transfer_id: None,
+                delivery: ResultDelivery::UnknownOutcomeLookup,
+                original_request_id: uuid(3),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mapped,
+            MappedResult::Inline(ResultDto::MutationOutcome {
+                value: MutationOutcomeDto::Unknown {
+                    current_revision: DecimalU64(42),
+                    reason: cm_web_protocol::UnknownOutcomeReasonDto::NotRetained,
+                }
+            })
+        ));
     }
 
     #[test]

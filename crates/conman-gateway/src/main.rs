@@ -40,6 +40,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Some("provision-owner") => provision_owner(&path),
+        Some("serve") => conman_gateway::runtime::serve_from_config(&path),
         _ => Err(usage()),
     }
 }
@@ -125,5 +126,5 @@ fn provision_owner(path: &Path) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: conman-gateway <validate-config <path> | provision-owner <absolute-path>>".to_owned()
+    "usage: conman-gateway <validate-config <path> | provision-owner <absolute-path> | serve <config-path>>".to_owned()
 }

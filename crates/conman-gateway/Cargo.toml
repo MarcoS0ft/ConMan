@@ -12,11 +12,17 @@ path = "src/main.rs"
 [dependencies]
 cm-core = { path = "../cm-core" }
 cm-app-service = { path = "../cm-app-service" }
+cm-platform = { path = "../cm-platform" }
+cm-storage = { path = "../cm-storage" }
 cm-web-protocol = { path = "../cm-web-protocol" }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "ws"] }
 getrandom = { version = "=0.4.3", default-features = false }
+hyper = { version = "=1.12.0", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
+http-body-util = "=0.1.5"
 png = { version = "=0.18.1", default-features = false }
+sha2 = "=0.10.9"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 thiserror = "=2.0.18"

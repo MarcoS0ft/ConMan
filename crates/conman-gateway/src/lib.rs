@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub(crate) mod assets;
 pub mod auth;
 pub mod config;
+pub(crate) mod http;
+pub mod runtime;
+pub(crate) mod wire_mapping;
 
 // Reviewed private codec foundation; the WSS consumer is a later integration.
 #[allow(dead_code)]
 mod streaming;
 
-#[allow(dead_code)]
-mod application_bridge;
+pub(crate) mod application_bridge;

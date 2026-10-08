@@ -13,6 +13,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordVerifier as PasswordVerifierTrait},
 };
 use tokio::sync::{Semaphore, watch};
+use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const OWNER_USERNAME: &str = "owner";
@@ -223,6 +224,7 @@ struct State {
 }
 
 struct Session {
+    id: AuthSessionId,
     csrf: OpaqueToken,
     created_at: Instant,
     last_seen: Instant,
@@ -320,6 +322,7 @@ impl AuthManager {
         state.sessions.insert(
             cookie.clone(),
             Session {
+                id: AuthSessionId::new()?,
                 csrf: csrf.clone(),
                 created_at: now,
                 last_seen: now,
@@ -339,6 +342,16 @@ impl AuthManager {
         csrf_value: Option<&str>,
         requires_csrf: bool,
     ) -> Result<(), AuthError> {
+        self.authenticate_http_session(cookie_value, csrf_value, requires_csrf)
+            .map(drop)
+    }
+
+    pub(crate) fn authenticate_http_session(
+        &self,
+        cookie_value: &str,
+        csrf_value: Option<&str>,
+        requires_csrf: bool,
+    ) -> Result<AuthSessionId, AuthError> {
         let cookie = OpaqueToken::from_hex(cookie_value).ok_or(AuthError::Unauthorized)?;
         let now = self.inner.clock.now();
         let mut state = mutex(&self.inner.state);
@@ -356,7 +369,7 @@ impl AuthManager {
             }
         }
         session.last_seen = now;
-        Ok(())
+        Ok(session.id)
     }
 
     pub fn issue_ticket(&self, cookie_value: &str, csrf_value: &str) -> Result<String, AuthError> {
@@ -570,12 +583,14 @@ impl PendingWebSocket {
             return Err(AuthError::InvalidTicket);
         }
         session.ticket = None;
+        let session_id = session.id;
         let revocation = session.revocation.subscribe();
         drop(state);
         self.slot_reserved = false;
         Ok(AuthenticatedWebSocket {
             inner: Arc::clone(&self.inner),
             cookie: self.cookie.clone(),
+            session_id,
             revocation,
             slot_reserved: true,
         })
@@ -601,6 +616,7 @@ impl Drop for PendingWebSocket {
 pub struct AuthenticatedWebSocket {
     inner: Arc<Inner>,
     cookie: OpaqueToken,
+    session_id: AuthSessionId,
     revocation: watch::Receiver<Option<RevocationReason>>,
     slot_reserved: bool,
 }
@@ -612,6 +628,9 @@ impl fmt::Debug for AuthenticatedWebSocket {
 }
 
 impl AuthenticatedWebSocket {
+    pub(crate) fn auth_session_id(&self) -> AuthSessionId {
+        self.session_id
+    }
     pub fn session_revoked(&self) -> Option<RevocationReason> {
         *self.revocation.borrow()
     }
@@ -656,6 +675,33 @@ impl AuthenticatedWebSocket {
         }
         session.last_seen = now;
         Ok(())
+    }
+}
+
+/// Stable process-local identity for one authenticated cookie session. It is
+/// deliberately distinct from the secret cookie token and redacted in logs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AuthSessionId(Uuid);
+
+impl fmt::Debug for AuthSessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AuthSessionId([redacted])")
+    }
+}
+
+impl AuthSessionId {
+    fn new() -> Result<Self, AuthError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| AuthError::RandomUnavailable)?;
+        Ok(Self(Uuid::from_bytes(bytes)))
+    }
+    #[cfg(test)]
+    pub(crate) fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn as_uuid(self) -> Uuid {
+        self.0
     }
 }
 

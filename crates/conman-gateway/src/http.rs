@@ -1,0 +1,1302 @@
+//! HTTP/WSS transport for the finite browser package and WIRE1 endpoints.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{
+        DefaultBodyLimit, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use cm_core::application::AppCommand;
+use cm_web_protocol::{
+    AssetManifestDto, AuthFailureCodeDto, AuthFailureDto, CanonicalUuid, CommandEnvelope,
+    ControlStateDto, ErrorDto, LoginResponseDto, LogoutResponseDto, MAX_BINARY_PAYLOAD_BYTES,
+    ReplyEnvelope, RequiredNullable, ResultDto, SCHEMA_VERSION, SensitiveHexToken,
+    TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto, TransferPayload,
+    TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
+    WsTicketResponseDto, parse_login, parse_ws_authenticate, parse_ws_ticket_request,
+};
+use http_body_util::BodyExt;
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    application_bridge::{AdmissionError, BridgeSender, RequestOwnerKey},
+    assets::VerifiedPackage,
+    auth::{
+        AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
+    },
+};
+
+pub(crate) const MAX_HTTP_CONNECTIONS: usize = 64;
+const MAX_ACTIVE_HTTP_REQUESTS: usize = 32;
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_HEADER_BUFFER: usize = 16 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct HttpState {
+    pub auth: AuthManager,
+    pub package: Arc<VerifiedPackage>,
+    pub external_origin: Arc<str>,
+    pub external_authority: Arc<str>,
+    pub bridge: BridgeSender,
+    pub gateway_epoch: CanonicalUuid,
+    pub lease: Arc<GatewayLease>,
+    pub transfers: Arc<Mutex<TransferRegistry>>,
+    pub bridge_epoch: u64,
+    pub(crate) requests: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for HttpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpState")
+            .field("package", &self.package)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One process-wide browser authority owner. Once an authenticated socket has
+/// owned the lease, disconnect releases active control but deliberately keeps
+/// the identity tombstone: reconnect and unrelated logins never take control
+/// implicitly.
+pub(crate) struct GatewayLease {
+    state: Mutex<LeaseState>,
+    next_socket: AtomicU64,
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    generation: u64,
+    owner: Option<AuthSessionId>,
+    active_socket: Option<u64>,
+    exhausted: bool,
+}
+
+pub(crate) struct SocketAuthority {
+    lease: Arc<GatewayLease>,
+    pub(crate) socket_instance: u64,
+    pub(crate) auth_session_id: AuthSessionId,
+    pub(crate) lease_generation: u64,
+    owns_active_lease: bool,
+}
+
+impl std::fmt::Debug for SocketAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocketAuthority")
+            .field("socket_instance", &self.socket_instance)
+            .field("lease_generation", &self.lease_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GatewayLease {
+    pub(crate) fn new() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            state: Mutex::new(LeaseState::default()),
+            next_socket: AtomicU64::new(1),
+            changed,
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    pub(crate) fn open_socket(
+        self: &Arc<Self>,
+        auth_session_id: AuthSessionId,
+    ) -> Result<SocketAuthority, ()> {
+        let socket_instance = self
+            .next_socket
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| ())?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owns_active_lease = false;
+        if state.exhausted {
+            return Err(());
+        }
+        if state.owner.is_none() && state.generation == 0 {
+            state.owner = Some(auth_session_id);
+            state.generation = 1;
+            state.active_socket = Some(socket_instance);
+            owns_active_lease = true;
+            self.changed.send_replace(1);
+        }
+        Ok(SocketAuthority {
+            lease: Arc::clone(self),
+            socket_instance,
+            auth_session_id,
+            lease_generation: state.generation,
+            owns_active_lease,
+        })
+    }
+}
+
+impl SocketAuthority {
+    fn current_context(&self) -> (u64, ControlStateDto) {
+        let state = self
+            .lease
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let control = if state.owner == Some(self.auth_session_id)
+            && state.active_socket == Some(self.socket_instance)
+        {
+            ControlStateDto::ControlledByThisBrowser
+        } else if state.owner.is_some() {
+            ControlStateDto::ReadOnlyOtherBrowser
+        } else {
+            ControlStateDto::Available
+        };
+        (state.generation, control)
+    }
+}
+
+impl Drop for SocketAuthority {
+    fn drop(&mut self) {
+        if !self.owns_active_lease {
+            return;
+        }
+        let mut state = self
+            .lease
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner == Some(self.auth_session_id)
+            && state.active_socket == Some(self.socket_instance)
+        {
+            state.active_socket = None;
+            if let Some(generation) = state.generation.checked_add(1) {
+                state.generation = generation;
+                self.lease.changed.send_replace(generation);
+            } else {
+                state.exhausted = true;
+            }
+        }
+    }
+}
+
+pub(crate) fn router(state: HttpState) -> Router {
+    let mut state = state;
+    state.requests = Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS));
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/api/v1/manifest", get(manifest))
+        .route("/api/v1/login", post(login))
+        .route("/api/v1/logout", post(logout))
+        .route("/api/v1/ws-ticket", post(ws_ticket))
+        .route("/api/v1/ws", get(websocket))
+        .fallback(asset)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            validate_host_origin,
+        ))
+        .with_state(state)
+}
+
+pub(crate) async fn serve_listener(
+    listener: TcpListener,
+    app: Router,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    connections: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    let mut shutdown = shutdown;
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else { drop(stream); continue; };
+                let service = TowerToHyperService::new(app.clone());
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let io = TokioIo::new(stream);
+                    let mut builder = http1::Builder::new();
+                    builder.keep_alive(false).max_headers(MAX_HEADER_COUNT).max_header_size(MAX_HEADER_BUFFER)
+                        .max_buf_size(MAX_HEADER_BUFFER)
+                        .header_read_timeout(Duration::from_secs(5))
+                        .timer(hyper_util::rt::TokioTimer::new());
+                    let _ = builder.serve_connection(io, service).with_upgrades().await;
+                });
+            }
+        }
+    }
+    if tokio::time::timeout(Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    Ok(())
+}
+
+async fn validate_host_origin(
+    State(state): State<HttpState>,
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let host_values = request.headers().get_all(header::HOST);
+    let host_allowed = host_values.iter().count() == 1
+        && host_values
+            .iter()
+            .next()
+            .and_then(|value| value.to_str().ok())
+            == Some(state.external_authority.as_ref());
+    let is_api = request.uri().path().starts_with("/api/v1/");
+    let origin_values = request.headers().get_all(header::ORIGIN);
+    let origin_allowed = !is_api
+        || (origin_values.iter().count() == 1
+            && origin_values
+                .iter()
+                .next()
+                .and_then(|value| value.to_str().ok())
+                == Some(state.external_origin.as_ref()));
+    if !host_allowed || !origin_allowed {
+        return error_response(StatusCode::FORBIDDEN, "origin_denied");
+    }
+    let Ok(_request_permit) = Arc::clone(&state.requests).try_acquire_owned() else {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    };
+    let path = request.uri().path().to_owned();
+    let is_index = path == "/";
+    let is_api = path.starts_with("/api/v1/");
+    let deadline = if path == "/api/v1/login" {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
+    let mut response = match tokio::time::timeout(deadline, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => error_response(StatusCode::GATEWAY_TIMEOUT, "rate_limited"),
+    };
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if is_api {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    } else if is_index {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response.headers_mut().insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    } else {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    let (parts, body) = response.into_parts();
+    let body = body.map_frame(move |frame| {
+        let _retain_request_slot_until_body_drop = &_request_permit;
+        frame
+    });
+    Response::from_parts(parts, Body::new(body))
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok" })
+}
+
+async fn manifest(State(state): State<HttpState>) -> Json<AssetManifestDto> {
+    Json(state.package.manifest().clone())
+}
+
+async fn login(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    if body.len() > crate::auth::MAX_LOGIN_BODY_BYTES {
+        return protocol_error(cm_web_protocol::ProtocolError::MessageTooLarge);
+    }
+    let mut body = body.to_vec();
+    let request = match parse_login(&body, state.package.build_id()) {
+        Ok(request) => request,
+        Err(error) => {
+            body.fill(0);
+            return protocol_error(error);
+        }
+    };
+    body.fill(0);
+    let mut password = request.password.into_zeroizing();
+    let password_for_auth = std::mem::take(&mut *password);
+    let existing_cookie = cookie_value(&headers);
+    let result = state
+        .auth
+        .login("owner", password_for_auth, existing_cookie)
+        .await;
+    match result {
+        Ok(success) => login_success(success, state.package.build_id().clone()),
+        Err(error) => auth_error(error),
+    }
+}
+
+fn login_success(mut success: LoginSuccess, build_id: cm_web_protocol::BuildId) -> Response {
+    let cookie = Zeroizing::new(success.set_cookie_header());
+    let csrf = match SensitiveHexToken::try_from(std::mem::take(&mut success.csrf_token)) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    let body = LoginResponseDto {
+        csrf_token: csrf,
+        build_id,
+        schema: SCHEMA_VERSION,
+    };
+    let mut response = Json(body).into_response();
+    match HeaderValue::from_str(&cookie) {
+        Ok(value) => {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+            response
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    let Some(cookie) = cookie_value(&headers) else {
+        return auth_error(AuthError::Unauthorized);
+    };
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    if let Err(error) = state.auth.logout(cookie, csrf.unwrap_or_default()) {
+        return auth_error(error);
+    }
+    let mut response = Json(LogoutResponseDto { logged_out: true }).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-conman_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
+        ),
+    );
+    response
+}
+
+async fn ws_ticket(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(cookie) = cookie_value(&headers) else {
+        return auth_error(AuthError::Unauthorized);
+    };
+    let Some(csrf) = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return auth_error(AuthError::InvalidCsrf);
+    };
+    let request = match parse_ws_ticket_request(&body, state.package.build_id()) {
+        Ok(value) => value,
+        Err(error) => return protocol_error(error),
+    };
+    drop(request);
+    match state.auth.issue_ticket(cookie, csrf) {
+        Ok(ticket) => match SensitiveHexToken::try_from(ticket) {
+            Ok(ticket) => Json(WsTicketResponseDto {
+                ticket,
+                expires_in_seconds: 30,
+            })
+            .into_response(),
+            Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        },
+        Err(error) => auth_error(error),
+    }
+}
+
+async fn websocket(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(cookie) = cookie_value(&headers) else {
+        return auth_error(AuthError::Unauthorized);
+    };
+    let pending = match state.auth.reserve_websocket(cookie) {
+        Ok(value) => value,
+        Err(error) => return auth_error(error),
+    };
+    upgrade
+        .max_message_size(cm_web_protocol::MAX_CONTROL_JSON_BYTES)
+        .on_upgrade(move |socket| websocket_session(socket, pending, state))
+}
+
+async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, state: HttpState) {
+    let first = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(text)))) = first else {
+        return;
+    };
+    let request = match parse_ws_authenticate(text.as_bytes(), state.package.build_id()) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::to_string(&AuthFailureDto {
+                        code: AuthFailureCodeDto::AuthFailed,
+                    })
+                    .unwrap_or_else(|_| "{}".into())
+                    .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let ticket = request.ticket.into_zeroizing();
+    let Ok(mut authenticated) = pending.authenticate(&ticket) else {
+        return;
+    };
+    let auth_session_id = authenticated.auth_session_id();
+    let Ok(authority) = state.lease.open_socket(auth_session_id) else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let (lease_generation, _) = authority.current_context();
+    let mut lease_changes = state.lease.subscribe();
+    let transfer_socket_result = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers.open_connection(TransferSocketContext {
+            endpoint: TransferEndpoint::Gateway,
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation,
+        })
+    };
+    let Ok(transfer_socket) = transfer_socket_result else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+
+    // The first application operation is the actual C1 bootstrap. Its
+    // correlation key is internal and never derived from a browser request ID.
+    let bootstrap_key = RequestOwnerKey::bootstrap(
+        state.bridge_epoch,
+        authority.socket_instance,
+        auth_session_id,
+        authority.socket_instance,
+    );
+    let mut submission = match state.bridge.try_admit(bootstrap_key, AppCommand::Bootstrap) {
+        Ok(submission) => submission,
+        Err(_) => {
+            close_transfer_socket(&state, transfer_socket);
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let _delivery = submission.delivery;
+    let response = tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
+    let Ok(Some(response)) = response else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let Ok((result, receipt)) = response.into_completion() else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let Ok(result) = *result else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = send_auth_failure(&mut socket).await;
+        return;
+    };
+    let transfer_id = match random_canonical_uuid() {
+        Ok(value) => value,
+        Err(_) => {
+            close_transfer_socket(&state, transfer_socket);
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let original_request_id = match random_canonical_uuid() {
+        Ok(value) => value,
+        Err(_) => {
+            close_transfer_socket(&state, transfer_socket);
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let (current_generation, current_control) = authority.current_context();
+    let mapped = crate::wire_mapping::map_result(
+        result,
+        crate::wire_mapping::ResultContext {
+            build_id: state.package.build_id().clone(),
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation: current_generation,
+            control_state: current_control,
+            transfer_id: Some(transfer_id),
+            delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
+            original_request_id,
+        },
+    );
+    let Ok(crate::wire_mapping::MappedResult::AuthenticatedBootstrap {
+        value,
+        transfer_id,
+        payload,
+    }) = mapped
+    else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let Some(bootstrap_chunks) = queue_workspace_transfer(
+        &state,
+        transfer_socket,
+        transfer_id.clone(),
+        current_generation,
+        None,
+        payload,
+    ) else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let Some(text) = encode_json_bounded(&value, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        close_transfer_socket(&state, transfer_socket);
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    if socket.send(Message::Text(text.into())).await.is_err() {
+        close_transfer_socket(&state, transfer_socket);
+        return;
+    }
+    receipt.written();
+    if !send_workspace_transfer(
+        &mut socket,
+        &state,
+        transfer_socket,
+        transfer_id,
+        bootstrap_chunks,
+    )
+    .await
+    {
+        close_transfer_socket(&state, transfer_socket);
+        return;
+    }
+    loop {
+        tokio::select! {
+            reason = authenticated.revoked() => {
+                let _ = reason;
+                break;
+            }
+            changed = lease_changes.changed() => {
+                if changed.is_err() || *lease_changes.borrow() != lease_generation {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(Ok(message)) = incoming else { break; };
+                match message {
+                    Message::Text(text) => {
+                        if authenticated.touch().is_err() {
+                            break;
+                        }
+                        if !handle_command_text(&mut socket, &state, &authority, transfer_socket, text.as_bytes()).await {
+                            break;
+                        }
+                    }
+                    Message::Binary(bytes) => {
+                        let mut bytes = bytes.to_vec();
+                        let outcome = state.transfers.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .receive_binary(transfer_socket, TransferDirection::BrowserToGateway, &mut bytes, monotonic_ms());
+                        if outcome.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(bytes) => {
+                        if socket.send(Message::Pong(bytes)).await.is_err() { break; }
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                }
+            }
+        }
+    }
+    close_transfer_socket(&state, transfer_socket);
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+async fn send_auth_failure(socket: &mut WebSocket) -> Result<(), ()> {
+    let text = encode_json_bounded(
+        &AuthFailureDto {
+            code: AuthFailureCodeDto::AuthFailed,
+        },
+        cm_web_protocol::MAX_CONTROL_JSON_BYTES,
+    )
+    .ok_or(())?;
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn handle_command_text(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    input: &[u8],
+) -> bool {
+    if input.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
+        return false;
+    }
+    let envelope: CommandEnvelope = match serde_json::from_slice(input) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let request_id = envelope.request_id.clone();
+    let query_target = match &envelope.command {
+        cm_web_protocol::CommandDto::QueryOutcome { idempotency_id } => {
+            Some(idempotency_id.clone())
+        }
+        _ => None,
+    };
+    let query_request_id = query_target.and_then(|id| {
+        state
+            .bridge
+            .resolve_idempotency(authority.auth_session_id.as_uuid(), id.0, monotonic_ms())
+    });
+    let (lease_generation, control_state) = authority.current_context();
+    let mapped = crate::wire_mapping::map_command(
+        envelope,
+        crate::wire_mapping::CommandContext {
+            expected_epoch: state.gateway_epoch.clone(),
+            current_lease_generation: lease_generation,
+            control_state,
+            socket_instance: authority.socket_instance,
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            query_request_id,
+        },
+    );
+    let mapped = match mapped {
+        Ok(value) => value,
+        Err(error) => {
+            let error = mapping_error(error, request_id.clone());
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        }
+    };
+    let original_request_id = mapped.envelope.request_id.clone();
+    let unknown_outcome_lookup = mapped.query_outcome_not_retained;
+    if mapped.socket_instance != authority.socket_instance
+        || mapped.auth_session_id != authority.auth_session_id.as_uuid()
+    {
+        return false;
+    }
+    let key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        original_request_id.0,
+    );
+    let envelope = &mapped.envelope;
+    let command = mapped.command;
+    let idempotency = match (&envelope.command, envelope.idempotency_id.0.as_ref()) {
+        (cm_web_protocol::CommandDto::Mutate { .. }, Some(id)) => {
+            let descriptor_bytes =
+                match serde_json::to_vec(&(&envelope.command, &envelope.expected_revision)) {
+                    Ok(value) => value,
+                    Err(_) => return false,
+                };
+            let descriptor = Sha256::digest(descriptor_bytes).into();
+            Some((id.0, descriptor))
+        }
+        _ => None,
+    };
+    let admission = if let Some((id, descriptor)) = idempotency {
+        match state.bridge.try_admit_mutation(
+            key,
+            command,
+            authority.auth_session_id.as_uuid(),
+            id,
+            descriptor,
+            monotonic_ms(),
+        ) {
+            Ok(crate::application_bridge::IdempotentSubmission::Submitted(value)) => Ok(value),
+            Ok(crate::application_bridge::IdempotentSubmission::Existing(original_request_id)) => {
+                // The bridge key identifies this transport request. The C1
+                // command itself queries the prior accepted mutation.
+                state.bridge.try_admit(
+                    key,
+                    AppCommand::QueryOutcome {
+                        original_request_id,
+                    },
+                )
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        state.bridge.try_admit(key, command)
+    };
+    let mut submission = match admission {
+        Ok(value) => value,
+        Err(error) => {
+            let code = match error {
+                AdmissionError::WrongEpoch => cm_web_protocol::WireErrorCode::StaleEpoch,
+                AdmissionError::WrongRequestKind | AdmissionError::IdempotencyConflict => {
+                    cm_web_protocol::WireErrorCode::InvalidRequest
+                }
+                AdmissionError::Duplicate | AdmissionError::Capacity => {
+                    cm_web_protocol::WireErrorCode::RateLimited
+                }
+                AdmissionError::ResourceLimit => cm_web_protocol::WireErrorCode::ResourceLimit,
+                AdmissionError::Closed => cm_web_protocol::WireErrorCode::ServiceStopping,
+            };
+            let error = wire_error(code, "request could not be admitted");
+            return send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        }
+    };
+    let _delivery = submission.delivery;
+    let received = tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
+    let Ok(Some(response)) = received else {
+        return false;
+    };
+    let (result, receipt) = match response.into_completion() {
+        Ok(value) => value,
+        Err(error) => {
+            let code = match error {
+                cm_core::application::SubmitError::QueueFull => {
+                    cm_web_protocol::WireErrorCode::RateLimited
+                }
+                cm_core::application::SubmitError::Closed => {
+                    cm_web_protocol::WireErrorCode::ServiceStopping
+                }
+                cm_core::application::SubmitError::RequestIdsExhausted
+                | cm_core::application::SubmitError::ResourceLimit => {
+                    cm_web_protocol::WireErrorCode::ResourceLimit
+                }
+            };
+            let error = wire_error(code, "application is unavailable");
+            return send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        }
+    };
+    let result = match *result {
+        Ok(result) => result,
+        Err(error) => {
+            let error = crate::wire_mapping::map_error(error, original_request_id.clone());
+            let sent = send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+    let transfer_id = match random_canonical_uuid() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let (lease_generation, control_state) = authority.current_context();
+    let mapped = match crate::wire_mapping::map_result(
+        result,
+        crate::wire_mapping::ResultContext {
+            build_id: state.package.build_id().clone(),
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation,
+            control_state,
+            transfer_id: Some(transfer_id),
+            delivery: if unknown_outcome_lookup {
+                crate::wire_mapping::ResultDelivery::UnknownOutcomeLookup
+            } else {
+                crate::wire_mapping::ResultDelivery::Reply
+            },
+            original_request_id: original_request_id.clone(),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let error = mapping_error(error, original_request_id.clone());
+            let sent = send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+
+    match mapped {
+        crate::wire_mapping::MappedResult::Inline(result) => {
+            let sent = send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                Some(result),
+                None,
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            sent
+        }
+        crate::wire_mapping::MappedResult::WorkspaceTransfer {
+            result,
+            transfer_id,
+            payload,
+        } => {
+            let Some(chunks) = queue_workspace_transfer(
+                state,
+                transfer_socket,
+                transfer_id.clone(),
+                lease_generation,
+                Some(original_request_id.clone()),
+                payload,
+            ) else {
+                return false;
+            };
+            let sent = send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                Some(result),
+                None,
+            )
+            .await;
+            if !sent {
+                return false;
+            }
+            receipt.written();
+            send_workspace_transfer(socket, state, transfer_socket, transfer_id, chunks).await
+        }
+        crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. } => false,
+    }
+}
+
+fn mapping_error(error: crate::wire_mapping::MappingError, request_id: CanonicalUuid) -> ErrorDto {
+    match error {
+        crate::wire_mapping::MappingError::Application(error) => {
+            crate::wire_mapping::map_error(error, request_id)
+        }
+        crate::wire_mapping::MappingError::Protocol(error) => {
+            let code = match error {
+                cm_web_protocol::ProtocolError::StaleEpoch => {
+                    cm_web_protocol::WireErrorCode::StaleEpoch
+                }
+                cm_web_protocol::ProtocolError::LeaseRevoked => {
+                    cm_web_protocol::WireErrorCode::LeaseRevoked
+                }
+                cm_web_protocol::ProtocolError::UnsupportedSchema => {
+                    cm_web_protocol::WireErrorCode::UnsupportedSchema
+                }
+                cm_web_protocol::ProtocolError::BuildMismatch => {
+                    cm_web_protocol::WireErrorCode::BuildMismatch
+                }
+                _ => cm_web_protocol::WireErrorCode::InvalidRequest,
+            };
+            wire_error(code, "request rejected")
+        }
+        crate::wire_mapping::MappingError::InternalContract => wire_error(
+            cm_web_protocol::WireErrorCode::InternalError,
+            "request failed",
+        ),
+    }
+}
+
+fn wire_error(code: cm_web_protocol::WireErrorCode, message: &'static str) -> ErrorDto {
+    ErrorDto {
+        code,
+        message: message.to_owned(),
+        retry: code.retry_hint(),
+        details: RequiredNullable(None),
+    }
+}
+
+async fn send_wire_reply(
+    socket: &mut WebSocket,
+    request_id: &CanonicalUuid,
+    epoch: &CanonicalUuid,
+    lease_generation: u64,
+    result: Option<ResultDto>,
+    error: Option<ErrorDto>,
+) -> bool {
+    let reply = ReplyEnvelope {
+        request_id: request_id.clone(),
+        gateway_epoch: epoch.clone(),
+        lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+        result: RequiredNullable(result),
+        error: RequiredNullable(error),
+    };
+    if reply.validate().is_err() {
+        return false;
+    }
+    let Some(text) = encode_json_bounded(&reply, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    socket.send(Message::Text(text.into())).await.is_ok()
+}
+
+fn queue_workspace_transfer(
+    state: &HttpState,
+    socket: cm_web_protocol::TransferSocketId,
+    transfer_id: CanonicalUuid,
+    lease_generation: u64,
+    request_id: Option<CanonicalUuid>,
+    payload: Vec<u8>,
+) -> Option<usize> {
+    let chunk_count = payload.len().div_ceil(MAX_BINARY_PAYLOAD_BYTES).max(1);
+    let permit = TransferPermit {
+        transfer_id,
+        kind: TransferKindDto::WorkspaceSnapshot,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::WorkspaceSnapshot,
+        request_id,
+        lease_generation,
+        session: None,
+    };
+    state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue_outbound_owned(
+            socket,
+            permit,
+            TransferPayload::new(payload),
+            monotonic_ms(),
+        )
+        .is_ok()
+        .then_some(chunk_count)
+}
+
+async fn send_workspace_transfer(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    transfer_id: CanonicalUuid,
+    chunk_count: usize,
+) -> bool {
+    for _ in 0..chunk_count {
+        let (record, bytes) = {
+            let mut transfers = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let record =
+                match transfers.prepare_outbound_record(transfer_socket, transfer_id.clone()) {
+                    Ok(value) => value,
+                    Err(_) => return false,
+                };
+            let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
+            (record, bytes)
+        };
+        if socket.send(Message::Binary(bytes)).await.is_err() {
+            let _ = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .outbound_record_failed(record, monotonic_ms());
+            return false;
+        }
+        if state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_sent(record, monotonic_ms())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let acknowledged = tokio::time::timeout(
+        Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+        async {
+            loop {
+                match socket.recv().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let mut bytes = bytes.to_vec();
+                        let progress = state
+                            .transfers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .receive_binary(
+                                transfer_socket,
+                                TransferDirection::BrowserToGateway,
+                                &mut bytes,
+                                monotonic_ms(),
+                            );
+                        if progress == Ok(TransferProgress::Acknowledged) {
+                            break true;
+                        }
+                        break false;
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        if socket.send(Message::Pong(bytes)).await.is_err() {
+                            break false;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break false,
+                    Some(Ok(Message::Text(_))) => break false,
+                }
+            }
+        },
+    )
+    .await;
+    matches!(acknowledged, Ok(true))
+}
+
+fn close_transfer_socket(state: &HttpState, socket: cm_web_protocol::TransferSocketId) {
+    let _ = state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .close_connection(socket, monotonic_ms());
+}
+
+fn random_canonical_uuid() -> Result<CanonicalUuid, ()> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    Ok(CanonicalUuid(Uuid::from_bytes(bytes)))
+}
+
+fn monotonic_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+struct BoundedJson(Vec<u8>, usize);
+
+impl std::io::Write for BoundedJson {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .0
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("bounded JSON overflow"))?;
+        if next > self.1 {
+            return Err(std::io::Error::other("bounded JSON limit reached"));
+        }
+        self.0
+            .try_reserve(bytes.len())
+            .map_err(|_| std::io::Error::other("bounded JSON allocation failed"))?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_json_bounded(value: &impl Serialize, limit: usize) -> Option<String> {
+    let mut output = BoundedJson(Vec::new(), limit);
+    serde_json::to_writer(&mut output, value).ok()?;
+    String::from_utf8(output.0).ok()
+}
+
+async fn asset(
+    State(state): State<HttpState>,
+    request: axum::http::Request<axum::body::Body>,
+) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let route = request.uri().path();
+    let Some(asset) = state.package.get(route) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_type = asset.content_type;
+    let body = if request.method() == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(Bytes::from_owner(crate::assets::AssetBody::new(asset)))
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+fn cookie_value(headers: &HeaderMap) -> Option<&str> {
+    let mut found = None;
+    for header_value in headers.get_all(header::COOKIE) {
+        let raw = header_value.to_str().ok()?;
+        for pair in raw.split(';') {
+            let (name, value) = pair.trim().split_once('=')?;
+            if name == SESSION_COOKIE_NAME {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(value);
+            }
+        }
+    }
+    found
+}
+
+fn auth_error(error: AuthError) -> Response {
+    let status =
+        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let code = match error {
+        AuthError::RateLimited | AuthError::Capacity | AuthError::Busy => {
+            WireErrorCode::RateLimited
+        }
+        AuthError::InvalidCsrf => WireErrorCode::CsrfDenied,
+        AuthError::InvalidTicket => WireErrorCode::TicketInvalid,
+        AuthError::Unauthorized => WireErrorCode::AuthFailed,
+        AuthError::RandomUnavailable | AuthError::VerifierUnavailable => {
+            WireErrorCode::InternalError
+        }
+    };
+    wire_error_response(status, code)
+}
+
+fn protocol_error(error: cm_web_protocol::ProtocolError) -> Response {
+    let status = match error {
+        cm_web_protocol::ProtocolError::MessageTooLarge
+        | cm_web_protocol::ProtocolError::ResourceLimit => StatusCode::PAYLOAD_TOO_LARGE,
+        cm_web_protocol::ProtocolError::BuildMismatch
+        | cm_web_protocol::ProtocolError::UnsupportedSchema => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    error_response(status, "invalid_request")
+}
+
+fn error_response(status: StatusCode, code: &'static str) -> Response {
+    let code = match code {
+        "origin_denied" => WireErrorCode::OriginDenied,
+        "csrf_denied" => WireErrorCode::CsrfDenied,
+        "rate_limited" => WireErrorCode::RateLimited,
+        "auth_failed" => WireErrorCode::AuthFailed,
+        _ => WireErrorCode::InvalidRequest,
+    };
+    wire_error_response(status, code)
+}
+
+fn wire_error_response(status: StatusCode, code: WireErrorCode) -> Response {
+    let body = ErrorDto {
+        code,
+        message: "request rejected".to_owned(),
+        retry: code.retry_hint(),
+        details: RequiredNullable(None),
+    };
+    (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    fn identity(value: u128) -> AuthSessionId {
+        AuthSessionId::from_uuid(Uuid::from_u128(value))
+    }
+
+    #[test]
+    fn initial_owner_is_stable_and_never_implicitly_reacquired() {
+        let lease = Arc::new(GatewayLease::new());
+        let owner_id = identity(1);
+        let first = lease.open_socket(owner_id).expect("initial socket");
+        assert_eq!(
+            first.current_context(),
+            (1, ControlStateDto::ControlledByThisBrowser)
+        );
+
+        let second = lease.open_socket(identity(2)).expect("second browser");
+        assert_eq!(
+            second.current_context(),
+            (1, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+        drop(first);
+
+        assert_eq!(
+            second.current_context(),
+            (2, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+        let reconnect = lease.open_socket(owner_id).expect("owner reconnect");
+        assert_eq!(
+            reconnect.current_context(),
+            (2, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+        drop(second);
+        drop(reconnect);
+
+        let new_login = lease.open_socket(identity(3)).expect("new login");
+        assert_eq!(
+            new_login.current_context(),
+            (2, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+    }
+}

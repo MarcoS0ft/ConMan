@@ -94,6 +94,7 @@ fn valid_asset_route_path(path: &str) -> bool {
 struct RawConfig {
     gateway_config_version: u32,
     workspace_dir: PathBuf,
+    package_dir: PathBuf,
     #[serde(default = "default_listen_addresses")]
     listen_addresses: Vec<String>,
     external_origin: String,
@@ -110,6 +111,7 @@ fn default_listen_addresses() -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub workspace_dir: PathBuf,
+    pub package_dir: PathBuf,
     pub listen_addresses: Vec<SocketAddr>,
     pub external_origin: String,
     pub external_authority: String,
@@ -136,6 +138,7 @@ impl GatewayConfig {
         }
 
         let workspace_dir = canonical_directory(&raw.workspace_dir)?;
+        let package_dir = canonical_directory(&raw.package_dir)?;
         let owner_verifier_file = canonical_file(&raw.owner_verifier_file)?;
         validate_owner_only_file(&owner_verifier_file)?;
 
@@ -164,6 +167,7 @@ impl GatewayConfig {
         let (external_origin, external_authority) = canonical_https_origin(&raw.external_origin)?;
         Ok(Self {
             workspace_dir,
+            package_dir,
             listen_addresses,
             external_origin,
             external_authority,
@@ -271,6 +275,7 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         workspace: PathBuf,
+        package: PathBuf,
         verifier: PathBuf,
     }
 
@@ -279,7 +284,9 @@ mod tests {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let root = std::env::temp_dir().join(format!("conman-gateway-config-{id}"));
             let workspace = root.join("workspace");
-            fs::create_dir_all(&workspace).expect("test fixture directory");
+            let package = root.join("package");
+            fs::create_dir_all(&workspace).expect("test fixture workspace");
+            fs::create_dir_all(&package).expect("test fixture package");
             let verifier = root.join("owner-verifier");
             fs::write(&verifier, "unused test verifier\n").expect("test verifier");
             #[cfg(unix)]
@@ -291,6 +298,7 @@ mod tests {
             Self {
                 root,
                 workspace,
+                package,
                 verifier,
             }
         }
@@ -299,10 +307,11 @@ mod tests {
             format!(
                 r#"gateway_config_version = 1
 workspace_dir = {:?}
+package_dir = {:?}
 external_origin = "https://connections.example.invalid"
 owner_verifier_file = {:?}
 {extra}"#,
-                self.workspace, self.verifier
+                self.workspace, self.package, self.verifier
             )
         }
     }
