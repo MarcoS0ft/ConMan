@@ -95,6 +95,40 @@ impl AsRef<[u8]> for AssetBody {
 }
 
 impl VerifiedPackage {
+    #[cfg(test)]
+    pub(crate) fn test_package() -> Self {
+        let build_id: BuildId =
+            serde_json::from_str(&format!("\"{}\"", "a".repeat(64))).expect("test build ID");
+        let mut assets = HashMap::new();
+        for (route, content_type, bytes) in [
+            ("/", "text/html; charset=utf-8", b"test index".as_slice()),
+            (
+                "/assets/bootstrap.js",
+                "text/javascript; charset=utf-8",
+                b"export {};".as_slice(),
+            ),
+        ] {
+            let digest = hex_sha256(bytes);
+            assets.insert(
+                route.to_owned(),
+                Arc::new(Asset {
+                    bytes: bytes.into(),
+                    content_type,
+                    etag: format!("\"{digest}\""),
+                }),
+            );
+        }
+        Self {
+            manifest: AssetManifestDto {
+                build_id: build_id.clone(),
+                schema: 1,
+                asset_hashes: Vec::new(),
+            },
+            build_id,
+            assets,
+        }
+    }
+
     pub(crate) fn load(
         root: &Path,
         expected_build: &str,

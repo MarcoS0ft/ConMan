@@ -403,10 +403,9 @@ async fn validate_host_origin(
                 .insert("content-security-policy", value);
         }
     } else {
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     let (parts, body) = response.into_parts();
     let body = body.map_frame(move |frame| {
@@ -1384,6 +1383,9 @@ async fn asset(
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    if request.uri().query().is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let route = request.uri().path();
     let Some(asset) = state.package.get(route) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1494,6 +1496,128 @@ fn wire_error_response(status: StatusCode, code: WireErrorCode) -> Response {
 #[cfg(test)]
 mod authority_tests {
     use super::*;
+    use cm_core::application::{Application, ApplicationMailbox, SubmitError};
+    use std::{
+        cell::RefCell,
+        io::{Read, Write},
+        net::TcpStream,
+        rc::Rc,
+        sync::atomic::AtomicBool,
+    };
+
+    #[derive(Clone)]
+    struct TestApplication(Rc<RefCell<ApplicationMailbox>>);
+
+    impl Application for TestApplication {
+        fn submit(
+            &self,
+            command: AppCommand,
+        ) -> Result<cm_core::application::RequestId, SubmitError> {
+            self.0.borrow_mut().accept(command)
+        }
+
+        fn try_recv(&self) -> Option<cm_core::application::AppEvent> {
+            self.0.borrow_mut().try_recv()
+        }
+    }
+
+    fn test_auth() -> AuthManager {
+        use argon2::{
+            Algorithm, Argon2, Params, Version,
+            password_hash::{PasswordHasher, SaltString},
+        };
+        let params = Params::new(65_536, 3, 4, Some(32)).unwrap();
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+        let phc = argon2
+            .hash_password(b"test only", &salt)
+            .unwrap()
+            .to_string();
+        AuthManager::new(crate::auth::PasswordVerifier::parse(&phc).unwrap())
+    }
+
+    #[tokio::test]
+    async fn served_static_route_keeps_no_cache_and_exact_etag_through_http_middleware() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let app = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
+        let (bridge, _owner) = crate::application_bridge::bridge_channel(11, app).unwrap();
+        let state = HttpState {
+            auth: test_auth(),
+            package: Arc::new(VerifiedPackage::test_package()),
+            external_origin: Arc::from("https://localhost:19443"),
+            external_authority: Arc::from("localhost:19443"),
+            bridge,
+            gateway_epoch: CanonicalUuid(uuid::Uuid::from_u128(11)),
+            lease: Arc::new(GatewayLease::new()),
+            transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            bridge_epoch: 11,
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown: shutdown_rx.clone(),
+        };
+        let connections = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+        let server = tokio::spawn(serve_listener(listener, state, shutdown_rx, connections));
+        let address_copy = address;
+        let first = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address_copy).unwrap();
+            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        }).await.unwrap();
+        let first = String::from_utf8(first).unwrap();
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(
+            first
+                .to_ascii_lowercase()
+                .contains("cache-control: no-cache\r\n"),
+            "{first}"
+        );
+        let etag = first
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("etag: ")
+                    .or_else(|| line.strip_prefix("ETag: "))
+            })
+            .unwrap()
+            .to_owned();
+
+        let address_copy = address;
+        let second = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address_copy).unwrap();
+            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        }).await.unwrap();
+        let second = String::from_utf8(second).unwrap();
+        assert!(second.starts_with("HTTP/1.1 304"), "{second}");
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("cache-control: no-cache\r\n"),
+            "{second}"
+        );
+
+        let address_copy = address;
+        let query = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address_copy).unwrap();
+            write!(stream, "GET /assets/bootstrap.js?v=1 HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        }).await.unwrap();
+        assert!(
+            String::from_utf8(query)
+                .unwrap()
+                .starts_with("HTTP/1.1 404")
+        );
+        let _ = shutdown_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
 
     fn identity(value: u128) -> AuthSessionId {
         AuthSessionId::from_uuid(Uuid::from_u128(value))
