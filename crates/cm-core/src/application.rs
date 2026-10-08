@@ -7,7 +7,7 @@ pub use snapshot::{
     WorkspaceResultOverhead, WorkspaceSnapshotBuilder,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     marker::PhantomData,
     num::NonZeroU64,
     rc::Rc,
@@ -577,7 +577,8 @@ struct NotificationBudgetState {
     records: usize,
     record_limit: usize,
     allocations: HashMap<usize, (usize, usize)>,
-    reserved_deliveries: HashSet<ReservedDeliveryKey>,
+    reserved_session_deliveries: [Option<SessionId>; 8],
+    reserved_global_delivery: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -609,7 +610,8 @@ impl NotificationBudget {
                 records: 0,
                 record_limit,
                 allocations: HashMap::with_capacity(512),
-                reserved_deliveries: HashSet::with_capacity(9),
+                reserved_session_deliveries: [None; 8],
+                reserved_global_delivery: false,
             })),
         }
     }
@@ -687,8 +689,26 @@ impl NotificationBudget {
             .state
             .lock()
             .map_err(|_| NotificationError::ResourceLimit)?;
-        if !state.reserved_deliveries.insert(key) {
-            return Err(NotificationError::ResourceLimit);
+        match key {
+            ReservedDeliveryKey::Session(id) => {
+                if state.reserved_session_deliveries.contains(&Some(id)) {
+                    return Err(NotificationError::ResourceLimit);
+                }
+                let Some(slot) = state
+                    .reserved_session_deliveries
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                else {
+                    return Err(NotificationError::ResourceLimit);
+                };
+                *slot = Some(id);
+            }
+            ReservedDeliveryKey::Global => {
+                if state.reserved_global_delivery {
+                    return Err(NotificationError::ResourceLimit);
+                }
+                state.reserved_global_delivery = true;
+            }
         }
         drop(state);
         Ok(NotificationDelivery {
@@ -717,6 +737,19 @@ impl NotificationBudget {
             .lock()
             .map_or(NOTIFICATION_BYTES, |state| state.bytes)
     }
+
+    fn can_reserve_marker(&self, id: SessionId) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            !state.reserved_session_deliveries.contains(&Some(id))
+                && state.reserved_session_deliveries.contains(&None)
+        })
+    }
+
+    fn can_reserve_global_marker(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| !state.reserved_global_delivery)
+    }
 }
 
 #[derive(Debug)]
@@ -738,7 +771,18 @@ impl Drop for NotificationCredit {
             state.records = state.records.saturating_sub(1);
         }
         if let Some(key) = self.reserved_key {
-            state.reserved_deliveries.remove(&key);
+            match key {
+                ReservedDeliveryKey::Session(id) => {
+                    if let Some(slot) = state
+                        .reserved_session_deliveries
+                        .iter_mut()
+                        .find(|slot| **slot == Some(id))
+                    {
+                        *slot = None;
+                    }
+                }
+                ReservedDeliveryKey::Global => state.reserved_global_delivery = false,
+            }
         }
         if let Some((ptr, _)) = self.allocation {
             let released = if let Some((refs, bytes)) = state.allocations.get_mut(&ptr) {
@@ -991,7 +1035,8 @@ impl OverflowSignalLane {
         {
             if overflow.generation > current.generation {
                 *current = overflow;
-            } else if overflow.generation == current.generation && overflow.action > current.action
+            } else if overflow.generation == current.generation
+                && overflow_severity(overflow.action) > overflow_severity(current.action)
             {
                 current.action = overflow.action;
             }
@@ -1438,7 +1483,9 @@ impl ApplicationMailbox {
         let marker_id = self
             .markers
             .iter()
-            .filter(|(_, slot)| slot.marker.is_some())
+            .filter(|(id, slot)| {
+                slot.marker.is_some() && self.notification_budget.can_reserve_marker(**id)
+            })
             .map(|(id, _)| *id)
             .min_by_key(|id| id.0);
         if let Some(id) = marker_id {
@@ -1464,10 +1511,18 @@ impl ApplicationMailbox {
                 .notification_budget
                 .reserved_delivery(ReservedDeliveryKey::Session(id), notification)
                 .ok()?;
-            let _ = self.try_recv();
+            if let Some(slot) = self.markers.get_mut(&id) {
+                slot.marker = None;
+                if slot.retiring {
+                    self.markers.remove(&id);
+                }
+            }
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
-        if let Some(reason) = self.global_failure {
+        if let Some(reason) = self
+            .global_failure
+            .filter(|_| self.notification_budget.can_reserve_global_marker())
+        {
             let delivery = self
                 .notification_budget
                 .reserved_delivery(
@@ -1475,7 +1530,7 @@ impl ApplicationMailbox {
                     AppNotification::ApplicationFailure { reason },
                 )
                 .ok()?;
-            let _ = self.try_recv();
+            self.global_failure = None;
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
         let queued = self.events.pop_front()?;
@@ -2239,12 +2294,121 @@ mod tests {
             })
             .unwrap();
         assert!(mailbox.try_recv_delivery().is_none());
-        assert_eq!(budget.state.lock().unwrap().reserved_deliveries.len(), 1);
+        assert_eq!(
+            budget
+                .state
+                .lock()
+                .unwrap()
+                .reserved_session_deliveries
+                .iter()
+                .flatten()
+                .count(),
+            1
+        );
         drop(receipt);
         let next = mailbox.try_recv_delivery().unwrap();
         assert!(matches!(next, ApplicationDeliveryEvent::Notification(_)));
         drop(next);
-        assert!(budget.state.lock().unwrap().reserved_deliveries.is_empty());
+        assert!(
+            budget
+                .state
+                .lock()
+                .unwrap()
+                .reserved_session_deliveries
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn held_marker_does_not_block_its_relatched_marker_or_ready_completion() {
+        let mut mailbox = ApplicationMailbox::default();
+        let id = SessionId(12);
+        mailbox.register_session_marker(id).unwrap();
+        let marker = CriticalOverflow {
+            session_id: id,
+            generation: 4,
+            action: OverflowAction::CancelSession,
+        };
+        mailbox.latch_overflow(marker).unwrap();
+        let receipt = mailbox.try_recv_delivery().unwrap();
+        mailbox
+            .latch_overflow(CriticalOverflow {
+                generation: 5,
+                ..marker
+            })
+            .unwrap();
+
+        let request = mailbox.accept(AppCommand::Bootstrap).unwrap();
+        mailbox
+            .reserve_result(request, ResultClass::Workspace)
+            .unwrap();
+        mailbox
+            .enqueue_completion(request, Err(AppError::ResourceLimit))
+            .unwrap();
+
+        let event = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(
+            event,
+            ApplicationDeliveryEvent::Completed { request_id, .. } if request_id == request
+        ));
+        assert_eq!(
+            mailbox.markers.get(&id).unwrap().marker.unwrap().generation,
+            5
+        );
+        drop(receipt);
+        let marker = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(marker, ApplicationDeliveryEvent::Notification(_)));
+    }
+
+    #[test]
+    fn detached_session_marker_receipts_remain_globally_bounded_across_id_churn() {
+        let budget = NotificationBudget::new();
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        let mut receipts = Vec::new();
+        for id in 0..8 {
+            let id = SessionId(id);
+            mailbox.register_session_marker(id).unwrap();
+            mailbox
+                .latch_overflow(CriticalOverflow {
+                    session_id: id,
+                    generation: 1,
+                    action: OverflowAction::CancelSession,
+                })
+                .unwrap();
+            receipts.push(mailbox.try_recv_delivery().unwrap());
+            mailbox.unregister_session_marker(id);
+        }
+        let extra = SessionId(99);
+        mailbox.register_session_marker(extra).unwrap();
+        mailbox
+            .latch_overflow(CriticalOverflow {
+                session_id: extra,
+                generation: 1,
+                action: OverflowAction::CancelSession,
+            })
+            .unwrap();
+        assert!(mailbox.try_recv_delivery().is_none());
+
+        mailbox
+            .reject_notification_overflow(None, Some(ApplicationFailureKind::NotificationOverflow));
+        let global = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(global, ApplicationDeliveryEvent::Notification(_)));
+        assert_eq!(
+            budget
+                .state
+                .lock()
+                .unwrap()
+                .reserved_session_deliveries
+                .iter()
+                .flatten()
+                .count(),
+            8
+        );
+        assert!(budget.state.lock().unwrap().reserved_global_delivery);
+        drop(global);
+        drop(receipts);
+        assert!(mailbox.try_recv_delivery().is_some());
     }
 
     #[test]
@@ -2256,12 +2420,12 @@ mod tests {
         let receipt = mailbox.try_recv_delivery().unwrap();
         mailbox.reject_notification_overflow(None, Some(ApplicationFailureKind::ServiceStopping));
         assert!(mailbox.try_recv_delivery().is_none());
-        assert_eq!(budget.state.lock().unwrap().reserved_deliveries.len(), 1);
+        assert!(budget.state.lock().unwrap().reserved_global_delivery);
         drop(receipt);
         let next = mailbox.try_recv_delivery().unwrap();
         assert!(matches!(next, ApplicationDeliveryEvent::Notification(_)));
         drop(next);
-        assert!(budget.state.lock().unwrap().reserved_deliveries.is_empty());
+        assert!(!budget.state.lock().unwrap().reserved_global_delivery);
     }
 
     #[test]
@@ -2300,6 +2464,29 @@ mod tests {
             }]
         );
         assert!(signals.take_worker().is_none());
+    }
+
+    #[test]
+    fn overflow_signal_severity_is_independent_of_arrival_order() {
+        for (first, second) in [
+            (OverflowAction::CancelSession, OverflowAction::ResyncSurface),
+            (OverflowAction::ResyncSurface, OverflowAction::CancelSession),
+        ] {
+            let signals = CriticalOverflowSignals::new();
+            let id = SessionId(8);
+            for action in [first, second] {
+                signals.signal_worker(CriticalOverflow {
+                    session_id: id,
+                    generation: 2,
+                    action,
+                });
+            }
+            let batch = signals.take_worker().unwrap();
+            assert_eq!(
+                batch.events.into_iter().flatten().next().unwrap().action,
+                OverflowAction::CancelSession
+            );
+        }
     }
 
     #[test]
