@@ -1,7 +1,7 @@
 use crate::generated_ui::{ConnProfile, CredFormData, GroupForm};
 use cm_core::application::{
-    AppCommand, CredentialSecretIntent, InlineSecretIntent, MutationMeta, SecretChange,
-    WorkspaceDto, WorkspaceMutation,
+    AppCommand, CredentialSecretIntent, InlineSecretIntent, LocalSettingsIntent, MutationMeta,
+    SecretChange, WorkspaceDto, WorkspaceMutation,
 };
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
@@ -562,6 +562,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             WorkspaceMutation::UpsertConnection {
                 value: connection,
                 secret_intent,
+                local_settings_intent: local_settings_intent(kind),
             },
             correlation,
         );
@@ -643,6 +644,14 @@ fn profile_settings(
                 .unwrap_or_default(),
         ),
     })
+}
+
+fn local_settings_intent(kind: ConnectionKind) -> LocalSettingsIntent {
+    if kind == ConnectionKind::LocalTerminal {
+        LocalSettingsIntent::Preserve
+    } else {
+        LocalSettingsIntent::Replace
+    }
 }
 
 fn wire_new_group(ui: &crate::AppWindow, shared: &SharedUiState) {
@@ -1545,6 +1554,14 @@ mod tests {
 
     #[test]
     fn renaming_local_profile_preserves_program_args_working_dir_and_env() {
+        assert_eq!(
+            local_settings_intent(ConnectionKind::LocalTerminal),
+            LocalSettingsIntent::Preserve
+        );
+        assert_eq!(
+            local_settings_intent(ConnectionKind::Ssh),
+            LocalSettingsIntent::Replace
+        );
         let original = LocalSettings {
             program: Some("/opt/tools/diagnostic-shell".into()),
             args: vec!["--profile".into(), "production".into()],
