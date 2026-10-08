@@ -364,15 +364,21 @@ fn wire_autodrive(ctx: &Ctx, hooks: &mut Vec<Timer>) {
                 let st = state.borrow();
                 if let Some(tab) = st.tabs.get(st.active) {
                     for ch in cmd.chars() {
-                        tab.session.send_input(SessionInput::Key(KeyEvent {
-                            key: Key::Char(ch),
-                            mods: KeyModifiers::default(),
-                        }));
+                        admit_session_input(
+                            tab.session.as_ref(),
+                            SessionInput::Key(KeyEvent {
+                                key: Key::Char(ch),
+                                mods: KeyModifiers::default(),
+                            }),
+                        );
                     }
-                    tab.session.send_input(SessionInput::Key(KeyEvent {
-                        key: Key::Enter,
-                        mods: KeyModifiers::default(),
-                    }));
+                    admit_session_input(
+                        tab.session.as_ref(),
+                        SessionInput::Key(KeyEvent {
+                            key: Key::Enter,
+                            mods: KeyModifiers::default(),
+                        }),
+                    );
                 }
             },
         );

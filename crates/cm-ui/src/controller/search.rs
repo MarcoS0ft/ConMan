@@ -154,7 +154,7 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
             return;
         };
         let offset = offset_to_show_row(last.scrollback_len, target_row);
-        tab.session.send_input(SessionInput::Scroll(offset));
+        admit_session_input(tab.session.as_ref(), SessionInput::Scroll(offset));
     } else {
         let Some(pane) = tab.extra_panes.get(target - 1) else {
             return;
@@ -163,7 +163,7 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
             return;
         };
         let offset = offset_to_show_row(last.scrollback_len, target_row);
-        pane.session.send_input(SessionInput::Scroll(offset));
+        admit_session_input(pane.session.as_ref(), SessionInput::Scroll(offset));
     }
     drop(st);
     refresh_search_ui(ui, state);
@@ -494,7 +494,9 @@ mod tests {
             cm_session::SessionStatus::Connected
         }
         fn shutdown(&self) {}
-        fn resize_px(&self, _w: u32, _h: u32) {}
+        fn try_admit(&self, _command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        }
         fn request_search_text(&self, reply: std::sync::mpsc::Sender<Vec<String>>) {
             let _ = reply.send(vec!["hello world".to_owned(), "another line".to_owned()]);
         }

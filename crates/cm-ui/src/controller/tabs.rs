@@ -772,7 +772,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
             Surface::TerminalGrid(_) => {
                 let size = util::grid_for(&tab.renderer, w, h, scale);
                 if size.cols != tab.cols || size.rows != tab.rows {
-                    tab.session.resize_cells(size.cols, size.rows);
+                    admit_session_resize_cells(tab.session.as_ref(), size.cols, size.rows);
                     tab.cols = size.cols;
                     tab.rows = size.rows;
                     tracing::debug!(
@@ -785,7 +785,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
             Surface::Framebuffer(_) => {
                 let pw = (w * scale).round().max(1.0) as u32;
                 let ph = (h * scale).round().max(1.0) as u32;
-                tab.session.resize_px(pw, ph);
+                admit_session_resize_pixels(tab.session.as_ref(), pw, ph);
             }
         }
         // Resize extra panes using their own reported dimensions.
@@ -801,7 +801,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
                 Surface::TerminalGrid(_) => {
                     let ep_size = util::grid_for(&ep.renderer, ep.surface_w, ep.surface_h, scale);
                     if ep_size.cols != ep.cols || ep_size.rows != ep.rows {
-                        ep.session.resize_cells(ep_size.cols, ep_size.rows);
+                        admit_session_resize_cells(ep.session.as_ref(), ep_size.cols, ep_size.rows);
                         ep.cols = ep_size.cols;
                         ep.rows = ep_size.rows;
                     }
@@ -811,7 +811,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
                 Surface::Framebuffer(_) => {
                     let pw = (ep.surface_w * scale).round().max(1.0) as u32;
                     let ph = (ep.surface_h * scale).round().max(1.0) as u32;
-                    ep.session.resize_px(pw, ph);
+                    admit_session_resize_pixels(ep.session.as_ref(), pw, ph);
                 }
             }
         }
@@ -822,7 +822,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cm_session::{ExitStatus, SessionInput};
+    use cm_session::ExitStatus;
 
     /// A session whose `status` is fixed at construction, for exercising
     /// [`disposition`] against every [`SessionStatus`] variant without a real
@@ -850,8 +850,9 @@ mod tests {
             self.status.clone()
         }
         fn shutdown(&self) {}
-        fn resize_px(&self, _width: u32, _height: u32) {}
-        fn send_input(&self, _input: SessionInput) {}
+        fn try_admit(&self, _command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        }
     }
 
     #[test]

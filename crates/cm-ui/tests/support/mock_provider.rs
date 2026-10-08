@@ -15,9 +15,9 @@ use cm_core::latest::{LatestSender, latest_channel};
 use cm_core::rdp::{CertVerifier, RdpAuthInput};
 use cm_core::ssh::{HostKeyVerifier, SshAuthInput};
 use cm_core::{
-    FrameUpdate, GridSnapshot, LocalSettings, MouseEvent, RdpCursor, RdpInputEvent, RdpSettings,
-    Session, SessionInput, SessionProvider, SessionSetupError, SessionStatus, SshSettings, Surface,
-    TelnetSettings, TerminalSize,
+    AdmissionResult, FrameUpdate, GridSnapshot, LocalSettings, MouseEvent, RdpCursor,
+    RdpInputEvent, RdpSettings, Session, SessionCommand, SessionInput, SessionProvider,
+    SessionSetupError, SessionStatus, SshSettings, Surface, TelnetSettings, TerminalSize,
 };
 
 type SharedCursor = Arc<Mutex<(RdpCursor, bool)>>;
@@ -113,19 +113,20 @@ impl Session for ScriptedSession {
     fn shutdown(&self) {
         self.shared.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
-    fn resize_px(&self, _width: u32, _height: u32) {}
-
-    fn send_input(&self, input: SessionInput) {
-        self.shared
-            .tagged_inputs
-            .lock()
-            .expect("ScriptedSession tagged inputs mutex poisoned")
-            .push((self.session_id, input.clone()));
-        self.shared
-            .inputs
-            .lock()
-            .expect("ScriptedSession inputs mutex poisoned")
-            .push(input);
+    fn try_admit(&self, command: SessionCommand) -> AdmissionResult {
+        if let SessionCommand::Input(input) = command {
+            self.shared
+                .tagged_inputs
+                .lock()
+                .expect("ScriptedSession tagged inputs mutex poisoned")
+                .push((self.session_id, input.clone()));
+            self.shared
+                .inputs
+                .lock()
+                .expect("ScriptedSession inputs mutex poisoned")
+                .push(input);
+        }
+        AdmissionResult::Accepted { sequence: 1 }
     }
 
     fn request_search_text(&self, reply: Sender<Vec<String>>) {

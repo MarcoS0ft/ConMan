@@ -278,13 +278,13 @@ fn wire_key_input(ctx: &Ctx) {
                 let focused = tab.pane_group.focused();
                 if focused == 0 {
                     for ev in evs {
-                        tab.session.send_input(ev);
+                        admit_session_input(tab.session.as_ref(), ev);
                     }
                 } else {
                     let ep_idx = focused - 1;
                     if let Some(ep) = tab.extra_panes.get(ep_idx) {
                         for ev in evs {
-                            ep.session.send_input(ev);
+                            admit_session_input(ep.session.as_ref(), ev);
                         }
                     }
                 }
@@ -853,10 +853,12 @@ fn scrub_pane_by_fraction(tab: &Tab, pane: i32, frac: f32) {
     let Some(snap) = snap else { return };
     let offset = fraction_to_offset(snap, frac);
     match target {
-        SessionTarget::Primary => tab.session.send_input(SessionInput::Scroll(offset)),
+        SessionTarget::Primary => {
+            admit_session_input(tab.session.as_ref(), SessionInput::Scroll(offset));
+        }
         SessionTarget::Extra(idx) => {
             if let Some(ep) = tab.extra_panes.get(idx) {
-                ep.session.send_input(SessionInput::Scroll(offset));
+                admit_session_input(ep.session.as_ref(), SessionInput::Scroll(offset));
             }
         }
     }
@@ -916,8 +918,10 @@ fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
     let Some(last) = tab.last.as_ref() else {
         return;
     };
-    tab.session
-        .send_input(SessionInput::Scroll(clamp_scroll(last, delta)));
+    admit_session_input(
+        tab.session.as_ref(),
+        SessionInput::Scroll(clamp_scroll(last, delta)),
+    );
 }
 
 fn wire_pointer(ctx: &Ctx) {
@@ -996,7 +1000,10 @@ fn wire_pointer(ctx: &Ctx) {
                                 if let Some(ev) =
                                     input::map_mouse(routed_button, routed_kind, row, col, mods)
                                 {
-                                    tab.session.send_input(SessionInput::Mouse(ev));
+                                    admit_session_input(
+                                        tab.session.as_ref(),
+                                        SessionInput::Mouse(ev),
+                                    );
                                 }
                                 if retain_capture {
                                     next_capture = Some(PointerGestureCapture {
@@ -1074,7 +1081,7 @@ fn wire_pointer(ctx: &Ctx) {
                         let events =
                             input::map_rdp_mouse(gesture_button, routed_kind, x, y, &coords);
                         if !events.is_empty() {
-                            tab.session.send_input(SessionInput::Rdp(events));
+                            admit_session_input(tab.session.as_ref(), SessionInput::Rdp(events));
                         }
                         if retain_capture {
                             next_capture = Some(PointerGestureCapture {
@@ -1113,7 +1120,10 @@ fn wire_pointer(ctx: &Ctx) {
                                 if let Some(ev) =
                                     input::map_mouse(routed_button, routed_kind, row, col, mods)
                                 {
-                                    ep.session.send_input(SessionInput::Mouse(ev));
+                                    admit_session_input(
+                                        ep.session.as_ref(),
+                                        SessionInput::Mouse(ev),
+                                    );
                                 }
                                 if retain_capture {
                                     next_capture = Some(PointerGestureCapture {
@@ -1195,7 +1205,7 @@ fn wire_pointer(ctx: &Ctx) {
                         let events =
                             input::map_rdp_mouse(gesture_button, routed_kind, x, y, &coords);
                         if !events.is_empty() {
-                            ep.session.send_input(SessionInput::Rdp(events));
+                            admit_session_input(ep.session.as_ref(), SessionInput::Rdp(events));
                         }
                         if retain_capture {
                             next_capture = Some(PointerGestureCapture {
@@ -1266,7 +1276,7 @@ fn wire_scroll(ctx: &Ctx) {
                 // mouse reporting on) — forward it as a wheel-button mouse
                 // event, exactly like earlier behavior.
                 if let Some(ev) = input::map_scroll(dy, 0, 0, 0) {
-                    tab.session.send_input(SessionInput::Mouse(ev));
+                    admit_session_input(tab.session.as_ref(), SessionInput::Mouse(ev));
                 }
                 return;
             }
@@ -1279,8 +1289,10 @@ fn wire_scroll(ctx: &Ctx) {
             } else {
                 -i64::from(WHEEL_SCROLL_LINES)
             };
-            tab.session
-                .send_input(SessionInput::Scroll(clamp_scroll(last, delta)));
+            admit_session_input(
+                tab.session.as_ref(),
+                SessionInput::Scroll(clamp_scroll(last, delta)),
+            );
         }
     });
 }
@@ -1813,9 +1825,9 @@ impl KbdInteractiveHandler for UiKbdInteractiveHandler {
 fn send_to_focused_pane(tab: &Tab, input: SessionInput) {
     let focused = tab.pane_group.focused();
     if focused == 0 {
-        tab.session.send_input(input);
+        admit_session_input(tab.session.as_ref(), input);
     } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
-        ep.session.send_input(input);
+        admit_session_input(ep.session.as_ref(), input);
     }
 }
 
@@ -1879,13 +1891,17 @@ fn wire_rdp_release_keys(ctx: &Ctx) {
             // key-ups are idempotent.
             for tab in &st.tabs {
                 if tab.kind == "RDP" {
-                    tab.session
-                        .send_input(SessionInput::Rdp(input::rdp_modifier_key_ups().into()));
+                    admit_session_input(
+                        tab.session.as_ref(),
+                        SessionInput::Rdp(input::rdp_modifier_key_ups().into()),
+                    );
                 }
                 for pane in &tab.extra_panes {
                     if pane.kind == "RDP" {
-                        pane.session
-                            .send_input(SessionInput::Rdp(input::rdp_modifier_key_ups().into()));
+                        admit_session_input(
+                            pane.session.as_ref(),
+                            SessionInput::Rdp(input::rdp_modifier_key_ups().into()),
+                        );
                     }
                 }
             }
@@ -4048,19 +4064,19 @@ fn clear_terminal_selection_if_generation(
 fn send_to_endpoint(st: &State, endpoint: cm_core::SessionEndpointId, input: SessionInput) -> bool {
     for tab in &st.tabs {
         if tab.endpoint_id == endpoint {
-            tab.session.send_input(input);
+            admit_session_input(tab.session.as_ref(), input);
             return true;
         }
         for pane in &tab.extra_panes {
             if pane.endpoint_id == endpoint {
-                pane.session.send_input(input);
+                admit_session_input(pane.session.as_ref(), input);
                 return true;
             }
         }
     }
     for detached in &st.detached {
         if detached.endpoint_id == endpoint {
-            detached.session.send_input(input);
+            admit_session_input(detached.session.as_ref(), input);
             return true;
         }
     }

@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use cm_core::terminal::{GridSnapshot, TerminalSize};
 use cm_core::{
-    AppStateService, LocalSettings, RdpSettings, SessionProvider, SettingsService, SshSettings,
-    TelnetSettings,
+    AdmissionResult, AppStateService, LocalSettings, RdpSettings, SessionCommand, SessionInput,
+    SessionProvider, SettingsService, SshSettings, TelnetSettings,
 };
 use cm_session::{CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SshAuthInput};
 use cm_update::{UpdateHandle, UpdateSnapshot};
@@ -60,6 +60,53 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// Initial grid size before the surface reports its real dimensions.
 const INITIAL_SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
+
+/// Submit one ordered operation to a live session and make bounded-admission
+/// failures observable in logs instead of silently dropping input or resize.
+pub(super) fn admit_session_command(
+    session: &dyn Session,
+    command: SessionCommand,
+) -> AdmissionResult {
+    let result = session.try_admit(command);
+    match result {
+        AdmissionResult::Accepted { .. } => {}
+        AdmissionResult::Full => tracing::warn!("session command dropped: bounded queue is full"),
+        AdmissionResult::ResourceLimit { limit_bytes } => {
+            tracing::warn!(
+                limit_bytes,
+                "session command dropped: payload limit exceeded"
+            );
+        }
+        AdmissionResult::Unsupported { command, session } => {
+            tracing::warn!(?command, ?session, "session command is unsupported");
+        }
+        AdmissionResult::Closed => tracing::warn!("session command dropped: session is closed"),
+        AdmissionResult::SequenceExhausted => {
+            tracing::error!("session command dropped: sequence space exhausted");
+        }
+    }
+    result
+}
+
+pub(super) fn admit_session_input(session: &dyn Session, input: SessionInput) -> AdmissionResult {
+    admit_session_command(session, SessionCommand::Input(input))
+}
+
+pub(super) fn admit_session_resize_cells(
+    session: &dyn Session,
+    cols: u16,
+    rows: u16,
+) -> AdmissionResult {
+    admit_session_command(session, SessionCommand::ResizeCells { cols, rows })
+}
+
+pub(super) fn admit_session_resize_pixels(
+    session: &dyn Session,
+    width: u32,
+    height: u32,
+) -> AdmissionResult {
+    admit_session_command(session, SessionCommand::ResizePixels { width, height })
+}
 
 /// Where an SSH tab's auth material comes from, for reconnect.
 ///

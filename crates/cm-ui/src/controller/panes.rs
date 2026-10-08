@@ -103,11 +103,11 @@ pub(super) fn broadcast_fan_out(tab: &Tab, evs: &[SessionInput]) {
     for id in targets {
         if id == 0 {
             for ev in evs {
-                tab.session.send_input(ev.clone());
+                admit_session_input(tab.session.as_ref(), ev.clone());
             }
         } else if let Some(ep) = tab.extra_panes.get(id - 1) {
             for ev in evs {
-                ep.session.send_input(ev.clone());
+                admit_session_input(ep.session.as_ref(), ev.clone());
             }
         }
     }
@@ -818,7 +818,7 @@ fn settle_split_incumbent(
             Surface::TerminalGrid(_) => {
                 let size = util::grid_for(&tab.renderer, pane_w, pane_h, scale);
                 if size.cols != tab.cols || size.rows != tab.rows {
-                    tab.session.resize_cells(size.cols, size.rows);
+                    admit_session_resize_cells(tab.session.as_ref(), size.cols, size.rows);
                     tab.cols = size.cols;
                     tab.rows = size.rows;
                 }
@@ -826,7 +826,7 @@ fn settle_split_incumbent(
             Surface::Framebuffer(_) => {
                 let pw = (pane_w * scale).round().max(1.0) as u32;
                 let ph = (pane_h * scale).round().max(1.0) as u32;
-                tab.session.resize_px(pw, ph);
+                admit_session_resize_pixels(tab.session.as_ref(), pw, ph);
             }
         }
         return;
@@ -842,7 +842,7 @@ fn settle_split_incumbent(
         Surface::TerminalGrid(_) => {
             let size = util::grid_for(&ep.renderer, pane_w, pane_h, scale);
             if size.cols != ep.cols || size.rows != ep.rows {
-                ep.session.resize_cells(size.cols, size.rows);
+                admit_session_resize_cells(ep.session.as_ref(), size.cols, size.rows);
                 ep.cols = size.cols;
                 ep.rows = size.rows;
             }
@@ -850,7 +850,7 @@ fn settle_split_incumbent(
         Surface::Framebuffer(_) => {
             let pw = (pane_w * scale).round().max(1.0) as u32;
             let ph = (pane_h * scale).round().max(1.0) as u32;
-            ep.session.resize_px(pw, ph);
+            admit_session_resize_pixels(ep.session.as_ref(), pw, ph);
         }
     }
 }
@@ -1830,15 +1830,17 @@ mod tests {
             SessionStatus::Connected
         }
         fn shutdown(&self) {}
-        fn resize_px(&self, _width: u32, _height: u32) {}
-        fn resize_cells(&self, cols: u16, rows: u16) {
-            self.resized
-                .lock()
-                .unwrap()
-                .push(TerminalSize { cols, rows });
-        }
-        fn send_input(&self, input: SessionInput) {
-            self.sent.lock().unwrap().push(input);
+        fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            match command {
+                cm_core::SessionCommand::Input(input) => self.sent.lock().unwrap().push(input),
+                cm_core::SessionCommand::ResizeCells { cols, rows } => self
+                    .resized
+                    .lock()
+                    .unwrap()
+                    .push(TerminalSize { cols, rows }),
+                cm_core::SessionCommand::ResizePixels { .. } => {}
+            }
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
         }
     }
 
