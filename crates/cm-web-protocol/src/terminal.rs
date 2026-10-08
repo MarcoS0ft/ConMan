@@ -232,8 +232,9 @@ pub fn encode_terminal_snapshot(
 /// supplies the exact cell count and an indexed view so no intermediate cell
 /// vector or grapheme copies are required. Header, cell and output limits are
 /// the same as [`encode_terminal_snapshot`]. The indexed view must return the
-/// same cells on both traversals; changes are rejected rather than allowing
-/// the second pass to exceed the preflight size.
+/// same cells on both traversals. A changed total length is rejected; same-
+/// length changes are the caller's responsibility, so callers should expose a
+/// stable borrowed slice/view for the duration of this call.
 pub fn encode_terminal_snapshot_borrowed<'a>(
     header: TerminalSnapshotHeader,
     cell_count: usize,
