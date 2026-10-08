@@ -219,14 +219,10 @@ impl LocalTerminalSession {
             .map_err(SessionError::Thread)?;
 
         // Wait for the owner thread to construct the engine (or report failure).
-        let cancel_child = Arc::clone(&child);
         let cancel_admission = admission.clone();
         let cancel_remote = remote.clone();
         let cancel_control = control_tx.clone();
         let cancellation = SessionCancelHandle::new(move || {
-            if let Ok(mut child) = cancel_child.lock() {
-                let _ = child.kill();
-            }
             cancel_admission.close();
             cancel_remote.close();
             let _ = cancel_control.send(Msg::Shutdown);
@@ -245,25 +241,17 @@ impl LocalTerminalSession {
                 exit_logged: std::sync::atomic::AtomicBool::new(false),
             }),
             Ok(Err(engine_err)) => {
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
-                }
+                kill_child(&child);
                 let _ = reader_handle.join();
                 let _ = owner_handle.join();
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.wait();
-                }
+                wait_child(&child);
                 Err(SessionError::Engine(engine_err))
             }
             Err(_) => {
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
-                }
+                kill_child(&child);
                 let _ = reader_handle.join();
                 let _ = owner_handle.join();
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.wait();
-                }
+                wait_child(&child);
                 Err(SessionError::EngineStartup)
             }
         }
@@ -305,6 +293,7 @@ impl Drop for LocalTerminalSession {
         if already_done {
             return;
         }
+        kill_child(&self.child);
         self.cancellation.cancel();
     }
 }
@@ -348,6 +337,7 @@ impl Session for LocalTerminalSession {
     }
 
     fn shutdown(&self) {
+        kill_child(&self.child);
         self.cancellation.cancel();
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
@@ -355,9 +345,7 @@ impl Session for LocalTerminalSession {
         if let Some(h) = self.reader_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
         }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.wait();
-        }
+        wait_child(&self.child);
     }
 
     fn cancel_handle(&self) -> &SessionCancelHandle {
@@ -371,6 +359,18 @@ impl Session for LocalTerminalSession {
 
     fn request_search_text(&self, reply: Sender<Vec<String>>) {
         let _ = self.control_tx.send(Msg::QueryBuffer(reply));
+    }
+}
+
+fn kill_child(child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
+    if let Ok(mut child) = child.lock() {
+        let _ = child.kill();
+    }
+}
+
+fn wait_child(child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
+    if let Ok(mut child) = child.lock() {
+        let _ = child.wait();
     }
 }
 
@@ -496,6 +496,39 @@ mod tests {
             "expected shell output in the grid"
         );
         Session::shutdown(&session);
+    }
+
+    #[test]
+    fn cancellation_handle_does_not_wait_for_local_child_lock_and_shutdown_reaps() {
+        let session = LocalTerminalSession::spawn(
+            &sh(&["-c", "sleep 30"]),
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+        )
+        .expect("spawn");
+        let child_guard = session.child.lock().expect("child lock");
+        let cancellation = session.cancel_handle().clone();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let cancel_thread = thread::spawn(move || {
+            cancellation.cancel();
+            let _ = returned_tx.send(());
+        });
+
+        let returned_without_child_lock =
+            returned_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        drop(child_guard);
+        if !returned_without_child_lock {
+            returned_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("cancel callback should complete after child lock release");
+        }
+        cancel_thread.join().expect("cancel thread");
+        session.shutdown();
+        assert!(
+            returned_without_child_lock,
+            "cancel handle locked the child"
+        );
+        assert!(session.exit_status().is_some(), "shutdown reaps the child");
     }
 
     #[test]
