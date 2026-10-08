@@ -183,7 +183,12 @@ impl StagingCredit {
     }
 }
 
-/// An allocation paired with its staging credit; cloning preserves one charge.
+/// An allocation owned by this wrapper and paired with its staging credit.
+///
+/// The value is placed in an internal `Arc`, which is never exposed. Cloning
+/// the wrapper therefore preserves the credit with every wrapper-owned alias.
+/// Callers must not put independently shared allocations inside `T` or attach
+/// one credit to multiple allocations.
 #[derive(Debug)]
 pub struct StagedArc<T> {
     value: Arc<T>,
@@ -191,16 +196,15 @@ pub struct StagedArc<T> {
 }
 
 impl<T> StagedArc<T> {
-    pub fn new(value: Arc<T>, credit: StagingCredit) -> Self {
-        Self { value, credit }
+    pub fn new(value: T, credit: StagingCredit) -> Self {
+        Self {
+            value: Arc::new(value),
+            credit,
+        }
     }
 
     pub fn credit(&self) -> &StagingCredit {
         &self.credit
-    }
-
-    pub fn as_arc(&self) -> &Arc<T> {
-        &self.value
     }
 }
 
@@ -281,7 +285,7 @@ mod tests {
     fn staged_arc_aliases_share_one_charge_until_last_drop() {
         let budget = StreamStagingBudget::with_limit(8);
         let credit = budget.try_reserve(8).unwrap().commit();
-        let staged = StagedArc::new(Arc::new(String::from("snapshot")), credit);
+        let staged = StagedArc::new(String::from("snapshot"), credit);
         let alias = staged.clone();
         drop(staged);
         assert_eq!(budget.used_bytes(), 8);
