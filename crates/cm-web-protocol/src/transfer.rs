@@ -19,6 +19,8 @@ pub const BINARY_RECORD_HEADER_BYTES: usize = 60;
 pub const MAX_BINARY_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_BINARY_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_TRANSFER_CHUNKS: u32 = 64;
+pub const MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_TERMINAL_SNAPSHOT_CHUNKS: u32 = 256;
 const BINARY_MAGIC: [u8; 4] = *b"CMW2";
 const FLAG_DATA_NON_FINAL: u8 = 0x00;
 const FLAG_DATA_FINAL: u8 = 0x01;
@@ -35,12 +37,14 @@ pub enum TransferKindDto {
     SecretSshKey,
     SecretSshPassphrase,
     WorkspaceSnapshot,
+    TerminalSnapshot,
 }
 
 impl TransferKindDto {
     pub const fn max_total_bytes(self) -> usize {
         match self {
             Self::Import | Self::Export | Self::WorkspaceSnapshot => 16 * 1024 * 1024,
+            Self::TerminalSnapshot => crate::MAX_TERMINAL_SNAPSHOT_BYTES,
             Self::ClipboardText => 1024 * 1024,
             Self::SecretPassword | Self::SecretSshKey | Self::SecretSshPassphrase => 64 * 1024,
         }
@@ -55,6 +59,7 @@ impl TransferKindDto {
             Self::SecretSshKey => 0x05,
             Self::SecretSshPassphrase => 0x06,
             Self::WorkspaceSnapshot => 0x07,
+            Self::TerminalSnapshot => 0x08,
         }
     }
 
@@ -67,7 +72,22 @@ impl TransferKindDto {
             0x05 => Ok(Self::SecretSshKey),
             0x06 => Ok(Self::SecretSshPassphrase),
             0x07 => Ok(Self::WorkspaceSnapshot),
+            0x08 => Ok(Self::TerminalSnapshot),
             _ => Err(BinaryRecordError::UnknownKind),
+        }
+    }
+
+    pub const fn max_chunk_bytes(self) -> usize {
+        match self {
+            Self::TerminalSnapshot => MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES,
+            _ => MAX_BINARY_PAYLOAD_BYTES,
+        }
+    }
+
+    pub const fn max_chunks(self) -> u32 {
+        match self {
+            Self::TerminalSnapshot => MAX_TERMINAL_SNAPSHOT_CHUNKS,
+            _ => MAX_TRANSFER_CHUNKS,
         }
     }
 
@@ -86,7 +106,10 @@ impl TransferKindDto {
     }
 
     const fn allows_download(self) -> bool {
-        matches!(self, Self::Export | Self::WorkspaceSnapshot)
+        matches!(
+            self,
+            Self::Export | Self::WorkspaceSnapshot | Self::TerminalSnapshot
+        )
     }
 
     const fn is_secret(self) -> bool {
@@ -198,7 +221,7 @@ pub fn parse_binary_record(
     }
 
     let payload_len = read_u32(header, 8) as usize;
-    if payload_len > MAX_BINARY_PAYLOAD_BYTES {
+    if payload_len > kind.max_chunk_bytes() {
         return Err(BinaryRecordError::InvalidPayloadLength);
     }
     let expected_message_len = BINARY_RECORD_HEADER_BYTES
@@ -260,13 +283,13 @@ fn validate_record(
     payload_len: usize,
     direction: TransferDirection,
 ) -> Result<(), BinaryRecordError> {
-    if payload_len > MAX_BINARY_PAYLOAD_BYTES {
+    if payload_len > header.kind.max_chunk_bytes() {
         return Err(BinaryRecordError::InvalidPayloadLength);
     }
     match header.record_type {
         BinaryRecordType::Data { final_chunk } => {
             validate_direction(header.kind, direction)?;
-            if header.chunk_count == 0 || header.chunk_count > MAX_TRANSFER_CHUNKS {
+            if header.chunk_count == 0 || header.chunk_count > header.kind.max_chunks() {
                 return Err(BinaryRecordError::InvalidChunkCount);
             }
             if header.chunk_index >= header.chunk_count {
@@ -277,7 +300,8 @@ fn validate_record(
             {
                 return Err(BinaryRecordError::InvalidTotalBytes);
             }
-            let expected_count = total.div_ceil(MAX_BINARY_PAYLOAD_BYTES).max(1);
+            let max_chunk_bytes = header.kind.max_chunk_bytes();
+            let expected_count = total.div_ceil(max_chunk_bytes).max(1);
             if expected_count != header.chunk_count as usize {
                 return Err(BinaryRecordError::InvalidChunkCount);
             }
@@ -286,9 +310,9 @@ fn validate_record(
                 return Err(BinaryRecordError::InvalidFlags);
             }
             let expected_len = if should_be_final {
-                total - MAX_BINARY_PAYLOAD_BYTES * (header.chunk_count as usize - 1)
+                total - max_chunk_bytes * (header.chunk_count as usize - 1)
             } else {
-                MAX_BINARY_PAYLOAD_BYTES
+                max_chunk_bytes
             };
             if expected_len != payload_len {
                 return Err(BinaryRecordError::InvalidPayloadLength);
@@ -406,6 +430,7 @@ pub enum TransferConsumer {
     SecretSshKey,
     SecretSshPassphrase,
     WorkspaceSnapshot,
+    TerminalSurface,
 }
 
 impl TransferConsumer {
@@ -428,6 +453,7 @@ impl TransferConsumer {
                     TransferKindDto::SecretSshPassphrase
                 )
                 | (Self::WorkspaceSnapshot, TransferKindDto::WorkspaceSnapshot)
+                | (Self::TerminalSurface, TransferKindDto::TerminalSnapshot)
         )
     }
 
@@ -438,6 +464,7 @@ impl TransferConsumer {
                 | Self::ClipboardPaste
                 | Self::RdpClipboardPublish
                 | Self::RemoteClipboardOffer
+                | Self::TerminalSurface
         )
     }
 }
@@ -540,28 +567,46 @@ impl fmt::Debug for ExpirationBatch {
 }
 
 /// Immutable single-owner payload. No Debug/Clone or raw Vec extraction is
-/// provided; bytes are zeroized on drop.
-pub struct TransferPayload(Zeroizing<Vec<u8>>);
+/// provided; bytes are zeroized on drop. An optional opaque retention guard
+/// moves with the allocation and is dropped with it on every terminal path.
+pub struct TransferPayload {
+    bytes: Zeroizing<Vec<u8>>,
+    _retention: Option<Box<dyn Send + Sync + 'static>>,
+}
 
 impl TransferPayload {
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self {
+            bytes: Zeroizing::new(bytes),
+            _retention: None,
+        }
+    }
+
+    /// Own `bytes` without copying and retain an opaque accounting guard for
+    /// exactly the same lifetime. The caller must reserve before allocating
+    /// `bytes` and include this fixed owner metadata in its stream budget.
+    /// The guard is never exposed, cloned, or copied by the protocol layer.
+    pub fn new_with_retention(bytes: Vec<u8>, retention: Box<dyn Send + Sync + 'static>) -> Self {
+        Self {
+            bytes: Zeroizing::new(bytes),
+            _retention: Some(retention),
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_slice()
+        self.bytes.as_slice()
     }
 
     fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.bytes.capacity()
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bytes.is_empty()
     }
 }
 
@@ -931,6 +976,56 @@ impl TransferRegistry {
         }
     }
 
+    /// Inspect terminal-surface bytes while an inbound terminal permit is
+    /// complete and awaiting its presentation-gated ACK. The closure borrows
+    /// the registry-owned payload directly; encoded bytes are not copied or
+    /// handed off. All captured connection, lease, session, kind, consumer,
+    /// state, and absolute-deadline predicates are checked before inspection.
+    // Keep the full authority tuple explicit at the borrowed inspection boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_terminal_surface<T>(
+        &self,
+        socket: TransferSocketId,
+        transfer_id: &CanonicalUuid,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        session: &TransferSessionBinding,
+        now_ms: u64,
+        inspect: impl FnOnce(&[u8], usize) -> T,
+    ) -> Result<T, TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if socket_state.context.endpoint != TransferEndpoint::Browser
+            || &socket_state.context.gateway_epoch != gateway_epoch
+            || socket_state.context.lease_generation != lease_generation
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let index = self
+            .find_permit(socket, transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.permit.kind != TransferKindDto::TerminalSnapshot
+            || entry.permit.consumer != TransferConsumer::TerminalSurface
+            || entry.permit.direction != TransferDirection::GatewayToBrowser
+            || entry.permit.lease_generation != lease_generation
+            || entry.permit.session.as_ref() != Some(session)
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        if entry.state != PermitState::AckPending {
+            return Err(TransferError::NotReady);
+        }
+        if now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS {
+            return Err(TransferError::Expired);
+        }
+        let payload = entry.payload.as_ref().ok_or(TransferError::NotReady)?;
+        Ok(inspect(payload.as_bytes(), payload.capacity()))
+    }
+
     pub fn open_connection(
         &mut self,
         context: TransferSocketContext,
@@ -1126,14 +1221,14 @@ impl TransferRegistry {
                     let entry = self.permits[permit_index].as_mut().expect("permit exists");
                     let payload = entry.payload.as_mut().expect("assembling payload exists");
                     if payload
-                        .0
+                        .bytes
                         .len()
                         .checked_add(record.payload().len())
                         .is_none_or(|length| length > declared)
                     {
                         return Err(TransferError::ProtocolViolation);
                     }
-                    payload.0.extend_from_slice(record.payload());
+                    payload.bytes.extend_from_slice(record.payload());
                     entry.next_chunk += 1;
                     entry.last_progress_ms = now_ms;
                     if entry.next_chunk == entry.chunk_count {
@@ -1363,7 +1458,7 @@ impl TransferRegistry {
             .find_permit(socket, &permit.transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
         let total_bytes = size as u32;
-        let chunk_count = (size.div_ceil(MAX_BINARY_PAYLOAD_BYTES)).max(1) as u32;
+        let chunk_count = (size.div_ceil(permit.kind.max_chunk_bytes())).max(1) as u32;
         let entry = self.permits[index].as_mut().expect("permit exists");
         entry.queued_for_send = Some(payload);
         entry.state = PermitState::CompleteAwaitingAck;
@@ -1409,8 +1504,9 @@ impl TransferRegistry {
         if socket_state.send_seq[send_direction] == u32::MAX {
             return Err(TransferError::ProtocolViolation);
         }
-        let start = entry.next_chunk as usize * MAX_BINARY_PAYLOAD_BYTES;
-        let end = (start + MAX_BINARY_PAYLOAD_BYTES).min(payload.len());
+        let chunk_bytes = entry.permit.kind.max_chunk_bytes();
+        let start = entry.next_chunk as usize * chunk_bytes;
+        let end = (start + chunk_bytes).min(payload.len());
         let chunk = &payload.as_bytes()[start..end];
         let final_chunk = entry.next_chunk + 1 == entry.chunk_count;
         let transfer_direction = entry.permit.direction;
@@ -1992,5 +2088,211 @@ impl fmt::Debug for PreparedTransferRecord {
                 &format_args!("<redacted: {} bytes>", self.bytes.len()),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(value: &str) -> CanonicalUuid {
+        serde_json::from_str(&format!("\"00000000-0000-4000-8000-{value}\"")).unwrap()
+    }
+
+    fn terminal_registry(
+        now_ms: u64,
+    ) -> (
+        TransferRegistry,
+        TransferSocketId,
+        CanonicalUuid,
+        TransferSessionBinding,
+    ) {
+        let epoch = id("000000000001");
+        let session = TransferSessionBinding {
+            session_id: id("000000000002"),
+            generation: 9,
+        };
+        let transfer = id("000000000003");
+        let mut registry = TransferRegistry::new();
+        let socket = registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: epoch.clone(),
+                lease_generation: 4,
+            })
+            .unwrap();
+        registry
+            .register_permit(
+                socket,
+                TransferPermit {
+                    transfer_id: transfer.clone(),
+                    kind: TransferKindDto::TerminalSnapshot,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::TerminalSurface,
+                    request_id: None,
+                    lease_generation: 4,
+                    session: Some(session.clone()),
+                },
+                now_ms,
+            )
+            .unwrap();
+        (registry, socket, transfer, session)
+    }
+
+    fn complete_terminal(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        transfer: &CanonicalUuid,
+        now_ms: u64,
+    ) {
+        let epoch = id("000000000001");
+        let payload = b"terminal-payload";
+        let header = BinaryRecordHeader {
+            kind: TransferKindDto::TerminalSnapshot,
+            record_type: BinaryRecordType::Data { final_chunk: true },
+            record_seq: 0,
+            gateway_epoch: epoch,
+            transfer_id: transfer.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            total_bytes: payload.len() as u32,
+        };
+        let prefix =
+            encode_binary_record_header(&header, payload, TransferDirection::GatewayToBrowser)
+                .unwrap();
+        let mut message = prefix.to_vec();
+        message.extend_from_slice(payload);
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut message,
+                now_ms,
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+    }
+
+    #[test]
+    fn terminal_chunk_limits_do_not_change_other_transfer_limits() {
+        let mut terminal = BinaryRecordHeader {
+            kind: TransferKindDto::TerminalSnapshot,
+            record_type: BinaryRecordType::Data { final_chunk: false },
+            record_seq: 0,
+            gateway_epoch: id("000000000001"),
+            transfer_id: id("000000000003"),
+            chunk_index: 0,
+            chunk_count: 256,
+            total_bytes: 16 * 1024 * 1024,
+        };
+        assert!(
+            encode_binary_record_header(
+                &terminal,
+                &vec![0; MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES],
+                TransferDirection::GatewayToBrowser
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            encode_binary_record_header(
+                &terminal,
+                &vec![0; MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES + 1],
+                TransferDirection::GatewayToBrowser
+            ),
+            Err(BinaryRecordError::InvalidPayloadLength)
+        );
+        terminal.kind = TransferKindDto::WorkspaceSnapshot;
+        terminal.chunk_count = 64;
+        terminal.total_bytes = 16 * 1024 * 1024;
+        assert!(
+            encode_binary_record_header(
+                &terminal,
+                &vec![0; MAX_BINARY_PAYLOAD_BYTES],
+                TransferDirection::GatewayToBrowser
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn terminal_payload_inspection_requires_exact_ack_pending_authority_and_deadline() {
+        let (mut registry, socket, transfer, session) = terminal_registry(100);
+        let epoch = id("000000000001");
+        assert_eq!(
+            registry.inspect_terminal_surface(
+                socket,
+                &transfer,
+                &epoch,
+                4,
+                &session,
+                101,
+                |_, _| (),
+            ),
+            Err(TransferError::NotReady)
+        );
+        complete_terminal(&mut registry, socket, &transfer, 200);
+        let mut inspected = false;
+        let wrong_epoch = id("000000000009");
+        assert_eq!(
+            registry.inspect_terminal_surface(
+                socket,
+                &transfer,
+                &wrong_epoch,
+                4,
+                &session,
+                201,
+                |_, _| inspected = true,
+            ),
+            Err(TransferError::AuthorityChanged)
+        );
+        assert!(!inspected);
+        assert_eq!(
+            registry.inspect_terminal_surface(
+                socket,
+                &transfer,
+                &epoch,
+                5,
+                &session,
+                201,
+                |_, _| { inspected = true },
+            ),
+            Err(TransferError::AuthorityChanged)
+        );
+        let stale_session = TransferSessionBinding {
+            session_id: session.session_id.clone(),
+            generation: session.generation + 1,
+        };
+        assert_eq!(
+            registry.inspect_terminal_surface(
+                socket,
+                &transfer,
+                &epoch,
+                4,
+                &stale_session,
+                201,
+                |_, _| inspected = true,
+            ),
+            Err(TransferError::AuthorityChanged)
+        );
+        assert!(!inspected);
+        assert_eq!(
+            registry.inspect_terminal_surface(
+                socket,
+                &transfer,
+                &epoch,
+                4,
+                &session,
+                30_100,
+                |_, _| inspected = true,
+            ),
+            Err(TransferError::Expired)
+        );
+        assert!(!inspected);
+        let bytes = registry
+            .inspect_terminal_surface(socket, &transfer, &epoch, 4, &session, 202, |bytes, _| {
+                bytes.to_vec()
+            })
+            .unwrap();
+        assert_eq!(bytes, b"terminal-payload");
     }
 }

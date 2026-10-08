@@ -4,22 +4,24 @@
 //! is the only C1 queue; WebSocket callbacks only parse, validate, and enqueue
 //! bounded mailbox events. The shared UI root owns the sole 16 ms poll.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
+use cm_core::GridSnapshot;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppField, AppNotification, AppResult, Application,
     ApplicationControl, ApplicationFailureKind, ApplicationMailbox, Capability, ChallengeId,
     MutationOutcome, MutationResult, RequestId, SessionId, SubmitError, WorkspaceMutation,
     WorkspaceRevision,
 };
+use cm_core::{StagingCredit, StagingReservation, StreamStagingBudget};
 use cm_web_protocol::{
     AppFieldDto, ApplicationFailureKindDto, CanonicalUuid, CommandDto, CommandEnvelope,
     CredentialDto, CredentialFolderDto, CredentialRefDto, CredentialSecretIntentDto, DecimalI64,
     DecimalU64, ErrorDetailsDto, GroupDto, InlineSecretIntentDto, MutationOutcomeDto,
     MutationResultDto, NotificationDto, NotificationEnvelope, ReplyEnvelope, RequiredNullable,
     ResultDto, SecretChangeDto, TransferConsumer, TransferDirection, TransferKindDto,
-    TransferPermit, TransferRegistry, TransferSocketId, WorkspaceMutationDto, parse_notification,
-    parse_reply, parse_strict, serialize_control,
+    TransferPermit, TransferRegistry, TransferSessionBinding, TransferSocketId,
+    WorkspaceMutationDto, parse_notification, parse_reply, parse_strict, serialize_control,
 };
 
 use crate::application_mapping;
@@ -29,6 +31,9 @@ const MAX_PENDING: usize = 64;
 // active challenge per exact session generation; its separate 17-entry
 // generation history is not retained by this browser active-state map.
 const MAX_ACTIVE_CHALLENGES: usize = 8;
+const PENDING_TERMINAL_OWNER_BYTES: usize = std::mem::size_of::<PendingTerminalSurface>();
+pub(crate) const PRESENTED_TERMINAL_OWNER_BYTES: usize =
+    std::mem::size_of::<PresentedTerminalSurface>();
 
 /// Minimal synchronous transport surface. Browser methods are invoked on the
 /// JS event-loop thread; test transports can capture exact JSON bytes.
@@ -38,6 +43,7 @@ pub(crate) trait BrowserTransport {
     fn send_binary(&self, bytes: &[u8]) -> bool;
     fn random_uuid(&self) -> Option<CanonicalUuid>;
     fn now_ms(&self) -> u64;
+    fn close(&self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +69,25 @@ struct PendingWorkspace {
     expected_revision: WorkspaceRevision,
 }
 
+#[derive(Debug)]
+struct PendingTerminalSurface {
+    local_session_id: SessionId,
+    wire_session_id: CanonicalUuid,
+    generation: u64,
+    surface_sequence: u64,
+    snapshot: Option<Arc<GridSnapshot>>,
+    raw_reservation: Option<StagingReservation>,
+    raw_credit: Option<StagingCredit>,
+    decoded_credit: Option<StagingCredit>,
+}
+
+struct PresentedTerminalSurface {
+    local_session_id: SessionId,
+    generation: u64,
+    snapshot: Arc<GridSnapshot>,
+    _decoded_credit: StagingCredit,
+}
+
 struct MappedCommand {
     command: CommandDto,
     expected_revision: Option<DecimalU64>,
@@ -79,6 +104,10 @@ struct Shared {
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
+    terminal_surfaces: HashMap<CanonicalUuid, PendingTerminalSurface>,
+    presented_terminal_surfaces: HashMap<CanonicalUuid, PresentedTerminalSurface>,
+    last_surface_sequence: HashMap<CanonicalUuid, (u64, u64)>,
+    stream_budget: StreamStagingBudget,
     next_challenge_id: u64,
     next_session_id: u64,
     gateway_epoch: CanonicalUuid,
@@ -108,6 +137,9 @@ impl std::fmt::Debug for BrowserApplication {
 }
 
 impl BrowserApplication {
+    // Keep independently validated bootstrap, connection, transfer, and
+    // shared-budget state explicit at this construction boundary.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         bootstrap: cm_core::application::BootstrapDto,
         session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
@@ -116,6 +148,7 @@ impl BrowserApplication {
         transport: Rc<dyn BrowserTransport>,
         transfers: Rc<RefCell<TransferRegistry>>,
         socket: TransferSocketId,
+        stream_budget: StreamStagingBudget,
     ) -> Rc<Self> {
         let next_session_id = session_ids
             .values()
@@ -131,6 +164,10 @@ impl BrowserApplication {
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 session_ids,
                 challenge_ids: HashMap::new(),
+                terminal_surfaces: HashMap::new(),
+                presented_terminal_surfaces: HashMap::new(),
+                last_surface_sequence: HashMap::new(),
+                stream_budget,
                 next_challenge_id: 1,
                 next_session_id,
                 gateway_epoch,
@@ -179,6 +216,318 @@ impl BrowserApplication {
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         self.shared.borrow_mut().workspace_revision = workspace.revision;
         self.enqueue_completion(pending.local_id, Ok(AppResult::Workspace(workspace)))
+    }
+
+    pub(crate) fn terminal_surface_binding(
+        &self,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<TransferSessionBinding, WireAdapterError> {
+        let shared = self.shared.borrow();
+        let pending = shared
+            .terminal_surfaces
+            .get(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.snapshot.is_some()
+            || shared
+                .session_ids
+                .get(&pending.wire_session_id)
+                .is_none_or(|(_, generation)| *generation != pending.generation)
+        {
+            return Err(WireAdapterError::StaleConnection);
+        }
+        Ok(TransferSessionBinding {
+            session_id: pending.wire_session_id.clone(),
+            generation: pending.generation,
+        })
+    }
+
+    /// Reserve the declared inbound byte extent before TransferRegistry makes
+    /// its payload allocation. The reservation stays in the pending surface
+    /// slot until the completed allocation's actual capacity is known.
+    pub(crate) fn reserve_terminal_payload(
+        &self,
+        transfer_id: &CanonicalUuid,
+        declared_bytes: usize,
+    ) -> Result<(), WireAdapterError> {
+        let mut shared = self.shared.borrow_mut();
+        let budget = shared.stream_budget.clone();
+        let pending = shared
+            .terminal_surfaces
+            .get_mut(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.raw_reservation.is_none() {
+            let charge = declared_bytes
+                .checked_add(PENDING_TERMINAL_OWNER_BYTES)
+                .ok_or(WireAdapterError::InvalidTransfer)?;
+            let reservation = budget
+                .try_reserve(charge)
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            pending.raw_reservation = Some(reservation);
+        }
+        Ok(())
+    }
+
+    /// Reserve a conservative pre-decode upper bound before the CMTS decoder
+    /// allocates cells/strings and the C1 mapper allocates its cell vector.
+    pub(crate) fn reserve_terminal_decode(&self) -> Result<StagingReservation, WireAdapterError> {
+        let max_cells = usize::from(cm_web_protocol::terminal::MAX_TERMINAL_ROWS)
+            .checked_mul(usize::from(cm_web_protocol::terminal::MAX_TERMINAL_COLS))
+            .and_then(|cells| cells.checked_mul(std::mem::size_of::<cm_core::Cell>()))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        let maximum = cm_web_protocol::terminal::MAX_TERMINAL_DECODED_OWNED_BYTES
+            .checked_add(max_cells)
+            .and_then(|bytes| bytes.checked_add(PRESENTED_TERMINAL_OWNER_BYTES))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        self.shared
+            .borrow()
+            .stream_budget
+            .try_reserve(maximum)
+            .map_err(|_| WireAdapterError::InvalidTransfer)
+    }
+
+    pub(crate) fn complete_terminal_surface(
+        &self,
+        transfer_id: &CanonicalUuid,
+        snapshot: Arc<GridSnapshot>,
+        raw_capacity: usize,
+        decoded_credit: StagingCredit,
+    ) -> Result<(), WireAdapterError> {
+        let mut shared = self.shared.borrow_mut();
+        let (local_session_id, generation) = {
+            let pending = shared
+                .terminal_surfaces
+                .get(transfer_id)
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            if pending.snapshot.is_some()
+                || shared
+                    .session_ids
+                    .get(&pending.wire_session_id)
+                    .is_none_or(|(_, generation)| *generation != pending.generation)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            (pending.local_session_id, pending.generation)
+        };
+        let pending = shared
+            .terminal_surfaces
+            .get_mut(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        let raw_reservation = pending
+            .raw_reservation
+            .as_mut()
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        raw_reservation
+            .reconcile(
+                raw_capacity
+                    .checked_add(PENDING_TERMINAL_OWNER_BYTES)
+                    .ok_or(WireAdapterError::InvalidTransfer)?,
+            )
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let notification = AppNotification::TerminalSurface {
+            session_id: local_session_id,
+            session_generation: generation,
+            surface: snapshot.clone(),
+        };
+        shared
+            .mailbox
+            .enqueue_notification(notification)
+            .map_err(|_| WireAdapterError::MailboxFailure)?;
+        shared
+            .terminal_surfaces
+            .get_mut(transfer_id)
+            .expect("checked pending surface")
+            .snapshot = Some(snapshot);
+        let pending = shared
+            .terminal_surfaces
+            .get_mut(transfer_id)
+            .expect("checked pending surface");
+        pending.raw_credit = Some(
+            pending
+                .raw_reservation
+                .take()
+                .expect("raw reservation checked")
+                .commit(),
+        );
+        pending.decoded_credit = Some(decoded_credit);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_terminal_surface(&self, transfer_id: &CanonicalUuid) {
+        self.shared
+            .borrow_mut()
+            .terminal_surfaces
+            .remove(transfer_id);
+    }
+
+    pub(crate) fn close_terminal_transfers(&self) {
+        let _ = self
+            .transfers
+            .borrow_mut()
+            .close_connection(self.socket, self.transport.now_ms());
+        let mut shared = self.shared.borrow_mut();
+        let presented = shared
+            .presented_terminal_surfaces
+            .values()
+            .map(|surface| (surface.generation, Arc::as_ptr(&surface.snapshot) as usize))
+            .collect::<Vec<_>>();
+        shared.terminal_surfaces.retain(|_, pending| {
+            let Some(snapshot) = pending.snapshot.as_ref() else {
+                return false;
+            };
+            pending.raw_reservation.take();
+            pending.raw_credit.take();
+            let snapshot = Arc::as_ptr(snapshot) as usize;
+            !presented.iter().any(|(surface_generation, surface)| {
+                *surface_generation == pending.generation && *surface == snapshot
+            })
+        });
+        shared.last_surface_sequence.clear();
+    }
+
+    pub(crate) fn retire_presented_terminal_surface(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        snapshot: Arc<GridSnapshot>,
+    ) {
+        let mut shared = self.shared.borrow_mut();
+        let pending_transfer = shared
+            .terminal_surfaces
+            .iter()
+            .find(|(_, pending)| {
+                pending.local_session_id == session_id
+                    && pending.generation == generation
+                    && pending
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+            })
+            .map(|(transfer_id, _)| transfer_id.clone());
+        let presented_wire_session = shared
+            .presented_terminal_surfaces
+            .iter()
+            .find(|(_, presented)| {
+                presented.local_session_id == session_id
+                    && presented.generation == generation
+                    && Arc::ptr_eq(&presented.snapshot, &snapshot)
+            })
+            .map(|(wire_session, _)| wire_session.clone());
+        drop(snapshot);
+        if let Some(transfer_id) = pending_transfer {
+            shared.terminal_surfaces.remove(&transfer_id);
+        }
+        if let Some(wire_session) = presented_wire_session {
+            shared.presented_terminal_surfaces.remove(&wire_session);
+        }
+    }
+
+    fn acknowledge_presented_terminal_surface(
+        &self,
+        local_session_id: SessionId,
+        generation: u64,
+        presented: &Arc<GridSnapshot>,
+    ) -> Result<(), WireAdapterError> {
+        let (transfer_id, wire_session_id, decoded_credit) = {
+            let shared = self.shared.borrow();
+            let Some((transfer_id, pending)) =
+                shared.terminal_surfaces.iter().find(|(_, pending)| {
+                    pending.local_session_id == local_session_id
+                        && pending.generation == generation
+                        && pending
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| Arc::ptr_eq(snapshot, presented))
+                })
+            else {
+                return Ok(());
+            };
+            if shared
+                .session_ids
+                .get(&pending.wire_session_id)
+                .is_none_or(|(_, current_generation)| *current_generation != generation)
+                || shared.last_surface_sequence.get(&pending.wire_session_id)
+                    != Some(&(generation, pending.surface_sequence))
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            (
+                transfer_id.clone(),
+                pending.wire_session_id.clone(),
+                pending
+                    .decoded_credit
+                    .as_ref()
+                    .ok_or(WireAdapterError::InvalidTransfer)?
+                    .clone(),
+            )
+        };
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.presented_terminal_surfaces.insert(
+                wire_session_id.clone(),
+                PresentedTerminalSurface {
+                    local_session_id,
+                    generation,
+                    snapshot: presented.clone(),
+                    _decoded_credit: decoded_credit,
+                },
+            );
+        }
+        let binding = TransferSessionBinding {
+            session_id: wire_session_id.clone(),
+            generation,
+        };
+        let now_ms = self.transport.now_ms();
+        let (epoch, lease) = {
+            let shared = self.shared.borrow();
+            (shared.gateway_epoch.clone(), shared.lease_generation)
+        };
+        {
+            let transfers = self.transfers.borrow();
+            transfers
+                .inspect_terminal_surface(
+                    self.socket,
+                    &transfer_id,
+                    &epoch,
+                    lease,
+                    &binding,
+                    now_ms,
+                    |_, _| (),
+                )
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        }
+        let mut transfers = self.transfers.borrow_mut();
+        let ack = transfers
+            .prepare_ack(self.socket, transfer_id.clone())
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        if !self
+            .transport
+            .send_binary(transfers.outbound_record_bytes(&ack))
+        {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        transfers
+            .outbound_record_sent(ack, now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let completed = transfers
+            .acknowledge_received(self.socket, transfer_id.clone(), now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let validated = transfers
+            .validate_completed(completed, Some(&binding))
+            .map_err(|_| WireAdapterError::StaleConnection)?;
+        if validated.transfer_id() != &transfer_id
+            || validated.kind() != TransferKindDto::TerminalSnapshot
+            || validated.consumer() != TransferConsumer::TerminalSurface
+            || validated.request_id().is_some()
+        {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        drop(validated);
+        let mut shared = self.shared.borrow_mut();
+        let _pending = shared
+            .terminal_surfaces
+            .remove(&transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        Ok(())
     }
 
     /// Receive one bounded UTF-8 control message from the authenticated socket.
@@ -326,6 +675,7 @@ impl BrowserApplication {
                         .retain(|_, (_, wire_session, generation)| {
                             wire_session != &value.id || *generation == value.generation.0
                         });
+                    retire_terminal_surfaces(&mut shared, &value.id);
                 }
                 shared
                     .session_ids
@@ -348,6 +698,7 @@ impl BrowserApplication {
                             .retain(|_, (_, session, active_generation)| {
                                 session != &wire_id || *active_generation != generation
                             });
+                        retire_terminal_surfaces(&mut shared, &wire_id);
                     }
                 }
                 Ok(Ok(AppResult::SessionClosed))
@@ -430,6 +781,7 @@ impl BrowserApplication {
                     shared
                         .challenge_ids
                         .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+                    retire_terminal_surfaces(&mut shared, &session_id);
                 }
             }
             NotificationDto::SessionFailed {
@@ -453,6 +805,63 @@ impl BrowserApplication {
                 shared
                     .challenge_ids
                     .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+                retire_terminal_surfaces(&mut shared, &session_id);
+            }
+            NotificationDto::TerminalSurface {
+                session_id,
+                session_generation,
+                surface_sequence,
+                transfer_id,
+            } => {
+                let (local_session_id, generation) =
+                    session_binding(&shared.session_ids, &session_id)
+                        .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != session_generation.0
+                    || surface_sequence.0 == 0
+                    || shared.terminal_surfaces.contains_key(&transfer_id)
+                    || shared.terminal_surfaces.values().any(|pending| {
+                        pending.wire_session_id == session_id && pending.generation == generation
+                    })
+                    || shared.last_surface_sequence.get(&session_id).is_some_and(
+                        |(last_generation, last)| {
+                            *last_generation == generation && surface_sequence.0 <= *last
+                        },
+                    )
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let permit = TransferPermit {
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::TerminalSnapshot,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::TerminalSurface,
+                    request_id: None,
+                    lease_generation: shared.lease_generation,
+                    session: Some(TransferSessionBinding {
+                        session_id: session_id.clone(),
+                        generation,
+                    }),
+                };
+                self.transfers
+                    .borrow_mut()
+                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .map_err(|_| WireAdapterError::InvalidTransfer)?;
+                shared
+                    .last_surface_sequence
+                    .insert(session_id.clone(), (generation, surface_sequence.0));
+                shared.terminal_surfaces.insert(
+                    transfer_id,
+                    PendingTerminalSurface {
+                        local_session_id,
+                        wire_session_id: session_id,
+                        generation,
+                        surface_sequence: surface_sequence.0,
+                        snapshot: None,
+                        raw_reservation: None,
+                        raw_credit: None,
+                        decoded_credit: None,
+                    },
+                );
             }
             NotificationDto::ChallengeIssued { challenge } => {
                 let (session_id, generation) =
@@ -529,6 +938,14 @@ impl BrowserApplication {
                 if envelope.lease_generation.0 > shared.lease_generation {
                     shared.lease_generation = envelope.lease_generation.0;
                     shared.challenge_ids.clear();
+                    let affected_sessions = shared
+                        .terminal_surfaces
+                        .values()
+                        .map(|pending| pending.wire_session_id.clone())
+                        .collect::<Vec<_>>();
+                    for session_id in affected_sessions {
+                        retire_terminal_surfaces(&mut shared, &session_id);
+                    }
                 }
                 let _ = shared
                     .mailbox
@@ -730,6 +1147,22 @@ impl Application for BrowserApplication {
 
     fn try_recv(&self) -> Option<AppEvent> {
         self.shared.borrow_mut().mailbox.try_recv()
+    }
+}
+
+impl cm_ui::TerminalPresentationObserver for BrowserApplication {
+    fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>) {
+        if self
+            .acknowledge_presented_terminal_surface(session_id, generation, snapshot)
+            .is_err()
+        {
+            self.transport.close();
+            self.close_terminal_transfers();
+        }
+    }
+
+    fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>) {
+        self.retire_presented_terminal_surface(session_id, generation, snapshot);
     }
 }
 
@@ -1084,6 +1517,18 @@ fn session_binding(
     sessions.get(wire_id).copied()
 }
 
+fn retire_terminal_surfaces(shared: &mut Shared, wire_session_id: &CanonicalUuid) {
+    shared.terminal_surfaces.retain(|_, pending| {
+        if &pending.wire_session_id != wire_session_id {
+            return true;
+        }
+        pending.raw_reservation.take();
+        pending.raw_credit.take();
+        pending.snapshot.is_some()
+    });
+    shared.last_surface_sequence.remove(wire_session_id);
+}
+
 fn allocate_session_id(shared: &mut Shared) -> Result<SessionId, WireAdapterError> {
     let id = shared.next_session_id;
     shared.next_session_id = id.checked_add(1).ok_or(WireAdapterError::MailboxFailure)?;
@@ -1436,23 +1881,27 @@ fn workspace_transfer_matches(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
+    use cm_core::StreamStagingBudget;
     use cm_core::application::{
         AppCommand, AppError, AppEvent, AppNotification, AppResult, ApplicationMailbox, RequestId,
         WorkspaceRevision,
     };
+    use cm_ui::TerminalPresentationObserver;
     use cm_web_protocol::{
-        CanonicalUuid, ChallengeDto as WireChallenge, ChallengeKindDto as WireChallengeKind,
-        ChallengeResponseDto, CommandDto, CredentialRefDto, DecimalI64, DecimalU64,
-        ErrorDetailsDto, ErrorDto, NotificationDto, NotificationEnvelope, RequiredNullable,
-        ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto, TransferEndpoint, TransferRegistry,
-        TransferSocketContext, WireErrorCode,
+        BinaryRecordHeader, BinaryRecordType, CanonicalUuid, ChallengeDto as WireChallenge,
+        ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CredentialRefDto,
+        DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto, NotificationEnvelope,
+        RequiredNullable, ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto,
+        TransferDirection, TransferEndpoint, TransferKindDto, TransferProgress, TransferRegistry,
+        TransferSocketContext, WireErrorCode, encode_binary_record_header, parse_binary_record,
     };
 
     use super::{
-        BrowserApplication, BrowserTransport, MAX_PENDING, PendingKind, PendingRequest,
-        PendingWorkspace, WireAdapterError, map_error, secret_ref_id, wire_command,
+        BrowserApplication, BrowserTransport, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
+        PRESENTED_TERMINAL_OWNER_BYTES, PendingKind, PendingRequest, PendingWorkspace,
+        TransferSocketId, WireAdapterError, map_error, secret_ref_id, wire_command,
         workspace_transfer_matches,
     };
 
@@ -1911,7 +2360,10 @@ mod tests {
         ));
     }
 
-    struct TestTransport;
+    #[derive(Default)]
+    struct TestTransport {
+        sent_binary: RefCell<Vec<Vec<u8>>>,
+    }
 
     impl BrowserTransport for TestTransport {
         fn ready(&self) -> bool {
@@ -1920,7 +2372,8 @@ mod tests {
         fn send_text(&self, _: &[u8]) -> bool {
             true
         }
-        fn send_binary(&self, _: &[u8]) -> bool {
+        fn send_binary(&self, bytes: &[u8]) -> bool {
+            self.sent_binary.borrow_mut().push(bytes.to_vec());
             true
         }
         fn random_uuid(&self) -> Option<CanonicalUuid> {
@@ -1931,10 +2384,15 @@ mod tests {
         }
     }
 
-    fn test_application(
-        session_wire: CanonicalUuid,
-        epoch: CanonicalUuid,
-    ) -> Rc<BrowserApplication> {
+    struct TestApplication {
+        app: Rc<BrowserApplication>,
+        transport: Rc<TestTransport>,
+        transfers: Rc<RefCell<TransferRegistry>>,
+        socket: TransferSocketId,
+        budget: StreamStagingBudget,
+    }
+
+    fn test_application(session_wire: CanonicalUuid, epoch: CanonicalUuid) -> TestApplication {
         let mut transfers = TransferRegistry::new();
         let socket = transfers
             .open_connection(TransferSocketContext {
@@ -1944,7 +2402,10 @@ mod tests {
             })
             .unwrap();
         let sessions = HashMap::from([(session_wire, (cm_core::SessionId(7), 4))]);
-        BrowserApplication::new(
+        let transfers = Rc::new(RefCell::new(transfers));
+        let transport = Rc::new(TestTransport::default());
+        let budget = StreamStagingBudget::with_limit(128 * 1024 * 1024);
+        let app = BrowserApplication::new(
             cm_core::application::BootstrapDto {
                 workspace_revision: WorkspaceRevision(0),
                 control: cm_core::application::ApplicationControl::Available,
@@ -1987,10 +2448,227 @@ mod tests {
             sessions,
             epoch,
             3,
-            Rc::new(TestTransport),
-            Rc::new(RefCell::new(transfers)),
+            transport.clone(),
+            transfers.clone(),
             socket,
-        )
+            budget.clone(),
+        );
+        TestApplication {
+            app,
+            transport,
+            transfers,
+            socket,
+            budget,
+        }
+    }
+
+    fn terminal_surface_envelope(
+        session: CanonicalUuid,
+        epoch: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        sequence: u64,
+        generation: u64,
+    ) -> NotificationEnvelope {
+        NotificationEnvelope {
+            gateway_epoch: epoch,
+            lease_generation: DecimalU64(3),
+            notification: NotificationDto::TerminalSurface {
+                session_id: session,
+                session_generation: DecimalU64(generation),
+                surface_sequence: DecimalU64(sequence),
+                transfer_id,
+            },
+        }
+    }
+
+    fn receive_terminal_bytes(
+        fixture: &TestApplication,
+        epoch: &CanonicalUuid,
+        transfer_id: &CanonicalUuid,
+        payload: &[u8],
+    ) -> TransferProgress {
+        let header = BinaryRecordHeader {
+            kind: TransferKindDto::TerminalSnapshot,
+            record_type: BinaryRecordType::Data { final_chunk: true },
+            record_seq: 0,
+            gateway_epoch: epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            total_bytes: payload.len() as u32,
+        };
+        let mut bytes =
+            encode_binary_record_header(&header, payload, TransferDirection::GatewayToBrowser)
+                .unwrap()
+                .to_vec();
+        bytes.extend_from_slice(payload);
+        let parsed = parse_binary_record(&bytes, TransferDirection::GatewayToBrowser).unwrap();
+        assert_eq!(parsed.header.transfer_id, *transfer_id);
+        fixture
+            .app
+            .reserve_terminal_payload(transfer_id, payload.len())
+            .unwrap();
+        assert_eq!(
+            fixture.transfers.borrow_mut().receive_binary(
+                fixture.socket,
+                TransferDirection::GatewayToBrowser,
+                &mut bytes,
+                1,
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+        TransferProgress::AckRequired
+    }
+
+    #[test]
+    fn terminal_snapshot_holds_raw_and_decoded_credits_until_presented_ack() {
+        let session = idempotency_id();
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let transfer = idempotency_id();
+        let fixture = test_application(session.clone(), epoch.clone());
+        assert_eq!(
+            fixture.app.receive_notification(terminal_surface_envelope(
+                session.clone(),
+                epoch.clone(),
+                transfer.clone(),
+                1,
+                4,
+            )),
+            Ok(())
+        );
+        let source = cm_core::GridSnapshot {
+            size: cm_core::TerminalSize { rows: 1, cols: 1 },
+            cells: vec![cm_core::Cell {
+                grapheme: "λ".to_owned(),
+                ..cm_core::Cell::default()
+            }],
+            cursor: cm_core::CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: cm_core::CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        };
+        let payload = crate::terminal_mapping::encode_grid_snapshot(&source).unwrap();
+        assert_eq!(
+            receive_terminal_bytes(&fixture, &epoch, &transfer, &payload),
+            TransferProgress::AckRequired
+        );
+        let session_binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
+        let mut decode_reservation = fixture.app.reserve_terminal_decode().unwrap();
+        let (snapshot, raw_capacity, decoded_capacity) = fixture
+            .transfers
+            .borrow()
+            .inspect_terminal_surface(
+                fixture.socket,
+                &transfer,
+                &epoch,
+                3,
+                &session_binding,
+                2,
+                |bytes, raw_capacity| {
+                    let (snapshot, decoded_capacity) =
+                        crate::terminal_mapping::decode_grid_snapshot(bytes).unwrap();
+                    (snapshot, raw_capacity, decoded_capacity)
+                },
+            )
+            .unwrap();
+        decode_reservation
+            .reconcile(decoded_capacity + PRESENTED_TERMINAL_OWNER_BYTES)
+            .unwrap();
+        let decoded_credit = decode_reservation.commit();
+        let snapshot = Arc::new(snapshot);
+        fixture
+            .app
+            .complete_terminal_surface(&transfer, snapshot.clone(), raw_capacity, decoded_credit)
+            .unwrap();
+        assert!(
+            fixture.budget.used_bytes()
+                >= raw_capacity
+                    + PENDING_TERMINAL_OWNER_BYTES
+                    + decoded_capacity
+                    + PRESENTED_TERMINAL_OWNER_BYTES
+        );
+        assert!(matches!(
+            fixture.app.shared.borrow_mut().mailbox.try_recv(),
+            Some(AppEvent::Notification(AppNotification::TerminalSurface {
+                session_id: cm_core::SessionId(7),
+                session_generation: 4,
+                surface,
+            })) if *surface == source
+        ));
+        let nonidentical = Arc::new(source.clone());
+        fixture
+            .app
+            .presented(cm_core::SessionId(7), 4, &nonidentical);
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
+        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
+        assert_eq!(
+            fixture.budget.used_bytes(),
+            decoded_capacity + PRESENTED_TERMINAL_OWNER_BYTES
+        );
+        let frames = fixture.transport.sent_binary.borrow();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            parse_binary_record(&frames[0], TransferDirection::BrowserToGateway)
+                .unwrap()
+                .header
+                .record_type,
+            BinaryRecordType::Ack
+        );
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .presented_terminal_surfaces
+                .contains_key(&session)
+        );
+        fixture.app.retired(cm_core::SessionId(7), 4, snapshot);
+        assert_eq!(fixture.budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn malformed_terminal_snapshot_is_never_acked() {
+        let session = idempotency_id();
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let transfer = idempotency_id();
+        let fixture = test_application(session.clone(), epoch.clone());
+        fixture
+            .app
+            .receive_notification(terminal_surface_envelope(
+                session,
+                epoch.clone(),
+                transfer.clone(),
+                1,
+                4,
+            ))
+            .unwrap();
+        receive_terminal_bytes(&fixture, &epoch, &transfer, b"not-a-CMTS-snapshot");
+
+        let binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
+        let decoded = fixture
+            .transfers
+            .borrow()
+            .inspect_terminal_surface(
+                fixture.socket,
+                &transfer,
+                &epoch,
+                3,
+                &binding,
+                2,
+                |bytes, _| crate::terminal_mapping::decode_grid_snapshot(bytes),
+            )
+            .unwrap();
+        assert!(decoded.is_err());
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert!(fixture.app.shared.borrow_mut().mailbox.try_recv().is_none());
     }
 
     #[test]
@@ -1998,7 +2676,7 @@ mod tests {
         let wire_session = idempotency_id();
         let epoch: CanonicalUuid =
             serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
-        let app = test_application(wire_session.clone(), epoch);
+        let fixture = test_application(wire_session.clone(), epoch);
         let pending = PendingRequest {
             local_id: request_id(),
             kind: PendingKind::Simple,
@@ -2008,14 +2686,16 @@ mod tests {
             challenge_id: None,
         };
         assert_eq!(
-            app.map_result(
-                idempotency_id(),
-                pending,
-                ResultDto::SessionInputAccepted {
-                    sequence: DecimalU64(42),
-                },
-            )
-            .unwrap(),
+            fixture
+                .app
+                .map_result(
+                    idempotency_id(),
+                    pending,
+                    ResultDto::SessionInputAccepted {
+                        sequence: DecimalU64(42),
+                    },
+                )
+                .unwrap(),
             Ok(AppResult::SessionInputAccepted { sequence: 42 })
         );
     }
@@ -2025,7 +2705,7 @@ mod tests {
         let session = idempotency_id();
         let epoch: CanonicalUuid =
             serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
-        let app = test_application(session.clone(), epoch.clone());
+        let fixture = test_application(session.clone(), epoch.clone());
         let issue = |challenge_id: CanonicalUuid, generation: u64| NotificationEnvelope {
             gateway_epoch: epoch.clone(),
             lease_generation: DecimalU64(3),
@@ -2041,18 +2721,21 @@ mod tests {
         };
         let first: CanonicalUuid =
             serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
-        assert_eq!(app.receive_notification(issue(first.clone(), 4)), Ok(()));
+        assert_eq!(
+            fixture.app.receive_notification(issue(first.clone(), 4)),
+            Ok(())
+        );
         assert!(
-            matches!(app.shared.borrow_mut().mailbox.try_recv(), Some(AppEvent::Notification(
+            matches!(fixture.app.shared.borrow_mut().mailbox.try_recv(), Some(AppEvent::Notification(
             AppNotification::ChallengeIssued { challenge }
         )) if challenge.session_id == cm_core::SessionId(7) && challenge.session_generation == 4)
         );
         assert_eq!(
-            app.receive_notification(issue(idempotency_id(), 4)),
+            fixture.app.receive_notification(issue(idempotency_id(), 4)),
             Err(WireAdapterError::StaleConnection)
         );
         assert_eq!(
-            app.receive_notification(issue(idempotency_id(), 3)),
+            fixture.app.receive_notification(issue(idempotency_id(), 3)),
             Err(WireAdapterError::StaleConnection)
         );
 
@@ -2066,10 +2749,17 @@ mod tests {
             },
         };
         assert_eq!(
-            app.receive_notification(invalid_cancel),
+            fixture.app.receive_notification(invalid_cancel),
             Err(WireAdapterError::StaleConnection)
         );
-        assert!(app.shared.borrow().challenge_ids.contains_key(&first));
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .challenge_ids
+                .contains_key(&first)
+        );
 
         let cancel = NotificationEnvelope {
             gateway_epoch: epoch.clone(),
@@ -2080,8 +2770,18 @@ mod tests {
                 challenge_id: first.clone(),
             },
         };
-        assert_eq!(app.receive_notification(cancel), Ok(()));
-        assert!(!app.shared.borrow().challenge_ids.contains_key(&first));
-        assert_eq!(app.receive_notification(issue(idempotency_id(), 4)), Ok(()));
+        assert_eq!(fixture.app.receive_notification(cancel), Ok(()));
+        assert!(
+            !fixture
+                .app
+                .shared
+                .borrow()
+                .challenge_ids
+                .contains_key(&first)
+        );
+        assert_eq!(
+            fixture.app.receive_notification(issue(idempotency_id(), 4)),
+            Ok(())
+        );
     }
 }

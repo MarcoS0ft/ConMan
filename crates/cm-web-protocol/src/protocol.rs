@@ -184,6 +184,9 @@ pub fn validate_result(value: &ResultDto) -> Result<(), ProtocolError> {
 
 pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolError> {
     match value {
+        NotificationDto::TerminalSurface {
+            surface_sequence, ..
+        } if surface_sequence.0 == 0 => Err(ProtocolError::InvalidRequest),
         NotificationDto::ChallengeIssued { challenge } => {
             if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
                 return Err(ProtocolError::InvalidRequest);
@@ -353,4 +356,29 @@ fn nesting_exceeds_limit(input: &[u8], maximum: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DecimalU64, NotificationDto};
+
+    use super::{ProtocolError, validate_notification};
+
+    fn notification(sequence: u64) -> NotificationDto {
+        NotificationDto::TerminalSurface {
+            session_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            session_generation: DecimalU64(7),
+            surface_sequence: DecimalU64(sequence),
+            transfer_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap(),
+        }
+    }
+
+    #[test]
+    fn terminal_surface_sequence_must_be_nonzero() {
+        assert_eq!(
+            validate_notification(&notification(0)),
+            Err(ProtocolError::InvalidRequest)
+        );
+        assert_eq!(validate_notification(&notification(1)), Ok(()));
+    }
 }

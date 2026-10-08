@@ -152,6 +152,29 @@ fn allowed_empty_data_kinds_are_one_final_record_and_disallowed_kinds_fail() {
 }
 
 #[test]
+fn terminal_snapshot_uses_wire_kind_eight_and_download_direction_only() {
+    let header = header(
+        TransferKindDto::TerminalSnapshot,
+        BinaryRecordType::Data { final_chunk: true },
+        3,
+        0,
+        1,
+        1,
+    );
+    let encoded =
+        encode_binary_record_header(&header, b"x", TransferDirection::GatewayToBrowser).unwrap();
+    assert_eq!(encoded[4], 0x08);
+    let mut message = encoded.to_vec();
+    message.push(b'x');
+    let parsed = parse_binary_record(&message, TransferDirection::GatewayToBrowser).unwrap();
+    assert_eq!(parsed.header.kind, TransferKindDto::TerminalSnapshot);
+    assert_eq!(
+        encode_binary_record_header(&header, b"x", TransferDirection::BrowserToGateway),
+        Err(BinaryRecordError::InvalidDirection)
+    );
+}
+
+#[test]
 fn control_records_require_the_exact_empty_control_shape() {
     for (record_type, flag) in [
         (BinaryRecordType::Cancel, 0x02),

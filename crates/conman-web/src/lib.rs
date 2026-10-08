@@ -5,6 +5,9 @@ mod application_mapping;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod browser_application;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod terminal_mapping;
+
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 

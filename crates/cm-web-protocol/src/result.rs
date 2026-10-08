@@ -154,6 +154,12 @@ pub enum NotificationDto {
         session_id: CanonicalUuid,
         session_generation: DecimalU64,
     },
+    TerminalSurface {
+        session_id: CanonicalUuid,
+        session_generation: DecimalU64,
+        surface_sequence: DecimalU64,
+        transfer_id: CanonicalUuid,
+    },
     ChallengeIssued {
         challenge: ChallengeDto,
     },

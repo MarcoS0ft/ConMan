@@ -4,17 +4,18 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
 use crate::browser_application::BrowserTransport;
-use cm_core::application::Application;
+use cm_core::{StreamStagingBudget, application::Application};
 use cm_ui::{AppWindow, BuildIdentity, CommonApplicationUiConfig, attach_application_ui};
 use cm_web_protocol::{
-    AuthenticatedDto, BinaryRecordHeader, CanonicalUuid, NotificationDto, TransferConsumer,
-    TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit, TransferProgress,
-    TransferRegistry, TransferSocketContext, TransferSocketId, parse_authenticated,
-    parse_binary_record, parse_notification, parse_strict,
+    AuthenticatedDto, BinaryRecordHeader, BinaryRecordType, CanonicalUuid, NotificationDto,
+    TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit,
+    TransferProgress, TransferRegistry, TransferSocketContext, TransferSocketId,
+    parse_authenticated, parse_binary_record, parse_notification, parse_strict,
 };
 use slint::{ComponentHandle, Timer, TimerMode};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
@@ -77,6 +78,10 @@ impl super::browser_application::BrowserTransport for JsTransport {
             value.min(u64::MAX as f64) as u64
         }
     }
+
+    fn close(&self) {
+        web_sys_close_socket();
+    }
 }
 
 struct BrowserRuntime {
@@ -84,6 +89,7 @@ struct BrowserRuntime {
     current_epoch: CanonicalUuid,
     current_lease: u64,
     transfers: Rc<RefCell<TransferRegistry>>,
+    stream_budget: StreamStagingBudget,
     socket: TransferSocketId,
     application: Option<Rc<BrowserApplication>>,
     window: Option<Rc<AppWindow>>,
@@ -123,6 +129,7 @@ pub fn accept_authenticated(message: &str) -> Result<(), JsValue> {
     let epoch = authenticated.bootstrap.gateway_epoch.clone();
     let lease = authenticated.bootstrap.lease_generation.0;
     let transfers = Rc::new(RefCell::new(TransferRegistry::default()));
+    let stream_budget = StreamStagingBudget::browser();
     let socket = transfers
         .borrow_mut()
         .open_connection(TransferSocketContext {
@@ -154,6 +161,7 @@ pub fn accept_authenticated(message: &str) -> Result<(), JsValue> {
             current_epoch: epoch,
             current_lease: lease,
             transfers,
+            stream_budget,
             socket,
             application: None,
             window: None,
@@ -186,12 +194,122 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             .map_err(|_| js_error("The gateway transfer record is invalid."))?
             .header
             .clone();
-        let progress = runtime
-            .transfers
-            .borrow_mut()
-            .receive_binary(runtime.socket, direction, &mut bytes, now)
-            .map_err(|_| js_error("The gateway transfer could not be accepted."))?;
+        let terminal_app = if header.kind == TransferKindDto::TerminalSnapshot {
+            runtime.application.clone()
+        } else {
+            None
+        };
+        if let Some(app) = terminal_app.as_ref()
+            && matches!(header.record_type, BinaryRecordType::Data { .. })
+            && header.chunk_index == 0
+        {
+            if app
+                .reserve_terminal_payload(&header.transfer_id, header.total_bytes as usize)
+                .is_err()
+            {
+                app.close_terminal_transfers();
+                transport.close();
+                return Err(js_error("The terminal stream budget is exhausted."));
+            }
+        }
+        let progress_result = runtime.transfers.borrow_mut().receive_binary(
+            runtime.socket,
+            direction,
+            &mut bytes,
+            now,
+        );
+        let progress = match progress_result {
+            Ok(progress) => progress,
+            Err(_) => {
+                if let Some(app) = terminal_app.as_ref() {
+                    app.close_terminal_transfers();
+                }
+                return Err(js_error("The gateway transfer could not be accepted."));
+            }
+        };
+        if progress == TransferProgress::Cancelled
+            && let Some(app) = terminal_app.as_ref()
+        {
+            app.cancel_terminal_surface(&header.transfer_id);
+        }
         if progress == TransferProgress::AckRequired {
+            if header.kind == TransferKindDto::TerminalSnapshot {
+                let app = runtime
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| js_error("A terminal surface arrived before the workspace."))?;
+                let session = app
+                    .terminal_surface_binding(&header.transfer_id)
+                    .map_err(|_| {
+                        app.close_terminal_transfers();
+                        transport.close();
+                        js_error("The terminal surface binding is stale.")
+                    })?;
+                let mut decode_reservation = match app.reserve_terminal_decode() {
+                    Ok(reservation) => reservation,
+                    Err(_) => {
+                        app.close_terminal_transfers();
+                        transport.close();
+                        return Err(js_error("The terminal decode budget is exhausted."));
+                    }
+                };
+                let decoded_result = runtime.transfers.borrow().inspect_terminal_surface(
+                    runtime.socket,
+                    &header.transfer_id,
+                    &runtime.current_epoch,
+                    runtime.current_lease,
+                    &session,
+                    now,
+                    |bytes, raw_capacity| {
+                        crate::terminal_mapping::decode_grid_snapshot(bytes).map(
+                            |(snapshot, decoded_capacity)| {
+                                (snapshot, raw_capacity, decoded_capacity)
+                            },
+                        )
+                    },
+                );
+                let decoded = match decoded_result {
+                    Ok(Ok(decoded)) => decoded,
+                    Ok(Err(_)) => {
+                        app.close_terminal_transfers();
+                        transport.close();
+                        return Err(js_error("The terminal surface snapshot is malformed."));
+                    }
+                    Err(_) => {
+                        app.close_terminal_transfers();
+                        transport.close();
+                        return Err(js_error(
+                            "The terminal surface is not valid for this session.",
+                        ));
+                    }
+                };
+                let (snapshot, raw_capacity, decoded_capacity) = decoded;
+                let decoded_and_presented_owner = decoded_capacity
+                    .checked_add(crate::browser_application::PRESENTED_TERMINAL_OWNER_BYTES);
+                if decoded_and_presented_owner
+                    .and_then(|bytes| decode_reservation.reconcile(bytes).ok())
+                    .is_none()
+                {
+                    app.close_terminal_transfers();
+                    transport.close();
+                    return Err(js_error("The terminal decode budget is exhausted."));
+                }
+                let decoded_credit = decode_reservation.commit();
+                if app
+                    .complete_terminal_surface(
+                        &header.transfer_id,
+                        Arc::new(snapshot),
+                        raw_capacity,
+                        decoded_credit,
+                    )
+                    .is_err()
+                {
+                    transport.close();
+                    app.close_terminal_transfers();
+                    return Err(js_error("The terminal surface could not be presented."));
+                }
+                return Ok(true);
+            }
             let mut registry = runtime.transfers.borrow_mut();
             let ack = registry
                 .prepare_ack(runtime.socket, header.transfer_id.clone())
@@ -248,6 +366,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     transport,
                     runtime.transfers.clone(),
                     runtime.socket,
+                    runtime.stream_budget.clone(),
                 );
                 let window =
                     Rc::new(AppWindow::new().map_err(|_| {
@@ -260,6 +379,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     &window,
                     CommonApplicationUiConfig {
                         application: app.clone() as Rc<dyn Application>,
+                        terminal_presentation_observer: app.clone()
+                            as Rc<dyn cm_ui::TerminalPresentationObserver>,
+                        stream_staging_budget: runtime.stream_budget.clone(),
                         build_identity: BuildIdentity {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             details: format!("Browser build {}", &BUILD_ID[..12]),
@@ -277,6 +399,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             let expired =
                                 runtime.transfers.borrow_mut().expire(JsTransport.now_ms());
                             if !expired.is_empty() {
+                                if let Some(app) = runtime.application.as_ref() {
+                                    app.close_terminal_transfers();
+                                }
                                 web_sys_close_socket();
                             }
                         }

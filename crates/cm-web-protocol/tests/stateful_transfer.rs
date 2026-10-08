@@ -4,7 +4,19 @@ use cm_web_protocol::{
     TransferRegistry, TransferSessionBinding, TransferSocketContext, encode_binary_record_header,
     parse_binary_record,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use uuid::Uuid;
+
+struct DropCount(Arc<AtomicUsize>);
+
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 const EPOCH: u128 = 0x49d2_f963_2bc2_4b47_95f0_7dce_77e9_73f0;
 
@@ -930,6 +942,93 @@ fn outbound_sender_retains_until_ack_and_cancellation_releases() {
         TransferProgress::Acknowledged
     );
     assert!(registry.prepare_outbound_record(socket, id).is_err());
+}
+
+#[test]
+fn credited_terminal_payload_moves_into_permit_and_releases_on_ack_or_cancel() {
+    let (mut registry, socket) = registry();
+    let released = Arc::new(AtomicUsize::new(0));
+    let session = TransferSessionBinding {
+        session_id: uuid(700_000),
+        generation: 1,
+    };
+    let terminal_permit = |id| TransferPermit {
+        transfer_id: uuid(id),
+        kind: TransferKindDto::TerminalSnapshot,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::TerminalSurface,
+        request_id: None,
+        lease_generation: 1,
+        session: Some(session.clone()),
+    };
+
+    let ack_id = uuid(60_001);
+    registry
+        .queue_outbound_owned(
+            socket,
+            terminal_permit(60_001),
+            TransferPayload::new_with_retention(
+                b"CMTS payload".to_vec(),
+                Box::new(DropCount(Arc::clone(&released))),
+            ),
+            0,
+        )
+        .unwrap();
+    assert_eq!(released.load(Ordering::Relaxed), 0);
+    let data = registry
+        .prepare_outbound_record(socket, ack_id.clone())
+        .unwrap();
+    registry.outbound_record_sent(data, 1).unwrap();
+    let mut ack = frame(
+        TransferKindDto::TerminalSnapshot,
+        BinaryRecordType::Ack,
+        TransferDirection::BrowserToGateway,
+        0,
+        ack_id,
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry
+            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 2)
+            .unwrap(),
+        TransferProgress::Acknowledged
+    );
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+
+    let cancel_id = uuid(60_002);
+    registry
+        .queue_outbound_owned(
+            socket,
+            terminal_permit(60_002),
+            TransferPayload::new_with_retention(
+                b"CMTS payload".to_vec(),
+                Box::new(DropCount(Arc::clone(&released))),
+            ),
+            3,
+        )
+        .unwrap();
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+    let mut cancel = frame(
+        TransferKindDto::TerminalSnapshot,
+        BinaryRecordType::Cancel,
+        TransferDirection::BrowserToGateway,
+        1,
+        cancel_id,
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry
+            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut cancel, 4)
+            .unwrap(),
+        TransferProgress::Cancelled
+    );
+    assert_eq!(released.load(Ordering::Relaxed), 2);
 }
 
 #[test]
