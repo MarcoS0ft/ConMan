@@ -661,8 +661,22 @@ impl NotificationBudget {
                 state: Arc::clone(&self.state),
                 owned,
                 allocation,
+                record_charged: true,
             },
         })
+    }
+
+    fn reserved_delivery(&self, notification: AppNotification) -> NotificationDelivery {
+        NotificationDelivery {
+            critical_overflow: critical_overflow_for(&notification),
+            notification,
+            _credit: NotificationCredit {
+                state: Arc::clone(&self.state),
+                owned: 0,
+                allocation: None,
+                record_charged: false,
+            },
+        }
     }
 
     #[must_use]
@@ -685,6 +699,7 @@ struct NotificationCredit {
     state: Arc<Mutex<NotificationBudgetState>>,
     owned: usize,
     allocation: Option<(usize, usize)>,
+    record_charged: bool,
 }
 
 impl Drop for NotificationCredit {
@@ -693,7 +708,9 @@ impl Drop for NotificationCredit {
             return;
         };
         state.bytes = state.bytes.saturating_sub(self.owned);
-        state.records = state.records.saturating_sub(1);
+        if self.record_charged {
+            state.records = state.records.saturating_sub(1);
+        }
         if let Some((ptr, _)) = self.allocation {
             let released = if let Some((refs, bytes)) = state.allocations.get_mut(&ptr) {
                 *refs = refs.saturating_sub(1);
@@ -1298,15 +1315,14 @@ impl ApplicationMailbox {
                     session_generation: marker.generation,
                 },
             };
-            let delivery = self.notification_budget.prepare(notification).ok()?;
+            let delivery = self.notification_budget.reserved_delivery(notification);
             let _ = self.try_recv();
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
         if let Some(reason) = self.global_failure {
             let delivery = self
                 .notification_budget
-                .prepare(AppNotification::ApplicationFailure { reason })
-                .ok()?;
+                .reserved_delivery(AppNotification::ApplicationFailure { reason });
             let _ = self.try_recv();
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
@@ -2020,6 +2036,34 @@ mod tests {
         assert_eq!(budget.retained_records(), 1);
         drop(detached);
         assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn reserved_overflow_marker_remains_deliverable_at_the_receipt_cap() {
+        let budget = NotificationBudget::new();
+        let _receipts = (0..NOTIFICATION_DELIVERY_RECORDS)
+            .map(|_| {
+                budget
+                    .prepare(AppNotification::ApplicationFailure {
+                        reason: ApplicationFailureKind::ServiceStopping,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        mailbox.register_session_marker(SessionId(4)).unwrap();
+        mailbox
+            .latch_overflow(CriticalOverflow {
+                session_id: SessionId(4),
+                generation: 7,
+                action: OverflowAction::ResyncSurface,
+            })
+            .unwrap();
+        assert!(matches!(
+            mailbox.try_recv_delivery(),
+            Some(ApplicationDeliveryEvent::Notification(_))
+        ));
+        assert_eq!(budget.retained_records(), NOTIFICATION_DELIVERY_RECORDS);
     }
 
     fn empty_grid() -> GridSnapshot {
