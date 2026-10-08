@@ -6,6 +6,7 @@ pub mod error;
 pub mod primitive;
 pub mod protocol;
 pub mod result;
+pub mod terminal;
 pub mod transfer;
 
 pub use auth::*;
@@ -17,4 +18,5 @@ pub use primitive::{
 };
 pub use protocol::*;
 pub use result::*;
+pub use terminal::*;
 pub use transfer::*;
