@@ -593,22 +593,29 @@ fn gateway_endpoint_rejects_forged_browser_outbound() {
 fn session_bound_handoff_must_match_current_session_generation() {
     let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     let completed = complete_empty_clipboard(&mut registry, socket, 21_000);
-    let current = permit(21_000, TransferDirection::GatewayToBrowser)
-        .session
-        .unwrap();
+    // This fixture models the binding returned by the live session actor
+    // after looking it up by the immutable target session id.
+    let mut actor_binding = TransferSessionBinding {
+        session_id: uuid(700_000),
+        generation: 1,
+    };
+    assert_eq!(
+        completed.target_session_binding().unwrap().session_id,
+        actor_binding.session_id
+    );
     let validated = registry
-        .validate_completed(completed, Some(&current))
+        .validate_completed(completed, Some(&actor_binding))
         .unwrap();
     assert_eq!(validated.as_bytes(), b"");
 
     let completed = complete_empty_clipboard(&mut registry, socket, 21_001);
-    let current = permit(21_001, TransferDirection::GatewayToBrowser)
-        .session
-        .unwrap();
-    let mut changed = current.clone();
-    changed.generation = 2;
+    actor_binding.generation = 2;
+    assert_eq!(
+        completed.target_session_binding().unwrap().session_id,
+        actor_binding.session_id
+    );
     assert!(matches!(
-        registry.validate_completed(completed, Some(&changed)),
+        registry.validate_completed(completed, Some(&actor_binding)),
         Err(cm_web_protocol::TransferError::AuthorityChanged)
     ));
     assert_eq!(registry.usage().pending_handoffs, 1);

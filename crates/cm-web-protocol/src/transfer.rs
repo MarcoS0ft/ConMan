@@ -605,6 +605,14 @@ impl CompletedTransfer {
     pub const fn target_socket(&self) -> TransferSocketId {
         self.context.socket
     }
+
+    /// Return the immutable binding only as a lookup key for the target
+    /// session actor. Its generation is captured handoff data, not current
+    /// authority; callers must fetch the actor's live binding independently
+    /// and pass that value to [`TransferRegistry::validate_completed`].
+    pub fn target_session_binding(&self) -> Option<&TransferSessionBinding> {
+        self.context.session.as_ref()
+    }
 }
 
 impl fmt::Debug for CompletedTransfer {
