@@ -61,11 +61,15 @@ fn handle_action(
 ) {
     match &result {
         Err(AppError::NotController) => {
+            shared.borrow_mut().authority_observed = true;
             shared.borrow_mut().control = Some(ApplicationControl::ReadOnlyOtherApplication);
             ui.set_workspace_writable(false);
         }
         Err(AppError::StaleEpoch) => {
-            shared.borrow_mut().control = None;
+            let mut state = shared.borrow_mut();
+            state.authority_observed = true;
+            state.authority_latched_closed = true;
+            state.control = None;
             ui.set_workspace_writable(false);
         }
         _ => {}
@@ -571,17 +575,21 @@ fn install_bootstrap(
 ) {
     let workspace = value.workspace.clone();
     let preferences = value.preferences.clone();
-    let control = value.control;
+    let writable;
     {
         let mut state = shared.borrow_mut();
         state.revision = Some(workspace.revision);
         state.workspace = Some(workspace.clone());
         state.preferences = Some(value.preferences.clone());
-        state.control = Some(control);
+        if !state.authority_observed && !state.authority_latched_closed {
+            state.control = Some(value.control);
+        }
         state.bootstrap = Some(value);
         state.refresh_required = false;
+        writable = !state.authority_latched_closed
+            && state.control == Some(ApplicationControl::ControlledByThisApplication);
     }
-    ui.set_workspace_writable(control == ApplicationControl::ControlledByThisApplication);
+    ui.set_workspace_writable(writable);
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
     if let Some(observer) = preferences_observer {
@@ -780,8 +788,15 @@ fn handle_notification(
 ) {
     match notification {
         AppNotification::ControlChanged { control } => {
-            shared.borrow_mut().control = Some(control);
-            let writable = control == ApplicationControl::ControlledByThisApplication;
+            let writable = {
+                let mut state = shared.borrow_mut();
+                state.authority_observed = true;
+                if !state.authority_latched_closed {
+                    state.control = Some(control);
+                }
+                !state.authority_latched_closed
+                    && state.control == Some(ApplicationControl::ControlledByThisApplication)
+            };
             ui.set_workspace_writable(writable);
             if !writable {
                 discard_order_plan(shared, ui);
@@ -793,7 +808,12 @@ fn handle_notification(
             }
         }
         AppNotification::ApplicationFailure { reason } => {
-            shared.borrow_mut().control = None;
+            {
+                let mut state = shared.borrow_mut();
+                state.authority_observed = true;
+                state.authority_latched_closed = true;
+                state.control = None;
+            }
             ui.set_workspace_writable(false);
             discard_order_plan(shared, ui);
             super::push_toast(
@@ -1005,6 +1025,59 @@ mod tests {
             AppNotification::ApplicationFailure {
                 reason: ApplicationFailureKind::NotificationOverflow,
             },
+        );
+        assert!(!ui.get_workspace_writable());
+        assert_eq!(shared.borrow().control, None);
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ControlledByThisApplication,
+            },
+        );
+        assert!(!ui.get_workspace_writable());
+        assert_eq!(shared.borrow().control, None);
+    }
+
+    #[test]
+    fn pending_bootstrap_cannot_reopen_authority_after_read_only_or_failure() {
+        let (ui, app, shared) = setup();
+        let request = submit_action(&app, &shared, PendingUiAction::Bootstrap);
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            },
+        );
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Ok(AppResult::Bootstrap(bootstrap(prefs()))),
+        );
+        assert!(!ui.get_workspace_writable());
+        assert_eq!(
+            shared.borrow().control,
+            Some(ApplicationControl::ReadOnlyOtherApplication)
+        );
+
+        let (ui, app, shared) = setup();
+        let request = submit_action(&app, &shared, PendingUiAction::Bootstrap);
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::NotificationOverflow,
+            },
+        );
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Ok(AppResult::Bootstrap(bootstrap(prefs()))),
         );
         assert!(!ui.get_workspace_writable());
         assert_eq!(shared.borrow().control, None);
