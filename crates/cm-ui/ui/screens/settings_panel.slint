@@ -115,6 +115,7 @@ component ShortcutRow {
 
 // ── SettingsPanel ─────────────────────────────────────────────────────────────
 export component SettingsPanel inherits Rectangle {
+    in property <bool> preferences-writable: false;
     // The side panel is user-resizable down to 180 px. At that width,
     // controls with long option labels use compact selectors and dense rows stack.
     property <bool> narrow-layout: self.width < 220px;
@@ -287,6 +288,7 @@ export component SettingsPanel inherits Rectangle {
                         font-size: Theme.font-sm; font-family: Theme.font-family;
                         wrap: word-wrap; }
                     if !root.narrow-layout : settings-theme-control-wide := SegmentedControl {
+                        enabled: root.preferences-writable;
                         options: ["Dark", "Light", "System"];
                         selected <=> root.theme-mode;
                         changed(i) => {
@@ -303,6 +305,7 @@ export component SettingsPanel inherits Rectangle {
                         }
                     }
                     if root.narrow-layout : settings-theme-control-narrow := ComboBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         model: ["Dark", "Light", "System"];
                         current-index <=> root.theme-mode;
@@ -345,9 +348,11 @@ export component SettingsPanel inherits Rectangle {
                             accessible-item-index: idx;
                             accessible-item-count: Theme.accent-presets.length;
                             accessible-action-default => {
-                                root.accent-index = idx;
-                                Theme.accent = Theme.accent-presets[idx];
-                                root.accent-changed(idx);
+                                if root.preferences-writable {
+                                    root.accent-index = idx;
+                                    Theme.accent = Theme.accent-presets[idx];
+                                    root.accent-changed(idx);
+                                }
                             }
                             // Selected ring (inner outline in swatch color).
                             Rectangle {
@@ -356,7 +361,7 @@ export component SettingsPanel inherits Rectangle {
                                 border-width: idx == root.accent-index ? 2px : 0px;
                                 border-color: c;
                             }
-                            TouchArea { clicked => {
+                            TouchArea { enabled: root.preferences-writable; clicked => {
                                 root.accent-index = idx;
                                 // Live recolor — writes directly to the Theme global.
                                 Theme.accent = Theme.accent-presets[idx];
@@ -382,9 +387,11 @@ export component SettingsPanel inherits Rectangle {
                             accessible-label: "OS accent color";
                             accessible-checked: root.accent-index == Theme.os-accent-index;
                             accessible-action-default => {
-                                root.accent-index = Theme.os-accent-index;
-                                Theme.accent = Theme.os-accent-color;
-                                root.accent-changed(Theme.os-accent-index);
+                                if root.preferences-writable {
+                                    root.accent-index = Theme.os-accent-index;
+                                    Theme.accent = Theme.os-accent-color;
+                                    root.accent-changed(Theme.os-accent-index);
+                                }
                             }
                             Rectangle {
                                 width: 100%; height: 100%;
@@ -392,7 +399,7 @@ export component SettingsPanel inherits Rectangle {
                                 border-width: root.accent-index == Theme.os-accent-index ? 2px : 0px;
                                 border-color: Theme.os-accent-color;
                             }
-                            TouchArea { clicked => {
+                            TouchArea { enabled: root.preferences-writable; clicked => {
                                 root.accent-index = Theme.os-accent-index;
                                 Theme.accent = Theme.os-accent-color;
                                 root.accent-changed(Theme.os-accent-index);
@@ -410,6 +417,7 @@ export component SettingsPanel inherits Rectangle {
                         font-size: Theme.font-sm; font-family: Theme.font-family;
                         wrap: word-wrap; }
                     if !root.narrow-layout : settings-density-control-wide := SegmentedControl {
+                        enabled: root.preferences-writable;
                         options: ["Compact", "Cosy"];
                         selected <=> root.density;
                         changed(i) => {
@@ -418,6 +426,7 @@ export component SettingsPanel inherits Rectangle {
                         }
                     }
                     if root.narrow-layout : settings-density-control-narrow := ComboBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         model: ["Compact", "Cosy"];
                         current-index <=> root.density;
@@ -450,11 +459,13 @@ export component SettingsPanel inherits Rectangle {
                         color: Theme.color-text-secondary; font-size: Theme.font-sm;
                         font-family: Theme.font-family; wrap: word-wrap; }
                     if !root.narrow-layout : settings-terminal-theme-control-wide := SegmentedControl {
+                        enabled: root.preferences-writable;
                         options: ["Dark terminal", "Light terminal"];
                         selected <=> root.terminal-theme;
                         changed(i) => { root.terminal-theme-changed(i); }
                     }
                     if root.narrow-layout : settings-terminal-theme-control-narrow := ComboBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         model: ["Dark terminal", "Light terminal"];
                         current-index <=> root.terminal-theme;
@@ -508,6 +519,7 @@ export component SettingsPanel inherits Rectangle {
                                 vertical-alignment: center;
                                 width: parent.width; height: parent.height; }
                             dec-ta := TouchArea {
+                                enabled: root.preferences-writable;
                                 accessible-role: button;
                                 accessible-label: "Decrease font size";
                                 accessible-action-default => {
@@ -552,6 +564,7 @@ export component SettingsPanel inherits Rectangle {
                                 vertical-alignment: center;
                                 width: parent.width; height: parent.height; }
                             inc-ta := TouchArea {
+                                enabled: root.preferences-writable;
                                 accessible-role: button;
                                 accessible-label: "Increase font size";
                                 accessible-action-default => {
@@ -636,6 +649,7 @@ export component SettingsPanel inherits Rectangle {
                         color: Theme.color-text-secondary; font-size: Theme.font-sm;
                         font-family: Theme.font-family; wrap: word-wrap; }
                     settings-scrollback-limit-field := LineEdit {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         text <=> root.scrollback-limit;
                         input-type: number;
@@ -648,6 +662,7 @@ export component SettingsPanel inherits Rectangle {
                 VerticalLayout {
                     spacing: Theme.space-2;
                     settings-always-show-scrollbar-check := CheckBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         text: "Always show terminal scrollbar";
                         checked <=> root.always-show-scrollbar;
@@ -657,6 +672,7 @@ export component SettingsPanel inherits Rectangle {
                         color: Theme.color-text-secondary; font-size: Theme.font-sm;
                         font-family: Theme.font-family; wrap: word-wrap; }
                     settings-plain-copy-paste-check := CheckBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         text: "Enable Ctrl+C / Ctrl+V aliases";
                         checked <=> root.plain-copy-paste;
@@ -666,6 +682,7 @@ export component SettingsPanel inherits Rectangle {
                         color: Theme.color-text-secondary; font-size: Theme.font-sm;
                         font-family: Theme.font-family; wrap: word-wrap; }
                     settings-copy-on-select-check := CheckBox {
+                        enabled: root.preferences-writable;
                         min-width: 0px;
                         text: "Copy on selection";
                         checked <=> root.copy-on-select;
@@ -800,6 +817,7 @@ export component SettingsPanel inherits Rectangle {
                 padding-top: Theme.space-4; padding-bottom: Theme.space-2;
                 spacing: Theme.space-3;
                 settings-confirm-close-tab-check := CheckBox {
+                    enabled: root.preferences-writable;
                     min-width: 0px;
                     text: "Confirm closing active sessions";
                     checked <=> root.confirm-close-active-tab;

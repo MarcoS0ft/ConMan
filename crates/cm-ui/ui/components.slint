@@ -364,6 +364,7 @@ export component SecondaryButton {
 // options: labels; selected: 0-based index; emits changed(new-index).
 export component SegmentedControl {
   in property <[string]> options;
+  in property <bool> enabled: true;
   in-out property <int>  selected: 0;
   callback changed(int);
 
@@ -399,7 +400,9 @@ export component SegmentedControl {
         accessible-item-index: idx;
         accessible-item-count: root.options.length;
         accessible-item-selected: idx == root.selected;
-        accessible-action-default => { root.selected = idx; root.changed(idx); }
+        accessible-action-default => {
+          if root.enabled { root.selected = idx; root.changed(idx); }
+        }
         Text {
           text: opt;
           color: idx == root.selected ? Theme.color-accent-text : Theme.color-text-secondary;
@@ -412,6 +415,7 @@ export component SegmentedControl {
           height: parent.height;
         }
         seg-touch := TouchArea {
+          enabled: root.enabled;
           clicked => {
             root.selected = idx;
             root.changed(idx);

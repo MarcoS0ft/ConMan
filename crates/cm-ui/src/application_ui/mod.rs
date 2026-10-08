@@ -4,7 +4,9 @@
 //! name repositories, machine configuration, sessions, or platform adapters.
 use std::{cell::RefCell, rc::Rc};
 
-use cm_core::application::{AppCommand, Application, GatewayPreferences, RequestId, SubmitError};
+use cm_core::application::{
+    AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SubmitError,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
@@ -100,6 +102,7 @@ pub fn attach_application_ui(
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
     window.set_workspace_loading(true);
+    window.set_workspace_writable(false);
     window.set_workspace_load_error(SharedString::default());
     window.set_workspace_refresh_required(false);
     workspace::wire_refresh(window, &state);
@@ -133,6 +136,16 @@ pub(super) fn submit(
 ) -> Option<RequestId> {
     if state.borrow().pending.len() >= MAX_ACCEPTED {
         push_toast(ui, state, "Too many application requests are pending.");
+        return None;
+    }
+    if matches!(command, AppCommand::Mutate { .. })
+        && state.borrow().control != Some(ApplicationControl::ControlledByThisApplication)
+    {
+        push_toast(
+            ui,
+            state,
+            "This workspace is read-only in the current browser.",
+        );
         return None;
     }
     // `submit` is called through the attached state. The port handle is stored

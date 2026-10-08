@@ -1,6 +1,6 @@
 use cm_core::application::{
-    AppCommand, AppError, AppEvent, AppNotification, AppResult, MutationOutcome, MutationResult,
-    RequestId, WorkspaceDto,
+    AppCommand, AppError, AppEvent, AppNotification, AppResult, ApplicationControl,
+    MutationOutcome, MutationResult, RequestId, WorkspaceDto,
 };
 
 use super::PendingUiAction;
@@ -59,6 +59,17 @@ fn handle_action(
     result: Result<AppResult, AppError>,
     preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
+    match &result {
+        Err(AppError::NotController) => {
+            shared.borrow_mut().control = Some(ApplicationControl::ReadOnlyOtherApplication);
+            ui.set_workspace_writable(false);
+        }
+        Err(AppError::StaleEpoch) => {
+            shared.borrow_mut().control = None;
+            ui.set_workspace_writable(false);
+        }
+        _ => {}
+    }
     match (action, result) {
         (PendingUiAction::Bootstrap, Ok(AppResult::Bootstrap(value))) => {
             install_bootstrap(ui, shared, value, preferences_observer);
@@ -70,13 +81,17 @@ fn handle_action(
             ui.set_workspace_loading(false);
             ui.set_workspace_refresh_pending(false);
             ui.set_workspace_refresh_required(true);
-            ui.set_workspace_load_error(format!("Workspace refresh failed: {error:?}").into());
+            ui.set_workspace_load_error(
+                format!("Workspace refresh failed: {}", describe_error(&error)).into(),
+            );
             shared.borrow_mut().refresh_required = true;
             release_committed_editor_after_refresh_failure(ui, shared, &error);
         }
         (PendingUiAction::Bootstrap, Err(error)) => {
             ui.set_workspace_loading(false);
-            ui.set_workspace_load_error(format!("Workspace load failed: {error:?}").into());
+            ui.set_workspace_load_error(
+                format!("Workspace load failed: {}", describe_error(&error)).into(),
+            );
             require_refresh(ui, shared);
             super::push_toast(ui, shared, "Workspace could not be loaded. Retry refresh.");
         }
@@ -139,7 +154,7 @@ fn handle_action(
             super::push_toast(
                 ui,
                 shared,
-                &format!("Workspace ordering stopped: {error:?}"),
+                &format!("Workspace ordering stopped: {}", describe_error(&error)),
             );
         }
         (
@@ -313,7 +328,7 @@ fn handle_action(
                 shared,
                 request_id,
                 editor,
-                &format!("Workspace change failed: {error:?}"),
+                &format!("Workspace change failed: {}", describe_error(&error)),
             );
         }
         (
@@ -355,7 +370,7 @@ fn handle_action(
                 shared,
                 request_id,
                 editor,
-                &format!("Workspace change failed: {error:?}"),
+                &format!("Workspace change failed: {}", describe_error(&error)),
             );
         }
         (
@@ -556,14 +571,17 @@ fn install_bootstrap(
 ) {
     let workspace = value.workspace.clone();
     let preferences = value.preferences.clone();
+    let control = value.control;
     {
         let mut state = shared.borrow_mut();
         state.revision = Some(workspace.revision);
         state.workspace = Some(workspace.clone());
         state.preferences = Some(value.preferences.clone());
+        state.control = Some(control);
         state.bootstrap = Some(value);
         state.refresh_required = false;
     }
+    ui.set_workspace_writable(control == ApplicationControl::ControlledByThisApplication);
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
     if let Some(observer) = preferences_observer {
@@ -760,12 +778,47 @@ fn handle_notification(
     shared: &super::SharedUiState,
     notification: AppNotification,
 ) {
-    if let AppNotification::ApplicationFailure { reason } = notification {
-        super::push_toast(
-            ui,
-            shared,
-            &format!("Application service failed: {reason:?}"),
-        );
+    match notification {
+        AppNotification::ControlChanged { control } => {
+            shared.borrow_mut().control = Some(control);
+            let writable = control == ApplicationControl::ControlledByThisApplication;
+            ui.set_workspace_writable(writable);
+            if !writable {
+                discard_order_plan(shared, ui);
+                super::push_toast(
+                    ui,
+                    shared,
+                    "Workspace control changed. This browser is now read-only.",
+                );
+            }
+        }
+        AppNotification::ApplicationFailure { reason } => {
+            shared.borrow_mut().control = None;
+            ui.set_workspace_writable(false);
+            discard_order_plan(shared, ui);
+            super::push_toast(
+                ui,
+                shared,
+                &format!("Application state is uncertain ({reason:?}); reconnect before editing."),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn discard_order_plan(shared: &super::state::SharedUiState, ui: &crate::AppWindow) {
+    let plan = shared.borrow_mut().ordering_plan.take();
+    if plan.is_some_and(|plan| plan.kind == super::state::OrderKind::CredentialFolders) {
+        ui.set_cred_folder_reorder_pending(false);
+    }
+}
+
+fn describe_error(error: &AppError) -> String {
+    match error {
+        AppError::NotController => "this browser does not hold workspace control".into(),
+        AppError::StaleEpoch => "the gateway restarted; reconnect before editing".into(),
+        AppError::StaleSession => "the session is no longer active".into(),
+        _ => format!("{error:?}"),
     }
 }
 
@@ -777,9 +830,10 @@ mod tests {
     };
 
     use cm_core::application::{
-        AppCommand, AppError, AppEvent, AppResult, Application, ApplicationMailbox,
-        GatewayPreferences, MutationMeta, MutationOutcome, MutationResult, RequestId, ResultClass,
-        SubmitError, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+        AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
+        ApplicationControl, ApplicationFailureKind, ApplicationMailbox, GatewayPreferences,
+        MutationMeta, MutationOutcome, MutationResult, RequestId, ResultClass, SubmitError,
+        WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
     };
     use cm_core::{AccentColor, Density, TerminalTheme, ThemeMode};
     use slint::ComponentHandle;
@@ -844,6 +898,8 @@ mod tests {
         let toast = Rc::new(VecModel::from(Vec::<ToastEntry>::new()));
         let shared = Rc::new(RefCell::new(UiState::new(app.clone(), toast)));
         shared.borrow_mut().revision = Some(WorkspaceRevision(1));
+        shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
+        ui.set_workspace_writable(true);
         (ui, app, shared)
     }
 
@@ -863,9 +919,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn browser_workspace_writes_require_explicit_controller_authority() {
+        let (ui, app, shared) = setup();
+        shared.borrow_mut().control = None;
+        ui.set_workspace_writable(false);
+        let command = AppCommand::Mutate {
+            meta: MutationMeta {
+                expected_revision: WorkspaceRevision(1),
+            },
+            operation: WorkspaceMutation::SetPreferences { value: prefs() },
+        };
+        assert!(
+            super::super::submit(
+                &ui,
+                &shared,
+                command,
+                PendingUiAction::SetPreferences { generation: 1 },
+            )
+            .is_none()
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+
+        shared.borrow_mut().control = Some(ApplicationControl::Available);
+        assert!(
+            super::super::submit(
+                &ui,
+                &shared,
+                AppCommand::Mutate {
+                    meta: MutationMeta {
+                        expected_revision: WorkspaceRevision(1),
+                    },
+                    operation: WorkspaceMutation::SetPreferences { value: prefs() },
+                },
+                PendingUiAction::SetPreferences { generation: 2 },
+            )
+            .is_none()
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+
+        shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
+        assert!(
+            super::super::submit(
+                &ui,
+                &shared,
+                AppCommand::Mutate {
+                    meta: MutationMeta {
+                        expected_revision: WorkspaceRevision(1),
+                    },
+                    operation: WorkspaceMutation::SetPreferences { value: prefs() },
+                },
+                PendingUiAction::SetPreferences { generation: 3 },
+            )
+            .is_some()
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+    }
+
+    #[test]
+    fn control_notifications_gate_writes_and_overflow_clears_authority() {
+        let (ui, _app, shared) = setup();
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ControlledByThisApplication,
+            },
+        );
+        assert!(ui.get_workspace_writable());
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            },
+        );
+        assert!(!ui.get_workspace_writable());
+        assert_eq!(
+            shared.borrow().control,
+            Some(ApplicationControl::ReadOnlyOtherApplication)
+        );
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::NotificationOverflow,
+            },
+        );
+        assert!(!ui.get_workspace_writable());
+        assert_eq!(shared.borrow().control, None);
+    }
+
     fn bootstrap(preferences: GatewayPreferences) -> cm_core::application::BootstrapDto {
         cm_core::application::BootstrapDto {
             workspace_revision: WorkspaceRevision(3),
+            control: ApplicationControl::ControlledByThisApplication,
             capabilities: vec![],
             workspace: WorkspaceDto {
                 revision: WorkspaceRevision(3),

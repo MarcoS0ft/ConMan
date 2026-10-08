@@ -2107,6 +2107,7 @@ export component AppWindow inherits Window {
 
     // Shared C1 workspace lifecycle and mutation settlement state.
     in property <bool> workspace-loading: false;
+    in property <bool> workspace-writable: false;
     in property <string> workspace-load-error: "";
     in property <bool> workspace-refresh-required: false;
     in property <bool> workspace-refresh-pending: false;
@@ -2378,14 +2379,14 @@ export component AppWindow inherits Window {
                             glyph: "\u{EA80}";   // New folder / group
                             size: 24px; glyph-size: Theme.icon-sm;
                             tooltip: "New group";
-                            enabled: !root.workspace-refresh-required;
+                            enabled: root.workspace-writable && !root.workspace-refresh-required;
                             clicked => { root.new-group(""); }
                         }
                         new-connection-btn := IconButton {
                             glyph: "\u{EA60}";   // Add connection
                             size: 24px; glyph-size: Theme.icon-sm;
                             tooltip: "New connection";
-                            enabled: !root.workspace-refresh-required;
+                            enabled: root.workspace-writable && !root.workspace-refresh-required;
                             clicked => { root.new-connection(""); }
                         }
                     }
@@ -2396,6 +2397,16 @@ export component AppWindow inherits Window {
                             color: Theme.color-text-secondary;
                             font-size: Theme.font-sm;
                             font-family: Theme.font-family;
+                        }
+                    }
+                    if !root.workspace-loading && !root.workspace-writable : HorizontalLayout {
+                        padding-left: Theme.space-3; padding-right: Theme.space-3;
+                        Text {
+                            text: "Read-only: this browser does not hold workspace control.";
+                            color: Theme.color-text-secondary;
+                            font-size: Theme.font-xs;
+                            font-family: Theme.font-family;
+                            wrap: word-wrap;
                         }
                     }
                     if root.workspace-load-error != "" : HorizontalLayout {
@@ -2496,8 +2507,8 @@ export component AppWindow inherits Window {
                                 }
                             }
                             MenuSeparator {}
-                            MenuItem { title: "New connection"; enabled: !root.workspace-refresh-required; activated => { root.new-connection(""); } }
-                            MenuItem { title: "New group"; enabled: !root.workspace-refresh-required; activated => { root.new-group(""); } }
+                            MenuItem { title: "New connection"; enabled: root.workspace-writable && !root.workspace-refresh-required; activated => { root.new-connection(""); } }
+                            MenuItem { title: "New group"; enabled: root.workspace-writable && !root.workspace-refresh-required; activated => { root.new-group(""); } }
                         }
                         conn-tree-focus := FocusScope {
                             width: 100%; height: 100%;
@@ -2609,7 +2620,7 @@ export component AppWindow inherits Window {
                             glyph: "\u{EA60}";   // New credential
                             size: 24px; glyph-size: Theme.icon-sm;
                             tooltip: "New credential";
-                            enabled: !root.workspace-refresh-required;
+                            enabled: root.workspace-writable && !root.workspace-refresh-required;
                             clicked => { root.new-cred(""); }
                         }
                     }
@@ -2620,6 +2631,16 @@ export component AppWindow inherits Window {
                             color: Theme.color-text-secondary;
                             font-size: Theme.font-sm;
                             font-family: Theme.font-family;
+                        }
+                    }
+                    if !root.workspace-loading && !root.workspace-writable : HorizontalLayout {
+                        padding-left: Theme.space-3; padding-right: Theme.space-3;
+                        Text {
+                            text: "Read-only: this browser does not hold workspace control.";
+                            color: Theme.color-text-secondary;
+                            font-size: Theme.font-xs;
+                            font-family: Theme.font-family;
+                            wrap: word-wrap;
                         }
                     }
                     if root.workspace-load-error != "" : HorizontalLayout {
@@ -2711,7 +2732,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             MenuSeparator {}
-            MenuItem { title: "New credential"; enabled: !root.workspace-refresh-required; activated => { root.new-cred(""); } }
+            MenuItem { title: "New credential"; enabled: root.workspace-writable && !root.workspace-refresh-required; activated => { root.new-cred(""); } }
                             MenuItem { title: "New folder"; activated => { root.new-cred-folder(""); } }
                         }
                         cred-tree-focus := FocusScope {
@@ -2783,6 +2804,7 @@ export component AppWindow inherits Window {
 
                 // ── Settings panel ──────────────────────────
                 if active-panel == 2 : SettingsPanel {
+                    preferences-writable: root.workspace-writable;
                     theme-mode          <=> root.theme-mode;
                     density             <=> root.density;
                     accent-index        <=> root.accent-index;
@@ -3638,7 +3660,7 @@ export component AppWindow inherits Window {
             cred-name-list: root.cred-name-list;
             group-name-list: root.group-name-list;
             save-pending: root.profile-save-pending;
-            mutation-blocked: root.workspace-refresh-required;
+            mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.profile-save-error;
             form-edited => { root.profile-form-edited(); }
             save   => { root.profile-save(); }
@@ -3663,7 +3685,7 @@ export component AppWindow inherits Window {
             cred-name-list: root.cred-name-list;
             group-name-list: root.group-name-list;
             save-pending: root.group-save-pending;
-            mutation-blocked: root.workspace-refresh-required;
+            mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.group-save-error;
             form-edited => { root.group-form-edited(); }
             save   => { root.group-save(); }
@@ -3679,7 +3701,7 @@ export component AppWindow inherits Window {
             form <=> root.cred-form;
             folder-name-list: root.folder-name-list;
             save-pending: root.cred-save-pending;
-            mutation-blocked: root.workspace-refresh-required;
+            mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.cred-save-error;
             form-edited => { root.cred-form-edited(); }
             save   => { root.cred-save(); }
@@ -3693,7 +3715,7 @@ export component AppWindow inherits Window {
             form <=> root.cred-folder-form;
             parent-name-list: root.cred-folder-parent-name-list;
             save-pending: root.cred-folder-save-pending;
-            mutation-blocked: root.workspace-refresh-required;
+            mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.cred-folder-save-error;
             save => { root.cred-folder-save(); }
             form-edited => { root.cred-folder-form-edited(); }

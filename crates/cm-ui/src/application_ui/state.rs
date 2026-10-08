@@ -4,8 +4,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use super::PendingUiAction;
 use crate::ToastEntry;
 use cm_core::application::{
-    Application, BootstrapDto, GatewayPreferences, RequestId, WorkspaceDto, WorkspaceMutation,
-    WorkspaceRevision,
+    Application, ApplicationControl, BootstrapDto, GatewayPreferences, RequestId, WorkspaceDto,
+    WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{ConnectionId, CredentialFolderId, GroupId};
 
@@ -97,6 +97,7 @@ pub(crate) struct UiState {
     pub toast_model: Rc<VecModel<ToastEntry>>,
     pub toast_next_id: i32,
     pub bootstrap: Option<BootstrapDto>,
+    pub control: Option<ApplicationControl>,
     pub workspace: Option<WorkspaceDto>,
     pub revision: Option<WorkspaceRevision>,
     pub preferences: Option<GatewayPreferences>,
@@ -130,6 +131,7 @@ impl UiState {
             toast_model,
             toast_next_id: 1,
             bootstrap: None,
+            control: None,
             workspace: None,
             revision: None,
             preferences: None,
