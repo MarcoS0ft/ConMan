@@ -724,6 +724,9 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
     let build_identity = config.build_identity;
 
     let ui = AppWindow::new()?;
+    // The native adapter owns the local workspace, so the common UI's
+    // authority-gated controls are writable once the native window is built.
+    ui.set_workspace_writable(true);
     ui.set_settings_build_version(build_identity.version.into());
     ui.set_settings_build_details(build_identity.details.into());
     util::apply_platform_shell_placeholders(&ui);
