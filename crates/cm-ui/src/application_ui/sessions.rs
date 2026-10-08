@@ -317,6 +317,9 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
         let Some(view) = state.sessions.current.as_mut() else {
             return;
         };
+        if view.status == "error" {
+            return;
+        }
         view.renderer.set_scale(14.0, scale);
         let metrics = view.renderer.cell_metrics();
         let size = TerminalSize {
@@ -565,10 +568,20 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
+            if matches!(
+                status,
+                cm_core::application::ApplicationSessionStatus::Failed(_)
+            ) {
+                fail_session(ui, shared, key, &format!("{status:?}"));
+                return true;
+            }
             let mut state = shared.borrow_mut();
             let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
                 return true;
             };
+            if view.status == "error" {
+                return true;
+            }
             view.status = status_text(*status).to_owned();
             if let Some(model) = ui.get_tabs().row_data(0) {
                 let mut row = model;
@@ -579,14 +592,6 @@ pub(super) fn handle_notification(
             ui.set_overlay_connecting(
                 *status == cm_core::application::ApplicationSessionStatus::Connecting,
             );
-            if matches!(
-                status,
-                cm_core::application::ApplicationSessionStatus::Failed(_)
-            ) {
-                ui.set_overlay_error(true);
-                ui.set_error_reason("Session failed".into());
-                ui.set_error_detail(format!("{status:?}").into());
-            }
             true
         }
         AppNotification::TerminalSurface {
@@ -603,6 +608,9 @@ pub(super) fn handle_notification(
                 let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
                     return true;
                 };
+                if view.status == "error" {
+                    return true;
+                }
                 let (target_w, target_h) = if view.target_pixels.0 > 0 && view.target_pixels.1 > 0 {
                     view.target_pixels
                 } else {
@@ -629,6 +637,9 @@ pub(super) fn handle_notification(
                 let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
                     return true;
                 };
+                if view.status == "error" {
+                    return true;
+                }
                 view.surface_valid = false;
                 view.latest = None;
                 ui.set_frame(Image::default());
@@ -642,7 +653,14 @@ pub(super) fn handle_notification(
                 id: challenge.session_id,
                 generation: challenge.session_generation,
             };
-            if current_key(shared) != Some(key) {
+            if current_key(shared) != Some(key)
+                || shared
+                    .borrow()
+                    .sessions
+                    .current
+                    .as_ref()
+                    .is_some_and(|view| view.status == "error")
+            {
                 return true;
             }
             show_challenge(ui, shared, challenge);
@@ -677,15 +695,45 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            if current_key(shared) == Some(key) {
-                ui.set_overlay_connecting(false);
-                ui.set_overlay_error(true);
-                ui.set_error_reason("Session failed".into());
-                ui.set_error_detail(format!("{reason:?}").into());
-            }
+            fail_session(ui, shared, key, &format!("{reason:?}"));
             true
         }
         _ => false,
+    }
+}
+
+fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail: &str) {
+    let matched = {
+        let mut state = shared.borrow_mut();
+        let Some(view) = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)
+        else {
+            return;
+        };
+        view.status = "error".to_owned();
+        view.surface_valid = false;
+        view.latest = None;
+        state
+            .sessions
+            .challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.session == key)
+    };
+    if let Some(mut tab) = ui.get_tabs().row_data(0) {
+        tab.status = "error".into();
+        ui.get_tabs().set_row_data(0, tab);
+    }
+    ui.set_session_status("error".into());
+    ui.set_frame(Image::default());
+    ui.set_overlay_connecting(false);
+    ui.set_overlay_error(true);
+    ui.set_error_reason("Session failed".into());
+    ui.set_error_detail(detail.into());
+    if matched {
+        clear_challenge(ui, shared);
     }
 }
 
@@ -986,6 +1034,126 @@ mod tests {
             scroll_offset: 0,
             mouse_tracking: false,
         })
+    }
+
+    #[test]
+    fn session_failure_disables_matching_generation_inputs_and_challenge_only() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        wire(&ui, &shared);
+
+        let key = SessionKey {
+            id: SessionId(500),
+            generation: 8,
+        };
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            status: "connected".into(),
+            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+            latest: None,
+            size: INITIAL_SIZE,
+            target_pixels: (0, 0),
+            requested_viewport: 0,
+            surface_valid: false,
+        });
+        ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
+            title: "Failure test".into(),
+            id: TAB_ROW_ID,
+            status: "connected".into(),
+            pane_count: 1,
+            is_home: false,
+            can_duplicate: false,
+        }]))));
+        let surface = snapshot("A");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface,
+            },
+        );
+        let challenge_id = ChallengeId(91);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id,
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    remaining_ms: 60_000,
+                    kind: ChallengeKind::KeyboardInteractive(vec!["OTP".into()]),
+                },
+            },
+        );
+        ui.invoke_kbd_answer_edited(0, "secret-answer".into());
+        assert!(ui.get_kbd_open());
+
+        let stale_failure = AppNotification::SessionFailed {
+            session_id: key.id,
+            session_generation: key.generation + 1,
+            reason: cm_core::application::SessionFailureKind::ResourceLimit,
+        };
+        handle_notification(&ui, &shared, &stale_failure);
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().status,
+            "connected"
+        );
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .current
+                .as_ref()
+                .unwrap()
+                .surface_valid
+        );
+        assert!(ui.get_kbd_open());
+
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionFailed {
+                session_id: key.id,
+                session_generation: key.generation,
+                reason: cm_core::application::SessionFailureKind::ResourceLimit,
+            },
+        );
+        {
+            let state = shared.borrow();
+            let view = state.sessions.current.as_ref().unwrap();
+            assert_eq!(view.status, "error");
+            assert!(!view.surface_valid);
+            assert!(view.latest.is_none());
+            assert!(state.sessions.challenge.is_none());
+        }
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().status.as_str(), "error");
+        assert!(ui.get_overlay_error());
+        assert!(!ui.get_kbd_open());
+        assert_eq!(ui.get_kbd_prompts().row_count(), 0);
+
+        ui.invoke_key_input("x".into(), 0, 0);
+        ui.invoke_pointer(1, 1, 1.0, 1.0, 0);
+        ui.invoke_kbd_submit();
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        ui.invoke_close_tab(TAB_ROW_ID);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::CloseSession {
+                session_id,
+                session_generation,
+            } if session_id == key.id && session_generation == key.generation
+        ));
     }
 
     #[test]
