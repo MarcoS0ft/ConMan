@@ -7,8 +7,18 @@ use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
+use cm_core::{
+    AuthorizedDestination, ConnectionKind, DestinationError, SessionDestinationAuthorizer,
+};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Host;
@@ -17,6 +27,11 @@ pub const MAX_CIDRS_PER_PROTOCOL: usize = 128;
 pub const MAX_DNS_NAMES_PER_PROTOCOL: usize = 256;
 pub const MAX_PORTS_PER_PROTOCOL: usize = 128;
 pub const MAX_DNS_ANSWERS: usize = 16;
+const MAX_RESOLVER_READS: usize = MAX_DNS_ANSWERS + 1;
+const RESOLVER_WORKERS: usize = 2;
+const RESOLVER_QUEUE_CAPACITY: usize = 8;
+const RESOLVER_IN_FLIGHT_CAPACITY: usize = RESOLVER_WORKERS + RESOLVER_QUEUE_CAPACITY;
+const RESOLVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum DestinationPolicyError {
@@ -112,6 +127,490 @@ impl DestinationPolicy {
 
     pub fn rdp_redirects_allowed(&self) -> bool {
         self.rdp.allow_redirects
+    }
+
+    fn permits_dns_query(&self, protocol: DestinationProtocol, host: &str, port: u16) -> bool {
+        let policy = match protocol {
+            DestinationProtocol::Ssh => &self.ssh,
+            DestinationProtocol::Telnet => &self.telnet,
+            DestinationProtocol::Rdp => &self.rdp.protocol,
+        };
+        policy.ports.contains(&port) && policy.dns_names.contains(host)
+    }
+}
+
+/// Fixed-capacity, process-local system DNS worker pool.
+///
+/// The admission credit stays in the job until the underlying resolver call
+/// actually returns, even if its caller has already timed out. This prevents
+/// abandoned lookups from creating unbounded replacement work.
+struct BoundedDnsResolver {
+    sender: SyncSender<DnsJob>,
+    credits: Arc<ResolverCredits>,
+    timeout: Duration,
+}
+
+struct ResolverCredits {
+    in_flight: AtomicUsize,
+}
+
+struct ResolverCredit(Arc<ResolverCredits>);
+
+struct DnsJob {
+    host: String,
+    port: u16,
+    deadline: Instant,
+    result: SyncSender<Result<Vec<IpAddr>, DestinationError>>,
+    _credit: ResolverCredit,
+}
+
+trait HostResolver: Send + Sync + 'static {
+    fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DestinationError>;
+}
+
+struct SystemHostResolver;
+
+/// Gateway implementation of the Core destination-authorization port.
+///
+/// It validates resolved addresses against the configured allowlist and hands
+/// the provider only a concrete, bounded set of sockets.
+pub struct PolicySessionDestinationAuthorizer {
+    policy: DestinationPolicy,
+    resolver: BoundedDnsResolver,
+}
+
+impl std::fmt::Debug for PolicySessionDestinationAuthorizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicySessionDestinationAuthorizer")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PolicySessionDestinationAuthorizer {
+    pub fn new(policy: DestinationPolicy) -> Result<Self, DestinationError> {
+        let resolver =
+            BoundedDnsResolver::new(Arc::new(SystemHostResolver), RESOLVER_REQUEST_TIMEOUT)?;
+        Ok(Self { policy, resolver })
+    }
+
+    #[cfg(test)]
+    fn with_resolver(
+        policy: DestinationPolicy,
+        resolver: Arc<dyn HostResolver>,
+        timeout: Duration,
+    ) -> Result<Self, DestinationError> {
+        Ok(Self {
+            policy,
+            resolver: BoundedDnsResolver::new(resolver, timeout)?,
+        })
+    }
+}
+
+impl SessionDestinationAuthorizer for PolicySessionDestinationAuthorizer {
+    fn resolve(
+        &self,
+        protocol: ConnectionKind,
+        host: &str,
+        port: u16,
+    ) -> Result<AuthorizedDestination, DestinationError> {
+        let (normalized_host, literal) = normalized_destination_host(host)?;
+        let policy_protocol = match protocol {
+            ConnectionKind::Ssh => DestinationProtocol::Ssh,
+            ConnectionKind::Telnet => DestinationProtocol::Telnet,
+            ConnectionKind::Rdp => DestinationProtocol::Rdp,
+            ConnectionKind::LocalTerminal => return Err(DestinationError::Denied),
+        };
+        let addresses = if literal.is_some() {
+            self.policy
+                .authorize(policy_protocol, &normalized_host, port, &[])
+        } else {
+            if !self
+                .policy
+                .permits_dns_query(policy_protocol, &normalized_host, port)
+            {
+                return Err(DestinationError::Denied);
+            }
+            let answers = self.resolver.lookup(&normalized_host, port)?;
+            self.policy
+                .authorize(policy_protocol, &normalized_host, port, &answers)
+        }
+        .map_err(map_policy_error)?;
+        AuthorizedDestination::new(normalized_host, addresses.into_boxed_slice())
+    }
+}
+
+impl BoundedDnsResolver {
+    fn new(resolver: Arc<dyn HostResolver>, timeout: Duration) -> Result<Self, DestinationError> {
+        let (sender, receiver) = mpsc::sync_channel(RESOLVER_QUEUE_CAPACITY);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..RESOLVER_WORKERS {
+            let receiver = Arc::clone(&receiver);
+            let resolver = Arc::clone(&resolver);
+            thread::Builder::new()
+                .name(format!("conman-destination-resolver-{index}"))
+                .spawn(move || resolver_worker(receiver, resolver))
+                .map_err(|_| DestinationError::ResourceLimit)?;
+        }
+        Ok(Self {
+            sender,
+            credits: Arc::new(ResolverCredits {
+                in_flight: AtomicUsize::new(0),
+            }),
+            timeout,
+        })
+    }
+
+    fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DestinationError> {
+        let credit = self
+            .credits
+            .try_acquire()
+            .ok_or(DestinationError::ResourceLimit)?;
+        let deadline = Instant::now() + self.timeout;
+        let (result, receive) = mpsc::sync_channel(1);
+        let job = DnsJob {
+            host: host.to_owned(),
+            port,
+            deadline,
+            result,
+            _credit: credit,
+        };
+        match self.sender.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_job)) | Err(TrySendError::Disconnected(_job)) => {
+                return Err(DestinationError::ResourceLimit);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(DestinationError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(DestinationError::ResourceLimit),
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.credits.in_flight.load(Ordering::Acquire)
+    }
+}
+
+impl ResolverCredits {
+    fn try_acquire(self: &Arc<Self>) -> Option<ResolverCredit> {
+        let mut current = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if current >= RESOLVER_IN_FLIGHT_CAPACITY {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ResolverCredit(Arc::clone(self))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ResolverCredit {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn resolver_worker(receiver: Arc<Mutex<Receiver<DnsJob>>>, resolver: Arc<dyn HostResolver>) {
+    loop {
+        let next = receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv();
+        let Ok(job) = next else {
+            break;
+        };
+        if Instant::now() >= job.deadline {
+            let _ = job.result.try_send(Err(DestinationError::Timeout));
+            continue;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolver.lookup(&job.host, job.port)
+        }))
+        .unwrap_or(Err(DestinationError::Denied))
+        .and_then(|addresses| {
+            if addresses.is_empty() {
+                Err(DestinationError::Denied)
+            } else if addresses.len() > MAX_DNS_ANSWERS {
+                Err(DestinationError::ResourceLimit)
+            } else {
+                Ok(addresses)
+            }
+        });
+        let _ = job.result.try_send(result);
+    }
+}
+
+impl HostResolver for SystemHostResolver {
+    fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DestinationError> {
+        use std::net::ToSocketAddrs;
+        let mut answers = Vec::with_capacity(MAX_RESOLVER_READS);
+        let mut resolved = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| DestinationError::Denied)?;
+        for _ in 0..MAX_RESOLVER_READS {
+            let Some(address) = resolved.next() else {
+                break;
+            };
+            answers.push(address.ip());
+        }
+        if answers.len() > MAX_DNS_ANSWERS {
+            return Err(DestinationError::ResourceLimit);
+        }
+        if answers.is_empty() {
+            return Err(DestinationError::Denied);
+        }
+        Ok(answers)
+    }
+}
+
+fn normalized_destination_host(host: &str) -> Result<(String, Option<IpAddr>), DestinationError> {
+    if let Some(ip) = parse_literal(host).map_err(map_policy_error)? {
+        return Ok((ip.to_string(), Some(ip)));
+    }
+    let name = canonical_dns_name(host).map_err(map_policy_error)?;
+    Ok((name, None))
+}
+
+fn map_policy_error(_error: DestinationPolicyError) -> DestinationError {
+    DestinationError::Denied
+}
+
+#[cfg(test)]
+mod authorizer_tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use cm_core::{ConnectionKind, DestinationError, SessionDestinationAuthorizer};
+
+    use super::{
+        DestinationPolicy, HostResolver, PolicySessionDestinationAuthorizer, RawDestinationPolicy,
+        RawProtocolPolicy, RawRdpPolicy,
+    };
+
+    struct FixedResolver {
+        answers: Vec<IpAddr>,
+        calls: AtomicUsize,
+    }
+
+    impl FixedResolver {
+        fn new(answers: Vec<IpAddr>) -> Self {
+            Self {
+                answers,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostResolver for FixedResolver {
+        fn lookup(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, DestinationError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.answers.clone())
+        }
+    }
+
+    fn policy(cidrs: &[&str], names: &[&str], ports: &[u16]) -> DestinationPolicy {
+        let raw_protocol = || RawProtocolPolicy {
+            cidrs: cidrs.iter().map(|value| (*value).to_owned()).collect(),
+            dns_names: names.iter().map(|value| (*value).to_owned()).collect(),
+            ports: ports.to_vec(),
+        };
+        DestinationPolicy::parse(RawDestinationPolicy {
+            ssh: raw_protocol(),
+            telnet: raw_protocol(),
+            rdp: RawRdpPolicy {
+                cidrs: cidrs.iter().map(|value| (*value).to_owned()).collect(),
+                dns_names: names.iter().map(|value| (*value).to_owned()).collect(),
+                ports: ports.to_vec(),
+                allow_redirects: false,
+            },
+        })
+        .expect("valid policy")
+    }
+
+    fn address(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+    }
+
+    fn test_authorizer(
+        policy: DestinationPolicy,
+        resolver: Arc<dyn HostResolver>,
+        timeout: Duration,
+    ) -> PolicySessionDestinationAuthorizer {
+        PolicySessionDestinationAuthorizer::with_resolver(policy, resolver, timeout)
+            .expect("spawn bounded resolver")
+    }
+
+    #[test]
+    fn literal_host_bypasses_dns_and_returns_the_exact_approved_socket() {
+        let resolver = Arc::new(FixedResolver::new(vec!["203.0.113.9".parse().unwrap()]));
+        let authorizer = test_authorizer(
+            policy(&["192.0.2.0/24"], &[], &[22]),
+            resolver.clone(),
+            Duration::from_secs(1),
+        );
+        let authorized = authorizer
+            .resolve(ConnectionKind::Ssh, "192.0.2.8", 22)
+            .expect("literal within policy");
+        assert_eq!(authorized.normalized_host(), "192.0.2.8");
+        assert_eq!(authorized.addresses(), &["192.0.2.8:22".parse().unwrap()]);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolver_rejects_every_answer_if_any_answer_is_outside_policy() {
+        let resolver = Arc::new(FixedResolver::new(vec![
+            "192.0.2.8".parse().unwrap(),
+            "203.0.113.8".parse().unwrap(),
+        ]));
+        let authorizer = test_authorizer(
+            policy(&["192.0.2.0/24"], &["host.example"], &[22]),
+            resolver.clone(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
+            Err(DestinationError::Denied)
+        );
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn policy_denies_unlisted_hostname_or_port_before_issuing_dns() {
+        let resolver = Arc::new(FixedResolver::new(vec![address(8)]));
+        let authorizer = test_authorizer(
+            policy(&["192.0.2.0/24"], &["host.example"], &[22]),
+            resolver.clone(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            authorizer.resolve(ConnectionKind::Ssh, "other.example", 22),
+            Err(DestinationError::Denied)
+        );
+        assert_eq!(
+            authorizer.resolve(ConnectionKind::Ssh, "host.example", 23),
+            Err(DestinationError::Denied)
+        );
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolver_rejects_seventeenth_answer_without_truncating_to_sixteen() {
+        let resolver = Arc::new(FixedResolver::new((1..=17).map(address).collect()));
+        let authorizer = test_authorizer(
+            policy(&["192.0.2.0/24"], &["host.example"], &[22]),
+            resolver,
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
+            Err(DestinationError::ResourceLimit)
+        );
+    }
+
+    struct BlockingResolver {
+        state: Mutex<(usize, bool)>,
+        changed: Condvar,
+    }
+
+    impl BlockingResolver {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((0, false)),
+                changed: Condvar::new(),
+            }
+        }
+
+        fn wait_for_workers(&self, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut state = self.state.lock().expect("resolver test mutex");
+            while state.0 < expected {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "workers did not enter resolver");
+                let (next, result) = self
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .expect("resolver test condition");
+                state = next;
+                assert!(!result.timed_out() || state.0 >= expected);
+            }
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().expect("resolver test mutex");
+            state.1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl HostResolver for BlockingResolver {
+        fn lookup(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, DestinationError> {
+            let mut state = self.state.lock().expect("resolver test mutex");
+            state.0 += 1;
+            self.changed.notify_all();
+            while !state.1 {
+                state = self.changed.wait(state).expect("resolver release");
+            }
+            Ok(vec![address(8)])
+        }
+    }
+
+    #[test]
+    fn timed_out_jobs_keep_all_worker_and_queue_credits_until_lookup_returns() {
+        let resolver = Arc::new(BlockingResolver::new());
+        let authorizer = Arc::new(test_authorizer(
+            policy(&["192.0.2.0/24"], &["host.example"], &[22]),
+            resolver.clone(),
+            Duration::from_millis(30),
+        ));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let authorizer = Arc::clone(&authorizer);
+                thread::spawn(move || authorizer.resolve(ConnectionKind::Ssh, "host.example", 22))
+            })
+            .collect();
+        resolver.wait_for_workers(2);
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Err(DestinationError::Timeout));
+        }
+        assert_eq!(authorizer.resolver.in_flight(), 2);
+
+        for _ in 0..8 {
+            assert_eq!(
+                authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
+                Err(DestinationError::Timeout)
+            );
+        }
+        assert_eq!(authorizer.resolver.in_flight(), 10);
+        assert_eq!(
+            authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
+            Err(DestinationError::ResourceLimit)
+        );
+
+        resolver.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while authorizer.resolver.in_flight() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(authorizer.resolver.in_flight(), 0);
+        let calls = resolver.state.lock().expect("resolver test mutex").0;
+        assert_eq!(calls, 2, "expired queued lookups must be skipped");
     }
 }
 
