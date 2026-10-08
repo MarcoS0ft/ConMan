@@ -2703,8 +2703,12 @@ mod tests {
         let workspace = TempWorkspace::new();
         let guard = WorkspaceGuard::acquire(&workspace.canonical())
             .expect("acquire isolated test workspace");
-        let mut service = NativeApplicationService::start(guard, || Ok(ImmediateBackend))
-            .expect("start test service");
+        let mut service = NativeApplicationService::start(
+            guard,
+            cm_core::StreamStagingBudget::native_gateway(),
+            || Ok(ImmediateBackend),
+        )
+        .expect("start test service");
         let (submitted_tx, submitted_rx) = std_mpsc::sync_channel(1);
         let app = ObservedApplication {
             inner: service.delivery_source(),
@@ -2784,9 +2788,11 @@ mod tests {
         let executions = Arc::new(AtomicUsize::new(0));
         let observed_executions = Arc::clone(&executions);
         let guard = WorkspaceGuard::acquire(&owner_path).expect("acquire isolated test workspace");
-        let mut service = NativeApplicationService::start(guard, move || {
-            Ok(CountingBackend(observed_executions))
-        })
+        let mut service = NativeApplicationService::start(
+            guard,
+            cm_core::StreamStagingBudget::native_gateway(),
+            move || Ok(CountingBackend(observed_executions)),
+        )
         .expect("start counting test backend");
         let (sender, mut owner) = bridge_channel(22, service.delivery_source()).unwrap();
         let wake_storm = Arc::clone(&owner.wake);
@@ -2855,12 +2861,16 @@ mod tests {
             tokio::task::spawn_local(async move {
                 let guard = WorkspaceGuard::acquire(&owner_path)
                     .expect("host acquires workspace guard on owner thread");
-                let mut service = NativeApplicationService::start(guard, move || {
-                    Ok(BlockingBackend {
-                        started: started_tx,
-                        release: release_rx,
-                    })
-                })
+                let mut service = NativeApplicationService::start(
+                    guard,
+                    cm_core::StreamStagingBudget::native_gateway(),
+                    move || {
+                        Ok(BlockingBackend {
+                            started: started_tx,
+                            release: release_rx,
+                        })
+                    },
+                )
                 .expect("start test-only fake backend");
                 let (sender, mut owner) = bridge_channel(12, service.delivery_source()).unwrap();
                 let submission = admit(&sender, 12, 1);

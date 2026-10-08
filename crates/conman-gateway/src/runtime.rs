@@ -21,7 +21,10 @@ use cm_core::application::{
     AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
     ApplicationDeliverySource, CriticalOverflow, RequestId,
 };
-use cm_core::{AppConfigStore, CredentialStore, SessionDestinationAuthorizer, SessionProvider};
+use cm_core::{
+    AppConfigStore, CredentialStore, SessionDestinationAuthorizer, SessionProvider,
+    StreamStagingBudget,
+};
 use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
 use cm_secrets::{KeyringStore, initialize_native_keyring};
 use cm_session::{ProcessChallengeClock, SessionProviderImpl, SessionTrustStorePaths};
@@ -111,6 +114,7 @@ impl Drop for NativeOwnerHandle {
 /// workspace guard before opening any database or config file.
 pub(crate) fn spawn_native_owner<F>(
     gateway_epoch: u64,
+    stream_staging_budget: StreamStagingBudget,
     factory: F,
 ) -> Result<NativeOwnerHandle, String>
 where
@@ -128,7 +132,7 @@ where
                     return Box::pin(async {});
                 }
             };
-            let service = NativeApplicationService::start(guard, || {
+            let service = NativeApplicationService::start(guard, stream_staging_budget, || {
                 Ok::<_, BackendInitError>(BoxedBackend(backend))
             });
             let mut service = match service {
@@ -330,7 +334,8 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
         let workspace = config.workspace_dir.clone();
         let destination_policy = config.destination_policy.clone();
-        let mut owner = spawn_native_owner(bridge_epoch, move || {
+        let stream_staging_budget = StreamStagingBudget::native_gateway();
+        let mut owner = spawn_native_owner(bridge_epoch, stream_staging_budget, move || {
             prepare_guarded_workspace(&workspace, destination_policy)
         })?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
