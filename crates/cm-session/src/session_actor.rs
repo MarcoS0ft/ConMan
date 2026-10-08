@@ -1,0 +1,1005 @@
+//! Single-owner registry for live sessions.
+//!
+//! The actor bounds open, active, and retiring sessions together. It never
+//! joins a provider thread on an owner path: retirement moves the session to
+//! one bounded worker, and the slot is released only after `shutdown` returns.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::thread::{self, JoinHandle};
+
+use cm_core::application::{AppCommand, ChallengeDto, SessionId};
+use cm_core::latest::SurfaceClosed;
+use cm_core::session::{
+    AdmissionResult, FrameUpdate, Session, SessionCommand, SessionStatus, Surface,
+};
+use cm_core::terminal::GridSnapshot;
+
+use crate::{ChallengeClock, ChallengeIdAllocator, ChallengeRouterError, SessionChallengeRouter};
+
+pub const MAX_SESSION_ACTOR_SLOTS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionKey {
+    pub id: SessionId,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionActorError {
+    InvalidKey,
+    Capacity,
+    Duplicate,
+    StaleGeneration,
+    ReservationExpired,
+    GenerationExhausted,
+    ReaperUnavailable,
+}
+
+pub struct SessionCommitError {
+    pub reason: SessionActorError,
+    pub session: Box<dyn Session>,
+}
+
+impl std::fmt::Debug for SessionCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCommitError")
+            .field("reason", &self.reason)
+            .field("session", &"<owned session returned>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionReservation {
+    key: SessionKey,
+    token: u64,
+}
+
+impl SessionReservation {
+    #[must_use]
+    pub fn key(self) -> SessionKey {
+        self.key
+    }
+}
+
+#[derive(Debug)]
+pub enum SessionActorSurface {
+    Terminal(GridSnapshot),
+    Framebuffer(FrameUpdate),
+}
+
+#[derive(Debug)]
+pub enum SessionActorEvent {
+    Surface {
+        key: SessionKey,
+        surface: SessionActorSurface,
+    },
+    Status {
+        key: SessionKey,
+        status: SessionStatus,
+    },
+    Challenge {
+        key: SessionKey,
+        challenge: ChallengeDto,
+    },
+}
+
+enum SlotState {
+    Opening {
+        token: u64,
+        router: SessionChallengeRouter,
+    },
+    Active {
+        session: Box<dyn Session>,
+        router: SessionChallengeRouter,
+        last_status: SessionStatus,
+        cancellation_signalled: bool,
+    },
+    Retiring,
+}
+
+struct Slot {
+    key: SessionKey,
+    state: SlotState,
+}
+
+struct RetireJob {
+    key: SessionKey,
+    session: Box<dyn Session>,
+}
+
+enum ReaperCommand {
+    Retire(RetireJob),
+    Stop,
+}
+
+pub struct SessionActor {
+    slots: [Option<Slot>; MAX_SESSION_ACTOR_SLOTS],
+    ids: Arc<ChallengeIdAllocator>,
+    clock: Arc<dyn ChallengeClock>,
+    next_token: u64,
+    cursor: usize,
+    reaper_tx: SyncSender<ReaperCommand>,
+    reaped_rx: Receiver<SessionKey>,
+    reaper_thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for SessionActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionActor")
+            .field(
+                "occupied",
+                &self.slots.iter().filter(|s| s.is_some()).count(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionActor {
+    #[must_use]
+    pub fn new(ids: Arc<ChallengeIdAllocator>, clock: Arc<dyn ChallengeClock>) -> Self {
+        let (reaper_tx, reaper_rx) = mpsc::sync_channel::<ReaperCommand>(MAX_SESSION_ACTOR_SLOTS);
+        let (reaped_tx, reaped_rx) = mpsc::sync_channel::<SessionKey>(MAX_SESSION_ACTOR_SLOTS);
+        let reaper_thread = thread::Builder::new()
+            .name("session-retirement".to_owned())
+            .spawn(move || reaper_loop(reaper_rx, reaped_tx))
+            .expect("session retirement worker must start");
+        Self {
+            slots: std::array::from_fn(|_| None),
+            ids,
+            clock,
+            next_token: 1,
+            cursor: 0,
+            reaper_tx,
+            reaped_rx,
+            reaper_thread: Some(reaper_thread),
+        }
+    }
+
+    /// Reserve one of the fixed slots before provider creation begins.
+    pub fn reserve(&mut self, key: SessionKey) -> Result<SessionReservation, SessionActorError> {
+        if key.id.0 == 0 || key.generation == 0 {
+            return Err(SessionActorError::InvalidKey);
+        }
+        if self
+            .slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.key.id == key.id)
+        {
+            return Err(
+                if self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|slot| slot.key.id == key.id && slot.key.generation == key.generation)
+                {
+                    SessionActorError::Duplicate
+                } else {
+                    SessionActorError::StaleGeneration
+                },
+            );
+        }
+        let index = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(SessionActorError::Capacity)?;
+        let token = self.next_token;
+        self.next_token = self
+            .next_token
+            .checked_add(1)
+            .ok_or(SessionActorError::GenerationExhausted)?;
+        let router = SessionChallengeRouter::new(
+            key.id,
+            key.generation,
+            Arc::clone(&self.ids),
+            Arc::clone(&self.clock),
+        );
+        self.slots[index] = Some(Slot {
+            key,
+            state: SlotState::Opening { token, router },
+        });
+        Ok(SessionReservation { key, token })
+    }
+
+    /// Get the challenge bridge for the exact outstanding reservation so it
+    /// can be passed to the provider before the session is committed.
+    pub fn challenge_router(
+        &self,
+        reservation: SessionReservation,
+    ) -> Result<&SessionChallengeRouter, SessionActorError> {
+        let slot = self
+            .find(reservation.key)
+            .ok_or(SessionActorError::ReservationExpired)?;
+        match &slot.state {
+            SlotState::Opening { token, router } if *token == reservation.token => Ok(router),
+            _ => Err(SessionActorError::ReservationExpired),
+        }
+    }
+
+    pub fn commit(
+        &mut self,
+        reservation: SessionReservation,
+        session: Box<dyn Session>,
+    ) -> Result<(), SessionCommitError> {
+        let Some(slot) = self.find_mut(reservation.key) else {
+            return Err(SessionCommitError {
+                reason: SessionActorError::ReservationExpired,
+                session,
+            });
+        };
+        if !matches!(&slot.state, SlotState::Opening { token, .. } if *token == reservation.token) {
+            return Err(SessionCommitError {
+                reason: SessionActorError::ReservationExpired,
+                session,
+            });
+        }
+        let SlotState::Opening { token, router } =
+            std::mem::replace(&mut slot.state, SlotState::Retiring)
+        else {
+            unreachable!("reservation state was checked")
+        };
+        debug_assert_eq!(token, reservation.token);
+        let last_status = session.status();
+        slot.state = SlotState::Active {
+            session,
+            router,
+            last_status,
+            cancellation_signalled: false,
+        };
+        Ok(())
+    }
+
+    pub fn abort(&mut self, reservation: SessionReservation) -> Result<(), SessionActorError> {
+        let index = self
+            .slot_index(reservation.key)
+            .ok_or(SessionActorError::ReservationExpired)?;
+        match &self.slots[index].as_ref().expect("index found").state {
+            SlotState::Opening { token, .. } if *token == reservation.token => {
+                if let Some(slot) = self.slots[index].take()
+                    && let SlotState::Opening { router, .. } = slot.state
+                {
+                    router.close();
+                }
+                Ok(())
+            }
+            _ => Err(SessionActorError::ReservationExpired),
+        }
+    }
+
+    pub fn try_admit(&mut self, key: SessionKey, command: SessionCommand) -> AdmissionResult {
+        match self.find_mut(key).map(|slot| &mut slot.state) {
+            Some(SlotState::Active {
+                session,
+                cancellation_signalled: false,
+                ..
+            }) => session.try_admit(command),
+            _ => AdmissionResult::Closed,
+        }
+    }
+
+    pub fn respond_challenge(&mut self, command: AppCommand) -> Result<(), ChallengeRouterError> {
+        let AppCommand::RespondChallenge {
+            session_id,
+            session_generation,
+            ..
+        } = &command
+        else {
+            return Err(ChallengeRouterError::Validation);
+        };
+        let key = SessionKey {
+            id: *session_id,
+            generation: *session_generation,
+        };
+        match self.find_mut(key).map(|slot| &mut slot.state) {
+            Some(SlotState::Active { router, .. } | SlotState::Opening { router, .. }) => {
+                router.respond(command)
+            }
+            _ => Err(ChallengeRouterError::StaleSession),
+        }
+    }
+
+    /// Fail closed for one exact challenge when C1 cannot retain its critical
+    /// notification. A stale session generation or challenge ID cannot wake
+    /// another driver's callback.
+    pub fn cancel_challenge(
+        &mut self,
+        key: SessionKey,
+        challenge_id: cm_core::application::ChallengeId,
+    ) -> Result<bool, ChallengeRouterError> {
+        match self.find_mut(key).map(|slot| &mut slot.state) {
+            Some(SlotState::Active { router, .. } | SlotState::Opening { router, .. }) => {
+                Ok(router.cancel(challenge_id))
+            }
+            _ => Err(ChallengeRouterError::StaleSession),
+        }
+    }
+
+    /// Poll fairly, returning at most one full owned surface, status change,
+    /// or authentication challenge for this call.
+    pub fn try_poll_event(&mut self) -> Option<SessionActorEvent> {
+        for offset in 0..MAX_SESSION_ACTOR_SLOTS {
+            let index = (self.cursor + offset) % MAX_SESSION_ACTOR_SLOTS;
+            let Some(slot) = self.slots[index].as_mut() else {
+                continue;
+            };
+            let SlotState::Active {
+                session,
+                router,
+                last_status,
+                cancellation_signalled,
+            } = &mut slot.state
+            else {
+                continue;
+            };
+            if *cancellation_signalled {
+                continue;
+            }
+            let key = slot.key;
+            router.expire_due();
+            if let Some(challenge) = router.try_take_pending() {
+                self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
+                return Some(SessionActorEvent::Challenge { key, challenge });
+            }
+            let status = session.status();
+            if status != *last_status {
+                *last_status = status.clone();
+                self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
+                return Some(SessionActorEvent::Status { key, status });
+            }
+            let surface = match session.surface() {
+                Surface::TerminalGrid(rx) => match rx.try_recv_latest() {
+                    Ok(Some(value)) => Some(SessionActorSurface::Terminal(value)),
+                    Ok(None) | Err(SurfaceClosed) => None,
+                },
+                Surface::Framebuffer(rx) => match rx.try_recv_latest() {
+                    Ok(Some(value)) => Some(SessionActorSurface::Framebuffer(value)),
+                    Ok(None) | Err(SurfaceClosed) => None,
+                },
+            };
+            if let Some(surface) = surface {
+                self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
+                return Some(SessionActorEvent::Surface { key, surface });
+            }
+        }
+        None
+    }
+
+    /// Close the challenge bridge before signalling provider cancellation,
+    /// then transfer teardown to the bounded reaper. Slot release occurs only
+    /// after its `shutdown` join finishes and `try_recv_retired_session`
+    /// observes the completion event.
+    pub fn cancel(&mut self, key: SessionKey) -> Result<(), SessionActorError> {
+        let index = self
+            .slot_index(key)
+            .ok_or(SessionActorError::StaleGeneration)?;
+        let slot = self.slots[index].as_mut().expect("index found");
+        let state = std::mem::replace(&mut slot.state, SlotState::Retiring);
+        match state {
+            SlotState::Opening { router, .. } => {
+                router.close();
+                self.slots[index] = None;
+                Ok(())
+            }
+            SlotState::Active {
+                session,
+                router,
+                last_status,
+                cancellation_signalled: _,
+            } => {
+                router.close();
+                session.cancel_handle().cancel();
+                match self
+                    .reaper_tx
+                    .try_send(ReaperCommand::Retire(RetireJob { key, session }))
+                {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Full(ReaperCommand::Retire(job)))
+                    | Err(TrySendError::Disconnected(ReaperCommand::Retire(job))) => {
+                        slot.state = SlotState::Active {
+                            session: job.session,
+                            router,
+                            last_status,
+                            cancellation_signalled: true,
+                        };
+                        Err(SessionActorError::ReaperUnavailable)
+                    }
+                    Err(TrySendError::Full(ReaperCommand::Stop))
+                    | Err(TrySendError::Disconnected(ReaperCommand::Stop)) => {
+                        unreachable!("only retire commands are sent by the actor")
+                    }
+                }
+            }
+            SlotState::Retiring => Err(SessionActorError::ReservationExpired),
+        }
+    }
+
+    /// Receive one distinct retirement completion after the reaper has
+    /// returned from `Session::shutdown` and dropped the session handle.
+    /// Reading this event releases the matching slot; until then a retiring
+    /// session continues to count against the fixed actor limit.
+    pub fn try_recv_retired_session(&mut self) -> Option<SessionKey> {
+        let key = match self.reaped_rx.try_recv() {
+            Ok(key) => key,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+        };
+        let index = self.slot_index(key)?;
+        if matches!(
+            self.slots[index].as_ref().map(|slot| &slot.state),
+            Some(SlotState::Retiring)
+        ) {
+            self.slots[index] = None;
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn occupied_slots(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    fn slot_index(&self, key: SessionKey) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|slot| slot.key == key))
+    }
+    fn find(&self, key: SessionKey) -> Option<&Slot> {
+        self.slot_index(key)
+            .and_then(|index| self.slots[index].as_ref())
+    }
+    fn find_mut(&mut self, key: SessionKey) -> Option<&mut Slot> {
+        let index = self.slot_index(key)?;
+        self.slots[index].as_mut()
+    }
+}
+
+fn reaper_loop(rx: Receiver<ReaperCommand>, completed: SyncSender<SessionKey>) {
+    while let Ok(command) = rx.recv() {
+        match command {
+            ReaperCommand::Retire(job) => {
+                job.session.shutdown();
+                drop(job.session);
+                if completed.send(job.key).is_err() {
+                    break;
+                }
+            }
+            ReaperCommand::Stop => break,
+        }
+    }
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            let Some(slot_value) = slot.take() else {
+                continue;
+            };
+            if let SlotState::Active {
+                session, router, ..
+            } = slot_value.state
+            {
+                router.close();
+                session.cancel_handle().cancel();
+                let _ = self.reaper_tx.try_send(ReaperCommand::Retire(RetireJob {
+                    key: slot_value.key,
+                    session,
+                }));
+            } else if let SlotState::Opening { router, .. } = slot_value.state {
+                router.close();
+            }
+        }
+        let _ = self.reaper_tx.send(ReaperCommand::Stop);
+        drop(self.reaper_tx.clone());
+        if let Some(thread) = self.reaper_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use cm_core::application::ChallengeId;
+    use cm_core::latest::latest_channel;
+    use cm_core::session::{SessionCancelHandle, SessionCommandKind, SessionInput};
+    use cm_core::ssh::{HostKeyDecision, HostKeyInfo, HostKeySituation};
+    use cm_core::terminal::{Cell, CursorShape, CursorState, GridSnapshot, TerminalSize};
+    use cm_core::{AdmissionResult, SessionCommand, SessionKind};
+
+    use crate::ProcessChallengeClock;
+    use crate::SessionStatus;
+    #[cfg(feature = "engine-libghostty")]
+    use crate::test_support::{LoopbackSshServer, SshServerConfig};
+    #[cfg(feature = "engine-libghostty")]
+    use crate::{KnownHosts, SshTerminalSession};
+    #[cfg(feature = "engine-libghostty")]
+    use cm_core::ssh::SshAuthInput;
+
+    struct FakeSession {
+        surface: Surface,
+        status: SessionStatus,
+        cancellation: SessionCancelHandle,
+        stopped: Arc<AtomicBool>,
+        callback: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+        shutdown_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl FakeSession {
+        #[allow(clippy::type_complexity)]
+        fn new() -> (
+            Self,
+            cm_core::latest::LatestSender<GridSnapshot>,
+            Arc<AtomicBool>,
+            Arc<AtomicBool>,
+            Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+        ) {
+            let (tx, rx) = latest_channel();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let signalled = Arc::new(AtomicBool::new(false));
+            let signal_clone = Arc::clone(&signalled);
+            let callback = Arc::new(Mutex::new(None));
+            (
+                Self {
+                    surface: Surface::TerminalGrid(rx),
+                    status: SessionStatus::Connected,
+                    cancellation: SessionCancelHandle::new(move || {
+                        signal_clone.store(true, Ordering::Release);
+                    }),
+                    stopped: Arc::clone(&stopped),
+                    callback: Arc::clone(&callback),
+                    shutdown_gate: Mutex::new(None),
+                },
+                tx,
+                stopped,
+                signalled,
+                callback,
+            )
+        }
+
+        fn hold_shutdown(&mut self) -> mpsc::Sender<()> {
+            let (release_tx, release_rx) = mpsc::channel();
+            *self.shutdown_gate.lock().unwrap() = Some(release_rx);
+            release_tx
+        }
+    }
+
+    impl Session for FakeSession {
+        fn surface(&self) -> &Surface {
+            &self.surface
+        }
+        fn status(&self) -> SessionStatus {
+            self.status.clone()
+        }
+        fn shutdown(&self) {
+            if let Some(release) = self.shutdown_gate.lock().unwrap().take() {
+                release
+                    .recv()
+                    .expect("test releases the blocked teardown worker");
+            }
+            if let Some(callback) = self.callback.lock().unwrap().take() {
+                callback
+                    .join()
+                    .expect("challenge driver should exit before teardown completes");
+            }
+            self.stopped.store(true, Ordering::Release);
+        }
+        fn cancel_handle(&self) -> &SessionCancelHandle {
+            &self.cancellation
+        }
+        fn try_admit(&self, command: SessionCommand) -> AdmissionResult {
+            match command {
+                SessionCommand::Input(SessionInput::Key(_)) => {
+                    AdmissionResult::Accepted { sequence: 1 }
+                }
+                SessionCommand::Input(_) => AdmissionResult::Unsupported {
+                    command: SessionCommandKind::Input,
+                    session: SessionKind::Terminal,
+                },
+                SessionCommand::ResizeCells { .. } => AdmissionResult::Accepted { sequence: 1 },
+                SessionCommand::ResizePixels { .. } => AdmissionResult::Accepted { sequence: 1 },
+            }
+        }
+    }
+
+    fn key(id: u64, generation: u64) -> SessionKey {
+        SessionKey {
+            id: SessionId(id),
+            generation,
+        }
+    }
+
+    fn actor() -> SessionActor {
+        SessionActor::new(
+            Arc::new(ChallengeIdAllocator::default()),
+            Arc::new(ProcessChallengeClock),
+        )
+    }
+
+    #[test]
+    fn reservation_bounds_all_open_active_and_retiring_slots_and_checks_generation() {
+        let mut actor = actor();
+        assert_eq!(actor.reserve(key(0, 1)), Err(SessionActorError::InvalidKey));
+        assert_eq!(actor.reserve(key(1, 0)), Err(SessionActorError::InvalidKey));
+        let mut reservations = Vec::new();
+        for raw in 0..MAX_SESSION_ACTOR_SLOTS as u64 {
+            reservations.push(actor.reserve(key(raw + 1, 1)).unwrap());
+        }
+        assert_eq!(actor.occupied_slots(), MAX_SESSION_ACTOR_SLOTS);
+        assert_eq!(actor.reserve(key(99, 1)), Err(SessionActorError::Capacity));
+        assert_eq!(actor.reserve(key(1, 1)), Err(SessionActorError::Duplicate));
+        assert_eq!(
+            actor.reserve(key(1, 2)),
+            Err(SessionActorError::StaleGeneration)
+        );
+        for reservation in reservations {
+            actor.abort(reservation).unwrap();
+        }
+        assert_eq!(actor.occupied_slots(), 0);
+    }
+
+    #[test]
+    fn committed_session_admits_only_exact_generation_and_polls_full_surface() {
+        let mut actor = actor();
+        let session_key = key(10, 3);
+        let reservation = actor.reserve(session_key).unwrap();
+        let (session, tx, _, _, _) = FakeSession::new();
+        tx.publish(GridSnapshot {
+            size: TerminalSize { rows: 1, cols: 1 },
+            cells: vec![Cell {
+                grapheme: "x".into(),
+                ..Cell::default()
+            }],
+            cursor: CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        })
+        .unwrap();
+        actor.commit(reservation, Box::new(session)).unwrap();
+        assert_eq!(
+            actor.cancel(key(10, 2)),
+            Err(SessionActorError::StaleGeneration)
+        );
+        assert_eq!(
+            actor.try_admit(
+                key(10, 2),
+                SessionCommand::ResizeCells { cols: 80, rows: 24 }
+            ),
+            AdmissionResult::Closed
+        );
+        assert_eq!(
+            actor.try_admit(
+                session_key,
+                SessionCommand::ResizeCells { cols: 80, rows: 24 }
+            ),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        let (second, _, _, _, _) = FakeSession::new();
+        let failed = actor
+            .commit(reservation, Box::new(second))
+            .expect_err("a consumed reservation cannot replace its active session");
+        assert_eq!(failed.reason, SessionActorError::ReservationExpired);
+        failed.session.shutdown();
+        match actor.try_poll_event().expect("published surface") {
+            SessionActorEvent::Surface {
+                key: got,
+                surface: SessionActorSurface::Terminal(grid),
+            } => {
+                assert_eq!(got, session_key);
+                assert_eq!(grid.cells[0].grapheme, "x");
+            }
+            other => panic!("unexpected actor event: {other:?}"),
+        }
+        actor.cancel(session_key).unwrap();
+        wait_reaped(&mut actor, session_key);
+    }
+
+    #[test]
+    fn actor_cancel_closes_router_then_signals_and_reaps_before_releasing_slot() {
+        let mut actor = actor();
+        let key = key(11, 1);
+        let reservation = actor.reserve(key).unwrap();
+        let router = actor.challenge_router(reservation).unwrap();
+        let verifier = router.host_key_verifier();
+        let (mut session, _, stopped, signalled, callback_slot) = FakeSession::new();
+        let release_shutdown = session.hold_shutdown();
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let callback = thread::spawn(move || {
+            result_tx
+                .send(verifier.decide(&HostKeyInfo {
+                    host: "example.test".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    fingerprint: "SHA256:test".into(),
+                    situation: HostKeySituation::Unknown,
+                }))
+                .unwrap();
+        });
+        *callback_slot.lock().unwrap() = Some(callback);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let challenge = loop {
+            if let Some(SessionActorEvent::Challenge { challenge, .. }) = actor.try_poll_event() {
+                break challenge;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "challenge was not exposed by actor"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(challenge.challenge_id, ChallengeId(1));
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // The actor's frozen cancellation sequence is bridge close, provider
+        // signal, then explicit teardown on the bounded reaper. The stop
+        // handle alone cannot wake this synchronous verifier callback.
+        actor.cancel(key).unwrap();
+        assert!(
+            signalled.load(Ordering::Acquire),
+            "provider stop signal was not invoked"
+        );
+        let callback_result = result_rx.recv_timeout(Duration::from_secs(2));
+        let no_early_retirement = actor.try_recv_retired_session().is_none();
+        let occupied_while_teardown_blocked = actor.occupied_slots();
+        release_shutdown.send(()).unwrap();
+        assert_eq!(callback_result.unwrap(), HostKeyDecision::Reject);
+        assert!(no_early_retirement);
+        assert_eq!(
+            occupied_while_teardown_blocked, 1,
+            "retiring slot remains reserved until teardown actually completes"
+        );
+        wait_reaped(&mut actor, key);
+        assert!(stopped.load(Ordering::Acquire));
+        assert_eq!(actor.occupied_slots(), 0);
+    }
+
+    #[test]
+    fn failed_challenge_publication_cancels_only_exact_session_and_challenge() {
+        let mut actor = actor();
+        let session_key = key(12, 4);
+        let reservation = actor.reserve(session_key).unwrap();
+        let router = actor.challenge_router(reservation).unwrap();
+        let verifier = router.host_key_verifier();
+        let (session, _, _, _, callback_slot) = FakeSession::new();
+        actor.commit(reservation, Box::new(session)).unwrap();
+        let (result_tx, result_rx) = mpsc::channel();
+        *callback_slot.lock().unwrap() = Some(thread::spawn(move || {
+            result_tx
+                .send(verifier.decide(&HostKeyInfo {
+                    host: "example.test".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    fingerprint: "SHA256:test".into(),
+                    situation: HostKeySituation::Unknown,
+                }))
+                .unwrap();
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let challenge = loop {
+            if let Some(SessionActorEvent::Challenge { challenge, .. }) = actor.try_poll_event() {
+                break challenge;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "challenge was not exposed by actor"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(
+            actor.cancel_challenge(key(12, 3), challenge.challenge_id),
+            Err(ChallengeRouterError::StaleSession)
+        );
+        assert_eq!(
+            actor.cancel_challenge(session_key, ChallengeId(challenge.challenge_id.0 + 1)),
+            Ok(false)
+        );
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            actor.cancel_challenge(session_key, challenge.challenge_id),
+            Ok(true)
+        );
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            HostKeyDecision::Reject
+        );
+        actor.cancel(session_key).unwrap();
+        wait_reaped(&mut actor, session_key);
+    }
+
+    #[cfg(all(unix, feature = "engine-libghostty"))]
+    #[test]
+    fn actor_opens_real_ssh_admits_input_polls_surface_and_reaps_cancelled_driver() {
+        use cm_core::application::{AppCommand, ChallengeResponse};
+        use cm_core::session_ports::TerminalOptions;
+        use cm_core::{Secret, SshSettings};
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        fn host_key() -> (PathBuf, russh::keys::PrivateKey) {
+            let dir =
+                std::env::temp_dir().join(format!("conman-actor-hostkey-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("hostkey");
+            let status = Command::new("ssh-keygen")
+                .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+                .arg(&path)
+                .status()
+                .expect("ssh-keygen available for loopback test");
+            assert!(status.success());
+            let key = russh::keys::load_secret_key(&path, None).expect("load host key");
+            (dir, key)
+        }
+
+        let (dir, host_key) = host_key();
+        let mut config = SshServerConfig::new(host_key);
+        config.accept_password = Some("actor-test-password".to_owned());
+        let server = LoopbackSshServer::spawn(config);
+        let settings = SshSettings {
+            host: "127.0.0.1".to_owned(),
+            port: server.port,
+            username: "actor-test".to_owned(),
+            auth_method: cm_core::SshAuthMethod::Password,
+        };
+        let session_key = key(21, 1);
+        let mut actor = actor();
+        let reservation = actor.reserve(session_key).unwrap();
+        let router = actor.challenge_router(reservation).unwrap();
+        let session = SshTerminalSession::connect(
+            &settings,
+            SshAuthInput::Password(Secret::from_string("actor-test-password".to_owned())),
+            router.host_key_verifier(),
+            KnownHosts::with_paths(dir.join("known-hosts"), None),
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+        )
+        .expect("real SSH provider starts");
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = false;
+        while Instant::now() < deadline && !accepted {
+            if let Some(SessionActorEvent::Challenge { challenge, .. }) = actor.try_poll_event() {
+                actor
+                    .respond_challenge(AppCommand::RespondChallenge {
+                        session_id: session_key.id,
+                        session_generation: session_key.generation,
+                        challenge_id: challenge.challenge_id,
+                        response: ChallengeResponse::AcceptSshHostKey,
+                    })
+                    .unwrap();
+                accepted = true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            accepted,
+            "actor must surface the real SSH host-key challenge"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            if let Some(SessionActorEvent::Status {
+                status: SessionStatus::Connected,
+                ..
+            }) = actor.try_poll_event()
+            {
+                connected = true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            connected,
+            "real SSH authentication and shell should connect"
+        );
+        assert!(matches!(
+            actor.try_admit(
+                session_key,
+                SessionCommand::Input(SessionInput::Paste(b"actor-round-trip".to_vec()))
+            ),
+            AdmissionResult::Accepted { .. }
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_surface = false;
+        while Instant::now() < deadline && !saw_surface {
+            if let Some(SessionActorEvent::Surface {
+                surface: SessionActorSurface::Terminal(grid),
+                ..
+            }) = actor.try_poll_event()
+            {
+                let rendered = grid
+                    .cells
+                    .iter()
+                    .map(|cell| cell.grapheme.as_str())
+                    .collect::<String>();
+                saw_surface = rendered.contains("actor-round-trip");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            saw_surface,
+            "actor should deliver the real SSH echo surface"
+        );
+        actor.cancel(session_key).unwrap();
+        wait_reaped(&mut actor, session_key);
+
+        // A second live SSH driver's synchronous host-key callback is held
+        // at the challenge. Actor cancellation must close the bridge first;
+        // the stop handle alone cannot wake this callback. The slot remains
+        // counted until SshTerminalSession::shutdown has joined the driver.
+        let held_key = key(22, 1);
+        let reservation = actor.reserve(held_key).unwrap();
+        let router = actor.challenge_router(reservation).unwrap();
+        let session = SshTerminalSession::connect(
+            &settings,
+            SshAuthInput::Password(Secret::from_string("actor-test-password".to_owned())),
+            router.host_key_verifier(),
+            KnownHosts::with_paths(dir.join("held-known-hosts"), None),
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+        )
+        .expect("second real SSH provider starts");
+        actor.commit(reservation, Box::new(session)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut held_challenge = false;
+        while Instant::now() < deadline && !held_challenge {
+            held_challenge = matches!(
+                actor.try_poll_event(),
+                Some(SessionActorEvent::Challenge { .. })
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            held_challenge,
+            "second real SSH driver should be blocked on its challenge"
+        );
+        actor.cancel(held_key).unwrap();
+        assert_eq!(
+            actor.occupied_slots(),
+            1,
+            "retiring SSH session retains its slot until driver join"
+        );
+        wait_reaped(&mut actor, held_key);
+        assert_eq!(actor.occupied_slots(), 0);
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn wait_reaped(actor: &mut SessionActor, key: SessionKey) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if actor.try_recv_retired_session() == Some(key) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "session did not complete retirement"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}

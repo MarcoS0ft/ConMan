@@ -56,9 +56,11 @@ struct SessionCancelState {
 }
 
 /// Immutable signal-only cancellation handle owned by a concrete session
-/// provider. Calling it is idempotent, nonblocking, and wakes the provider's
-/// existing driver/owner shutdown path. It does not join worker threads;
-/// [`Session::shutdown`] performs that explicit teardown after cancellation.
+/// provider. Calling it is idempotent and nonblocking. Provider-specific
+/// synchronous callback rendezvous may need to be closed by the owning actor
+/// before this signal can wake the driver. The handle does not join worker
+/// threads; [`Session::shutdown`] performs explicit teardown after the actor
+/// has closed any such rendezvous and signalled cancellation.
 #[derive(Clone)]
 pub struct SessionCancelHandle(Arc<SessionCancelState>);
 
@@ -106,7 +108,7 @@ mod cancel_handle_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn cloned_cancel_handle_signals_once_without_exposing_callback() {
+    fn cloned_stop_signal_is_idempotent_and_does_not_expose_callback() {
         let calls = Arc::new(AtomicUsize::new(0));
         let signal_calls = Arc::clone(&calls);
         let handle = SessionCancelHandle::new(move || {

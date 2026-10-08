@@ -23,6 +23,17 @@ pub use challenge_router::{
     SESSION_CHALLENGE_TTL_MS, SessionChallengeRouter,
 };
 
+mod session_actor;
+pub use session_actor::{
+    MAX_SESSION_ACTOR_SLOTS, SessionActor, SessionActorError, SessionActorEvent,
+    SessionActorSurface, SessionCommitError, SessionKey, SessionReservation,
+};
+
+#[cfg(all(test, unix, feature = "engine-libghostty"))]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 mod pane;
 pub use pane::{FocusDir, MAX_PANES, PaneGroup, PaneLayout, PaneRect};
 
