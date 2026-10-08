@@ -103,7 +103,6 @@ pub enum AppCommand {
     SessionInput {
         session_id: SessionId,
         session_generation: u64,
-        sequence: u64,
         input: SessionInput,
     },
     ResizeSession {
@@ -3016,7 +3015,6 @@ mod tests {
         let command = AppCommand::SessionInput {
             session_id: SessionId(1),
             session_generation: 2,
-            sequence: 3,
             input: SessionInput::RdpClipboard(crate::RdpClipboardCommand::PublishLocal {
                 revision: crate::LocalClipboardRevision(1),
                 snapshot: crate::ClipboardSnapshot::Files(paths),

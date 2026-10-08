@@ -2204,7 +2204,6 @@ mod tests {
                 AppCommand::SessionInput {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
-                    sequence: 1,
                     input: cm_core::SessionInput::Key(cm_core::KeyEvent {
                         key: cm_core::Key::Enter,
                         mods: cm_core::KeyModifiers::default(),

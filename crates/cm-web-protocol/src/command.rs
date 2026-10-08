@@ -47,7 +47,6 @@ pub enum CommandDto {
     DetachSession {},
     AttachSession {},
     SessionInput {
-        sequence: DecimalU64,
         input: SessionInputDto,
     },
     ResizeSession {
