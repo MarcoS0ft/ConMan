@@ -14,7 +14,7 @@ pub use cm_core::session::{
 };
 
 use cm_core::latest::LatestReceiver;
-use cm_core::terminal::{GridSnapshot, KeyEvent, MouseEvent, TerminalSize};
+use cm_core::terminal::GridSnapshot;
 
 /// A live terminal session over some byte-stream transport.
 ///
@@ -24,22 +24,7 @@ use cm_core::terminal::{GridSnapshot, KeyEvent, MouseEvent, TerminalSize};
 /// UI can hold `Box<dyn TerminalSession>` per tab.
 ///
 /// Implementors also implement [`Session`] (unified lifecycle + surface).
-pub trait TerminalSession {
+pub trait TerminalSession: Session {
     /// Latest viewport snapshot; poll with `try_recv_latest`.
     fn snapshots(&self) -> &LatestReceiver<GridSnapshot>;
-    /// Encode a key event and send it to the transport.
-    fn send_key(&self, ev: KeyEvent);
-    /// Encode a mouse event and send it (subject to the active mouse mode).
-    fn send_mouse(&self, ev: MouseEvent);
-    /// Write raw pasted bytes to the transport.
-    fn paste(&self, bytes: Vec<u8>);
-    /// Resize the grid (engine + transport).
-    fn resize(&self, size: TerminalSize);
-    /// Set the viewport's scroll offset (lines above the live tail;
-    /// `0` = tail/follow — see `cm_session::engine_owner::ScrollState`).
-    fn set_scroll(&self, offset: u32);
-    /// Current lifecycle state.
-    fn status(&self) -> SessionStatus;
-    /// Signal shutdown and release the session's resources.
-    fn shutdown(&self);
 }

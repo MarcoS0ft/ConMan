@@ -77,6 +77,7 @@ pub enum AppFieldDto {
     Settings,
     Preference,
     Import,
+    Input,
 }
 
 pub type SecretReferenceDto = CredentialRefDto;

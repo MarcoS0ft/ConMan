@@ -19,16 +19,17 @@ use std::time::{Duration, Instant};
 use cm_core::TelnetSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::{LatestReceiver, latest_channel};
-use cm_core::terminal::{GridSnapshot, KeyEvent, MouseEvent, TerminalSize};
+use cm_core::terminal::{GridSnapshot, TerminalSize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
 use tokio::sync::watch;
 
 use self::codec::TelnetCodec;
+use crate::admission::{self, AdmissionConsumer, AdmissionProducer};
 use crate::engine_owner::{ControlSource, Msg, Transport, run_engine_owner};
 use crate::libghostty::EngineError;
-use crate::session::{Session, SessionInput, SessionStatus, Surface, TerminalSession};
+use crate::session::{Session, SessionStatus, Surface, TerminalSession};
 
 /// Maximum time allowed for opening the TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,6 +91,7 @@ struct TelnetTransport {
 struct TelnetControlSource {
     ui_rx: Receiver<Msg>,
     remote_rx: Receiver<Msg>,
+    admission: AdmissionConsumer,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -98,6 +100,9 @@ impl ControlSource for TelnetControlSource {
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(());
+            }
+            if let Some(command) = self.admission.recv_timeout(Duration::ZERO) {
+                return Ok(Msg::Admitted(command));
             }
             let ui_disconnected = match self.ui_rx.try_recv() {
                 Ok(message) => return Ok(message),
@@ -150,6 +155,7 @@ impl Transport for TelnetTransport {
 #[derive(Debug)]
 pub struct TelnetTerminalSession {
     control_tx: SyncSender<Msg>,
+    admission: AdmissionProducer,
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
     shutdown_tx: watch::Sender<bool>,
@@ -172,6 +178,7 @@ impl TelnetTerminalSession {
         options: TerminalOptions,
     ) -> Result<Self, TelnetError> {
         let (control_tx, control_rx) = mpsc::sync_channel::<Msg>(CONTROL_QUEUE_CAPACITY);
+        let (admission, admission_rx) = admission::channel();
         let (remote_tx, remote_rx) = mpsc::sync_channel::<Msg>(REMOTE_QUEUE_CAPACITY);
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
@@ -188,6 +195,7 @@ impl TelnetTerminalSession {
                 let control = TelnetControlSource {
                     ui_rx: control_rx,
                     remote_rx,
+                    admission: admission_rx,
                     shutdown: Arc::clone(&shutdown_flag),
                 };
                 let snapshots = snapshot_tx;
@@ -246,6 +254,7 @@ impl TelnetTerminalSession {
 
         Ok(Self {
             control_tx,
+            admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
             shutdown_tx,
@@ -261,61 +270,6 @@ impl TerminalSession for TelnetTerminalSession {
         match &self.surface {
             Surface::TerminalGrid(receiver) => receiver,
             _ => unreachable!("TelnetTerminalSession always has TerminalGrid surface"),
-        }
-    }
-
-    fn send_key(&self, event: KeyEvent) {
-        let _ = self.enqueue_control(Msg::Key(event));
-    }
-
-    fn send_mouse(&self, event: MouseEvent) {
-        let _ = self.enqueue_control(Msg::Mouse(event));
-    }
-
-    fn paste(&self, bytes: Vec<u8>) {
-        let _ = self.enqueue_control(Msg::Paste(bytes));
-    }
-
-    fn resize(&self, size: TerminalSize) {
-        let _ = self.enqueue_control(Msg::Resize(size));
-    }
-
-    fn set_scroll(&self, offset: u32) {
-        let _ = self.enqueue_control(Msg::SetScroll(offset));
-    }
-
-    fn status(&self) -> SessionStatus {
-        self.status
-            .lock()
-            .map_or(SessionStatus::Disconnected, |status| status.clone())
-    }
-
-    fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self
-            .driver_handle
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-        {
-            let _ = handle.join();
-        }
-        // The driver receiver is now dropped, releasing an engine owner
-        // blocked on the bounded outbound queue before this blocking send.
-        let _ = self.control_tx.send(Msg::Shutdown);
-        if let Some(handle) = self
-            .owner_handle
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-        {
-            let _ = handle.join();
-        }
-        if let Ok(mut status) = self.status.lock()
-            && !matches!(*status, SessionStatus::Failed(_))
-        {
-            *status = SessionStatus::Disconnected;
         }
     }
 }
@@ -343,6 +297,7 @@ impl TelnetTerminalSession {
 
 impl Drop for TelnetTerminalSession {
     fn drop(&mut self) {
+        self.admission.close();
         self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         let _ = self.control_tx.try_send(Msg::Shutdown);
@@ -355,31 +310,42 @@ impl Session for TelnetTerminalSession {
     }
 
     fn status(&self) -> SessionStatus {
-        <Self as TerminalSession>::status(self)
+        self.status
+            .lock()
+            .map_or(SessionStatus::Disconnected, |status| status.clone())
     }
 
     fn shutdown(&self) {
-        <Self as TerminalSession>::shutdown(self);
-    }
-
-    fn resize_px(&self, width: u32, height: u32) {
-        let cols = u16::try_from(width / 8).unwrap_or(u16::MAX).max(2);
-        let rows = u16::try_from(height / 16).unwrap_or(u16::MAX).max(1);
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn resize_cells(&self, cols: u16, rows: u16) {
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn send_input(&self, input: SessionInput) {
-        match input {
-            SessionInput::Key(event) => <Self as TerminalSession>::send_key(self, event),
-            SessionInput::Mouse(event) => <Self as TerminalSession>::send_mouse(self, event),
-            SessionInput::Paste(bytes) => <Self as TerminalSession>::paste(self, bytes),
-            SessionInput::Scroll(offset) => <Self as TerminalSession>::set_scroll(self, offset),
-            SessionInput::Rdp(_) | SessionInput::RdpClipboard(_) => {}
+        self.admission.close();
+        self.shutdown_flag.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self
+            .driver_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            let _ = handle.join();
         }
+        let _ = self.control_tx.send(Msg::Shutdown);
+        if let Some(handle) = self
+            .owner_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            let _ = handle.join();
+        }
+        if let Ok(mut status) = self.status.lock()
+            && !matches!(*status, SessionStatus::Failed(_))
+        {
+            *status = SessionStatus::Disconnected;
+        }
+    }
+
+    fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+        self.admission
+            .try_admit(command, cm_core::SessionKind::Terminal)
     }
 
     fn request_search_text(&self, reply: Sender<Vec<String>>) {
@@ -665,8 +631,10 @@ mod tests {
         let (snapshot_tx, snapshot_rx) = latest_channel();
         drop(snapshot_tx);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (admission, _admission_rx) = admission::channel();
         let session = TelnetTerminalSession {
             control_tx,
+            admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status: Arc::new(Mutex::new(SessionStatus::Connected)),
             shutdown_tx,
@@ -687,7 +655,7 @@ mod tests {
         session.enqueue_control(Msg::Paste(b"must-not-disappear".to_vec()));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(
-            <TelnetTerminalSession as TerminalSession>::status(&session),
+            <TelnetTerminalSession as Session>::status(&session),
             SessionStatus::Failed(CONTROL_OVERLOAD_REASON.to_owned())
         );
         assert!(*shutdown_rx.borrow());
@@ -699,9 +667,11 @@ mod tests {
     fn telnet_control_source_prioritizes_ui_over_remote_output() {
         let (ui_tx, ui_rx) = mpsc::sync_channel(2);
         let (remote_tx, remote_rx) = mpsc::sync_channel(2);
+        let (_admission_tx, admission) = admission::channel();
         let source = TelnetControlSource {
             ui_rx,
             remote_rx,
+            admission,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
         remote_tx

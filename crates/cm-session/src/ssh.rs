@@ -23,7 +23,7 @@ use std::time::Instant;
 use cm_core::Secret;
 use cm_core::TerminalOptions;
 use cm_core::latest::latest_channel;
-use cm_core::terminal::{GridSnapshot, KeyEvent, MouseEvent, TerminalSize};
+use cm_core::terminal::{GridSnapshot, TerminalSize};
 #[cfg(test)]
 use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::known_hosts::{check_known_hosts_path, known_host_keys_path};
@@ -31,9 +31,10 @@ use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::engine_owner::{Msg, Transport, run_engine_owner};
+use crate::admission::{self, AdmissionProducer};
+use crate::engine_owner::{AdmissionControlSource, Msg, Transport, run_engine_owner};
 use crate::libghostty::EngineError;
-use crate::session::{ExitStatus, Session, SessionInput, SessionStatus, Surface, TerminalSession};
+use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
 use cm_core::SshSettings;
 // the auth-input and host-key-verifier *contract* types moved to
 // `cm_core::ssh` (needed by the `SessionProvider` port, which must be
@@ -400,6 +401,7 @@ impl Transport for SshTransport {
 #[derive(Debug)]
 pub struct SshTerminalSession {
     control_tx: Sender<Msg>,
+    admission: AdmissionProducer,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
@@ -426,6 +428,7 @@ impl SshTerminalSession {
         options: TerminalOptions,
     ) -> Result<Self, SshError> {
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
+        let (admission, admission_rx) = admission::channel();
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
         let (out_tx, out_rx) = unbounded_channel::<Outbound>();
@@ -438,11 +441,15 @@ impl SshTerminalSession {
             .spawn({
                 let transport = SshTransport { out_tx };
                 move || {
+                    let controls = AdmissionControlSource {
+                        controls: &control_rx,
+                        admission: &admission_rx,
+                    };
                     run_engine_owner(
                         size,
                         options,
                         transport,
-                        &control_rx,
+                        &controls,
                         &snapshot_tx,
                         &ready_tx,
                         start,
@@ -502,6 +509,7 @@ impl SshTerminalSession {
 
         Ok(Self {
             control_tx,
+            admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
             owner_handle: Mutex::new(Some(owner_handle)),
@@ -517,25 +525,32 @@ impl TerminalSession for SshTerminalSession {
             _ => unreachable!("SshTerminalSession always has TerminalGrid surface"),
         }
     }
+}
 
-    fn send_key(&self, ev: KeyEvent) {
-        let _ = self.control_tx.send(Msg::Key(ev));
+impl Drop for SshTerminalSession {
+    fn drop(&mut self) {
+        let already_done = self
+            .owner_handle
+            .lock()
+            .map(|g| g.is_none())
+            .unwrap_or(true);
+        if already_done {
+            return;
+        }
+        self.admission.close();
+        let _ = self.control_tx.send(Msg::Shutdown);
     }
+}
 
-    fn send_mouse(&self, ev: MouseEvent) {
-        let _ = self.control_tx.send(Msg::Mouse(ev));
-    }
-
-    fn paste(&self, bytes: Vec<u8>) {
-        let _ = self.control_tx.send(Msg::Paste(bytes));
-    }
-
-    fn resize(&self, size: TerminalSize) {
-        let _ = self.control_tx.send(Msg::Resize(size));
-    }
-
-    fn set_scroll(&self, offset: u32) {
-        let _ = self.control_tx.send(Msg::SetScroll(offset));
+/// Unified [`Session`] implementation for [`SshTerminalSession`].
+///
+/// `surface` returns `Surface::TerminalGrid`; `status` and `shutdown`
+/// delegate to the `TerminalSession` impl. Pixel resize commands approximate
+/// cell dimensions from pixel dimensions using an 8×16 font size; the UI
+/// should submit cell dimensions when it has precise font metrics.
+impl Session for SshTerminalSession {
+    fn surface(&self) -> &Surface {
+        &self.surface
     }
 
     fn status(&self) -> SessionStatus {
@@ -544,9 +559,8 @@ impl TerminalSession for SshTerminalSession {
             .map_or(SessionStatus::Disconnected, |s| s.clone())
     }
 
-    /// Stop the engine owner (dropping `out_tx`, which closes the driver's
-    /// receiver), then join both threads. Idempotent.
     fn shutdown(&self) {
+        self.admission.close();
         let _ = self.control_tx.send(Msg::Shutdown);
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
@@ -560,68 +574,10 @@ impl TerminalSession for SshTerminalSession {
             *s = SessionStatus::Disconnected;
         }
     }
-}
 
-impl Drop for SshTerminalSession {
-    fn drop(&mut self) {
-        let already_done = self
-            .owner_handle
-            .lock()
-            .map(|g| g.is_none())
-            .unwrap_or(true);
-        if already_done {
-            return;
-        }
-        let _ = self.control_tx.send(Msg::Shutdown);
-    }
-}
-
-/// Unified [`Session`] implementation for [`SshTerminalSession`].
-///
-/// `surface` returns `Surface::TerminalGrid`; `status` and `shutdown`
-/// delegate to the `TerminalSession` impl; `resize_px` approximates cell
-/// dimensions from pixel dimensions (8×16 font size; precise resize happens
-/// via `TerminalSession::resize` in the UI layer).
-impl Session for SshTerminalSession {
-    fn surface(&self) -> &Surface {
-        &self.surface
-    }
-
-    fn status(&self) -> SessionStatus {
-        <Self as TerminalSession>::status(self)
-    }
-
-    fn shutdown(&self) {
-        <Self as TerminalSession>::shutdown(self);
-    }
-
-    fn resize_px(&self, width: u32, height: u32) {
-        // Fallback: approximate 8×16 cell size. Preferred path is resize_cells.
-        let cols = u16::try_from(width / 8).unwrap_or(u16::MAX).max(2);
-        let rows = u16::try_from(height / 16).unwrap_or(u16::MAX).max(1);
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn resize_cells(&self, cols: u16, rows: u16) {
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn send_input(&self, input: SessionInput) {
-        match input {
-            SessionInput::Key(ev) => {
-                <Self as TerminalSession>::send_key(self, ev);
-            }
-            SessionInput::Mouse(ev) => {
-                <Self as TerminalSession>::send_mouse(self, ev);
-            }
-            SessionInput::Paste(bytes) => {
-                <Self as TerminalSession>::paste(self, bytes);
-            }
-            SessionInput::Scroll(offset) => {
-                <Self as TerminalSession>::set_scroll(self, offset);
-            }
-            SessionInput::Rdp(_) | SessionInput::RdpClipboard(_) => {}
-        }
+    fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+        self.admission
+            .try_admit(command, cm_core::SessionKind::Terminal)
     }
 
     fn request_search_text(&self, reply: Sender<Vec<String>>) {

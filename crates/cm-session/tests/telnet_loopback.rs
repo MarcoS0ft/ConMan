@@ -7,10 +7,42 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
-use cm_core::{TelnetSettings, TerminalOptions};
+use cm_core::{
+    AdmissionResult, Session, SessionCommand, SessionInput, TelnetSettings, TerminalOptions,
+};
 use cm_session::{
     SessionStatus, TelnetTerminalSession as RealTelnetTerminalSession, TerminalSession,
 };
+
+trait TerminalInputTestExt {
+    fn paste(&self, bytes: Vec<u8>);
+    fn send_key(&self, key: KeyEvent);
+    fn resize(&self, size: TerminalSize);
+}
+
+impl<T: Session + ?Sized> TerminalInputTestExt for T {
+    fn paste(&self, bytes: Vec<u8>) {
+        assert!(matches!(
+            self.try_admit(SessionCommand::Input(SessionInput::Paste(bytes))),
+            AdmissionResult::Accepted { .. }
+        ));
+    }
+    fn send_key(&self, key: KeyEvent) {
+        assert!(matches!(
+            self.try_admit(SessionCommand::Input(SessionInput::Key(key))),
+            AdmissionResult::Accepted { .. }
+        ));
+    }
+    fn resize(&self, size: TerminalSize) {
+        assert!(matches!(
+            self.try_admit(SessionCommand::ResizeCells {
+                cols: size.cols,
+                rows: size.rows
+            }),
+            AdmissionResult::Accepted { .. }
+        ));
+    }
+}
 
 struct TelnetTerminalSession;
 
@@ -326,16 +358,35 @@ fn shutdown_interrupts_blocked_socket_write() {
     ready_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("server read startup");
-    session.paste(vec![b'x'; 16 * 1024 * 1024]);
-    // Saturate both bounded bridges behind the pending socket write. Calls
-    // remain nonblocking; overflow fails and cancels the session explicitly.
+    assert_eq!(
+        session.try_admit(SessionCommand::Input(SessionInput::Paste(vec![
+            b'x';
+            16 * 1024
+                * 1024
+        ]))),
+        AdmissionResult::ResourceLimit {
+            limit_bytes: 1024 * 1024
+        }
+    );
+    let mut accepted = 0;
+    let mut full = 0;
     for _ in 0..4096 {
-        session.paste(b"queued".to_vec());
+        match session.try_admit(SessionCommand::Input(SessionInput::Paste(
+            b"queued".to_vec(),
+        ))) {
+            AdmissionResult::Accepted { .. } => accepted += 1,
+            AdmissionResult::Full => full += 1,
+            outcome => panic!("unexpected admission result: {outcome:?}"),
+        }
     }
-    thread::sleep(Duration::from_millis(100));
-    assert!(
-        matches!(session.status(), SessionStatus::Failed(reason) if reason.contains("control queue overloaded")),
-        "UI overflow must fail closed instead of silently dropping input"
+    assert_eq!(
+        accepted, 257,
+        "the FIFO and one overflow position accept exactly 257 commands"
+    );
+    assert_eq!(
+        full,
+        4096 - accepted,
+        "every rejected payload is terminally dropped"
     );
 
     let started = Instant::now();

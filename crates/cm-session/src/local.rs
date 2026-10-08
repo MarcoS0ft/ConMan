@@ -19,12 +19,15 @@ use std::thread::{self, JoinHandle};
 use cm_core::LocalSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::latest_channel;
-use cm_core::terminal::{GridSnapshot, KeyEvent, MouseEvent, TerminalSize};
+#[cfg(test)]
+use cm_core::terminal::KeyEvent;
+use cm_core::terminal::{GridSnapshot, TerminalSize};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::engine_owner::{Msg, Transport, run_engine_owner, timing};
+use crate::admission::{self, AdmissionProducer};
+use crate::engine_owner::{AdmissionControlSource, Msg, Transport, run_engine_owner, timing};
 use crate::libghostty::EngineError;
-use crate::session::{ExitStatus, Session, SessionInput, SessionStatus, Surface, TerminalSession};
+use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
 
 #[cfg(test)]
 fn recv_latest_timeout<T>(
@@ -95,6 +98,7 @@ impl Transport for PtyTransport {
 #[derive(Debug)]
 pub struct LocalTerminalSession {
     control_tx: Sender<Msg>,
+    admission: AdmissionProducer,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
@@ -157,6 +161,7 @@ impl LocalTerminalSession {
         };
 
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
+        let (admission, admission_rx) = admission::channel();
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
 
@@ -172,11 +177,15 @@ impl LocalTerminalSession {
         let owner_handle = thread::Builder::new()
             .name("vt-engine-owner".to_owned())
             .spawn(move || {
+                let controls = AdmissionControlSource {
+                    controls: &control_rx,
+                    admission: &admission_rx,
+                };
                 run_engine_owner(
                     size,
                     options,
                     transport,
-                    &control_rx,
+                    &controls,
                     &snapshot_tx,
                     &ready_tx,
                     start,
@@ -188,6 +197,7 @@ impl LocalTerminalSession {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 control_tx,
+                admission,
                 surface: Surface::TerminalGrid(snapshot_rx),
                 owner_handle: Mutex::new(Some(owner_handle)),
                 reader_handle: Mutex::new(Some(reader_handle)),
@@ -232,66 +242,6 @@ impl TerminalSession for LocalTerminalSession {
             _ => unreachable!("LocalTerminalSession always has TerminalGrid surface"),
         }
     }
-
-    fn send_key(&self, ev: KeyEvent) {
-        let _ = self.control_tx.send(Msg::Key(ev));
-    }
-
-    fn send_mouse(&self, ev: MouseEvent) {
-        let _ = self.control_tx.send(Msg::Mouse(ev));
-    }
-
-    fn paste(&self, bytes: Vec<u8>) {
-        let _ = self.control_tx.send(Msg::Paste(bytes));
-    }
-
-    fn resize(&self, size: TerminalSize) {
-        let _ = self.control_tx.send(Msg::Resize(size));
-    }
-
-    fn set_scroll(&self, offset: u32) {
-        let _ = self.control_tx.send(Msg::SetScroll(offset));
-    }
-
-    fn status(&self) -> SessionStatus {
-        match self.exit_status() {
-            Some(status) => {
-                // D5: log exactly once (status is polled every UI
-                // tick while the exited tab stays open).
-                if !self
-                    .exit_logged
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    tracing::info!(
-                        code = status.code,
-                        success = status.success,
-                        "local: shell exited"
-                    );
-                }
-                SessionStatus::Exited(status)
-            }
-            None => SessionStatus::Connected,
-        }
-    }
-
-    /// Signal shutdown, kill the child if still running, and join both threads.
-    /// Idempotent: a second call is a no-op (handles already taken).
-    fn shutdown(&self) {
-        // Killing the child closes the PTY, unblocking the reader's read.
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
-        let _ = self.control_tx.send(Msg::Shutdown);
-        if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
-            let _ = h.join();
-        }
-        if let Some(h) = self.reader_handle.lock().ok().and_then(|mut g| g.take()) {
-            let _ = h.join();
-        }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.wait();
-        }
-    }
 }
 
 impl Drop for LocalTerminalSession {
@@ -310,6 +260,7 @@ impl Drop for LocalTerminalSession {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
+        self.admission.close();
         let _ = self.control_tx.send(Msg::Shutdown);
     }
 }
@@ -317,51 +268,53 @@ impl Drop for LocalTerminalSession {
 /// Unified [`Session`] implementation for [`LocalTerminalSession`].
 ///
 /// `surface` returns `Surface::TerminalGrid`; `status` and `shutdown`
-/// delegate to the `TerminalSession` impl; `resize_px` converts pixel
-/// dimensions to cell dimensions using an approximate 8×16 font size (the
-/// UI layer drives precise resize via `TerminalSession::resize` with real
-/// font metrics in).
+/// delegate to the `TerminalSession` impl. Pixel resize commands are
+/// converted to cell dimensions using an approximate 8×16 font size; the UI
+/// should submit cell dimensions when it has precise font metrics.
 impl Session for LocalTerminalSession {
     fn surface(&self) -> &Surface {
         &self.surface
     }
 
     fn status(&self) -> SessionStatus {
-        <Self as TerminalSession>::status(self)
+        match self.exit_status() {
+            Some(status) => {
+                if !self
+                    .exit_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        code = status.code,
+                        success = status.success,
+                        "local: shell exited"
+                    );
+                }
+                SessionStatus::Exited(status)
+            }
+            None => SessionStatus::Connected,
+        }
     }
 
     fn shutdown(&self) {
-        <Self as TerminalSession>::shutdown(self);
-    }
-
-    fn resize_px(&self, width: u32, height: u32) {
-        // Fallback: approximate 8×16 cell size. Preferred path is resize_cells.
-        let cols = u16::try_from(width / 8).unwrap_or(u16::MAX).max(2);
-        let rows = u16::try_from(height / 16).unwrap_or(u16::MAX).max(1);
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn resize_cells(&self, cols: u16, rows: u16) {
-        <Self as TerminalSession>::resize(self, TerminalSize { cols, rows });
-    }
-
-    fn send_input(&self, input: SessionInput) {
-        match input {
-            SessionInput::Key(ev) => {
-                <Self as TerminalSession>::send_key(self, ev);
-            }
-            SessionInput::Mouse(ev) => {
-                <Self as TerminalSession>::send_mouse(self, ev);
-            }
-            SessionInput::Paste(bytes) => {
-                <Self as TerminalSession>::paste(self, bytes);
-            }
-            SessionInput::Scroll(offset) => {
-                <Self as TerminalSession>::set_scroll(self, offset);
-            }
-            // RDP inputs are not applicable to terminal sessions.
-            SessionInput::Rdp(_) | SessionInput::RdpClipboard(_) => {}
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
         }
+        self.admission.close();
+        let _ = self.control_tx.send(Msg::Shutdown);
+        if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
+            let _ = h.join();
+        }
+        if let Some(h) = self.reader_handle.lock().ok().and_then(|mut g| g.take()) {
+            let _ = h.join();
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.wait();
+        }
+    }
+
+    fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+        self.admission
+            .try_admit(command, cm_core::SessionKind::Terminal)
     }
 
     fn request_search_text(&self, reply: Sender<Vec<String>>) {
@@ -492,7 +445,7 @@ mod tests {
             wait_for_text(&session, "HELLO_PTY", Duration::from_secs(5)),
             "expected shell output in the grid"
         );
-        TerminalSession::shutdown(&session);
+        Session::shutdown(&session);
     }
 
     #[test]
@@ -505,16 +458,26 @@ mod tests {
         .expect("spawn");
         // Type a command whose OUTPUT differs from the echoed input, so a match
         // proves Enter reached the shell and it executed.
-        session.paste(b"echo MARK$((6*7))".to_vec());
-        session.send_key(KeyEvent {
-            key: Key::Enter,
-            mods: cm_core::terminal::KeyModifiers::default(),
-        });
+        assert!(matches!(
+            session.try_admit(cm_core::SessionCommand::Input(
+                cm_core::SessionInput::Paste(b"echo MARK$((6*7))".to_vec())
+            )),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
+        assert!(matches!(
+            session.try_admit(cm_core::SessionCommand::Input(cm_core::SessionInput::Key(
+                KeyEvent {
+                    key: Key::Enter,
+                    mods: cm_core::terminal::KeyModifiers::default(),
+                }
+            ))),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
         assert!(
             wait_for_text(&session, "MARK42", Duration::from_secs(5)),
             "expected the shell to execute the typed command"
         );
-        TerminalSession::shutdown(&session);
+        Session::shutdown(&session);
     }
 
     #[test]
@@ -535,18 +498,33 @@ mod tests {
         ));
         // Neither input completes read, so the child emits no response.
         for paste in [false, true] {
-            session.set_scroll(5);
+            assert!(matches!(
+                session.try_admit(cm_core::SessionCommand::Input(
+                    cm_core::SessionInput::Scroll(5)
+                )),
+                cm_core::AdmissionResult::Accepted { .. }
+            ));
             let frozen = recv_latest_timeout(session.snapshots(), Duration::from_secs(5))
                 .expect("scroll snapshot");
             assert_eq!(frozen.scroll_offset, 5);
             assert!(!snapshot_contains(&frozen, "PASSWORD_PROMPT"));
             if paste {
-                session.paste(b"secret".to_vec());
+                assert!(matches!(
+                    session.try_admit(cm_core::SessionCommand::Input(
+                        cm_core::SessionInput::Paste(b"secret".to_vec())
+                    )),
+                    cm_core::AdmissionResult::Accepted { .. }
+                ));
             } else {
-                session.send_key(KeyEvent {
-                    key: Key::Char('x'),
-                    mods: Default::default(),
-                });
+                assert!(matches!(
+                    session.try_admit(cm_core::SessionCommand::Input(cm_core::SessionInput::Key(
+                        KeyEvent {
+                            key: Key::Char('x'),
+                            mods: Default::default(),
+                        }
+                    ))),
+                    cm_core::AdmissionResult::Accepted { .. }
+                ));
             }
             let live = recv_latest_timeout(session.snapshots(), Duration::from_secs(5))
                 .expect("input must publish without echo");
@@ -554,7 +532,7 @@ mod tests {
             assert!(snapshot_contains(&live, "PASSWORD_PROMPT"));
             assert!(!snapshot_contains(&live, "secret"));
         }
-        TerminalSession::shutdown(&session);
+        Session::shutdown(&session);
     }
 
     #[test]
@@ -565,14 +543,25 @@ mod tests {
             TerminalOptions::default(),
         )
         .expect("spawn");
-        session.paste(b"printf 'READY\\n'\n".to_vec());
+        assert!(matches!(
+            session.try_admit(cm_core::SessionCommand::Input(
+                cm_core::SessionInput::Paste(b"printf 'READY\\n'\n".to_vec())
+            )),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
         assert!(wait_for_text(&session, "READY", Duration::from_secs(5)));
 
         let new_size = TerminalSize {
             rows: 30,
             cols: 100,
         };
-        session.resize(new_size);
+        assert!(matches!(
+            session.try_admit(cm_core::SessionCommand::ResizeCells {
+                cols: new_size.cols,
+                rows: new_size.rows
+            }),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = None;
@@ -588,7 +577,7 @@ mod tests {
             }
         }
         assert_eq!(seen, Some(new_size), "snapshot should reflect the new size");
-        TerminalSession::shutdown(&session);
+        Session::shutdown(&session);
     }
 
     #[test]
@@ -616,7 +605,7 @@ mod tests {
                 code: 0
             })
         );
-        TerminalSession::shutdown(&session);
+        Session::shutdown(&session);
     }
 
     #[test]
@@ -630,7 +619,7 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel::<()>();
         thread::spawn(move || {
-            TerminalSession::shutdown(&session);
+            Session::shutdown(&session);
             let _ = done_tx.send(());
         });
         assert!(
@@ -654,8 +643,7 @@ mod resize_storm_tests {
         }
     }
 
-    /// A burst of resizes with no gaps must leave the engine snapshot at the **last**
-    /// requested size — confirms the session layer is last-write-wins.
+    /// Accepted resizes execute in sequence order; explicit Full is not replayed.
     #[test]
     fn last_resize_in_a_storm_wins() {
         let s = LocalTerminalSession::spawn(
@@ -664,13 +652,16 @@ mod resize_storm_tests {
             TerminalOptions::default(),
         )
         .unwrap();
+        let mut final_size = TerminalSize { rows: 24, cols: 80 };
         for (rows, cols) in [(10, 40), (40, 120), (12, 50), (30, 100)] {
-            s.resize(TerminalSize { rows, cols });
+            match s.try_admit(cm_core::SessionCommand::ResizeCells { cols, rows }) {
+                cm_core::AdmissionResult::Accepted { .. } => {
+                    final_size = TerminalSize { rows, cols }
+                }
+                cm_core::AdmissionResult::Full => {}
+                outcome => panic!("unexpected admission result: {outcome:?}"),
+            }
         }
-        let final_size = TerminalSize {
-            rows: 30,
-            cols: 100,
-        };
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut last = None;
         while Instant::now() < deadline {
@@ -684,7 +675,7 @@ mod resize_storm_tests {
             Some(final_size),
             "engine grid must settle at the last resize"
         );
-        TerminalSession::shutdown(&s);
+        Session::shutdown(&s);
     }
 }
 
@@ -725,7 +716,12 @@ mod startup_timing {
             .expect("spawn");
         let spawned = t0.elapsed();
         if std::env::var_os("CONMAN_PROBE_POKE").is_some() {
-            s.paste(b"\r".to_vec());
+            assert!(matches!(
+                s.try_admit(cm_core::SessionCommand::Input(
+                    cm_core::SessionInput::Paste(b"\r".to_vec())
+                )),
+                cm_core::AdmissionResult::Accepted { .. }
+            ));
         }
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut first_nonempty = None;
@@ -759,7 +755,7 @@ mod startup_timing {
             fmt_ms(first_nonempty)
         );
         assert!(first_nonempty.is_some(), "no shell output within 15s");
-        TerminalSession::shutdown(&s);
+        Session::shutdown(&s);
     }
 
     #[test]
@@ -798,7 +794,7 @@ mod startup_timing {
         };
         eprintln!("[B7] verdict: {verdict}");
         for s in sessions {
-            TerminalSession::shutdown(&s);
+            Session::shutdown(&s);
         }
         assert!(
             firsts.iter().all(Option::is_some),

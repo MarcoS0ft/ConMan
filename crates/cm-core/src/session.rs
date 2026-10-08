@@ -111,9 +111,9 @@ pub enum RdpInputEvent {
 
 /// Transport-neutral input event sent to any session via [`Session::send_input`].
 ///
-/// Each session implementation handles the variants it understands and silently
-/// ignores the rest (terminal sessions ignore `Rdp*`; RDP sessions ignore
-/// `Key`/`Mouse`/`Paste`).
+/// Session implementations validate input variants against the resolved
+/// session kind. Unsupported variants are rejected by [`Session::try_admit`]
+/// instead of being silently ignored.
 #[derive(Debug, Clone)]
 pub enum SessionInput {
     /// Terminal key event.
@@ -129,6 +129,100 @@ pub enum SessionInput {
     Rdp(Vec<RdpInputEvent>),
     /// Drive the RDP clipboard channel independently from keyboard input.
     RdpClipboard(RdpClipboardCommand),
+}
+
+/// One ordered operation admitted to a live session.
+#[derive(Debug, Clone)]
+pub enum SessionCommand {
+    Input(SessionInput),
+    ResizeCells { cols: u16, rows: u16 },
+    ResizePixels { width: u32, height: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCommandKind {
+    Input,
+    ResizeCells,
+    ResizePixels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Terminal,
+    Rdp,
+    Failed,
+}
+
+impl SessionInput {
+    /// Actual owned payload capacity, excluding the enum envelope.
+    #[must_use]
+    pub fn payload_capacity(&self) -> Option<usize> {
+        let mut total = 0usize;
+        let add = |total: &mut usize, bytes: usize| -> Option<()> {
+            *total = total.checked_add(bytes)?;
+            Some(())
+        };
+        match self {
+            Self::Paste(bytes) => add(&mut total, bytes.capacity())?,
+            Self::Rdp(events) => add(
+                &mut total,
+                events
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<RdpInputEvent>())?,
+            )?,
+            Self::RdpClipboard(RdpClipboardCommand::PublishLocal { snapshot, .. }) => {
+                match snapshot {
+                    ClipboardSnapshot::Empty => {}
+                    ClipboardSnapshot::Text(text) => add(&mut total, text.capacity())?,
+                    ClipboardSnapshot::Files(paths) => {
+                        add(
+                            &mut total,
+                            paths
+                                .capacity()
+                                .checked_mul(std::mem::size_of::<PathBuf>())?,
+                        )?;
+                        for path in paths {
+                            add(&mut total, path.capacity())?;
+                        }
+                    }
+                }
+            }
+            Self::Key(_)
+            | Self::Mouse(_)
+            | Self::Scroll(_)
+            | Self::RdpClipboard(RdpClipboardCommand::SetActive(_)) => {}
+        }
+        Some(total)
+    }
+}
+
+/// Synchronous outcome of a nonblocking session command admission attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionResult {
+    Accepted {
+        sequence: u64,
+    },
+    Full,
+    ResourceLimit {
+        limit_bytes: usize,
+    },
+    Unsupported {
+        command: SessionCommandKind,
+        session: SessionKind,
+    },
+    Closed,
+    SequenceExhausted,
+}
+
+impl SessionCommand {
+    /// Actual recursively owned payload capacity, excluding fixed envelopes.
+    #[must_use]
+    pub fn payload_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Input(input) => input.payload_capacity(),
+            Self::ResizeCells { .. } | Self::ResizePixels { .. } => Some(0),
+        }
+    }
 }
 
 /// Process-local identity assigned by the UI before a session is constructed.
@@ -289,26 +383,9 @@ pub trait Session: Send {
     fn status(&self) -> SessionStatus;
     /// Signal graceful shutdown and release resources.
     fn shutdown(&self);
-    /// Request a desktop resize in pixels.
-    ///
-    /// For RDP sessions this sends a Display Control PDU. Terminal session
-    /// impls convert to cell dimensions (approximate or exact). See also
-    /// `resize_cells` for cell-level precision.
-    fn resize_px(&self, width: u32, height: u32);
-
-    // ── additions ────────────────────────────────────────────────────────
-
-    /// Resize by cell grid dimensions (terminal sessions; no-op for RDP).
-    ///
-    /// Preferred for terminal sessions where the UI has precise font metrics.
-    /// RDP sessions use [`resize_px`] instead.
-    fn resize_cells(&self, _cols: u16, _rows: u16) {}
-
-    /// Send transport-neutral input to the session.
-    ///
-    /// Each implementor handles the variants it supports and silently ignores
-    /// the rest. Default: no-op.
-    fn send_input(&self, _input: SessionInput) {}
+    /// Admit one ordered command without waiting for capacity or I/O.
+    /// Rejections consume and synchronously drop the command and its payload.
+    fn try_admit(&self, command: SessionCommand) -> AdmissionResult;
 
     // ── addition ────────────────────────────────────────────────────────
 
@@ -366,7 +443,15 @@ impl Session for FailedSession {
     }
 
     fn shutdown(&self) {}
-    fn resize_px(&self, _width: u32, _height: u32) {}
-    fn resize_cells(&self, _cols: u16, _rows: u16) {}
-    fn send_input(&self, _input: SessionInput) {}
+    fn try_admit(&self, command: SessionCommand) -> AdmissionResult {
+        let kind = match command {
+            SessionCommand::Input(_) => SessionCommandKind::Input,
+            SessionCommand::ResizeCells { .. } => SessionCommandKind::ResizeCells,
+            SessionCommand::ResizePixels { .. } => SessionCommandKind::ResizePixels,
+        };
+        AdmissionResult::Unsupported {
+            command: kind,
+            session: SessionKind::Failed,
+        }
+    }
 }

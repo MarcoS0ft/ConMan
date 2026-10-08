@@ -48,10 +48,11 @@ pub use ids::{ConnectionId, CredentialFolderId, CredentialId, GroupId};
 pub use kind::ConnectionKind;
 pub use ports::{AppConfigStore, AppStateRepository, ConnectionRepository, CredentialStore};
 pub use session::{
-    ClipboardPublishResult, ClipboardSnapshot, ExitStatus, FailedSession, FrameUpdate,
-    LocalClipboardRevision, RdpClipboardCommand, RdpClipboardEvent, RdpCursor, RdpInputEvent,
-    RdpMouseButton, RemoteClipboardContent, RemoteClipboardRevision, Session, SessionEndpointId,
-    SessionInput, SessionStatus, Surface,
+    AdmissionResult, ClipboardPublishResult, ClipboardSnapshot, ExitStatus, FailedSession,
+    FrameUpdate, LocalClipboardRevision, RdpClipboardCommand, RdpClipboardEvent, RdpCursor,
+    RdpInputEvent, RdpMouseButton, RemoteClipboardContent, RemoteClipboardRevision, Session,
+    SessionCommand, SessionCommandKind, SessionEndpointId, SessionInput, SessionKind,
+    SessionStatus, Surface,
 };
 pub use session_ports::{SessionProvider, SessionSetupError, TerminalOptions};
 pub use settings::{

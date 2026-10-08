@@ -10,8 +10,11 @@
 //!
 //! 2. **RDP session** — [`RdpSession`] driven by IronRDP over tokio. Implements
 //!    [`Session`] (Framebuffer surface). Always available.
+
 //!
 //! The libghostty engine requires the zig 0.15.2 toolchain.
+
+mod admission;
 
 mod pane;
 pub use pane::{FocusDir, MAX_PANES, PaneGroup, PaneLayout, PaneRect};

@@ -46,10 +46,11 @@
 //! `/etc/xrdp/xrdp.ini`. A server left at `security_layer=rdp` receives the
 //! dedicated `RdpError::LegacySecurityOnly` error.
 //!
-//! Unified input: `Session::send_input(SessionInput)` dispatches
-//! `SessionInput::Rdp(events)` to the wire; CLIPRDR commands use the separate
-//! `SessionInput::RdpClipboard` path. `RdpInputEvent` and `RdpMouseButton` are
-//! defined in `session.rs` as shared neutral types.
+//! Unified input: admitted `SessionCommand::Input(SessionInput::Rdp(events))`
+//! is dispatched to the wire; CLIPRDR commands use the
+//! `SessionInput::RdpClipboard` variant in the same ordered lane.
+//! `RdpInputEvent` and `RdpMouseButton` are defined in `session.rs` as shared
+//! neutral types.
 //!
 //! Cert store persistence: `CertStore::new_persistent(path)` loads existing
 //! entries from a JSON file and saves on every accepted fingerprint. Call it
@@ -63,10 +64,8 @@
 //! - `Action::FastPath` processes the already-read frame normally and keeps
 //!   the session at its current size.
 //!
-//! Resize: `resize_px` sends a Display Control resize PDU
-//! (`ActiveStage::encode_resize`); the `RdpCmd::Resize` handler coalesces a
-//! burst of pending resizes (`coalesce_latest_resize`) down to one PDU for
-//! the settled size, avoiding a reactivation storm on a live window drag.
+//! Resize: admitted pixel-resize commands are handled in FIFO order and
+//! `resize_px` sends a Display Control resize PDU (`ActiveStage::encode_resize`).
 //!
 //! `encode_resize` returns `None` unless the `DisplayControl` DVC is
 //! registered and the server has opened it. `drive_inner` registers a
@@ -106,6 +105,8 @@ use ironrdp_tokio::{
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::admission::AdmittedCommand;
+use crate::admission::{self, AdmissionProducer};
 use cm_core::RdpSettings;
 use cm_core::latest::{LatestSender, latest_channel};
 
@@ -285,31 +286,10 @@ fn to_ironrdp_mouse_button(b: RdpMouseButton) -> MouseButton {
 enum RdpCmd {
     /// Neutral input events to encode and send to the server.
     Input(Vec<RdpInputEvent>),
-    /// Resize request (desktop pixels).
-    Resize {
-        width: u32,
-        height: u32,
-    },
     /// Graceful shutdown.
     Shutdown,
     Clipboard(RdpClipboardCommand),
-}
-
-/// §5: collapses a burst of pending resize sizes down to the latest one.
-///
-/// A live window/pane drag fires `resize_px` (and so `RdpCmd::Resize`) many
-/// times in quick succession; without coalescing, each would trigger its own
-/// Display Control PDU -> `ActiveStageOutput::DeactivateAll` -> a full
-/// reactivation - a "reactivation storm". `active_loop`'s `RdpCmd::Resize`
-/// handler drains every immediately-pending `Resize` from the command
-/// channel and calls this pure function so exactly one resize PDU is sent
-/// for the settled size. Factored out (rather than inlined) so it's
-/// unit-testable independent of the async driver loop.
-///
-/// - Empty iterator -> `None` (nothing pending, no-op).
-/// - Any non-empty run -> the last size in iteration order.
-fn coalesce_latest_resize(sizes: impl Iterator<Item = (u32, u32)>) -> Option<(u32, u32)> {
-    sizes.last()
+    Admitted(AdmittedCommand),
 }
 
 /// Whether a settled resize differs from the most recently requested target.
@@ -449,6 +429,8 @@ pub struct RdpSession {
     cursor: Arc<CursorMailbox>,
     status: Arc<Mutex<SessionStatus>>,
     cmd_tx: UnboundedSender<RdpCmd>,
+    admission: AdmissionProducer,
+    admission_pump: Mutex<Option<JoinHandle<()>>>,
     driver: Mutex<Option<JoinHandle<()>>>,
     clipboard_events: Arc<ClipboardEventMailbox>,
 }
@@ -472,6 +454,18 @@ impl RdpSession {
         let driver_cursor = Arc::clone(&cursor);
         let (frame_tx, frame_rx) = latest_channel::<FrameUpdate>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<RdpCmd>();
+        let (admission, admission_rx) = admission::channel();
+        let pump_tx = cmd_tx.clone();
+        let admission_pump = thread::Builder::new()
+            .name("rdp-admission".to_owned())
+            .spawn(move || {
+                while let Some(command) = admission_rx.recv() {
+                    if pump_tx.send(RdpCmd::Admitted(command)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(RdpError::Thread)?;
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let clipboard_events = Arc::new(ClipboardEventMailbox::new(clipboard_root.clone()));
         let driver_clipboard_events = Arc::clone(&clipboard_events);
@@ -522,6 +516,8 @@ impl RdpSession {
             cursor,
             status,
             cmd_tx,
+            admission,
+            admission_pump: Mutex::new(Some(admission_pump)),
             driver: Mutex::new(Some(driver_handle)),
             clipboard_events,
         })
@@ -548,8 +544,12 @@ impl Session for RdpSession {
     }
 
     fn shutdown(&self) {
+        self.admission.close();
         let _ = self.cmd_tx.send(RdpCmd::Shutdown);
         if let Some(h) = self.driver.lock().ok().and_then(|mut g| g.take()) {
+            let _ = h.join();
+        }
+        if let Some(h) = self.admission_pump.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
         }
         if let Ok(mut s) = self.status.lock()
@@ -559,33 +559,8 @@ impl Session for RdpSession {
         }
     }
 
-    fn resize_px(&self, width: u32, height: u32) {
-        // Sends a Display Control resize PDU. Full resize (DeactivateAll /
-        // Reactivation sequence + framebuffer realloc) is handled by the
-        // active_loop's `should_reactivate` path.
-        let _ = self.cmd_tx.send(RdpCmd::Resize { width, height });
-    }
-
-    /// No-op: RDP is resized in pixels via [`resize_px`].
-    fn resize_cells(&self, _cols: u16, _rows: u16) {}
-
-    /// Dispatch transport-neutral input.
-    ///
-    /// Handles input and independent CLIPRDR commands.
-    /// silently ignores terminal variants.
-    fn send_input(&self, input: SessionInput) {
-        match input {
-            SessionInput::Rdp(events) => {
-                let _ = self.cmd_tx.send(RdpCmd::Input(events));
-            }
-            SessionInput::RdpClipboard(command) => {
-                let _ = self.cmd_tx.send(RdpCmd::Clipboard(command));
-            }
-            // Terminal inputs are not applicable to RDP.
-            SessionInput::Key(_) | SessionInput::Mouse(_) | SessionInput::Paste(_) => {}
-            // scrollback is a terminal-surface concept; RDP has none.
-            SessionInput::Scroll(_) => {}
-        }
+    fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+        self.admission.try_admit(command, cm_core::SessionKind::Rdp)
     }
 
     fn drain_rdp_clipboard_events(&self) -> Vec<cm_core::RdpClipboardEvent> {
@@ -595,6 +570,7 @@ impl Session for RdpSession {
 
 impl Drop for RdpSession {
     fn drop(&mut self) {
+        self.admission.close();
         let already_done = self.driver.lock().map(|g| g.is_none()).unwrap_or(true);
         if !already_done {
             let _ = self.cmd_tx.send(RdpCmd::Shutdown);
@@ -804,7 +780,7 @@ async fn drive_inner(
     )));
     // DRDYNVC carrying the DisplayControl DVC - without this,
     // `ActiveStage::encode_resize` always returns `None` (the DVC is simply
-    // not there to ask), so `RdpCmd::Resize` never actually writes a resize
+    // not there to ask), so a resize command never actually writes a resize
     // PDU to the wire and the reactivation state machine is
     // unreachable. `DisplayControlClient::new`'s callback is the
     // `OnCapabilitiesReceived` hook (fires once the server opens the DVC and
@@ -1223,9 +1199,7 @@ enum PduOutcome {
     Reactivate(Box<ConnectionActivationSequence>),
 }
 
-/// Outcome of handling one non-`Resize` [`RdpCmd`] ([`handle_rdp_cmd`]).
-/// `Resize` has its own coalescing wrapper directly in `active_loop` (
-/// §5) so it never reaches `handle_rdp_cmd`.
+/// Outcome of handling one [`RdpCmd`] ([`handle_rdp_cmd`]).
 #[derive(PartialEq, Eq)]
 enum CmdOutcome {
     Continue,
@@ -1344,73 +1318,24 @@ where
             // Outbound command from the handle.
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    RdpCmd::Resize { width, height } => {
-                        // §5: drain every immediately-pending Resize and
-                        // coalesce down to the latest settled size - one
-                        // Display Control PDU per burst, not one per event
-                        // (avoids a reactivation storm on a live window/pane
-                        // drag). Non-Resize commands drained along the way
-                        // are preserved and replayed in order afterward, so
-                        // nothing is silently dropped or reordered.
-                        let mut sizes = vec![(width, height)];
-                        let mut trailing = Vec::new();
-                        while let Ok(next) = cmd_rx.try_recv() {
-                            match next {
-                                RdpCmd::Resize { width, height } => sizes.push((width, height)),
-                                other => trailing.push(other),
+                    RdpCmd::Admitted(mut admitted) => {
+                        let sequence = admitted.sequence;
+                        let operation = match admitted.command.take().expect("command is present") {
+                            cm_core::SessionCommand::Input(SessionInput::Rdp(events)) => Some(RdpCmd::Input(events)),
+                            cm_core::SessionCommand::Input(SessionInput::RdpClipboard(command)) => Some(RdpCmd::Clipboard(command)),
+                            cm_core::SessionCommand::ResizePixels { width, height } => {
+                                handle_admitted_resize(width, height, framed, active_stage, &mut last_resize_target).await?;
+                                None
                             }
+                            _ => unreachable!("backend validates command kind before admission"),
+                        };
+                        if let Some(operation) = operation
+                            && handle_rdp_cmd(operation, framed, active_stage, image, input_db).await? == CmdOutcome::Shutdown
+                        {
+                            return Ok(());
                         }
-                        if let Some((width, height)) = coalesce_latest_resize(sizes.into_iter()) {
-                            let requested = (width, height);
-                            if is_new_resize_target(last_resize_target, requested) {
-                                // the three outcomes were previously
-                                // collapsed into one silent no-op via `if let
-                                // Some(Ok(data)) =...` - that pattern is
-                                // exactly what hid the missing-DVC bug (a `None`
-                                // here looked identical to "sent, server
-                                // ignored it"). Log all three distinctly.
-                                match active_stage.encode_resize(width, height, None, None) {
-                                    Some(Ok(data)) => {
-                                        tracing::debug!(width, height, "rdp: resize PDU sent");
-                                        let _ = framed.write_all(&data).await;
-                                        last_resize_target = requested;
-                                    }
-                                    Some(Err(e)) => {
-                                        tracing::warn!(
-                                            width,
-                                            height,
-                                            error = %e,
-                                            "rdp: resize PDU encode failed"
-                                        );
-                                    }
-                                    None => {
-                                        // The DisplayControl DVC isn't registered
-                                        // (shouldn't happen - it's always
-                                        // registered at connect, see `drive_inner`)
-                                        // or the server hasn't opened it yet (the
-                                        // documented timing caveat: a resize fired
-                                        // in the sub-second window right after
-                                        // connect, before the DVC's capability
-                                        // exchange completes, still no-ops).
-                                        tracing::warn!(
-                                            width,
-                                            height,
-                                            "rdp: resize request dropped -- DisplayControl DVC not \
-                                             registered or not yet open"
-                                        );
-                                    }
-                                }
-                            } else {
-                                tracing::debug!(width, height, "rdp: duplicate resize request skipped");
-                            }
-                        }
-                        for cmd in trailing {
-                            if handle_rdp_cmd(cmd, framed, active_stage, image, input_db).await?
-                                == CmdOutcome::Shutdown
-                            {
-                                return Ok(());
-                            }
-                        }
+                        tracing::trace!(sequence, "rdp: admitted command processed");
+                        drop(admitted);
                     }
                     other => {
                         if handle_rdp_cmd(other, framed, active_stage, image, input_db).await?
@@ -1893,9 +1818,6 @@ where
             }
             Ok(CmdOutcome::Continue)
         }
-        RdpCmd::Resize { .. } => {
-            unreachable!("RdpCmd::Resize is handled directly in active_loop, never here")
-        }
         RdpCmd::Clipboard(command) => {
             if let Some(backend) = active_stage
                 .get_svc_processor_mut::<CliprdrClient>()
@@ -1910,7 +1832,41 @@ where
             }
             Ok(CmdOutcome::Continue)
         }
+        RdpCmd::Admitted(_) => unreachable!("admitted commands are unpacked by active_loop"),
     }
+}
+
+async fn handle_admitted_resize<S>(
+    width: u32,
+    height: u32,
+    framed: &mut TokioFramed<S>,
+    active_stage: &mut ActiveStage,
+    last_resize_target: &mut (u32, u32),
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
+{
+    use ironrdp_tokio::FramedWrite as _;
+    let requested = (width, height);
+    if !is_new_resize_target(*last_resize_target, requested) {
+        return Ok(());
+    }
+    match active_stage.encode_resize(width, height, None, None) {
+        Some(Ok(data)) => {
+            framed
+                .write_all(&data)
+                .await
+                .map_err(|error| error.to_string())?;
+            *last_resize_target = requested;
+        }
+        Some(Err(error)) => return Err(error.to_string()),
+        None => tracing::debug!(
+            width,
+            height,
+            "rdp: admitted resize awaits DisplayControl readiness"
+        ),
+    }
+    Ok(())
 }
 
 /// Outcome of [`reactivate_session`].
@@ -2370,27 +2326,6 @@ mod tests {
                 input_db.apply(neutral_events.into_iter().map(rdp_event_to_operation));
             assert_eq!(fast_path_events.as_slice(), expected, "{case}");
         }
-    }
-
-    // §5: coalesce_latest_resize (pure)
-
-    #[test]
-    fn coalesce_latest_resize_empty_is_none() {
-        assert_eq!(coalesce_latest_resize(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn coalesce_latest_resize_single_is_itself() {
-        assert_eq!(
-            coalesce_latest_resize([(800, 600)].into_iter()),
-            Some((800, 600))
-        );
-    }
-
-    #[test]
-    fn coalesce_latest_resize_run_keeps_the_last() {
-        let burst = [(800, 600), (810, 605), (1024, 768), (1280, 720)];
-        assert_eq!(coalesce_latest_resize(burst.into_iter()), Some((1280, 720)));
     }
 
     #[test]
@@ -3532,7 +3467,10 @@ mod tests {
         // would only hold for a compliant host, and this test runs against
         // whatever `CONMAN_LIVE_RDP_HOST` points at.
         let (resize_w, resize_h) = (1024u16, 768u16);
-        session.resize_px(u32::from(resize_w), u32::from(resize_h));
+        let _ = session.try_admit(cm_core::SessionCommand::ResizePixels {
+            width: u32::from(resize_w),
+            height: u32::from(resize_h),
+        });
 
         let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut post_resize_frame: Option<FrameUpdate> = None;

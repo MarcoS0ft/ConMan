@@ -1,0 +1,488 @@
+//! Bounded, sequenced native admission for user-visible session commands.
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+
+use cm_core::session::{AdmissionResult, SessionCommand, SessionCommandKind, SessionKind};
+
+pub(crate) const MAX_ITEMS: usize = 256;
+pub(crate) const MAX_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COMMAND_BYTES: usize = 1024 * 1024;
+const MAX_OVERFLOW_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FIXED_BYTES: usize = MAX_ITEMS * std::mem::size_of::<Entry>()
+    + std::mem::size_of::<Option<Entry>>()
+    + std::mem::size_of::<State>()
+    + std::mem::size_of::<Mutex<State>>()
+    + std::mem::size_of::<Condvar>()
+    + std::mem::size_of::<AdmittedCommand>();
+
+#[derive(Debug)]
+struct Entry {
+    sequence: u64,
+    command: SessionCommand,
+    bytes: usize,
+}
+#[derive(Debug)]
+struct State {
+    queue: VecDeque<Entry>,
+    overflow: Option<Entry>,
+    queued_bytes: usize,
+    overflow_bytes: usize,
+    in_flight_bytes: usize,
+    in_flight_fixed_bytes: usize,
+    next_sequence: Option<u64>,
+    closed: bool,
+    in_flight: bool,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+    fixed_bytes: usize,
+}
+
+/// The producer half of one session's bounded command FIFO.
+#[derive(Clone, Debug)]
+pub(crate) struct AdmissionProducer(Arc<Shared>);
+
+/// A command admitted to the consumer. Its capacity credit lives until drop,
+/// including while the engine or protocol driver is processing it.
+pub(crate) struct AdmittedCommand {
+    pub sequence: u64,
+    pub command: Option<SessionCommand>,
+    shared: Weak<Shared>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct AdmissionConsumer(Arc<Shared>);
+
+pub(crate) fn channel() -> (AdmissionProducer, AdmissionConsumer) {
+    let queue = VecDeque::with_capacity(MAX_ITEMS);
+    let fixed_bytes = queue.capacity() * std::mem::size_of::<Entry>()
+        + std::mem::size_of::<Option<Entry>>()
+        + std::mem::size_of::<State>()
+        + std::mem::size_of::<Mutex<State>>()
+        + std::mem::size_of::<Condvar>()
+        + std::mem::size_of::<AdmittedCommand>();
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            queue,
+            overflow: None,
+            queued_bytes: 0,
+            overflow_bytes: 0,
+            in_flight_bytes: 0,
+            in_flight_fixed_bytes: 0,
+            next_sequence: Some(1),
+            closed: false,
+            in_flight: false,
+        }),
+        ready: Condvar::new(),
+        fixed_bytes,
+    });
+    (AdmissionProducer(shared.clone()), AdmissionConsumer(shared))
+}
+
+impl AdmissionProducer {
+    #[cfg(test)]
+    fn fixed_bytes(&self) -> usize {
+        self.0.fixed_bytes
+    }
+    pub(crate) fn try_admit(&self, command: SessionCommand, kind: SessionKind) -> AdmissionResult {
+        debug_assert!(
+            self.0.fixed_bytes <= MAX_FIXED_BYTES,
+            "fixed envelope ledger exceeds its configured ceiling"
+        );
+        let command_kind = match &command {
+            SessionCommand::Input(_) => SessionCommandKind::Input,
+            SessionCommand::ResizeCells { .. } => SessionCommandKind::ResizeCells,
+            SessionCommand::ResizePixels { .. } => SessionCommandKind::ResizePixels,
+        };
+        if !supported(&command, kind) {
+            return AdmissionResult::Unsupported {
+                command: command_kind,
+                session: kind,
+            };
+        }
+        let Some(bytes) = command.payload_capacity() else {
+            return AdmissionResult::ResourceLimit {
+                limit_bytes: MAX_COMMAND_BYTES,
+            };
+        };
+        if bytes > MAX_COMMAND_BYTES {
+            return AdmissionResult::ResourceLimit {
+                limit_bytes: MAX_COMMAND_BYTES,
+            };
+        }
+        let mut state = match self.0.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return AdmissionResult::Full,
+            Err(TryLockError::Poisoned(_)) => return AdmissionResult::Closed,
+        };
+        if state.closed {
+            return AdmissionResult::Closed;
+        }
+        let Some(sequence) = state.next_sequence else {
+            return AdmissionResult::SequenceExhausted;
+        };
+        if state.overflow.is_some() {
+            return AdmissionResult::Full;
+        }
+        let next = sequence.checked_add(1);
+        let Some(total) = state.queued_bytes.checked_add(bytes) else {
+            return AdmissionResult::ResourceLimit {
+                limit_bytes: MAX_QUEUE_BYTES,
+            };
+        };
+        if state.queue.len() < MAX_ITEMS && total <= MAX_QUEUE_BYTES {
+            state.next_sequence = next;
+            state.queued_bytes = total;
+            state.queue.push_back(Entry {
+                sequence,
+                command,
+                bytes,
+            });
+            self.0.ready.notify_one();
+            return AdmissionResult::Accepted { sequence };
+        }
+        if (state.queue.len() >= MAX_ITEMS || total > MAX_QUEUE_BYTES)
+            && state.overflow.is_none()
+            && bytes <= MAX_COMMAND_BYTES
+            && bytes <= MAX_OVERFLOW_BYTES
+        {
+            state.next_sequence = next;
+            state.overflow_bytes = bytes;
+            state.overflow = Some(Entry {
+                sequence,
+                command,
+                bytes,
+            });
+            self.0.ready.notify_one();
+            return AdmissionResult::Accepted { sequence };
+        }
+        AdmissionResult::Full
+    }
+
+    pub(crate) fn close(&self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.closed = true;
+            state.queue.clear();
+            state.overflow = None;
+            state.queued_bytes = 0;
+            state.overflow_bytes = 0;
+            self.0.ready.notify_all();
+        }
+    }
+}
+
+impl AdmissionConsumer {
+    pub(crate) fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AdmittedCommand> {
+        let state = self.0.state.lock().ok()?;
+        if !state.in_flight && (!state.queue.is_empty() || state.overflow.is_some()) {
+            drop(state);
+            return self.recv();
+        }
+        if state.closed {
+            return None;
+        }
+        let (state, _) = self.0.ready.wait_timeout(state, timeout).ok()?;
+        drop(state);
+        self.recv_if_ready()
+    }
+
+    fn recv_if_ready(&self) -> Option<AdmittedCommand> {
+        let mut state = self.0.state.lock().ok()?;
+        if state.in_flight {
+            return None;
+        }
+        let entry = state.queue.pop_front().or_else(|| state.overflow.take())?;
+        if state.overflow.is_none() {
+            state.overflow_bytes = 0;
+        }
+        if state.queue.len() < MAX_ITEMS
+            && let Some(overflow) = state.overflow.as_ref()
+            && state
+                .queued_bytes
+                .checked_add(overflow.bytes)
+                .is_some_and(|n| n <= MAX_QUEUE_BYTES)
+        {
+            let overflow = state.overflow.take().expect("checked above");
+            state.queued_bytes += overflow.bytes;
+            state.queue.push_back(overflow);
+            state.overflow_bytes = 0;
+        }
+        state.queued_bytes = state.queued_bytes.saturating_sub(entry.bytes);
+        state.in_flight_bytes = entry.bytes;
+        state.in_flight_fixed_bytes = std::mem::size_of::<AdmittedCommand>();
+        state.in_flight = true;
+        Some(AdmittedCommand {
+            sequence: entry.sequence,
+            command: Some(entry.command),
+            shared: Arc::downgrade(&self.0),
+            bytes: entry.bytes,
+        })
+    }
+
+    pub(crate) fn recv(&self) -> Option<AdmittedCommand> {
+        let mut state = self.0.state.lock().ok()?;
+        loop {
+            if !state.in_flight {
+                if let Some(entry) = state.queue.pop_front() {
+                    state.in_flight = true;
+                    state.queued_bytes = state.queued_bytes.saturating_sub(entry.bytes);
+                    state.in_flight_bytes = entry.bytes;
+                    state.in_flight_fixed_bytes = std::mem::size_of::<AdmittedCommand>();
+                    return Some(AdmittedCommand {
+                        sequence: entry.sequence,
+                        command: Some(entry.command),
+                        shared: Arc::downgrade(&self.0),
+                        bytes: entry.bytes,
+                    });
+                }
+                if let Some(entry) = state.overflow.take() {
+                    state.in_flight = true;
+                    state.overflow_bytes = 0;
+                    state.in_flight_bytes = entry.bytes;
+                    state.in_flight_fixed_bytes = std::mem::size_of::<AdmittedCommand>();
+                    return Some(AdmittedCommand {
+                        sequence: entry.sequence,
+                        command: Some(entry.command),
+                        shared: Arc::downgrade(&self.0),
+                        bytes: entry.bytes,
+                    });
+                }
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.0.ready.wait(state).ok()?;
+        }
+    }
+}
+
+impl Drop for AdmittedCommand {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Ok(mut state) = shared.state.lock()
+        {
+            state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
+            state.in_flight_fixed_bytes = 0;
+            state.in_flight = false;
+            if state.queue.len() < MAX_ITEMS
+                && let Some(entry) = state.overflow.take()
+                && state
+                    .queued_bytes
+                    .checked_add(entry.bytes)
+                    .is_some_and(|n| n <= MAX_QUEUE_BYTES)
+            {
+                state.queued_bytes += entry.bytes;
+                state.queue.push_back(entry);
+                state.overflow_bytes = 0;
+            }
+            shared.ready.notify_all();
+        }
+    }
+}
+
+fn supported(command: &SessionCommand, session: SessionKind) -> bool {
+    match session {
+        SessionKind::Terminal => matches!(
+            command,
+            SessionCommand::Input(
+                cm_core::session::SessionInput::Key(_)
+                    | cm_core::session::SessionInput::Mouse(_)
+                    | cm_core::session::SessionInput::Paste(_)
+                    | cm_core::session::SessionInput::Scroll(_)
+            ) | SessionCommand::ResizeCells { .. }
+                | SessionCommand::ResizePixels { .. }
+        ),
+        SessionKind::Rdp => matches!(
+            command,
+            SessionCommand::Input(
+                cm_core::session::SessionInput::Rdp(_)
+                    | cm_core::session::SessionInput::RdpClipboard(_)
+            ) | SessionCommand::ResizePixels { .. }
+        ),
+        SessionKind::Failed => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_core::session::SessionInput;
+
+    fn resize() -> SessionCommand {
+        SessionCommand::ResizeCells { cols: 80, rows: 24 }
+    }
+
+    #[test]
+    fn ordered_reserve_keeps_sequence_and_rejects_after_reserve() {
+        let (tx, rx) = channel();
+        for sequence in 1..=MAX_ITEMS as u64 {
+            assert_eq!(
+                tx.try_admit(resize(), SessionKind::Terminal),
+                AdmissionResult::Accepted { sequence }
+            );
+        }
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 257 }
+        );
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Full
+        );
+        for sequence in 1..=257 {
+            let item = rx.recv().unwrap();
+            assert_eq!(item.sequence, sequence);
+            drop(item);
+        }
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 258 }
+        );
+    }
+
+    #[test]
+    fn actual_payload_capacity_and_session_kind_are_checked_before_admission() {
+        let (tx, rx) = channel();
+        let mut paste = Vec::with_capacity(MAX_COMMAND_BYTES + 1);
+        paste.push(7);
+        assert_eq!(
+            tx.try_admit(
+                SessionCommand::Input(SessionInput::Paste(paste)),
+                SessionKind::Terminal
+            ),
+            AdmissionResult::ResourceLimit {
+                limit_bytes: MAX_COMMAND_BYTES
+            }
+        );
+        assert_eq!(
+            tx.try_admit(
+                SessionCommand::Input(SessionInput::Key(cm_core::KeyEvent {
+                    key: cm_core::Key::Enter,
+                    mods: cm_core::terminal::KeyModifiers::default()
+                })),
+                SessionKind::Rdp
+            ),
+            AdmissionResult::Unsupported {
+                command: SessionCommandKind::Input,
+                session: SessionKind::Rdp
+            }
+        );
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        assert_eq!(rx.recv().unwrap().sequence, 1);
+    }
+
+    #[test]
+    fn payload_lane_and_reserve_use_separate_capacity_ledgers() {
+        let (tx, rx) = channel();
+        assert!(tx.fixed_bytes() >= MAX_ITEMS * std::mem::size_of::<Entry>());
+        for sequence in 1..=3 {
+            let mut payload = Vec::with_capacity(MAX_COMMAND_BYTES);
+            payload.resize(MAX_COMMAND_BYTES, sequence as u8);
+            assert_eq!(
+                tx.try_admit(
+                    SessionCommand::Input(SessionInput::Paste(payload)),
+                    SessionKind::Terminal
+                ),
+                AdmissionResult::Accepted { sequence }
+            );
+        }
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Full
+        );
+        for sequence in 1..=3 {
+            let item = rx.recv().unwrap();
+            assert_eq!(item.sequence, sequence);
+            assert_eq!(
+                item.command.as_ref().unwrap().payload_capacity(),
+                Some(MAX_COMMAND_BYTES)
+            );
+            drop(item);
+        }
+    }
+
+    #[test]
+    fn close_releases_queued_commands_and_rejects_new_ones() {
+        let (tx, rx) = channel();
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        tx.close();
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Closed
+        );
+        assert!(rx.recv().is_none());
+    }
+
+    #[test]
+    fn close_keeps_in_flight_credit_until_lease_drop_without_underflow() {
+        let (tx, rx) = channel();
+        let payload = SessionCommand::Input(SessionInput::Paste(vec![9; 128]));
+        assert_eq!(
+            tx.try_admit(payload, SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        let lease = rx.recv().unwrap();
+        assert_eq!(tx.0.state.lock().unwrap().in_flight_bytes, 128);
+
+        tx.close();
+        {
+            let state = tx.0.state.lock().unwrap();
+            assert!(state.closed);
+            assert_eq!(state.in_flight_bytes, 128);
+            assert_eq!(
+                state.in_flight_fixed_bytes,
+                std::mem::size_of::<AdmittedCommand>()
+            );
+            assert_eq!(state.queued_bytes, 0);
+            assert_eq!(state.overflow_bytes, 0);
+        }
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Closed
+        );
+
+        drop(lease);
+        let state = tx.0.state.lock().unwrap();
+        assert_eq!(state.in_flight_bytes, 0);
+        assert_eq!(state.in_flight_fixed_bytes, 0);
+        assert!(!state.in_flight);
+        assert_eq!(state.queued_bytes, 0);
+        assert_eq!(state.overflow_bytes, 0);
+    }
+
+    #[test]
+    fn final_sequence_is_admitted_once_and_never_wraps() {
+        let (tx, rx) = channel();
+        for sequence in 1..=MAX_ITEMS as u64 {
+            assert_eq!(
+                tx.try_admit(resize(), SessionKind::Terminal),
+                AdmissionResult::Accepted { sequence }
+            );
+        }
+        tx.0.state.lock().unwrap().next_sequence = Some(u64::MAX);
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: u64::MAX }
+        );
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::SequenceExhausted
+        );
+        for expected in 1..=MAX_ITEMS as u64 {
+            let item = rx.recv().unwrap();
+            assert_eq!(item.sequence, expected);
+            drop(item);
+        }
+        assert_eq!(rx.recv().unwrap().sequence, u64::MAX);
+    }
+}

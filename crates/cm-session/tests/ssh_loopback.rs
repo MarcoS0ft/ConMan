@@ -31,9 +31,29 @@ use std::time::{Duration, Instant};
 
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
-    CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret, SshSettings,
-    TerminalOptions,
+    AdmissionResult, CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret,
+    Session, SessionCommand, SessionInput, SshSettings, TerminalOptions,
 };
+
+trait TerminalInputTestExt {
+    fn paste(&self, bytes: Vec<u8>);
+    fn send_key(&self, key: KeyEvent);
+}
+
+impl<T: Session + ?Sized> TerminalInputTestExt for T {
+    fn paste(&self, bytes: Vec<u8>) {
+        assert!(matches!(
+            self.try_admit(SessionCommand::Input(SessionInput::Paste(bytes))),
+            AdmissionResult::Accepted { .. }
+        ));
+    }
+    fn send_key(&self, key: KeyEvent) {
+        assert!(matches!(
+            self.try_admit(SessionCommand::Input(SessionInput::Key(key))),
+            AdmissionResult::Accepted { .. }
+        ));
+    }
+}
 use cm_session::{
     HostKeyDecision, HostKeyInfo, HostKeySituation, HostKeyVerifier, KbdInteractiveChallenge,
     KbdInteractiveHandler, KnownHostSource, KnownHosts, SessionStatus, SshAuthInput,

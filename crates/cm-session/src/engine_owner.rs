@@ -11,8 +11,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use cm_core::TerminalOptions;
-use cm_core::terminal::{GridSnapshot, Key, KeyEvent, MouseEvent, TerminalEngine, TerminalSize};
+#[cfg(test)]
+use cm_core::terminal::KeyEvent;
+use cm_core::terminal::{GridSnapshot, Key, TerminalEngine, TerminalSize};
 
+use crate::admission::{AdmissionConsumer, AdmittedCommand};
 use crate::libghostty::{EngineError, LibghosttyEngine};
 
 /// Bracketed-paste wire markers (xterm ctlseqs / VT100.net, DECSET 2004).
@@ -47,9 +50,11 @@ pub(crate) fn wrap_paste(bytes: &[u8], bracketed: bool) -> Vec<u8> {
 pub(crate) enum Msg {
     /// Bytes received from the transport (PTY output / SSH channel data).
     Bytes(Vec<u8>),
+    #[cfg(test)]
     Key(KeyEvent),
-    Mouse(MouseEvent),
+    #[cfg(test)]
     Paste(Vec<u8>),
+    #[cfg(test)]
     Resize(TerminalSize),
     /// Set the viewport's scroll offset (lines above the live tail,
     /// `0` = tail/follow — see [`ScrollState`]). The offset is the caller's
@@ -57,12 +62,14 @@ pub(crate) enum Msg {
     /// it saw; the owner loop clamps/tracks it from here. A fresh snapshot at
     /// the new position is pushed immediately so a scroll action is not
     /// delayed until the next PTY byte.
+    #[cfg(test)]
     SetScroll(u32),
     /// Request the full retained buffer as plain-text lines (search).
     /// The owner loop replies on `reply` rather than blocking the sender —
     /// see `TerminalEngine::buffer_text`'s "can be expensive" note.
     QueryBuffer(Sender<Vec<String>>),
     Shutdown,
+    Admitted(AdmittedCommand),
 }
 
 /// Follow-tail / freeze scroll bookkeeping for the engine-owner loop.
@@ -151,6 +158,29 @@ impl ControlSource for Receiver<Msg> {
     }
 }
 
+pub(crate) struct AdmissionControlSource<'a> {
+    pub controls: &'a Receiver<Msg>,
+    pub admission: &'a AdmissionConsumer,
+}
+
+impl ControlSource for AdmissionControlSource<'_> {
+    fn recv_msg(&self) -> Result<Msg, ()> {
+        loop {
+            match self.controls.try_recv() {
+                Ok(message) => return Ok(message),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if let Some(command) = self
+                .admission
+                .recv_timeout(std::time::Duration::from_millis(5))
+            {
+                return Ok(Msg::Admitted(command));
+            }
+        }
+    }
+}
+
 /// Engine-owner loop: construct the engine, report readiness, then process
 /// control messages until `Shutdown` / channel close. Identical for every
 /// transport; the `transport` parameter is the only variation point.
@@ -217,6 +247,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                     break; // consumer gone
                 }
             }
+            #[cfg(test)]
             Msg::Key(ev) => {
                 let encoded = engine.encode_key(&ev);
                 // Reveal the live cursor even when the host does not echo input.
@@ -231,7 +262,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 let newline_intent = matches!(ev.key, Key::Enter) && encoded == b"\r";
                 transport.write_key(&encoded, newline_intent);
             }
-            Msg::Mouse(ev) => transport.write(&engine.encode_mouse(&ev)),
+            #[cfg(test)]
             Msg::Paste(bytes) => {
                 if !bytes.is_empty() && scroll != ScrollState::Tail {
                     scroll = ScrollState::Tail;
@@ -242,6 +273,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 let wrapped = wrap_paste(&bytes, engine.bracketed_paste_enabled());
                 transport.write(&wrapped);
             }
+            #[cfg(test)]
             Msg::Resize(new_size) => {
                 transport.resize(new_size);
                 engine.resize(new_size);
@@ -251,6 +283,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 scroll = ScrollState::Tail;
                 let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
             }
+            #[cfg(test)]
             Msg::SetScroll(requested) => {
                 scroll = ScrollState::set(engine.scrollback_len(), requested);
                 let offset = scroll.effective_offset(engine.scrollback_len());
@@ -260,6 +293,69 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 let _ = reply.send(engine.buffer_text());
             }
             Msg::Shutdown => break,
+            Msg::Admitted(admitted) => {
+                let _sequence = admitted.sequence;
+                match admitted.command.as_ref().expect("command is present") {
+                    cm_core::session::SessionCommand::Input(
+                        cm_core::session::SessionInput::Key(ev),
+                    ) => {
+                        let encoded = engine.encode_key(ev);
+                        if !encoded.is_empty() && scroll != ScrollState::Tail {
+                            scroll = ScrollState::Tail;
+                            if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
+                                break;
+                            }
+                        }
+                        let newline_intent = matches!(ev.key, Key::Enter) && encoded == b"\r";
+                        transport.write_key(&encoded, newline_intent);
+                    }
+                    cm_core::session::SessionCommand::Input(
+                        cm_core::session::SessionInput::Mouse(ev),
+                    ) => transport.write(&engine.encode_mouse(ev)),
+                    cm_core::session::SessionCommand::Input(
+                        cm_core::session::SessionInput::Paste(bytes),
+                    ) => {
+                        if !bytes.is_empty() && scroll != ScrollState::Tail {
+                            scroll = ScrollState::Tail;
+                            if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
+                                break;
+                            }
+                        }
+                        let wrapped = wrap_paste(bytes, engine.bracketed_paste_enabled());
+                        transport.write(&wrapped);
+                    }
+                    cm_core::session::SessionCommand::Input(
+                        cm_core::session::SessionInput::Scroll(offset),
+                    ) => {
+                        scroll = ScrollState::set(engine.scrollback_len(), *offset);
+                        let _ = snapshot_tx.send_snapshot(
+                            engine.snapshot(scroll.effective_offset(engine.scrollback_len())),
+                        );
+                    }
+                    cm_core::session::SessionCommand::ResizeCells { cols, rows } => {
+                        let new_size = TerminalSize {
+                            cols: *cols,
+                            rows: *rows,
+                        };
+                        transport.resize(new_size);
+                        engine.resize(new_size);
+                        scroll = ScrollState::Tail;
+                        let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
+                    }
+                    cm_core::session::SessionCommand::ResizePixels { width, height } => {
+                        let new_size = TerminalSize {
+                            cols: u16::try_from(width / 8).unwrap_or(u16::MAX).max(2),
+                            rows: u16::try_from(height / 16).unwrap_or(u16::MAX).max(1),
+                        };
+                        transport.resize(new_size);
+                        engine.resize(new_size);
+                        scroll = ScrollState::Tail;
+                        let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
+                    }
+                    _ => unreachable!("backend validates command kind before admission"),
+                }
+                drop(admitted);
+            }
         }
     }
     // engine + transport dropped here.
@@ -396,18 +492,79 @@ mod tests {
 
     /// Records every byte sequence written to it; ignores resizes (not
     /// exercised by this test).
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct RecordingTransport {
         written: Arc<Mutex<Vec<u8>>>,
+        write_signal: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl Default for RecordingTransport {
+        fn default() -> Self {
+            Self {
+                written: Arc::new(Mutex::new(Vec::new())),
+                write_signal: None,
+            }
+        }
     }
 
     impl Transport for RecordingTransport {
         fn write(&mut self, bytes: &[u8]) {
             if !bytes.is_empty() {
                 self.written.lock().unwrap().extend_from_slice(bytes);
+                if let Some(signal) = &self.write_signal {
+                    let _ = signal.send(());
+                }
             }
         }
         fn resize(&mut self, _size: TerminalSize) {}
+    }
+
+    #[test]
+    fn admitted_input_reaches_engine_owner_and_runs_in_ordered_lane() {
+        let (admission, consumer) = crate::admission::channel();
+        assert_eq!(
+            admission.try_admit(
+                cm_core::SessionCommand::Input(cm_core::SessionInput::Paste(b"admitted".to_vec())),
+                cm_core::SessionKind::Terminal,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 1 },
+        );
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (snapshot_tx, _snapshot_rx) = cm_core::latest::latest_channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let transport = RecordingTransport {
+            written: Arc::new(Mutex::new(Vec::new())),
+            write_signal: Some(write_tx),
+        };
+        let written = transport.written.clone();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let controls = AdmissionControlSource {
+                controls: &control_rx,
+                admission: &consumer,
+            };
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                transport,
+                &controls,
+                &snapshot_tx,
+                &ready_tx,
+                start,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+        write_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("owner wrote admitted paste");
+        assert_eq!(*written.lock().unwrap(), b"admitted");
+        control_tx.send(Msg::Shutdown).unwrap();
+        worker.join().unwrap();
+        admission.close();
     }
 
     /// Drives `run_engine_owner` synchronously (on the test thread) with a

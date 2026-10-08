@@ -445,6 +445,7 @@ pub enum AppField {
     Settings,
     Preference,
     Import,
+    Input,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownOutcomeReason {
