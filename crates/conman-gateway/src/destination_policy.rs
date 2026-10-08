@@ -282,7 +282,8 @@ impl BoundedDnsResolver {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receive.recv_timeout(remaining) {
-            Ok(result) => result,
+            Ok(result) if Instant::now() < deadline => result,
+            Ok(_) => Err(DestinationError::Timeout),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(DestinationError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(DestinationError::ResourceLimit),
         }
@@ -346,6 +347,11 @@ fn resolver_worker(receiver: Arc<Mutex<Receiver<DnsJob>>>, resolver: Arc<dyn Hos
                 Ok(addresses)
             }
         });
+        let result = if Instant::now() >= job.deadline {
+            Err(DestinationError::Timeout)
+        } else {
+            result
+        };
         let _ = job.result.try_send(result);
     }
 }
@@ -471,6 +477,28 @@ mod authorizer_tests {
         assert_eq!(authorized.normalized_host(), "192.0.2.8");
         assert_eq!(authorized.addresses(), &["192.0.2.8:22".parse().unwrap()]);
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn successful_dns_authorization_preserves_exact_unique_socket_order() {
+        let resolver = Arc::new(FixedResolver::new(vec![address(8), address(9), address(8)]));
+        let authorizer = test_authorizer(
+            policy(&["192.0.2.0/24"], &["host.example"], &[22]),
+            resolver.clone(),
+            Duration::from_secs(1),
+        );
+        let authorized = authorizer
+            .resolve(ConnectionKind::Ssh, "host.example", 22)
+            .expect("allowlisted DNS answers");
+        assert_eq!(authorized.normalized_host(), "host.example");
+        assert_eq!(
+            authorized.addresses(),
+            &[
+                "192.0.2.8:22".parse().unwrap(),
+                "192.0.2.9:22".parse().unwrap()
+            ]
+        );
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -611,6 +639,41 @@ mod authorizer_tests {
         assert_eq!(authorizer.resolver.in_flight(), 0);
         let calls = resolver.state.lock().expect("resolver test mutex").0;
         assert_eq!(calls, 2, "expired queued lookups must be skipped");
+    }
+
+    #[test]
+    fn resolver_worker_discards_lookup_that_finishes_after_absolute_deadline() {
+        let resolver = Arc::new(BlockingResolver::new());
+        let (result, receive) = std::sync::mpsc::sync_channel(1);
+        let credits = Arc::new(super::ResolverCredits {
+            in_flight: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let job = super::DnsJob {
+            host: "host.example".to_owned(),
+            port: 22,
+            deadline,
+            result,
+            _credit: super::ResolverCredit(credits.clone()),
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let worker_resolver: Arc<dyn HostResolver> = resolver.clone();
+        let worker = thread::spawn(move || super::resolver_worker(receiver, worker_resolver));
+        sender.send(job).unwrap();
+        resolver.wait_for_workers(1);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            thread::sleep(remaining + Duration::from_millis(5));
+        }
+        resolver.release();
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(DestinationError::Timeout)
+        );
+        drop(sender);
+        worker.join().unwrap();
+        assert_eq!(credits.in_flight.load(Ordering::Acquire), 0);
     }
 }
 
