@@ -29,6 +29,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cm_core::application::{AppCommand, ChallengeKind, ChallengeResponse, SessionId};
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
     AdmissionResult, CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret,
@@ -55,8 +56,9 @@ impl<T: Session + ?Sized> TerminalInputTestExt for T {
     }
 }
 use cm_session::{
-    HostKeyDecision, HostKeyInfo, HostKeySituation, HostKeyVerifier, KbdInteractiveChallenge,
-    KbdInteractiveHandler, KnownHostSource, KnownHosts, SessionStatus, SshAuthInput,
+    ChallengeIdAllocator, HostKeyDecision, HostKeyInfo, HostKeySituation, HostKeyVerifier,
+    KbdInteractiveChallenge, KbdInteractiveHandler, KnownHostSource, KnownHosts,
+    ProcessChallengeClock, SessionChallengeRouter, SessionStatus, SshAuthInput,
     SshTerminalSession as RealSshTerminalSession, TerminalSession,
 };
 use russh::keys::known_hosts::learn_known_hosts_path;
@@ -314,6 +316,31 @@ fn default_size() -> TerminalSize {
 
 fn known_hosts_in(dir: &Path) -> KnownHosts {
     KnownHosts::with_paths(dir.join("known_hosts"), None)
+}
+
+fn challenge_router() -> SessionChallengeRouter {
+    SessionChallengeRouter::new(
+        SessionId(700),
+        1,
+        Arc::new(ChallengeIdAllocator::default()),
+        Arc::new(ProcessChallengeClock),
+    )
+}
+
+fn next_router_challenge(
+    router: &SessionChallengeRouter,
+    timeout: Duration,
+) -> cm_core::application::ChallengeDto {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(challenge) = router.try_take_pending() {
+            return challenge;
+        }
+        if Instant::now() >= deadline {
+            panic!("SSH driver did not publish challenge within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn ssh_settings(port: u16, user: &str) -> SshSettings {
@@ -655,6 +682,65 @@ fn ssh_kbd_interactive_multi_prompt_round_success() {
 }
 
 #[test]
+fn ssh_kbd_interactive_round_trips_ordered_answers_through_router() {
+    let dir = scratch_dir("router-kbd-two-factor");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.kbd_interactive = Some(KbdInteractiveTestConfig {
+        name: "Two-factor",
+        instructions: "Enter your password and one-time code",
+        rounds: vec![KbdRound {
+            prompts: vec![("Password: ", false), ("Code: ", true)],
+            expected_answers: vec!["s3cret".to_owned(), "424242".to_owned()],
+        }],
+    });
+    let server = LoopbackSshServer::spawn(cfg);
+    let router = challenge_router();
+    let session = SshTerminalSession::connect(
+        &ssh_settings(server.port, "tester"),
+        SshAuthInput::KeyboardInteractive {
+            handler: router.keyboard_interactive_handler(),
+        },
+        router.host_key_verifier(),
+        known_hosts_in(&dir),
+        default_size(),
+    )
+    .expect("spawn SSH session");
+
+    let host = next_router_challenge(&router, Duration::from_secs(5));
+    assert!(matches!(host.kind, ChallengeKind::SshHost { .. }));
+    router
+        .respond(AppCommand::RespondChallenge {
+            session_id: host.session_id,
+            session_generation: host.session_generation,
+            challenge_id: host.challenge_id,
+            response: ChallengeResponse::AcceptSshHostKey,
+        })
+        .expect("accept SSH host key");
+
+    let keyboard = next_router_challenge(&router, Duration::from_secs(5));
+    assert!(matches!(
+        &keyboard.kind,
+        ChallengeKind::KeyboardInteractive(prompts)
+            if prompts == &["Password: ", "Code: "]
+    ));
+    router
+        .respond(AppCommand::RespondChallenge {
+            session_id: keyboard.session_id,
+            session_generation: keyboard.session_generation,
+            challenge_id: keyboard.challenge_id,
+            response: ChallengeResponse::KeyboardInteractive(vec![
+                Secret::from_string("s3cret".to_owned()),
+                Secret::from_string("424242".to_owned()),
+            ]),
+        })
+        .expect("answer keyboard prompts in order");
+    wait_for_connected(&session, Duration::from_secs(5));
+    router.close();
+    session.shutdown();
+}
+
+#[test]
 fn ssh_kbd_interactive_two_rounds_success() {
     let dir = scratch_dir("kbd-rounds");
     let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
@@ -930,6 +1016,43 @@ fn ssh_host_key_unknown_accept_stores_via_full_connect() {
 }
 
 #[test]
+fn ssh_host_trust_accepts_through_owned_challenge_router() {
+    let dir = scratch_dir("router-hk-accept");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    let server = LoopbackSshServer::spawn(cfg);
+    let router = challenge_router();
+    let known_hosts_path = dir.join("known_hosts");
+
+    let session = SshTerminalSession::connect(
+        &ssh_settings(server.port, "tester"),
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        router.host_key_verifier(),
+        KnownHosts::with_paths(known_hosts_path.clone(), None),
+        default_size(),
+    )
+    .expect("spawn SSH session");
+    let challenge = next_router_challenge(&router, Duration::from_secs(5));
+    assert!(matches!(
+        challenge.kind,
+        ChallengeKind::SshHost { changed: false, .. }
+    ));
+    router
+        .respond(AppCommand::RespondChallenge {
+            session_id: challenge.session_id,
+            session_generation: challenge.session_generation,
+            challenge_id: challenge.challenge_id,
+            response: ChallengeResponse::AcceptSshHostKey,
+        })
+        .expect("accept host key challenge");
+    wait_for_connected(&session, Duration::from_secs(5));
+    assert!(known_hosts_path.exists(), "accepted host key was persisted");
+    router.close();
+    session.shutdown();
+}
+
+#[test]
 fn ssh_host_key_unknown_reject_aborts_connection() {
     let dir = scratch_dir("hk-unknown-reject");
     let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
@@ -962,6 +1085,40 @@ fn ssh_host_key_unknown_reject_aborts_connection() {
     }
     assert_eq!(verifier.seen_count(), 1);
     assert_eq!(verifier.last_situation(), HostKeySituation::Unknown);
+    session.shutdown();
+}
+
+#[test]
+fn ssh_host_trust_rejects_through_owned_challenge_router() {
+    let dir = scratch_dir("router-hk-reject");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    let server = LoopbackSshServer::spawn(cfg);
+    let router = challenge_router();
+    let session = SshTerminalSession::connect(
+        &ssh_settings(server.port, "tester"),
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        router.host_key_verifier(),
+        known_hosts_in(&dir),
+        default_size(),
+    )
+    .expect("spawn SSH session");
+
+    let challenge = next_router_challenge(&router, Duration::from_secs(5));
+    router
+        .respond(AppCommand::RespondChallenge {
+            session_id: challenge.session_id,
+            session_generation: challenge.session_generation,
+            challenge_id: challenge.challenge_id,
+            response: ChallengeResponse::RejectSshHostKey,
+        })
+        .expect("reject host key challenge");
+    assert!(matches!(
+        wait_for_terminal_status(&session, Duration::from_secs(5)),
+        SessionStatus::Failed(_)
+    ));
+    router.close();
     session.shutdown();
 }
 

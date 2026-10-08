@@ -15,6 +15,13 @@
 //! The libghostty engine requires the zig 0.15.2 toolchain.
 
 mod admission;
+mod challenge_router;
+
+pub use challenge_router::{
+    ChallengeClock, ChallengeIdAllocator, ChallengeRouterError,
+    MAX_CHALLENGES_PER_SESSION_GENERATION, MAX_SESSION_CHALLENGE_ROUTERS, ProcessChallengeClock,
+    SESSION_CHALLENGE_TTL_MS, SessionChallengeRouter,
+};
 
 mod pane;
 pub use pane::{FocusDir, MAX_PANES, PaneGroup, PaneLayout, PaneRect};
