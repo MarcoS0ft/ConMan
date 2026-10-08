@@ -12,7 +12,7 @@
 //! conscious override on mismatch (warn, never hard-refuse), and a **read-only**
 //! consult of the user's OpenSSH `~/.ssh/known_hosts`. See [`KnownHosts`].
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -133,6 +133,8 @@ pub struct KnownHosts {
     user_path: Option<PathBuf>,
 }
 
+const MAX_KNOWN_HOSTS_FILE_BYTES: usize = 1024 * 1024;
+
 impl KnownHosts {
     /// ConMan store under the OS data dir; user store at `~/.ssh/known_hosts`.
     #[must_use]
@@ -167,30 +169,57 @@ impl KnownHosts {
         key: &PublicKey,
         verifier: &dyn HostKeyVerifier,
     ) -> bool {
-        // 1. ConMan store.
-        match check_known_hosts_path(host, port, key, &self.conman_path) {
-            Ok(true) => return true, // match -> silent accept
-            Err(russh::keys::Error::KeyChanged { .. }) => {
-                let stored = self.stored_fingerprint(host, port, key, &self.conman_path);
-                return self.prompt_and_maybe_store(
-                    host,
-                    port,
-                    key,
-                    verifier,
-                    HostKeySituation::Mismatch {
-                        stored_fingerprint: stored,
-                        source: KnownHostSource::ConManStore,
-                    },
-                );
+        // Snapshot both configured files before consulting either one. This
+        // makes every path read bounded and ensures file errors cannot degrade
+        // into an unknown-host prompt.
+        let conman = match bounded_known_hosts_snapshot(&self.conman_path) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return false,
+        };
+        let user = match self.user_path.as_deref() {
+            Some(path) => match bounded_known_hosts_snapshot(path) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return false,
+            },
+            None => None,
+        };
+
+        // Validate each snapshot through russh before making trust decisions.
+        // The dependency parser remains the single source of OpenSSH matching
+        // semantics, including hashed and wildcard host patterns.
+        for snapshot in [conman.as_ref(), user.as_ref()].into_iter().flatten() {
+            if known_host_keys_path(host, port, snapshot.path()).is_err() {
+                return false;
             }
-            _ => {} // not found / unreadable -> continue
+        }
+
+        // 1. ConMan store.
+        if let Some(snapshot) = &conman {
+            match check_known_hosts_path(host, port, key, snapshot.path()) {
+                Ok(true) => return true, // match -> silent accept
+                Err(russh::keys::Error::KeyChanged { .. }) => {
+                    let stored = stored_fingerprint(host, port, key, snapshot.path());
+                    return self.prompt_and_maybe_store(
+                        host,
+                        port,
+                        key,
+                        verifier,
+                        HostKeySituation::Mismatch {
+                            stored_fingerprint: stored,
+                            source: KnownHostSource::ConManStore,
+                        },
+                    );
+                }
+                Ok(false) => {}
+                Err(_) => return false,
+            }
         }
         // 2. User ~/.ssh/known_hosts (read-only).
-        if let Some(user_path) = &self.user_path {
-            match check_known_hosts_path(host, port, key, user_path) {
+        if let Some(snapshot) = &user {
+            match check_known_hosts_path(host, port, key, snapshot.path()) {
                 Ok(true) => return true,
                 Err(russh::keys::Error::KeyChanged { .. }) => {
-                    let stored = self.stored_fingerprint(host, port, key, user_path);
+                    let stored = stored_fingerprint(host, port, key, snapshot.path());
                     return self.prompt_and_maybe_store(
                         host,
                         port,
@@ -202,7 +231,8 @@ impl KnownHosts {
                         },
                     );
                 }
-                _ => {}
+                Ok(false) => {}
+                Err(_) => return false,
             }
         }
         // 3. Unknown.
@@ -253,20 +283,89 @@ impl KnownHosts {
             HostKeyDecision::Reject => false,
         }
     }
+}
 
-    /// SHA256 fingerprint of the stored key (same algorithm) for the mismatch
-    /// warning, or `"<unknown>"` if it cannot be read.
-    fn stored_fingerprint(&self, host: &str, port: u16, key: &PublicKey, path: &PathBuf) -> String {
-        known_host_keys_path(host, port, path)
-            .ok()
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|(_, k)| k.algorithm() == key.algorithm())
-                    .map(|(_, k)| fingerprint(&k))
-            })
-            .unwrap_or_else(|| "<unknown>".to_owned())
+/// Read a trust file once, with an exact input cap, and put the immutable bytes
+/// in a private temporary path for the russh parser. Missing files are the
+/// only non-error absence; callers fail closed on every other read/parse error.
+fn bounded_known_hosts_snapshot(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    let Some(bytes) = read_bounded_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut snapshot = tempfile::NamedTempFile::new()?;
+    snapshot.write_all(&bytes)?;
+    Ok(Some(snapshot))
+}
+
+fn read_bounded_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !path_metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust store is not a regular file",
+        ));
     }
+
+    let file = std::fs::File::open(path)?;
+    let opened_metadata = file.metadata()?;
+    if !opened_metadata.is_file() || !same_file_identity(&path_metadata, &opened_metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust store changed while opening",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(MAX_KNOWN_HOSTS_FILE_BYTES + 1);
+    file.take((MAX_KNOWN_HOSTS_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_KNOWN_HOSTS_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust store exceeds 1 MiB",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn same_file_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        matches!(
+            (
+                before.volume_serial_number(),
+                after.volume_serial_number(),
+                before.file_index(),
+                after.file_index()
+            ),
+            (Some(before_volume), Some(after_volume), Some(before_index), Some(after_index))
+                if before_volume == after_volume && before_index == after_index
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        before.is_file() && after.is_file() && before.len() == after.len()
+    }
+}
+
+fn stored_fingerprint(host: &str, port: u16, key: &PublicKey, snapshot: &Path) -> String {
+    known_host_keys_path(host, port, snapshot)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|(_, stored)| stored.algorithm() == key.algorithm())
+                .map(|(_, stored)| fingerprint(&stored))
+        })
+        .unwrap_or_else(|| "<unknown>".to_owned())
 }
 
 /// Process-wide serialization for ConMan's owned known-hosts document. Each
@@ -300,11 +399,11 @@ fn replace_conman_host_key(
     } else {
         format!("[{host}]:{port}")
     };
-    let existing = match std::fs::read_to_string(path) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let existing = read_bounded_regular_file(path)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        .unwrap_or_default();
     let mut document = existing
         .lines()
         .filter(|line| line.split_whitespace().next() != Some(endpoint.as_str()))
@@ -317,6 +416,13 @@ fn replace_conman_host_key(
     document.push(' ');
     document.push_str(&key.to_openssh()?);
     document.push('\n');
+    if document.len() > MAX_KNOWN_HOSTS_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust store exceeds 1 MiB",
+        )
+        .into());
+    }
 
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
@@ -1362,6 +1468,89 @@ mod tests {
             other => panic!("expected mismatch, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hashed_user_known_host_still_matches_without_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        let conman = dir.path().join("known_hosts");
+        let user = dir.path().join("user_known_hosts");
+        let base64 = "AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+        std::fs::write(
+            &user,
+            format!(
+                "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak= ssh-ed25519 {base64}\n"
+            ),
+        )
+        .unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Reject);
+        let known_hosts = KnownHosts::with_paths(conman.clone(), Some(user.clone()));
+
+        assert!(known_hosts.verify(
+            "example.com",
+            22,
+            &pubkey(&format!("ssh-ed25519 {base64}")),
+            &*verifier
+        ));
+        assert!(verifier.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_or_unreadable_trust_file_fails_closed_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let conman = dir.path().join("known_hosts");
+        let user = dir.path().join("user_known_hosts");
+        std::fs::write(&conman, "").unwrap();
+        std::fs::write(&user, vec![b'#'; MAX_KNOWN_HOSTS_FILE_BYTES + 1]).unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+        let known_hosts = KnownHosts::with_paths(conman.clone(), Some(user.clone()));
+
+        assert!(!known_hosts.verify("host.test", 22, &pubkey(PUBKEY_A), &*verifier));
+        assert!(verifier.seen.lock().unwrap().is_empty());
+
+        std::fs::write(&user, "host.test ssh-ed25519 not-base64\n").unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+        let known_hosts = KnownHosts::with_paths(conman, Some(user));
+        assert!(!known_hosts.verify("host.test", 22, &pubkey(PUBKEY_A), &*verifier));
+        assert!(verifier.seen.lock().unwrap().is_empty());
+
+        let unreadable = dir.path().join("is-a-directory");
+        std::fs::create_dir(&unreadable).unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+        let known_hosts = KnownHosts::with_paths(unreadable, None);
+        assert!(!known_hosts.verify("host.test", 22, &pubkey(PUBKEY_A), &*verifier));
+        assert!(verifier.seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_trust_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("known_hosts");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(target, link.clone()).unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+        let known_hosts = KnownHosts::with_paths(link, None);
+
+        assert!(!known_hosts.verify("host.test", 22, &pubkey(PUBKEY_A), &*verifier));
+        assert!(verifier.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn accepted_key_is_not_written_when_replacement_would_exceed_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let conman = dir.path().join("known_hosts");
+        std::fs::write(&conman, vec![b'#'; MAX_KNOWN_HOSTS_FILE_BYTES]).unwrap();
+        let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+        let known_hosts = KnownHosts::with_paths(conman.clone(), None);
+
+        assert!(!known_hosts.verify("host.test", 22, &pubkey(PUBKEY_A), &*verifier));
+        assert_eq!(
+            std::fs::metadata(&conman).unwrap().len(),
+            MAX_KNOWN_HOSTS_FILE_BYTES as u64
+        );
+        assert_eq!(verifier.seen.lock().unwrap().len(), 1);
     }
 
     #[test]
