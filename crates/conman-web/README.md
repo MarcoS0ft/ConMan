@@ -1,11 +1,21 @@
-# conman-web W1 shell
+# conman-web browser composition
 
-This crate is the inert Slint WebAssembly composition shell only. It has no
-login, gateway transport, application service, workspace seed data, or active
-UI2 controller. The HTML startup shield remains over the Slint canvas and
-blocks pointer and keyboard input until an authorized application attachment
-is implemented. Winit binds the single HTML-owned `#canvas` render target;
-the W1 shield keeps that canvas inert and hidden from assistive technology.
+This crate hosts the Slint WebAssembly application and browser-owned gateway
+adapter. Startup validates the content-derived build identity before loading
+the WASM module. The app consumes the authenticated workspace snapshot and
+continues through the common UI controller.
+
+WIRE/C1 conversion is deliberately bounded to the currently composed routes.
+Session IDs are local C1 handles backed by registered gateway UUID and exact
+generation pairs; stale or unknown handles fail. Session lifecycle results,
+session status/failure notifications, and active challenge issue/cancel are
+mapped. Challenge bindings are active-only, capped at one per session
+generation and eight total; completion, cancellation, lease change, and
+session retirement clear them. Detach/attach are DTO conversions only, not an
+enabled product capability. Secret-bearing challenge responses, terminal
+input, clipboard payloads, and terminal surfaces remain unavailable until
+their respective transfer/consumer paths are composed. Mapping code does not
+advertise capabilities.
 
 The static files are `assets/index.html`, `assets/bootstrap.js`, and
 `assets/bootstrap.css`. The canvas uses viewport-owned CSS dimensions with

@@ -8,8 +8,9 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppField, AppNotification, AppResult, Application,
-    ApplicationControl, ApplicationFailureKind, ApplicationMailbox, Capability, MutationOutcome,
-    MutationResult, RequestId, SubmitError, WorkspaceMutation, WorkspaceRevision,
+    ApplicationControl, ApplicationFailureKind, ApplicationMailbox, Capability, ChallengeId,
+    MutationOutcome, MutationResult, RequestId, SessionId, SubmitError, WorkspaceMutation,
+    WorkspaceRevision,
 };
 use cm_web_protocol::{
     AppFieldDto, ApplicationFailureKindDto, CanonicalUuid, CommandDto, CommandEnvelope,
@@ -24,6 +25,10 @@ use cm_web_protocol::{
 use crate::application_mapping;
 
 const MAX_PENDING: usize = 64;
+// Mirrors cm-session's eight active challenge routers. Each router permits one
+// active challenge per exact session generation; its separate 17-entry
+// generation history is not retained by this browser active-state map.
+const MAX_ACTIVE_CHALLENGES: usize = 8;
 
 /// Minimal synchronous transport surface. Browser methods are invoked on the
 /// JS event-loop thread; test transports can capture exact JSON bytes.
@@ -46,6 +51,9 @@ struct PendingRequest {
     local_id: RequestId,
     kind: PendingKind,
     outcome_for: Option<RequestId>,
+    session_id: Option<CanonicalUuid>,
+    session_generation: Option<u64>,
+    challenge_id: Option<CanonicalUuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +69,7 @@ struct MappedCommand {
     session_id: Option<CanonicalUuid>,
     session_generation: Option<u64>,
     outcome_for: Option<RequestId>,
+    challenge_id: Option<CanonicalUuid>,
 }
 
 struct Shared {
@@ -69,6 +78,9 @@ struct Shared {
     by_idempotency: HashMap<RequestId, CanonicalUuid>,
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+    challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
+    next_challenge_id: u64,
+    next_session_id: u64,
     gateway_epoch: CanonicalUuid,
     lease_generation: u64,
     workspace_revision: WorkspaceRevision,
@@ -105,6 +117,12 @@ impl BrowserApplication {
         transfers: Rc<RefCell<TransferRegistry>>,
         socket: TransferSocketId,
     ) -> Rc<Self> {
+        let next_session_id = session_ids
+            .values()
+            .map(|(id, _)| id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         Rc::new(Self {
             shared: RefCell::new(Shared {
                 mailbox: ApplicationMailbox::default(),
@@ -112,6 +130,9 @@ impl BrowserApplication {
                 by_idempotency: HashMap::with_capacity(MAX_PENDING),
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 session_ids,
+                challenge_ids: HashMap::new(),
+                next_challenge_id: 1,
+                next_session_id,
                 gateway_epoch,
                 lease_generation,
                 workspace_revision: bootstrap.workspace_revision,
@@ -272,7 +293,92 @@ impl BrowserApplication {
                 mutation_outcome(value, pending.local_id)
                     .map_err(|_| WireAdapterError::InvalidControlMessage)?,
             ))),
-            // Sessions, secrets, import/export, challenges, and terminal data
+            ResultDto::SessionOpened { value } => {
+                let mut shared = self.shared.borrow_mut();
+                let local_id = allocate_session_id(&mut shared)?;
+                let session = application_mapping::session_dto(&value, local_id)
+                    .map_err(|_| WireAdapterError::InvalidControlMessage)?;
+                if shared.session_ids.contains_key(&value.id) {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                }
+                shared
+                    .session_ids
+                    .insert(value.id, (local_id, value.generation.0));
+                Ok(Ok(AppResult::SessionOpened(session)))
+            }
+            ResultDto::SessionAttached { value } => {
+                let mut shared = self.shared.borrow_mut();
+                let (local_id, previous_generation) = shared
+                    .session_ids
+                    .get(&value.id)
+                    .copied()
+                    .ok_or(WireAdapterError::StaleConnection)?;
+                if pending.session_id.as_ref() != Some(&value.id)
+                    || pending.session_generation != Some(previous_generation)
+                {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                }
+                let session = application_mapping::session_dto(&value, local_id)
+                    .map_err(|_| WireAdapterError::InvalidControlMessage)?;
+                if previous_generation != value.generation.0 {
+                    shared
+                        .challenge_ids
+                        .retain(|_, (_, wire_session, generation)| {
+                            wire_session != &value.id || *generation == value.generation.0
+                        });
+                }
+                shared
+                    .session_ids
+                    .insert(value.id, (local_id, value.generation.0));
+                Ok(Ok(AppResult::SessionAttached(session)))
+            }
+            ResultDto::SessionClosed {} => {
+                if let (Some(wire_id), Some(generation)) =
+                    (pending.session_id, pending.session_generation)
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    if shared
+                        .session_ids
+                        .get(&wire_id)
+                        .is_some_and(|(_, current)| *current == generation)
+                    {
+                        shared.session_ids.remove(&wire_id);
+                        shared
+                            .challenge_ids
+                            .retain(|_, (_, session, active_generation)| {
+                                session != &wire_id || *active_generation != generation
+                            });
+                    }
+                }
+                Ok(Ok(AppResult::SessionClosed))
+            }
+            ResultDto::SessionDetached {} => Ok(Ok(AppResult::SessionDetached)),
+            ResultDto::SessionInputAccepted { sequence } => {
+                Ok(Ok(AppResult::SessionInputAccepted {
+                    sequence: sequence.0,
+                }))
+            }
+            ResultDto::SessionResized { cols, rows } => {
+                Ok(Ok(AppResult::SessionResized { cols, rows }))
+            }
+            ResultDto::ViewportSet {} => Ok(Ok(AppResult::ViewportSet)),
+            ResultDto::ChallengeResponded {} => {
+                let wire_id = pending
+                    .challenge_id
+                    .ok_or(WireAdapterError::InvalidControlMessage)?;
+                let mut shared = self.shared.borrow_mut();
+                let Some((_, session_id, generation)) = shared.challenge_ids.get(&wire_id) else {
+                    return Err(WireAdapterError::StaleConnection);
+                };
+                if pending.session_id.as_ref() != Some(session_id)
+                    || pending.session_generation != Some(*generation)
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                shared.challenge_ids.remove(&wire_id);
+                Ok(Ok(AppResult::ChallengeResponded))
+            }
+            // Sessions, secrets, import/export, and terminal data
             // are not attached to this metadata-only browser slice.
             _ => Ok(Err(AppError::CapabilityUnavailable {
                 capability: Capability::GatewayTerminal,
@@ -285,17 +391,144 @@ impl BrowserApplication {
             let shared = self.shared.borrow();
             if envelope.gateway_epoch != shared.gateway_epoch
                 || envelope.lease_generation.0 < shared.lease_generation
+                || (envelope.lease_generation.0 > shared.lease_generation
+                    && !matches!(
+                        &envelope.notification,
+                        NotificationDto::ControlChanged { .. }
+                    ))
             {
                 return Err(WireAdapterError::StaleConnection);
             }
         }
         let mut shared = self.shared.borrow_mut();
         match envelope.notification {
+            NotificationDto::SessionChanged {
+                session_id,
+                session_generation,
+                status,
+            } => {
+                let (id, generation) = session_binding(&shared.session_ids, &session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != session_generation.0 {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let status = application_mapping::session_status(status);
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::SessionChanged {
+                        session_id: id,
+                        session_generation: generation,
+                        status,
+                    });
+                if matches!(
+                    status,
+                    cm_core::ApplicationSessionStatus::Disconnected
+                        | cm_core::ApplicationSessionStatus::Exited(_)
+                        | cm_core::ApplicationSessionStatus::Failed(_)
+                ) {
+                    shared.session_ids.remove(&session_id);
+                    shared
+                        .challenge_ids
+                        .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+                }
+            }
+            NotificationDto::SessionFailed {
+                session_id,
+                session_generation,
+                reason,
+            } => {
+                let (id, generation) = session_binding(&shared.session_ids, &session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != session_generation.0 {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::SessionFailed {
+                        session_id: id,
+                        session_generation: generation,
+                        reason: application_mapping::session_failure(reason),
+                    });
+                shared.session_ids.remove(&session_id);
+                shared
+                    .challenge_ids
+                    .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+            }
+            NotificationDto::ChallengeIssued { challenge } => {
+                let (session_id, generation) =
+                    session_binding(&shared.session_ids, &challenge.session_id)
+                        .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != challenge.session_generation.0 {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let generation_already_active =
+                    shared
+                        .challenge_ids
+                        .values()
+                        .any(|(_, session, active_generation)| {
+                            session == &challenge.session_id
+                                && *active_generation == challenge.session_generation.0
+                        });
+                if shared.challenge_ids.contains_key(&challenge.challenge_id)
+                    || shared.challenge_ids.len() >= MAX_ACTIVE_CHALLENGES
+                    || generation_already_active
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let challenge_id = ChallengeId(shared.next_challenge_id);
+                shared.next_challenge_id = shared
+                    .next_challenge_id
+                    .checked_add(1)
+                    .ok_or(WireAdapterError::MailboxFailure)?;
+                shared.challenge_ids.insert(
+                    challenge.challenge_id,
+                    (challenge_id, challenge.session_id, generation),
+                );
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::ChallengeIssued {
+                        challenge: cm_core::application::ChallengeDto {
+                            challenge_id,
+                            session_id,
+                            session_generation: generation,
+                            remaining_ms: challenge.remaining_ms,
+                            kind: application_mapping::challenge_kind(challenge.kind),
+                        },
+                    });
+            }
+            NotificationDto::ChallengeCancelled {
+                session_id,
+                session_generation,
+                challenge_id,
+            } => {
+                let (local_session, generation) = session_binding(&shared.session_ids, &session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
+                let Some((local_challenge, bound_session, bound_generation)) =
+                    shared.challenge_ids.get(&challenge_id).cloned()
+                else {
+                    return Err(WireAdapterError::StaleConnection);
+                };
+                if generation != session_generation.0
+                    || bound_session != session_id
+                    || bound_generation != generation
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                shared.challenge_ids.remove(&challenge_id);
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::ChallengeCancelled {
+                        session_id: local_session,
+                        session_generation: generation,
+                        challenge_id: local_challenge,
+                    });
+            }
             NotificationDto::ControlChanged { control } => {
                 let control = application_mapping::control(control);
                 shared.control = control;
                 if envelope.lease_generation.0 > shared.lease_generation {
                     shared.lease_generation = envelope.lease_generation.0;
+                    shared.challenge_ids.clear();
                 }
                 let _ = shared
                     .mailbox
@@ -315,8 +548,7 @@ impl BrowserApplication {
                     .enqueue_notification(AppNotification::ApplicationFailure { reason });
                 shared.closed = true;
             }
-            // The browser slice does not open or control sessions. Receiving a
-            // session notification before that backend exists fails closed.
+            // Surface and clipboard records have no browser-owned consumer yet.
             _ => return Err(WireAdapterError::UnsupportedNotification),
         }
         Ok(())
@@ -359,7 +591,7 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
-        let (epoch, lease, revision, original_idempotency, session_ids, control) = {
+        let (epoch, lease, revision, original_idempotency, session_ids, challenge_ids, control) = {
             let shared = self.shared.borrow();
             (
                 shared.gateway_epoch.clone(),
@@ -367,6 +599,7 @@ impl BrowserApplication {
                 shared.workspace_revision,
                 shared.by_idempotency.clone(),
                 shared.session_ids.clone(),
+                shared.challenge_ids.clone(),
                 shared.control,
             )
         };
@@ -395,7 +628,8 @@ impl BrowserApplication {
             session_id,
             session_generation,
             outcome_for,
-        } = match wire_command(command, &original_idempotency, &session_ids) {
+            challenge_id: mapped_challenge_id,
+        } = match wire_command(command, &original_idempotency, &session_ids, &challenge_ids) {
             Ok(mapped) => mapped,
             Err(error) => {
                 self.finish_request(id, Err(error));
@@ -435,12 +669,15 @@ impl BrowserApplication {
             wire_id,
             PendingRequest {
                 local_id: id,
-                kind: if matches!(envelope.command, CommandDto::ListWorkspace {}) {
+                kind: if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
                     PendingKind::Workspace
                 } else {
                     PendingKind::Simple
                 },
                 outcome_for,
+                session_id: envelope.session_id.0.clone(),
+                session_generation: envelope.session_generation.0.map(|generation| generation.0),
+                challenge_id: mapped_challenge_id,
             },
         );
         if let Some(key) = idempotency_id {
@@ -513,7 +750,24 @@ fn wire_command(
     command: AppCommand,
     outcomes: &HashMap<RequestId, CanonicalUuid>,
     session_ids: &HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+    challenge_ids: &HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
 ) -> Result<MappedCommand, AppError> {
+    let mut session_id = None;
+    let mut session_generation = None;
+    let mut map_session = |local: SessionId, generation: u64| -> Result<(), AppError> {
+        let (wire, registered_generation) = session_ids
+            .iter()
+            .find_map(|(wire, (id, generation))| {
+                (*id == local).then_some((wire.clone(), *generation))
+            })
+            .ok_or(AppError::StaleSession)?;
+        if registered_generation != generation {
+            return Err(AppError::StaleSession);
+        }
+        session_id = Some(wire);
+        session_generation = Some(generation);
+        Ok(())
+    };
     match command {
         AppCommand::ListWorkspace => Ok(MappedCommand {
             command: CommandDto::ListWorkspace {},
@@ -521,6 +775,7 @@ fn wire_command(
             session_id: None,
             session_generation: None,
             outcome_for: None,
+            challenge_id: None,
         }),
         AppCommand::RequestControl => Ok(MappedCommand {
             command: CommandDto::RequestControl {},
@@ -528,6 +783,7 @@ fn wire_command(
             session_id: None,
             session_generation: None,
             outcome_for: None,
+            challenge_id: None,
         }),
         AppCommand::QueryOutcome {
             original_request_id,
@@ -542,6 +798,7 @@ fn wire_command(
                 session_id: None,
                 session_generation: None,
                 outcome_for: Some(original_request_id),
+                challenge_id: None,
             })
         }
         AppCommand::Mutate { meta, operation } => Ok(MappedCommand {
@@ -552,29 +809,185 @@ fn wire_command(
             session_id: None,
             session_generation: None,
             outcome_for: None,
+            challenge_id: None,
         }),
-        // The W2 browser slice attaches metadata and preferences only. These
-        // commands remain unavailable until their own transfer/session
-        // adapters are frozen and tested.
-        AppCommand::Bootstrap
-        | AppCommand::ImportPreview { .. }
-        | AppCommand::ExportSecretFree
-        | AppCommand::OpenSession { .. }
-        | AppCommand::CloseSession { .. }
-        | AppCommand::DetachSession { .. }
-        | AppCommand::AttachSession { .. }
-        | AppCommand::SessionInput { .. }
-        | AppCommand::ResizeSession { .. }
-        | AppCommand::SetViewport { .. }
-        | AppCommand::SearchTerminal { .. }
-        | AppCommand::ClipboardPasteText { .. }
-        | AppCommand::RespondChallenge { .. } => {
-            let _ = session_ids;
-            Err(AppError::CapabilityUnavailable {
-                capability: Capability::GatewayTerminal,
+        AppCommand::OpenSession { target, size } => {
+            use cm_core::SessionTarget as T;
+            let target = match target {
+                T::Saved(id) => cm_web_protocol::SessionTargetDto::Saved {
+                    connection_id: DecimalI64(id.get()),
+                },
+                T::QuickConnect(connection) => cm_web_protocol::SessionTargetDto::QuickConnect {
+                    connection: application_mapping::to_connection_dto(connection)
+                        .map_err(|_| AppError::ResourceLimit)?,
+                },
+                T::GatewayTerminal => cm_web_protocol::SessionTargetDto::GatewayTerminal {},
+            };
+            Ok(MappedCommand {
+                command: CommandDto::OpenSession {
+                    target,
+                    size: cm_web_protocol::TerminalSizeDto {
+                        cols: size.cols,
+                        rows: size.rows,
+                    },
+                },
+                expected_revision: None,
+                session_id: None,
+                session_generation: None,
+                outcome_for: None,
+                challenge_id: None,
             })
         }
+        AppCommand::CloseSession {
+            session_id: local,
+            session_generation: generation,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::CloseSession {},
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
+        AppCommand::DetachSession {
+            session_id: local,
+            session_generation: generation,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::DetachSession {},
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
+        AppCommand::AttachSession {
+            session_id: local,
+            session_generation: generation,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::AttachSession {},
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
+        AppCommand::ResizeSession {
+            session_id: local,
+            session_generation: generation,
+            cols,
+            rows,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::ResizeSession { cols, rows },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
+        AppCommand::SetViewport {
+            session_id: local,
+            session_generation: generation,
+            offset,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::SetViewport { offset },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
+        AppCommand::RespondChallenge {
+            session_id: local,
+            session_generation: generation,
+            challenge_id: local_challenge,
+            response,
+        } => {
+            map_session(local, generation)?;
+            let (wire_challenge, bound_session, bound_generation) = challenge_ids
+                .iter()
+                .find_map(|(wire, (id, session, generation))| {
+                    (*id == local_challenge).then_some((wire.clone(), session.clone(), *generation))
+                })
+                .ok_or(AppError::StaleSession)?;
+            if Some(&bound_session) != session_id.as_ref() || bound_generation != generation {
+                return Err(AppError::StaleSession);
+            }
+            use cm_core::ChallengeResponse as R;
+            let response = match response {
+                R::AcceptSshHostKey => cm_web_protocol::ChallengeResponseDto::AcceptSshHostKey {},
+                R::RejectSshHostKey => cm_web_protocol::ChallengeResponseDto::RejectSshHostKey {},
+                R::AcceptRdpCertificate => {
+                    cm_web_protocol::ChallengeResponseDto::AcceptRdpCertificate {}
+                }
+                R::RejectRdpCertificate => {
+                    cm_web_protocol::ChallengeResponseDto::RejectRdpCertificate {}
+                }
+                R::Cancel => cm_web_protocol::ChallengeResponseDto::Cancel {},
+                R::Password(_) | R::PrivateKey { .. } | R::KeyboardInteractive(_) => {
+                    return Err(AppError::CapabilityUnavailable {
+                        capability: Capability::SecretStore,
+                    });
+                }
+            };
+            Ok(MappedCommand {
+                command: CommandDto::RespondChallenge {
+                    challenge_id: wire_challenge.clone(),
+                    response,
+                },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: Some(wire_challenge),
+            })
+        }
+        AppCommand::Bootstrap => Err(AppError::ServiceStopping),
+        AppCommand::ImportPreview { .. } => Err(AppError::CapabilityUnavailable {
+            capability: Capability::Import,
+        }),
+        AppCommand::ExportSecretFree => Err(AppError::CapabilityUnavailable {
+            capability: Capability::Export,
+        }),
+        AppCommand::SearchTerminal { .. } => Err(AppError::CapabilityUnavailable {
+            capability: Capability::Search,
+        }),
+        AppCommand::ClipboardPasteText { .. } => Err(AppError::CapabilityUnavailable {
+            capability: Capability::TextClipboard,
+        }),
+        // Input bytes and rendered surfaces still require the browser terminal
+        // codec and transfer consumer; WIRE DTO presence alone is insufficient.
+        AppCommand::SessionInput { .. } => Err(AppError::CapabilityUnavailable {
+            capability: Capability::GatewayTerminal,
+        }),
     }
+}
+
+fn session_binding(
+    sessions: &HashMap<CanonicalUuid, (SessionId, u64)>,
+    wire_id: &CanonicalUuid,
+) -> Option<(SessionId, u64)> {
+    sessions.get(wire_id).copied()
+}
+
+fn allocate_session_id(shared: &mut Shared) -> Result<SessionId, WireAdapterError> {
+    let id = shared.next_session_id;
+    shared.next_session_id = id.checked_add(1).ok_or(WireAdapterError::MailboxFailure)?;
+    Ok(SessionId(id))
 }
 
 fn mutation_to_wire(operation: WorkspaceMutation) -> Result<WorkspaceMutationDto, AppError> {
@@ -923,19 +1336,23 @@ fn workspace_transfer_matches(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     use cm_core::application::{
-        AppCommand, AppError, ApplicationMailbox, RequestId, WorkspaceRevision,
+        AppCommand, AppError, AppEvent, AppNotification, ApplicationMailbox, RequestId,
+        WorkspaceRevision,
     };
     use cm_web_protocol::{
-        CanonicalUuid, CommandDto, CredentialRefDto, DecimalI64, DecimalU64, ErrorDetailsDto,
-        ErrorDto, RequiredNullable, RetryHint, SecretOwnerDto, SecretPurposeDto, WireErrorCode,
+        CanonicalUuid, ChallengeDto as WireChallenge, ChallengeKindDto as WireChallengeKind,
+        ChallengeResponseDto, CommandDto, CredentialRefDto, DecimalI64, DecimalU64,
+        ErrorDetailsDto, ErrorDto, NotificationDto, NotificationEnvelope, RequiredNullable,
+        RetryHint, SecretOwnerDto, SecretPurposeDto, TransferEndpoint, TransferRegistry,
+        TransferSocketContext, WireErrorCode,
     };
 
     use super::{
-        MAX_PENDING, PendingWorkspace, WireAdapterError, map_error, secret_ref_id, wire_command,
-        workspace_transfer_matches,
+        BrowserApplication, BrowserTransport, MAX_PENDING, PendingWorkspace, WireAdapterError,
+        map_error, secret_ref_id, wire_command, workspace_transfer_matches,
     };
 
     fn idempotency_id() -> CanonicalUuid {
@@ -958,6 +1375,7 @@ mod tests {
                 original_request_id: request,
             },
             &outcomes,
+            &HashMap::new(),
             &HashMap::new(),
         )
         .unwrap();
@@ -1077,5 +1495,249 @@ mod tests {
             None,
             WorkspaceRevision(42)
         ));
+    }
+
+    #[test]
+    fn session_commands_require_registered_wire_identity_and_matching_generation() {
+        let wire = idempotency_id();
+        let local = cm_core::SessionId(7);
+        let sessions = HashMap::from([(wire.clone(), (local, 4))]);
+        let mapped = wire_command(
+            AppCommand::ResizeSession {
+                session_id: local,
+                session_generation: 4,
+                cols: 100,
+                rows: 40,
+            },
+            &HashMap::new(),
+            &sessions,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            mapped.command,
+            CommandDto::ResizeSession {
+                cols: 100,
+                rows: 40
+            }
+        );
+        assert_eq!(mapped.session_id, Some(wire.clone()));
+        assert_eq!(mapped.session_generation, Some(4));
+        assert!(matches!(
+            wire_command(
+                AppCommand::CloseSession {
+                    session_id: local,
+                    session_generation: 3
+                },
+                &HashMap::new(),
+                &sessions,
+                &HashMap::new(),
+            ),
+            Err(AppError::StaleSession)
+        ));
+        assert!(matches!(
+            wire_command(
+                AppCommand::CloseSession {
+                    session_id: cm_core::SessionId(8),
+                    session_generation: 4
+                },
+                &HashMap::new(),
+                &sessions,
+                &HashMap::new(),
+            ),
+            Err(AppError::StaleSession)
+        ));
+    }
+
+    #[test]
+    fn challenge_response_uses_bound_session_and_wire_challenge_identity() {
+        let wire_session = idempotency_id();
+        let wire_challenge: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        let local_session = cm_core::SessionId(7);
+        let local_challenge = cm_core::ChallengeId(11);
+        let sessions = HashMap::from([(wire_session.clone(), (local_session, 4))]);
+        let challenges = HashMap::from([(
+            wire_challenge.clone(),
+            (local_challenge, wire_session.clone(), 4),
+        )]);
+        let mapped = wire_command(
+            AppCommand::RespondChallenge {
+                session_id: local_session,
+                session_generation: 4,
+                challenge_id: local_challenge,
+                response: cm_core::ChallengeResponse::AcceptSshHostKey,
+            },
+            &HashMap::new(),
+            &sessions,
+            &challenges,
+        )
+        .unwrap();
+        assert_eq!(mapped.session_id, Some(wire_session));
+        assert_eq!(mapped.session_generation, Some(4));
+        assert!(matches!(mapped.command, CommandDto::RespondChallenge {
+            challenge_id, response: ChallengeResponseDto::AcceptSshHostKey {},
+        } if challenge_id == wire_challenge));
+        assert!(matches!(
+            wire_command(
+                AppCommand::RespondChallenge {
+                    session_id: local_session,
+                    session_generation: 5,
+                    challenge_id: local_challenge,
+                    response: cm_core::ChallengeResponse::Cancel,
+                },
+                &HashMap::new(),
+                &sessions,
+                &challenges,
+            ),
+            Err(AppError::StaleSession)
+        ));
+    }
+
+    struct TestTransport;
+
+    impl BrowserTransport for TestTransport {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn send_text(&self, _: &[u8]) -> bool {
+            true
+        }
+        fn send_binary(&self, _: &[u8]) -> bool {
+            true
+        }
+        fn random_uuid(&self) -> Option<CanonicalUuid> {
+            Some(idempotency_id())
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    fn test_application(
+        session_wire: CanonicalUuid,
+        epoch: CanonicalUuid,
+    ) -> Rc<BrowserApplication> {
+        let mut transfers = TransferRegistry::new();
+        let socket = transfers
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: epoch.clone(),
+                lease_generation: 3,
+            })
+            .unwrap();
+        let sessions = HashMap::from([(session_wire, (cm_core::SessionId(7), 4))]);
+        BrowserApplication::new(
+            cm_core::application::BootstrapDto {
+                workspace_revision: WorkspaceRevision(0),
+                control: cm_core::application::ApplicationControl::Available,
+                capabilities: Vec::new(),
+                workspace: cm_core::application::WorkspaceDto {
+                    revision: WorkspaceRevision(0),
+                    connections: Vec::new(),
+                    groups: Vec::new(),
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                },
+                preferences: cm_core::application::GatewayPreferences {
+                    theme: cm_core::ThemeMode::System,
+                    accent_color: cm_core::AccentColor::System,
+                    density: cm_core::Density::Cosy,
+                    terminal_theme: cm_core::TerminalTheme::Dark,
+                    bundled_font: cm_core::application::BundledFont::JetBrainsMonoNerdFontMono,
+                    font_size: 12,
+                    scrollback_limit: 1000,
+                    always_show_scrollbar: false,
+                    plain_copy_paste_shortcuts: false,
+                    copy_on_select: false,
+                    confirm_close_active_tab: true,
+                },
+                sessions: Vec::new(),
+                limits: cm_core::application::EffectiveLimits {
+                    max_sessions: 8,
+                    max_rdp_sessions: 8,
+                    max_rdp_width: 4096,
+                    max_rdp_height: 4096,
+                    max_rdp_aggregate_pixels: 1,
+                    max_terminal_cols: 512,
+                    max_terminal_rows: 256,
+                    max_terminal_history_bytes: 1,
+                    max_import_bytes: 1,
+                    max_clipboard_bytes: 1,
+                    max_secret_bytes: 1,
+                },
+            },
+            sessions,
+            epoch,
+            3,
+            Rc::new(TestTransport),
+            Rc::new(RefCell::new(transfers)),
+            socket,
+        )
+    }
+
+    #[test]
+    fn challenge_notifications_bind_one_active_challenge_to_a_live_generation() {
+        let session = idempotency_id();
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let app = test_application(session.clone(), epoch.clone());
+        let issue = |challenge_id: CanonicalUuid, generation: u64| NotificationEnvelope {
+            gateway_epoch: epoch.clone(),
+            lease_generation: DecimalU64(3),
+            notification: NotificationDto::ChallengeIssued {
+                challenge: WireChallenge {
+                    challenge_id,
+                    session_id: session.clone(),
+                    session_generation: DecimalU64(generation),
+                    remaining_ms: 10_000,
+                    kind: WireChallengeKind::Password {},
+                },
+            },
+        };
+        let first: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        assert_eq!(app.receive_notification(issue(first.clone(), 4)), Ok(()));
+        assert!(
+            matches!(app.shared.borrow_mut().mailbox.try_recv(), Some(AppEvent::Notification(
+            AppNotification::ChallengeIssued { challenge }
+        )) if challenge.session_id == cm_core::SessionId(7) && challenge.session_generation == 4)
+        );
+        assert_eq!(
+            app.receive_notification(issue(idempotency_id(), 4)),
+            Err(WireAdapterError::StaleConnection)
+        );
+        assert_eq!(
+            app.receive_notification(issue(idempotency_id(), 3)),
+            Err(WireAdapterError::StaleConnection)
+        );
+
+        let invalid_cancel = NotificationEnvelope {
+            gateway_epoch: epoch.clone(),
+            lease_generation: DecimalU64(3),
+            notification: NotificationDto::ChallengeCancelled {
+                session_id: session.clone(),
+                session_generation: DecimalU64(3),
+                challenge_id: first.clone(),
+            },
+        };
+        assert_eq!(
+            app.receive_notification(invalid_cancel),
+            Err(WireAdapterError::StaleConnection)
+        );
+        assert!(app.shared.borrow().challenge_ids.contains_key(&first));
+
+        let cancel = NotificationEnvelope {
+            gateway_epoch: epoch.clone(),
+            lease_generation: DecimalU64(3),
+            notification: NotificationDto::ChallengeCancelled {
+                session_id: session.clone(),
+                session_generation: DecimalU64(4),
+                challenge_id: first.clone(),
+            },
+        };
+        assert_eq!(app.receive_notification(cancel), Ok(()));
+        assert!(!app.shared.borrow().challenge_ids.contains_key(&first));
+        assert_eq!(app.receive_notification(issue(idempotency_id(), 4)), Ok(()));
     }
 }

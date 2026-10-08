@@ -180,7 +180,7 @@ pub(crate) fn capability(source: CapabilityDto) -> Capability {
     }
 }
 
-fn session_dto(source: &WireSession, id: SessionId) -> Result<SessionDto, MappingError> {
+pub(crate) fn session_dto(source: &WireSession, id: SessionId) -> Result<SessionDto, MappingError> {
     let kind = match source.kind {
         SessionKindDto::Rdp => ConnectionKind::Rdp,
         SessionKindDto::Ssh => ConnectionKind::Ssh,
@@ -189,20 +189,7 @@ fn session_dto(source: &WireSession, id: SessionId) -> Result<SessionDto, Mappin
             return Err(MappingError::UnsupportedGatewayTerminalSession);
         }
     };
-    let status = match &source.status {
-        SessionStatusDto::Connecting {} => ApplicationSessionStatus::Connecting,
-        SessionStatusDto::Connected {} => ApplicationSessionStatus::Connected,
-        SessionStatusDto::Disconnected {} => ApplicationSessionStatus::Disconnected,
-        SessionStatusDto::Exited { success, code } => {
-            ApplicationSessionStatus::Exited(ExitStatus {
-                success: *success,
-                code: *code,
-            })
-        }
-        SessionStatusDto::Failed { reason } => {
-            ApplicationSessionStatus::Failed(session_failure(*reason))
-        }
-    };
+    let status = session_status(source.status.clone());
     Ok(SessionDto {
         id,
         generation: source.generation.0,
@@ -211,7 +198,21 @@ fn session_dto(source: &WireSession, id: SessionId) -> Result<SessionDto, Mappin
     })
 }
 
-fn session_failure(source: SessionFailureKindDto) -> SessionFailureKind {
+pub(crate) fn session_status(source: SessionStatusDto) -> ApplicationSessionStatus {
+    match source {
+        SessionStatusDto::Connecting {} => ApplicationSessionStatus::Connecting,
+        SessionStatusDto::Connected {} => ApplicationSessionStatus::Connected,
+        SessionStatusDto::Disconnected {} => ApplicationSessionStatus::Disconnected,
+        SessionStatusDto::Exited { success, code } => {
+            ApplicationSessionStatus::Exited(ExitStatus { success, code })
+        }
+        SessionStatusDto::Failed { reason } => {
+            ApplicationSessionStatus::Failed(session_failure(reason))
+        }
+    }
+}
+
+pub(crate) fn session_failure(source: SessionFailureKindDto) -> SessionFailureKind {
     match source {
         SessionFailureKindDto::Setup => SessionFailureKind::Setup,
         SessionFailureKindDto::Authentication => SessionFailureKind::Authentication,
@@ -221,6 +222,33 @@ fn session_failure(source: SessionFailureKindDto) -> SessionFailureKind {
         SessionFailureKindDto::Disconnected => SessionFailureKind::Disconnected,
         SessionFailureKindDto::ResourceLimit => SessionFailureKind::ResourceLimit,
         SessionFailureKindDto::Cancelled => SessionFailureKind::Cancelled,
+    }
+}
+
+pub(crate) fn challenge_kind(source: cm_web_protocol::ChallengeKindDto) -> cm_core::ChallengeKind {
+    use cm_web_protocol::ChallengeKindDto as W;
+    match source {
+        W::SshHost {
+            host,
+            fingerprint,
+            changed,
+        } => cm_core::ChallengeKind::SshHost {
+            host,
+            fingerprint,
+            changed,
+        },
+        W::RdpCertificate {
+            host,
+            fingerprint,
+            changed,
+        } => cm_core::ChallengeKind::RdpCertificate {
+            host,
+            fingerprint,
+            changed,
+        },
+        W::Password {} => cm_core::ChallengeKind::Password,
+        W::PrivateKey {} => cm_core::ChallengeKind::PrivateKey,
+        W::KeyboardInteractive { prompts } => cm_core::ChallengeKind::KeyboardInteractive(prompts),
     }
 }
 
