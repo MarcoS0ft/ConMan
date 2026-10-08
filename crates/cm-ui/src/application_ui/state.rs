@@ -95,6 +95,7 @@ pub(crate) struct WorkspaceReorderPlan {
 pub(crate) struct UiState {
     pub application: Rc<dyn Application>,
     pub terminal_presentation_observer: Rc<dyn super::TerminalPresentationObserver>,
+    pub stream_staging_budget: cm_core::StreamStagingBudget,
     pub toast_model: Rc<VecModel<ToastEntry>>,
     pub toast_next_id: i32,
     pub bootstrap: Option<BootstrapDto>,
@@ -130,10 +131,12 @@ impl UiState {
         application: Rc<dyn Application>,
         toast_model: Rc<VecModel<ToastEntry>>,
         terminal_presentation_observer: Rc<dyn super::TerminalPresentationObserver>,
+        stream_staging_budget: cm_core::StreamStagingBudget,
     ) -> Self {
         Self {
             application,
             terminal_presentation_observer,
+            stream_staging_budget,
             toast_model,
             toast_next_id: 1,
             bootstrap: None,
@@ -171,6 +174,14 @@ impl super::TerminalPresentationObserver for NoopTerminalPresentationObserver {
         _session_id: cm_core::application::SessionId,
         _generation: u64,
         _snapshot: &std::sync::Arc<cm_core::terminal::GridSnapshot>,
+    ) {
+    }
+
+    fn retired(
+        &self,
+        _session_id: cm_core::application::SessionId,
+        _generation: u64,
+        _snapshot: std::sync::Arc<cm_core::terminal::GridSnapshot>,
     ) {
     }
 }

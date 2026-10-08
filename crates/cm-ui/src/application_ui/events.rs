@@ -926,6 +926,7 @@ mod tests {
             app.clone(),
             toast,
             Rc::new(super::super::state::NoopTerminalPresentationObserver),
+            cm_core::StreamStagingBudget::with_limit(1024 * 1024),
         )));
         shared.borrow_mut().revision = Some(WorkspaceRevision(1));
         shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);

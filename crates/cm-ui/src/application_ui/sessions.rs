@@ -1,21 +1,25 @@
 //! Single-tab terminal presentation backed only by the common Application port.
 //! Native `Session` objects remain owned by their service; this module retains
 //! only the generation-scoped identity, latest grid, and UI renderer.
+use std::sync::atomic::AtomicIsize;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration as LocalDuration, Instant as LocalInstant};
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{alloc::Layout, collections::HashMap, rc::Rc, sync::Arc};
 #[cfg(target_arch = "wasm32")]
 use web_time::{Duration as LocalDuration, Instant as LocalInstant};
 
 use cm_core::{
-    ConnectionId, ConnectionKind, Secret,
+    ConnectionId, ConnectionKind, Secret, StagingCredit, StreamStagingBudget,
+    StreamStagingBudgetError,
     application::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
         ChallengeResponse, RequestId, SessionId, SessionTarget,
     },
     terminal::{GridSnapshot, TerminalSize},
 };
-use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 use crate::{AppWindow, KbdPromptRow, TabItem, TerminalRenderer, TerminalTheme};
 
@@ -23,6 +27,15 @@ use super::state::SharedUiState;
 
 const TAB_ROW_ID: i32 = 1;
 const INITIAL_SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
+const MAX_TERMINAL_COLS: u16 = 512;
+const MAX_TERMINAL_ROWS: u16 = 256;
+
+#[repr(C)]
+struct SharedVectorHeaderLayout {
+    refcount: AtomicIsize,
+    size: usize,
+    capacity: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SessionKey {
@@ -36,10 +49,91 @@ struct SessionView {
     status: String,
     renderer: TerminalRenderer,
     latest: Option<Arc<GridSnapshot>>,
+    frame: Option<PresentedFrame>,
     size: TerminalSize,
     target_pixels: (u32, u32),
     requested_viewport: u32,
     surface_valid: bool,
+}
+
+#[derive(Debug)]
+struct PresentedFrame {
+    image: Image,
+    // Keeps the shared path charge alive for the frame alias held by AppWindow.
+    _credit: StagingCredit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameRenderError {
+    InvalidDimensions,
+    Budget(StreamStagingBudgetError),
+}
+
+fn shared_pixel_buffer_allocation_bytes(width: u32, height: u32) -> Option<usize> {
+    // Slint 1.17.0's SharedPixelBuffer::new collects an exact-size iterator
+    // into SharedVector. Its capacity is therefore width*height; SharedVector
+    // allocates a header plus that element array. Model the pinned header as
+    // its three usize fields, and include Layout's trailing alignment padding.
+    let pixels = usize::try_from(width.max(1))
+        .ok()?
+        .checked_mul(usize::try_from(height.max(1)).ok()?)?;
+    let pixel_array = Layout::array::<Rgba8Pixel>(pixels).ok()?;
+    Layout::new::<SharedVectorHeaderLayout>()
+        .extend(pixel_array)
+        .ok()
+        .map(|(layout, _)| layout.pad_to_align().size())
+}
+
+fn checked_natural_pixel_size(
+    renderer: &TerminalRenderer,
+    size: TerminalSize,
+) -> Option<(u32, u32)> {
+    let metrics = renderer.cell_metrics();
+    Some((
+        u32::from(size.cols).checked_mul(metrics.cell_w)?,
+        u32::from(size.rows).checked_mul(metrics.cell_h)?,
+    ))
+}
+
+fn render_reserved_frame(
+    budget: &StreamStagingBudget,
+    target: (u32, u32),
+    render: impl FnOnce() -> SharedPixelBuffer<Rgba8Pixel>,
+) -> Result<PresentedFrame, FrameRenderError> {
+    let reservation_bytes = shared_pixel_buffer_allocation_bytes(target.0, target.1)
+        .ok_or(FrameRenderError::InvalidDimensions)?;
+    let mut reservation = budget
+        .try_reserve(reservation_bytes)
+        .map_err(FrameRenderError::Budget)?;
+    let pixels = render();
+    if (pixels.width(), pixels.height()) != (target.0.max(1), target.1.max(1)) {
+        return Err(FrameRenderError::InvalidDimensions);
+    }
+    // Slint exposes the initialized byte length but not Vec capacity. For this
+    // pinned constructor the source-level exact-size SharedVector layout above
+    // is the stronger capacity bound; byte length is still checked against it.
+    let byte_len = pixels.as_bytes().len();
+    let expected_pixel_bytes = usize::try_from(pixels.width())
+        .ok()
+        .and_then(|width| {
+            usize::try_from(pixels.height())
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|count| count.checked_mul(std::mem::size_of::<Rgba8Pixel>()))
+        .ok_or(FrameRenderError::InvalidDimensions)?;
+    if byte_len != expected_pixel_bytes {
+        return Err(FrameRenderError::InvalidDimensions);
+    }
+    let actual_allocation = shared_pixel_buffer_allocation_bytes(pixels.width(), pixels.height())
+        .ok_or(FrameRenderError::InvalidDimensions)?;
+    reservation
+        .reconcile(actual_allocation)
+        .map_err(FrameRenderError::Budget)?;
+    Ok(PresentedFrame {
+        image: Image::from_rgba8(pixels),
+        _credit: reservation.commit(),
+    })
 }
 
 #[derive(Debug)]
@@ -310,56 +404,251 @@ fn submit_session(
     }
 }
 
-fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, height: f32) {
-    let request = {
-        let scale = ui.window().scale_factor();
+fn render_grid_frame(
+    renderer: &mut TerminalRenderer,
+    surface: &GridSnapshot,
+    target: Option<(u32, u32)>,
+    budget: &StreamStagingBudget,
+) -> Result<PresentedFrame, FrameRenderError> {
+    if surface.size.cols == 0
+        || surface.size.rows == 0
+        || surface.size.cols > MAX_TERMINAL_COLS
+        || surface.size.rows > MAX_TERMINAL_ROWS
+    {
+        return Err(FrameRenderError::InvalidDimensions);
+    }
+    let target = match target {
+        Some((width, height)) => (width.max(1), height.max(1)),
+        None => checked_natural_pixel_size(renderer, surface.size)
+            .ok_or(FrameRenderError::InvalidDimensions)?,
+    };
+    render_reserved_frame(budget, target, || {
+        renderer.render_to(surface, target.0, target.1)
+    })
+}
+
+fn scaled_target_pixels(width: f32, height: f32, scale: f32) -> Option<(u32, u32)> {
+    if !width.is_finite() || !height.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    fn one(value: f32, scale: f32) -> Option<u32> {
+        if value < 0.0 {
+            return None;
+        }
+        let physical = value * scale;
+        if !physical.is_finite() || physical > u32::MAX as f32 {
+            return None;
+        }
+        Some(physical.round().max(1.0) as u32)
+    }
+    Some((one(width, scale)?, one(height, scale)?))
+}
+
+fn publish_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, frame: PresentedFrame) {
+    let image = frame.image.clone();
+    let previous = {
         let mut state = shared.borrow_mut();
-        let Some(view) = state.sessions.current.as_mut() else {
+        let Some(view) = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)
+        else {
+            return;
+        };
+        let previous = view.frame.replace(frame);
+        ui.set_frame(image);
+        previous
+    };
+    // AppWindow no longer owns the previous Image before its credit is released.
+    drop(previous);
+}
+
+fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Option<u32> {
+    let (snapshot, previous_frame, offset) = {
+        let mut state = shared.borrow_mut();
+        let view = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)?;
+        view.surface_valid = false;
+        (
+            view.latest.take(),
+            view.frame.take(),
+            view.requested_viewport,
+        )
+    };
+    ui.set_frame(Image::default());
+    drop(previous_frame);
+    if let Some(snapshot) = snapshot {
+        shared
+            .borrow()
+            .terminal_presentation_observer
+            .retired(key.id, key.generation, snapshot);
+    }
+    Some(offset)
+}
+
+fn fail_presentation(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail: &str) {
+    fail_session(ui, shared, key, detail);
+    submit_session(
+        ui,
+        shared,
+        AppCommand::CloseSession {
+            session_id: key.id,
+            session_generation: key.generation,
+        },
+        SessionAction::Close(key),
+    );
+}
+
+fn present_terminal_surface(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    surface: &Arc<GridSnapshot>,
+) {
+    let rendered = {
+        let mut state = shared.borrow_mut();
+        let budget = state.stream_staging_budget.clone();
+        let Some(view) = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)
+        else {
+            drop(state);
+            shared.borrow().terminal_presentation_observer.retired(
+                key.id,
+                key.generation,
+                surface.clone(),
+            );
             return;
         };
         if view.status == "error" {
+            drop(state);
+            shared.borrow().terminal_presentation_observer.retired(
+                key.id,
+                key.generation,
+                surface.clone(),
+            );
             return;
         }
-        view.renderer.set_scale(14.0, scale);
-        let metrics = view.renderer.cell_metrics();
-        let size = TerminalSize {
-            cols: (((width * scale).max(1.0) as u32) / metrics.cell_w.max(1))
-                .clamp(1, u16::MAX as u32) as u16,
-            rows: (((height * scale).max(1.0) as u32) / metrics.cell_h.max(1))
-                .clamp(1, u16::MAX as u32) as u16,
+        let frame = match render_grid_frame(
+            &mut view.renderer,
+            surface,
+            (view.target_pixels.0 > 0 && view.target_pixels.1 > 0).then_some(view.target_pixels),
+            &budget,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                drop(state);
+                fail_presentation(
+                    ui,
+                    shared,
+                    key,
+                    &format!("Terminal frame could not be rendered: {error:?}"),
+                );
+                shared.borrow().terminal_presentation_observer.retired(
+                    key.id,
+                    key.generation,
+                    surface.clone(),
+                );
+                return;
+            }
         };
-        let target_pixels = (
-            (width * scale).round().max(1.0) as u32,
-            (height * scale).round().max(1.0) as u32,
-        );
-        let resized = size != view.size;
-        view.size = size;
-        let pixels_changed = view.target_pixels != target_pixels;
-        view.target_pixels = target_pixels;
-        let rendered = if pixels_changed && view.surface_valid {
-            view.latest.as_ref().map(|snapshot| {
-                Image::from_rgba8(view.renderer.render_to(
-                    snapshot,
-                    target_pixels.0,
-                    target_pixels.1,
-                ))
-            })
-        } else {
-            None
-        };
-        (
-            if resized {
-                Some((view.key, size))
-            } else {
-                None
-            },
-            rendered,
-        )
+        let image = frame.image.clone();
+        let old_snapshot = view.latest.replace(surface.clone());
+        let old_frame = view.frame.replace(frame);
+        view.surface_valid = true;
+        (image, old_frame, old_snapshot)
     };
-    if let Some(image) = request.1 {
-        ui.set_frame(image);
+    ui.set_frame(rendered.0);
+    drop(rendered.1);
+    if let Some(old_snapshot) = rendered.2 {
+        shared.borrow().terminal_presentation_observer.retired(
+            key.id,
+            key.generation,
+            old_snapshot,
+        );
     }
-    if let Some((key, size)) = request.0 {
+    shared
+        .borrow()
+        .terminal_presentation_observer
+        .presented(key.id, key.generation, surface);
+}
+
+fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, height: f32) {
+    let scale = ui.window().scale_factor();
+    let mut state = shared.borrow_mut();
+    let budget = state.stream_staging_budget.clone();
+    let Some(view) = state.sessions.current.as_mut() else {
+        return;
+    };
+    if view.status == "error" {
+        return;
+    }
+    let key = view.key;
+    view.renderer.set_scale(14.0, scale);
+    let Some(target_pixels) = scaled_target_pixels(width, height, scale) else {
+        drop(state);
+        fail_presentation(ui, shared, key, "Terminal surface dimensions are invalid.");
+        return;
+    };
+    let metrics = view.renderer.cell_metrics();
+    let cols = (target_pixels.0 / metrics.cell_w.max(1)).max(1);
+    let rows = (target_pixels.1 / metrics.cell_h.max(1)).max(1);
+    if cols > u32::from(MAX_TERMINAL_COLS) || rows > u32::from(MAX_TERMINAL_ROWS) {
+        drop(state);
+        fail_presentation(
+            ui,
+            shared,
+            key,
+            "Terminal grid exceeds the supported 512 by 256 cell limit.",
+        );
+        return;
+    }
+    let size = TerminalSize {
+        cols: cols as u16,
+        rows: rows as u16,
+    };
+    let resized = size != view.size;
+    let pixels_changed = view.target_pixels != target_pixels;
+    let frame = if pixels_changed && view.surface_valid {
+        let Some(snapshot) = view.latest.as_ref() else {
+            drop(state);
+            fail_presentation(
+                ui,
+                shared,
+                key,
+                "Terminal surface is unavailable for resize.",
+            );
+            return;
+        };
+        match render_grid_frame(&mut view.renderer, snapshot, Some(target_pixels), &budget) {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                drop(state);
+                fail_presentation(
+                    ui,
+                    shared,
+                    key,
+                    &format!("Terminal frame could not be rendered: {error:?}"),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    view.size = size;
+    view.target_pixels = target_pixels;
+    drop(state);
+    if let Some(frame) = frame {
+        publish_frame(ui, shared, key, frame);
+    }
+    if resized {
         submit_session(
             ui,
             shared,
@@ -438,6 +727,7 @@ pub(super) fn handle_completion(
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 latest: None,
+                frame: None,
                 surface_valid: false,
             };
             shared.borrow_mut().sessions.current = Some(view);
@@ -603,30 +893,7 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            let image = {
-                let mut state = shared.borrow_mut();
-                let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
-                    return true;
-                };
-                if view.status == "error" {
-                    return true;
-                }
-                let (target_w, target_h) = if view.target_pixels.0 > 0 && view.target_pixels.1 > 0 {
-                    view.target_pixels
-                } else {
-                    view.renderer.pixel_size(surface.size)
-                };
-                let image = Image::from_rgba8(view.renderer.render_to(surface, target_w, target_h));
-                view.latest = Some(surface.clone());
-                view.surface_valid = true;
-                image
-            };
-            ui.set_frame(image);
-            shared.borrow().terminal_presentation_observer.presented(
-                key.id,
-                key.generation,
-                surface,
-            );
+            present_terminal_surface(ui, shared, key, surface);
             true
         }
         AppNotification::SurfaceResyncRequired {
@@ -637,18 +904,8 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            let offset = {
-                let mut state = shared.borrow_mut();
-                let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
-                    return true;
-                };
-                if view.status == "error" {
-                    return true;
-                }
-                view.surface_valid = false;
-                view.latest = None;
-                ui.set_frame(Image::default());
-                view.requested_viewport
+            let Some(offset) = retire_surface(ui, shared, key) else {
+                return true;
             };
             submit_viewport(ui, shared, key, offset, true);
             true
@@ -719,8 +976,6 @@ fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail:
             return;
         };
         view.status = "error".to_owned();
-        view.surface_valid = false;
-        view.latest = None;
         state
             .sessions
             .challenge
@@ -732,7 +987,7 @@ fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail:
         ui.get_tabs().set_row_data(0, tab);
     }
     ui.set_session_status("error".into());
-    ui.set_frame(Image::default());
+    retire_surface(ui, shared, key);
     ui.set_overlay_connecting(false);
     ui.set_overlay_error(true);
     ui.set_error_reason("Session failed".into());
@@ -947,6 +1202,11 @@ fn clear_challenge(ui: &AppWindow, shared: &SharedUiState) {
 }
 
 fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
+    if let Some(key) = current_key(shared) {
+        retire_surface(ui, shared, key);
+    } else {
+        ui.set_frame(Image::default());
+    }
     let mut state = shared.borrow_mut();
     state.sessions.current = None;
     state.sessions.challenge = None;
@@ -956,7 +1216,6 @@ fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_pane_cells(ModelRc::from(Rc::new(
         VecModel::<crate::PaneCell>::default(),
     )));
-    ui.set_frame(Image::default());
     ui.set_overlay_connecting(false);
     ui.set_overlay_error(false);
     ui.set_launchpad_open(true);
@@ -1019,8 +1278,11 @@ mod tests {
     #[derive(Default)]
     struct RecordingPresentationObserver {
         window: RefCell<Option<slint::Weak<AppWindow>>>,
-        presented: RefCell<Vec<(SessionId, u64, Arc<GridSnapshot>, Option<(u32, u32)>)>>,
+        presented: RefCell<Vec<RecordedSnapshot>>,
+        retired: RefCell<Vec<RecordedSnapshot>>,
     }
+
+    type RecordedSnapshot = (SessionId, u64, Arc<GridSnapshot>, Option<(u32, u32)>);
 
     impl super::super::TerminalPresentationObserver for RecordingPresentationObserver {
         fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>) {
@@ -1039,6 +1301,21 @@ mod tests {
                 snapshot.clone(),
                 frame_size,
             ));
+        }
+
+        fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>) {
+            let frame_size = self
+                .window
+                .borrow()
+                .as_ref()
+                .and_then(slint::Weak::upgrade)
+                .map(|ui| {
+                    let size = ui.get_frame().size();
+                    (size.width, size.height)
+                });
+            self.retired
+                .borrow_mut()
+                .push((session_id, generation, snapshot, frame_size));
         }
     }
 
@@ -1068,6 +1345,225 @@ mod tests {
     }
 
     #[test]
+    fn pixel_allocation_bound_is_checked_before_the_render_closure() {
+        assert!(shared_pixel_buffer_allocation_bytes(u32::MAX, u32::MAX).is_none());
+        let one_frame = shared_pixel_buffer_allocation_bytes(2, 2).unwrap();
+        let budget = StreamStagingBudget::with_limit(one_frame * 2 - 1);
+        let calls = std::cell::Cell::new(0);
+        let first = render_reserved_frame(&budget, (2, 2), || {
+            calls.set(calls.get() + 1);
+            SharedPixelBuffer::<Rgba8Pixel>::new(2, 2)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(budget.used_bytes(), one_frame);
+
+        let rejected = render_reserved_frame(&budget, (2, 2), || {
+            calls.set(calls.get() + 1);
+            SharedPixelBuffer::<Rgba8Pixel>::new(2, 2)
+        });
+        assert_eq!(
+            rejected.unwrap_err(),
+            FrameRenderError::Budget(StreamStagingBudgetError::BudgetExceeded)
+        );
+        assert_eq!(calls.get(), 1, "overbudget render closure must not run");
+        assert_eq!(budget.used_bytes(), one_frame);
+
+        drop(first);
+        assert_eq!(budget.used_bytes(), 0);
+        let replacement = render_reserved_frame(&budget, (2, 2), || {
+            calls.set(calls.get() + 1);
+            SharedPixelBuffer::<Rgba8Pixel>::new(2, 2)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(budget.used_bytes(), one_frame);
+        drop(replacement);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn overbudget_surface_is_visible_closes_and_never_presents() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let observer = Rc::new(RecordingPresentationObserver::default());
+        let budget = StreamStagingBudget::with_limit(0);
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            observer.clone(),
+            budget.clone(),
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+        let key = SessionKey {
+            id: SessionId(770),
+            generation: 3,
+        };
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            status: "connecting".into(),
+            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+            latest: None,
+            frame: None,
+            size: INITIAL_SIZE,
+            target_pixels: (0, 0),
+            requested_viewport: 0,
+            surface_valid: false,
+        });
+
+        let rejected_surface = snapshot("too large for budget");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: rejected_surface.clone(),
+            },
+        );
+        assert!(observer.presented.borrow().is_empty());
+        assert_eq!(observer.retired.borrow().len(), 1);
+        assert!(Arc::ptr_eq(
+            &observer.retired.borrow()[0].2,
+            &rejected_surface
+        ));
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().status,
+            "error"
+        );
+        assert_eq!(ui.get_error_reason().as_str(), "Session failed");
+        assert!(ui.get_error_detail().contains("BudgetExceeded"));
+        assert_eq!(ui.get_frame().size(), [0, 0].into());
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == key.id && session_generation == key.generation
+        ));
+    }
+
+    #[test]
+    fn surface_over_frozen_grid_limit_is_rejected_before_rendering() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let observer = Rc::new(RecordingPresentationObserver::default());
+        let budget = StreamStagingBudget::with_limit(8 * 1024 * 1024);
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            observer.clone(),
+            budget.clone(),
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+        let key = SessionKey {
+            id: SessionId(772),
+            generation: 5,
+        };
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            status: "connecting".into(),
+            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+            latest: None,
+            frame: None,
+            size: INITIAL_SIZE,
+            target_pixels: (0, 0),
+            requested_viewport: 0,
+            surface_valid: false,
+        });
+        let mut oversized = (*snapshot("wide")).clone();
+        oversized.size.cols = MAX_TERMINAL_COLS + 1;
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: Arc::new(oversized),
+            },
+        );
+        assert!(observer.presented.borrow().is_empty());
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().status,
+            "error"
+        );
+        assert!(ui.get_error_detail().contains("InvalidDimensions"));
+    }
+
+    #[test]
+    fn resize_reserves_new_frame_while_previous_credit_is_live() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let observer = Rc::new(RecordingPresentationObserver::default());
+        let source = snapshot("old");
+        let renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let old_target = checked_natural_pixel_size(&renderer, source.size).unwrap();
+        let old_charge = shared_pixel_buffer_allocation_bytes(old_target.0, old_target.1).unwrap();
+        let new_target = scaled_target_pixels(640.0, 480.0, 1.0).unwrap();
+        let new_charge = shared_pixel_buffer_allocation_bytes(new_target.0, new_target.1).unwrap();
+        let budget = StreamStagingBudget::with_limit(old_charge + new_charge - 1);
+        let mut renderer = renderer;
+        let old_frame = render_reserved_frame(&budget, old_target, || {
+            renderer.render_to(&source, old_target.0, old_target.1)
+        })
+        .unwrap();
+        let old_image = old_frame.image.clone();
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            observer.clone(),
+            budget.clone(),
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+        let key = SessionKey {
+            id: SessionId(771),
+            generation: 4,
+        };
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            status: "connected".into(),
+            renderer,
+            latest: Some(source.clone()),
+            frame: Some(old_frame),
+            size: source.size,
+            target_pixels: old_target,
+            requested_viewport: 0,
+            surface_valid: true,
+        });
+        ui.set_frame(old_image);
+        assert_eq!(budget.used_bytes(), old_charge);
+
+        resize_from_surface(&ui, &shared, 640.0, 480.0);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "clear releases the old CPU frame credit"
+        );
+        assert!(observer.presented.borrow().is_empty());
+        assert_eq!(observer.retired.borrow().len(), 1);
+        assert_eq!(observer.retired.borrow()[0].3, Some((0, 0)));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().status,
+            "error"
+        );
+        assert_eq!(ui.get_frame().size(), [0, 0].into());
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == key.id && session_generation == key.generation
+        ));
+    }
+
+    #[test]
     fn presentation_observer_sees_only_current_healthy_published_surfaces() {
         i_slint_backend_testing::init_no_event_loop();
         let app = Rc::new(TestApplication::default());
@@ -1077,6 +1573,7 @@ mod tests {
             app.clone(),
             toast,
             observer.clone(),
+            StreamStagingBudget::with_limit(8 * 1024 * 1024),
         )));
         let ui = AppWindow::new().expect("AppWindow");
         *observer.window.borrow_mut() = Some(ui.as_weak());
@@ -1093,6 +1590,7 @@ mod tests {
             status: "connecting".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
+            frame: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1146,6 +1644,12 @@ mod tests {
             },
         );
         assert_eq!(observer.presented.borrow().len(), 1);
+        {
+            let retired = observer.retired.borrow();
+            assert_eq!(retired.len(), 1);
+            assert!(Arc::ptr_eq(&retired[0].2, &first));
+            assert_eq!(retired[0].3, Some((0, 0)));
+        }
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SetViewport { .. }
@@ -1174,10 +1678,15 @@ mod tests {
             &AppNotification::TerminalSurface {
                 session_id: key.id,
                 session_generation: key.generation + 1,
-                surface: stale,
+                surface: stale.clone(),
             },
         );
         assert_eq!(observer.presented.borrow().len(), 2);
+        {
+            let retired = observer.retired.borrow();
+            assert_eq!(retired.len(), 2);
+            assert!(Arc::ptr_eq(&retired[1].2, &stale));
+        }
         handle_notification(
             &ui,
             &shared,
@@ -1199,6 +1708,12 @@ mod tests {
                 reason: cm_core::application::SessionFailureKind::ResourceLimit,
             },
         );
+        {
+            let retired = observer.retired.borrow();
+            assert_eq!(retired.len(), 3);
+            assert!(Arc::ptr_eq(&retired[2].2, &recovered));
+            assert_eq!(retired[2].3, Some((0, 0)));
+        }
         let after_failure = snapshot("C");
         handle_notification(
             &ui,
@@ -1221,6 +1736,7 @@ mod tests {
             app.clone(),
             toast,
             Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
+            StreamStagingBudget::with_limit(8 * 1024 * 1024),
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);
@@ -1234,6 +1750,7 @@ mod tests {
             status: "connected".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
+            frame: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1342,6 +1859,7 @@ mod tests {
             app.clone(),
             toast,
             Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
+            StreamStagingBudget::with_limit(8 * 1024 * 1024),
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);
@@ -1355,6 +1873,7 @@ mod tests {
             status: "connected".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
+            frame: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,

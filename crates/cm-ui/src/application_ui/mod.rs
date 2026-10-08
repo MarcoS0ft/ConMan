@@ -8,7 +8,7 @@ use cm_core::application::{
     AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SessionId,
     SubmitError,
 };
-use cm_core::terminal::GridSnapshot;
+use cm_core::{StreamStagingBudget, terminal::GridSnapshot};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
@@ -29,6 +29,11 @@ type PreferencesObserver = Rc<dyn Fn(&GatewayPreferences)>;
 /// nothing about GPU scanout or physical display.
 pub trait TerminalPresentationObserver {
     fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>);
+
+    /// Release the observer's retained snapshot when the UI has removed its
+    /// final current-surface reference. The exact Arc is transferred so an
+    /// adapter can reject a stale retirement without releasing a newer frame.
+    fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>);
 }
 
 /// Platform-neutral inputs for common workspace and preference UI.
@@ -36,6 +41,8 @@ pub trait TerminalPresentationObserver {
 pub struct CommonApplicationUiConfig {
     pub application: Rc<dyn Application>,
     pub terminal_presentation_observer: Rc<dyn TerminalPresentationObserver>,
+    /// Shared accounting ledger for decoded and rendered terminal stream data.
+    pub stream_staging_budget: StreamStagingBudget,
     pub build_identity: BuildIdentity,
 }
 
@@ -109,6 +116,7 @@ pub fn attach_application_ui(
         config.application.clone(),
         toast_model.clone(),
         config.terminal_presentation_observer.clone(),
+        config.stream_staging_budget.clone(),
     )));
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
@@ -316,6 +324,7 @@ mod tests {
             CommonApplicationUiConfig {
                 application: app.clone(),
                 terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
+                stream_staging_budget: StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: BuildIdentity::default(),
             },
         )
