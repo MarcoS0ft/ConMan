@@ -23,6 +23,7 @@ pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_SEARCH_QUERY_BYTES: usize = 4096;
 pub const MAX_SEARCH_MATCHES: usize = 200;
 pub const MAX_KEYBOARD_PROMPTS: usize = 32;
+pub const MAX_CHALLENGE_TTL_MS: u32 = 120_000;
 pub const MAX_RDP_INPUT_EVENTS: usize = 512;
 pub const MAX_PARTIAL_SECRET_REFS: usize = 32;
 
@@ -183,25 +184,30 @@ pub fn validate_result(value: &ResultDto) -> Result<(), ProtocolError> {
 
 pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolError> {
     match value {
-        NotificationDto::ChallengeIssued { challenge } => match &challenge.kind {
-            ChallengeKindDto::SshHost {
-                host, fingerprint, ..
+        NotificationDto::ChallengeIssued { challenge } => {
+            if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
+                return Err(ProtocolError::InvalidRequest);
             }
-            | ChallengeKindDto::RdpCertificate {
-                host, fingerprint, ..
-            } => {
-                check_string(host, 253)?;
-                check_string(fingerprint, 4096)
-            }
-            ChallengeKindDto::KeyboardInteractive { prompts } => {
-                check_array(prompts, MAX_KEYBOARD_PROMPTS)?;
-                for prompt in prompts {
-                    check_string(prompt, 256)?;
+            match &challenge.kind {
+                ChallengeKindDto::SshHost {
+                    host, fingerprint, ..
                 }
-                Ok(())
+                | ChallengeKindDto::RdpCertificate {
+                    host, fingerprint, ..
+                } => {
+                    check_string(host, 253)?;
+                    check_string(fingerprint, 4096)
+                }
+                ChallengeKindDto::KeyboardInteractive { prompts } => {
+                    check_array(prompts, MAX_KEYBOARD_PROMPTS)?;
+                    for prompt in prompts {
+                        check_string(prompt, 256)?;
+                    }
+                    Ok(())
+                }
+                ChallengeKindDto::Password {} | ChallengeKindDto::PrivateKey {} => Ok(()),
             }
-            ChallengeKindDto::Password {} | ChallengeKindDto::PrivateKey {} => Ok(()),
-        },
+        }
         _ => Ok(()),
     }
 }

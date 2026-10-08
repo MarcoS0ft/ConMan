@@ -187,7 +187,7 @@ pub struct ChallengeDto {
     pub challenge_id: CanonicalUuid,
     pub session_id: CanonicalUuid,
     pub session_generation: DecimalU64,
-    pub expires_at_ms: DecimalU64,
+    pub remaining_ms: u32,
     pub kind: ChallengeKindDto,
 }
 

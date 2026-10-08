@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub const MAX_ACCEPTED_REQUESTS: usize = 64;
+pub const MAX_CHALLENGE_TTL_MS: u32 = 120_000;
 pub const EVENT_CAPACITY: usize = 256;
 pub const COMPLETION_RESERVATIONS: usize = 64;
 pub const INGRESS_BYTES: usize = 32 * 1024 * 1024;
@@ -910,7 +911,9 @@ pub struct ChallengeDto {
     pub challenge_id: ChallengeId,
     pub session_id: SessionId,
     pub session_generation: u64,
-    pub expires_at_ms: u64,
+    /// Remaining time at publication, relative to the receiver's local clock.
+    /// The session owner retains the authoritative monotonic deadline.
+    pub remaining_ms: u32,
     pub kind: ChallengeKind,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
