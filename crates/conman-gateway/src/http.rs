@@ -776,7 +776,6 @@ async fn websocket_session(
         close_transfer_socket(&state, transfer_socket);
         return;
     }
-    state.ready.store(true, Ordering::Release);
     loop {
         tokio::select! {
             reason = authenticated.revoked() => {

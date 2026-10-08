@@ -314,7 +314,9 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
             requests: Arc::new(Semaphore::new(crate::http::MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
-            ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            // Owner startup has already acquired the workspace, started the
+            // backend/bridge, and completed a real bounded C1 bootstrap.
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             shutdown: shutdown_rx.clone(),
         };
         let mut server_tasks = JoinSet::new();
