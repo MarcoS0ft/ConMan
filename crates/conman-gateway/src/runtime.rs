@@ -3,8 +3,8 @@
 use std::{
     fs::{self, OpenOptions},
     future::Future,
-    io,
-    path::Path,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     pin::Pin,
     sync::atomic::Ordering,
     sync::mpsc as std_mpsc,
@@ -414,8 +414,10 @@ pub(crate) fn prepare_guarded_workspace(
 ) -> Result<(WorkspaceGuard, Box<dyn NativeCommandBackend>), String> {
     let guard = WorkspaceGuard::acquire(workspace)
         .map_err(|_| "could not acquire gateway workspace".to_owned())?;
-    let database_path = workspace.join("conman.sqlite");
-    let config_path = workspace.join("conman.ini");
+    let workspace_dir = guard.workspace().to_path_buf();
+    let _trust_store_paths = prepare_gateway_trust_store_paths(&workspace_dir)?;
+    let database_path = workspace_dir.join("conman.sqlite");
+    let config_path = workspace_dir.join("conman.ini");
     ensure_private_workspace_file(&database_path)?;
     ensure_private_workspace_file(&config_path)?;
     let repository = SqliteRepository::open(&database_path)
@@ -470,6 +472,238 @@ fn ensure_private_workspace_file(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+const TRUST_STORE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Create or validate gateway-owned SSH and RDP trust files below the locked
+/// workspace. Existing bytes are never rewritten; malformed or oversized
+/// state is a startup error instead of an implicit reset to empty trust.
+pub(crate) fn prepare_gateway_trust_store_paths(
+    workspace: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let private_dir = workspace.join(".conman");
+    let trust_dir = private_dir.join("session-trust");
+    validate_private_directory(&private_dir, 0o700)?;
+    match fs::create_dir(&trust_dir) {
+        Ok(()) => set_private_directory_mode(&trust_dir, 0o700)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("gateway trust directory is unavailable".to_owned()),
+    }
+    validate_private_directory(&trust_dir, 0o700)?;
+
+    let known_hosts = trust_dir.join("known_hosts");
+    let rdp_cert_trust = trust_dir.join("rdp-cert-trust.json");
+    create_private_trust_file(&known_hosts, b"")?;
+    create_private_trust_file(&rdp_cert_trust, b"{}")?;
+
+    let known_hosts_bytes = read_private_trust_file(&known_hosts)?;
+    let rdp_bytes = read_private_trust_file(&rdp_cert_trust)?;
+    let _: std::collections::HashMap<String, String> = serde_json::from_slice(&rdp_bytes)
+        .map_err(|_| "gateway RDP trust store is malformed".to_owned())?;
+    drop(known_hosts_bytes);
+    Ok((known_hosts, rdp_cert_trust))
+}
+
+fn validate_private_directory(path: &Path, mode: u32) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "gateway trust directory is unavailable".to_owned())?;
+    if metadata.file_type().is_symlink() || is_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err("gateway trust directory is not a safe directory".to_owned());
+    }
+    let canonical =
+        fs::canonicalize(path).map_err(|_| "gateway trust directory is unavailable".to_owned())?;
+    if canonical != path {
+        return Err("gateway trust directory path is not canonical".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != mode {
+            return Err("gateway trust directory permissions are unsafe".to_owned());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+fn set_private_directory_mode(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|_| "gateway trust directory permissions could not be set".to_owned())?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn create_private_trust_file(path: &Path, initial: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            file.write_all(initial)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| "gateway trust file could not be initialized".to_owned())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("gateway trust file is unavailable".to_owned()),
+    }
+    Ok(())
+}
+
+fn read_private_trust_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = open_regular_file_nofollow(path)
+        .map_err(|_| "gateway trust file is not a safe regular file".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "gateway trust file metadata is unavailable".to_owned())?;
+    if !metadata.is_file() {
+        return Err("gateway trust file is not a regular file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err("gateway trust file permissions are unsafe".to_owned());
+        }
+    }
+    let mut bytes = Vec::with_capacity((metadata.len().min(TRUST_STORE_MAX_BYTES) as usize) + 1);
+    file.take(TRUST_STORE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "gateway trust file could not be read".to_owned())?;
+    if bytes.len() as u64 > TRUST_STORE_MAX_BYTES {
+        return Err("gateway trust file exceeds its size limit".to_owned());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod trust_store_tests {
+    use std::{fs, path::PathBuf};
+
+    use super::prepare_gateway_trust_store_paths;
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            let target = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .expect("isolated target directory is configured");
+            let root = target.join("gateway-trust-store-tests");
+            fs::create_dir_all(&root).unwrap();
+            let path = root.join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(path.join(".conman")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path.join(".conman"), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            Self(path)
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn creates_private_stores_and_preserves_existing_bytes() {
+        let workspace = Workspace::new();
+        let (known_hosts, rdp_trust) = prepare_gateway_trust_store_paths(&workspace.0).unwrap();
+        assert_eq!(fs::read(&known_hosts).unwrap(), b"");
+        assert_eq!(fs::read(&rdp_trust).unwrap(), b"{}");
+        let existing_known_hosts = b"host.example ssh-ed25519 AAAA\n";
+        let existing_rdp = br#"{"host.example:3389":"sha256:abc"}"#;
+        fs::write(&known_hosts, existing_known_hosts).unwrap();
+        fs::write(&rdp_trust, existing_rdp).unwrap();
+
+        let paths = prepare_gateway_trust_store_paths(&workspace.0).unwrap();
+        assert_eq!(fs::read(paths.0).unwrap(), existing_known_hosts);
+        assert_eq!(fs::read(paths.1).unwrap(), existing_rdp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(workspace.0.join(".conman/session-trust"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            for path in [known_hosts, rdp_trust] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_and_oversized_stores_fail_closed() {
+        let malformed = Workspace::new();
+        let (_, rdp_trust) = prepare_gateway_trust_store_paths(&malformed.0).unwrap();
+        fs::write(&rdp_trust, b"not json").unwrap();
+        assert!(prepare_gateway_trust_store_paths(&malformed.0).is_err());
+
+        let oversized = Workspace::new();
+        let (known_hosts, _) = prepare_gateway_trust_store_paths(&oversized.0).unwrap();
+        fs::write(&known_hosts, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert!(prepare_gateway_trust_store_paths(&oversized.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_store_and_directory_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let file_link = Workspace::new();
+        let (known_hosts, _rdp_trust) = prepare_gateway_trust_store_paths(&file_link.0).unwrap();
+        let outside = file_link.0.join("outside");
+        fs::write(&outside, b"{}\n").unwrap();
+        fs::remove_file(&known_hosts).unwrap();
+        symlink(&outside, &known_hosts).unwrap();
+        assert!(prepare_gateway_trust_store_paths(&file_link.0).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"{}\n");
+        fs::remove_file(&known_hosts).unwrap();
+        fs::write(&known_hosts, b"").unwrap();
+
+        let directory_link = Workspace::new();
+        let _ = prepare_gateway_trust_store_paths(&directory_link.0).unwrap();
+        let outside_dir = directory_link.0.join("outside");
+        fs::create_dir(&outside_dir).unwrap();
+        fs::remove_dir_all(directory_link.0.join(".conman/session-trust")).unwrap();
+        symlink(&outside_dir, directory_link.0.join(".conman/session-trust")).unwrap();
+        assert!(prepare_gateway_trust_store_paths(&directory_link.0).is_err());
+        assert!(!outside_dir.join("known_hosts").exists());
+    }
 }
 
 #[cfg(test)]
