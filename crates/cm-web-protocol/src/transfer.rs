@@ -1,4 +1,14 @@
+//! Fixed-header WIRE2 framing plus a process-wide, single-owner transfer
+//! registry. Call [`TransferRegistry::expire`] from the owner task's timer and
+//! forward every returned timeout to its originating request. Install the
+//! binary-message limit in the WebSocket transport before it buffers input.
+
 use std::fmt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -77,6 +87,13 @@ impl TransferKindDto {
 
     const fn allows_download(self) -> bool {
         matches!(self, Self::Export | Self::WorkspaceSnapshot)
+    }
+
+    const fn is_secret(self) -> bool {
+        matches!(
+            self,
+            Self::SecretPassword | Self::SecretSshKey | Self::SecretSshPassphrase
+        )
     }
 }
 
@@ -323,4 +340,1465 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
 
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+// Stateful WIRE2 transfer admission and ownership. This is intentionally a
+// single-owner actor API: callers serialize access through their connection
+// task and supply monotonic milliseconds from the platform clock.
+pub const MAX_AUTHENTICATED_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTION_PERMITS: usize = 32;
+pub const MAX_PROCESS_PERMITS: usize = 512;
+pub const MAX_PROCESS_TOMBSTONES: usize = 4096;
+pub const MAX_ACTIVE_ASSEMBLERS_PER_DIRECTION: usize = 16;
+pub const MAX_CONNECTION_RESERVED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PROCESS_RESERVED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CONNECTION_FRAME_STAGING_BYTES: usize = 1024 * 1024;
+pub const MAX_PROCESS_FRAME_STAGING_BYTES: usize =
+    MAX_AUTHENTICATED_CONNECTIONS * MAX_BINARY_MESSAGE_BYTES;
+pub const PERMIT_TTL_MS: u64 = 30_000;
+pub const ASSEMBLY_IDLE_TTL_MS: u64 = 5_000;
+pub const TOMBSTONE_TTL_MS: u64 = 600_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransferSocketId(u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferSocketContext {
+    pub gateway_epoch: CanonicalUuid,
+    pub lease_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferConsumer {
+    ImportPreview,
+    Export,
+    TerminalPaste,
+    ClipboardPaste,
+    RdpClipboardPublish,
+    RemoteClipboardOffer,
+    SecretPassword,
+    SecretSshKey,
+    SecretSshPassphrase,
+    WorkspaceSnapshot,
+}
+
+impl TransferConsumer {
+    const fn accepts(self, kind: TransferKindDto) -> bool {
+        matches!(
+            (self, kind),
+            (Self::ImportPreview, TransferKindDto::Import)
+                | (Self::Export, TransferKindDto::Export)
+                | (
+                    Self::TerminalPaste
+                        | Self::ClipboardPaste
+                        | Self::RdpClipboardPublish
+                        | Self::RemoteClipboardOffer,
+                    TransferKindDto::ClipboardText
+                )
+                | (Self::SecretPassword, TransferKindDto::SecretPassword)
+                | (Self::SecretSshKey, TransferKindDto::SecretSshKey)
+                | (
+                    Self::SecretSshPassphrase,
+                    TransferKindDto::SecretSshPassphrase
+                )
+                | (Self::WorkspaceSnapshot, TransferKindDto::WorkspaceSnapshot)
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferSessionBinding {
+    pub session_id: CanonicalUuid,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferPermit {
+    pub transfer_id: CanonicalUuid,
+    pub kind: TransferKindDto,
+    /// Direction of DATA records, relative to the gateway.
+    pub direction: TransferDirection,
+    pub consumer: TransferConsumer,
+    pub request_id: Option<CanonicalUuid>,
+    pub lease_generation: u64,
+    pub session: Option<TransferSessionBinding>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferError {
+    ConnectionLimit,
+    UnknownConnection,
+    PermitLimit,
+    DuplicateTransferId,
+    TombstoneLimit,
+    InvalidPermit,
+    ProtocolViolation,
+    ResourceLimit,
+    AllocationFailed,
+    Expired,
+    NotReady,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferProgress {
+    AcceptedChunk { next_chunk: u32, chunk_count: u32 },
+    AckRequired,
+    Cancelled,
+    Acknowledged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredTransfer {
+    pub transfer_id: CanonicalUuid,
+    pub kind: TransferKindDto,
+    pub consumer: TransferConsumer,
+    pub request_id: Option<CanonicalUuid>,
+}
+
+pub struct ExpirationBatch {
+    items: [Option<ExpiredTransfer>; MAX_PROCESS_PERMITS],
+    len: usize,
+}
+
+impl ExpirationBatch {
+    fn new() -> Self {
+        Self {
+            items: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ExpiredTransfer> {
+        self.items[..self.len].iter().filter_map(Option::as_ref)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl fmt::Debug for ExpirationBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpirationBatch")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// Immutable single-owner payload. No Debug/Clone or raw Vec extraction is
+/// provided; bytes are zeroized on drop.
+pub struct TransferPayload(Zeroizing<Vec<u8>>);
+
+impl TransferPayload {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for TransferPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TransferPayload")
+            .field(&format_args!("<redacted: {} bytes>", self.len()))
+            .finish()
+    }
+}
+
+/// Complete, immutable, single-owner payload. The registry reservation moves
+/// with it and is released only when the consumer drops this owner.
+pub struct CompletedTransfer {
+    pub transfer_id: CanonicalUuid,
+    pub kind: TransferKindDto,
+    pub consumer: TransferConsumer,
+    pub request_id: Option<CanonicalUuid>,
+    bytes: TransferPayload,
+    _reservation: TransferReservation,
+    _handoff: HandoffLease,
+}
+
+struct HandoffLease {
+    global: Arc<AtomicUsize>,
+    connection: Arc<AtomicUsize>,
+}
+
+impl Drop for HandoffLease {
+    fn drop(&mut self) {
+        self.global.fetch_sub(1, Ordering::Relaxed);
+        self.connection.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl CompletedTransfer {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+}
+
+impl fmt::Debug for CompletedTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedTransfer")
+            .field("transfer_id", &self.transfer_id)
+            .field("kind", &self.kind)
+            .field("consumer", &self.consumer)
+            .field("request_id", &self.request_id)
+            .field(
+                "bytes",
+                &format_args!("<redacted: {} bytes>", self.bytes.len()),
+            )
+            .finish()
+    }
+}
+
+struct SocketState {
+    id: TransferSocketId,
+    context: TransferSocketContext,
+    recv_seq: [u32; 2],
+    send_seq: [u32; 2],
+    active: [Option<usize>; 2],
+    send_pending: [Arc<AtomicBool>; 2],
+    reserved_bytes: Arc<AtomicUsize>,
+    frame_staging_bytes: Arc<AtomicUsize>,
+    handoffs: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermitState {
+    Registered,
+    Assembling,
+    AckPending,
+    AckSentAwaitingConsumer,
+    CompleteAwaitingAck,
+}
+
+struct PermitEntry {
+    socket: TransferSocketId,
+    permit: TransferPermit,
+    state: PermitState,
+    created_ms: u64,
+    last_progress_ms: u64,
+    chunk_count: u32,
+    next_chunk: u32,
+    total_bytes: u32,
+    payload: Option<TransferPayload>,
+    queued_for_send: Option<TransferPayload>,
+    reservation: Option<TransferReservation>,
+    active_send: bool,
+}
+
+impl PermitEntry {
+    fn new(socket: TransferSocketId, permit: TransferPermit, now_ms: u64) -> Self {
+        Self {
+            socket,
+            permit,
+            state: PermitState::Registered,
+            created_ms: now_ms,
+            last_progress_ms: now_ms,
+            chunk_count: 0,
+            next_chunk: 0,
+            total_bytes: 0,
+            payload: None,
+            queued_for_send: None,
+            reservation: None,
+            active_send: false,
+        }
+    }
+}
+
+struct TransferReservation {
+    global: Arc<AtomicUsize>,
+    connection: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl TransferReservation {
+    fn resize(&mut self, bytes: usize) -> Result<(), TransferError> {
+        if bytes > self.bytes {
+            let additional = bytes - self.bytes;
+            if self
+                .global
+                .load(Ordering::Relaxed)
+                .saturating_add(additional)
+                > MAX_PROCESS_RESERVED_BYTES
+                || self
+                    .connection
+                    .load(Ordering::Relaxed)
+                    .saturating_add(additional)
+                    > MAX_CONNECTION_RESERVED_BYTES
+            {
+                return Err(TransferError::ResourceLimit);
+            }
+            self.global.fetch_add(additional, Ordering::Relaxed);
+            self.connection.fetch_add(additional, Ordering::Relaxed);
+        } else {
+            let released = self.bytes - bytes;
+            self.global.fetch_sub(released, Ordering::Relaxed);
+            self.connection.fetch_sub(released, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for TransferReservation {
+    fn drop(&mut self) {
+        self.global.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.connection.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct FrameReservation {
+    global: Arc<AtomicUsize>,
+    connection: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl FrameReservation {
+    fn reserve(
+        global: &Arc<AtomicUsize>,
+        connection: &Arc<AtomicUsize>,
+        bytes: usize,
+    ) -> Result<Self, TransferError> {
+        if global.load(Ordering::Relaxed).saturating_add(bytes) > MAX_PROCESS_FRAME_STAGING_BYTES
+            || connection.load(Ordering::Relaxed).saturating_add(bytes)
+                > MAX_CONNECTION_FRAME_STAGING_BYTES
+        {
+            return Err(TransferError::ResourceLimit);
+        }
+        global.fetch_add(bytes, Ordering::Relaxed);
+        connection.fetch_add(bytes, Ordering::Relaxed);
+        Ok(Self {
+            global: global.clone(),
+            connection: connection.clone(),
+            bytes,
+        })
+    }
+
+    fn resize(&mut self, bytes: usize) -> Result<(), TransferError> {
+        if bytes > self.bytes {
+            let additional = bytes - self.bytes;
+            if self
+                .global
+                .load(Ordering::Relaxed)
+                .saturating_add(additional)
+                > MAX_PROCESS_FRAME_STAGING_BYTES
+                || self
+                    .connection
+                    .load(Ordering::Relaxed)
+                    .saturating_add(additional)
+                    > MAX_CONNECTION_FRAME_STAGING_BYTES
+            {
+                return Err(TransferError::ResourceLimit);
+            }
+            self.global.fetch_add(additional, Ordering::Relaxed);
+            self.connection.fetch_add(additional, Ordering::Relaxed);
+        } else {
+            let released = self.bytes - bytes;
+            self.global.fetch_sub(released, Ordering::Relaxed);
+            self.connection.fetch_sub(released, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for FrameReservation {
+    fn drop(&mut self) {
+        self.global.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.connection.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct Tombstone {
+    id: CanonicalUuid,
+    expires_ms: u64,
+}
+
+/// Process-wide WIRE2 owner. Keep one instance in the gateway/browser actor;
+/// dropping it releases every live reservation and zeroizes retained payloads.
+pub struct TransferRegistry {
+    sockets: [Option<SocketState>; MAX_AUTHENTICATED_CONNECTIONS],
+    permits: [Option<PermitEntry>; MAX_PROCESS_PERMITS],
+    tombstones: [Option<Tombstone>; MAX_PROCESS_TOMBSTONES],
+    next_socket_id: u64,
+    reserved_bytes: Arc<AtomicUsize>,
+    frame_staging_bytes: Arc<AtomicUsize>,
+    pending_handoffs: Arc<AtomicUsize>,
+    active_assemblers: [usize; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferUsage {
+    pub authenticated_connections: usize,
+    pub live_permits: usize,
+    pub pending_handoffs: usize,
+    pub reserved_transfer_bytes: usize,
+    pub outbound_frame_staging_bytes: usize,
+    pub active_assemblers_by_direction: [usize; 2],
+}
+
+impl fmt::Debug for TransferRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransferRegistry")
+            .field("connections", &self.sockets.iter().flatten().count())
+            .field("permits", &self.permits.iter().flatten().count())
+            .field(
+                "reserved_bytes",
+                &self.reserved_bytes.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl Default for TransferRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferRegistry {
+    pub fn new() -> Self {
+        Self {
+            sockets: std::array::from_fn(|_| None),
+            permits: std::array::from_fn(|_| None),
+            tombstones: std::array::from_fn(|_| None),
+            next_socket_id: 1,
+            reserved_bytes: Arc::new(AtomicUsize::new(0)),
+            frame_staging_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_handoffs: Arc::new(AtomicUsize::new(0)),
+            active_assemblers: [0; 2],
+        }
+    }
+
+    pub fn usage(&self) -> TransferUsage {
+        TransferUsage {
+            authenticated_connections: self.sockets.iter().flatten().count(),
+            live_permits: self.permits.iter().flatten().count(),
+            pending_handoffs: self.pending_handoffs.load(Ordering::Relaxed),
+            reserved_transfer_bytes: self.reserved_bytes.load(Ordering::Relaxed),
+            outbound_frame_staging_bytes: self.frame_staging_bytes.load(Ordering::Relaxed),
+            active_assemblers_by_direction: self.active_assemblers,
+        }
+    }
+
+    pub fn open_connection(
+        &mut self,
+        context: TransferSocketContext,
+    ) -> Result<TransferSocketId, TransferError> {
+        let slot = self
+            .sockets
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(TransferError::ConnectionLimit)?;
+        let id = TransferSocketId(self.next_socket_id);
+        self.next_socket_id = self
+            .next_socket_id
+            .checked_add(1)
+            .ok_or(TransferError::ResourceLimit)?;
+        *slot = Some(SocketState {
+            id,
+            context,
+            recv_seq: [0; 2],
+            send_seq: [0; 2],
+            active: [None; 2],
+            send_pending: std::array::from_fn(|_| Arc::new(AtomicBool::new(false))),
+            reserved_bytes: Arc::new(AtomicUsize::new(0)),
+            frame_staging_bytes: Arc::new(AtomicUsize::new(0)),
+            handoffs: Arc::new(AtomicUsize::new(0)),
+        });
+        Ok(id)
+    }
+
+    pub fn register_permit(
+        &mut self,
+        socket: TransferSocketId,
+        permit: TransferPermit,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if !permit.consumer.accepts(permit.kind)
+            || permit.lease_generation != socket_state.context.lease_generation
+            || validate_direction(permit.kind, permit.direction).is_err()
+            || permit
+                .session
+                .as_ref()
+                .is_some_and(|session| session.generation == 0)
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        if self
+            .permits
+            .iter()
+            .flatten()
+            .filter(|entry| entry.socket == socket)
+            .count()
+            + socket_state.handoffs.load(Ordering::Relaxed)
+            >= MAX_CONNECTION_PERMITS
+        {
+            return Err(TransferError::PermitLimit);
+        }
+        if self.permits.iter().flatten().count() + self.pending_handoffs.load(Ordering::Relaxed)
+            >= MAX_PROCESS_PERMITS
+        {
+            return Err(TransferError::PermitLimit);
+        }
+        if self
+            .permits
+            .iter()
+            .flatten()
+            .any(|entry| entry.permit.transfer_id == permit.transfer_id)
+            || self
+                .tombstones
+                .iter()
+                .flatten()
+                .any(|tombstone| tombstone.id == permit.transfer_id)
+        {
+            return Err(TransferError::DuplicateTransferId);
+        }
+        if self.tombstones.iter().flatten().count() + self.permits.iter().flatten().count()
+            >= MAX_PROCESS_TOMBSTONES
+        {
+            return Err(TransferError::TombstoneLimit);
+        }
+        let slot = self
+            .permits
+            .iter_mut()
+            .position(|slot| slot.is_none())
+            .ok_or(TransferError::PermitLimit)?;
+        self.permits[slot] = Some(PermitEntry::new(socket, permit, now_ms));
+        Ok(())
+    }
+
+    /// Validate and accept one complete WebSocket binary message. The completed
+    /// payload remains internal until the ACK record has been sent and
+    /// `acknowledge_received` is called.
+    pub fn receive_binary(
+        &mut self,
+        socket: TransferSocketId,
+        direction: TransferDirection,
+        bytes: &mut [u8],
+        now_ms: u64,
+    ) -> Result<TransferProgress, TransferError> {
+        let result = self.receive_binary_inner(socket, direction, bytes, now_ms);
+        if result == Err(TransferError::ProtocolViolation) {
+            let _ = self.close_connection(socket, now_ms);
+        } else if matches!(
+            result,
+            Err(TransferError::ResourceLimit | TransferError::AllocationFailed)
+        ) && let Ok(record) = parse_binary_record(bytes, direction)
+            && let Some(index) = self.find_permit(socket, &record.header.transfer_id)
+        {
+            let _ = self.release_permit(index, now_ms);
+        }
+        if bytes
+            .get(4)
+            .is_some_and(|kind| (0x04..=0x06).contains(kind))
+        {
+            bytes.zeroize();
+        }
+        result
+    }
+
+    fn receive_binary_inner(
+        &mut self,
+        socket: TransferSocketId,
+        direction: TransferDirection,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<TransferProgress, TransferError> {
+        let record =
+            parse_binary_record(bytes, direction).map_err(|_| TransferError::ProtocolViolation)?;
+        let direction_index = direction_index(direction);
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if record.header.gateway_epoch != socket_state.context.gateway_epoch
+            || record.header.record_seq != socket_state.recv_seq[direction_index]
+            || socket_state.recv_seq[direction_index] == u32::MAX
+        {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let permit_index = self
+            .find_permit(socket, &record.header.transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[permit_index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.permit.kind != record.header.kind {
+            return Err(TransferError::ProtocolViolation);
+        }
+        match record.header.record_type {
+            BinaryRecordType::Data { .. } => {
+                if entry.permit.direction != direction
+                    || entry.permit.lease_generation != socket_state.context.lease_generation
+                {
+                    return Err(TransferError::ProtocolViolation);
+                }
+                let active_index = direction_index;
+                if let Some(active) = socket_state.active[active_index] {
+                    if active != permit_index {
+                        return Err(TransferError::ProtocolViolation);
+                    }
+                } else if entry.state != PermitState::Registered || record.header.chunk_index != 0 {
+                    return Err(TransferError::ProtocolViolation);
+                }
+                let declared = record.header.total_bytes as usize;
+                if entry.state == PermitState::Registered {
+                    if self.active_assemblers[active_index] >= MAX_ACTIVE_ASSEMBLERS_PER_DIRECTION {
+                        return Err(TransferError::ResourceLimit);
+                    }
+                    let mut reservation = self.reserve_transfer(socket, declared)?;
+                    let mut payload = Vec::new();
+                    payload
+                        .try_reserve_exact(declared)
+                        .map_err(|_| TransferError::AllocationFailed)?;
+                    reservation.resize(payload.capacity())?;
+                    self.active_assemblers[active_index] += 1;
+                    let entry = self.permits[permit_index].as_mut().expect("permit exists");
+                    entry.payload = Some(TransferPayload::new(payload));
+                    entry.reservation = Some(reservation);
+                    entry.state = PermitState::Assembling;
+                    entry.chunk_count = record.header.chunk_count;
+                    entry.total_bytes = record.header.total_bytes;
+                    self.socket_mut(socket).expect("socket exists").active[active_index] =
+                        Some(permit_index);
+                } else if entry.state != PermitState::Assembling
+                    || entry.chunk_count != record.header.chunk_count
+                    || entry.total_bytes != record.header.total_bytes
+                    || entry.next_chunk != record.header.chunk_index
+                {
+                    return Err(TransferError::ProtocolViolation);
+                }
+                let outcome = {
+                    let entry = self.permits[permit_index].as_mut().expect("permit exists");
+                    let payload = entry.payload.as_mut().expect("assembling payload exists");
+                    if payload
+                        .0
+                        .len()
+                        .checked_add(record.payload().len())
+                        .is_none_or(|length| length > declared)
+                    {
+                        return Err(TransferError::ProtocolViolation);
+                    }
+                    payload.0.extend_from_slice(record.payload());
+                    entry.next_chunk += 1;
+                    entry.last_progress_ms = now_ms;
+                    if entry.next_chunk == entry.chunk_count {
+                        if payload.len() != declared {
+                            return Err(TransferError::ProtocolViolation);
+                        }
+                        if entry.permit.kind == TransferKindDto::ClipboardText
+                            && std::str::from_utf8(payload.as_bytes()).is_err()
+                        {
+                            return Err(TransferError::ProtocolViolation);
+                        }
+                        if entry.permit.kind == TransferKindDto::WorkspaceSnapshot
+                            && serde_json::from_slice::<crate::WorkspaceSnapshotPayload>(
+                                payload.as_bytes(),
+                            )
+                            .is_err()
+                        {
+                            return Err(TransferError::ProtocolViolation);
+                        }
+                        entry.state = PermitState::AckPending;
+                        TransferProgress::AckRequired
+                    } else {
+                        TransferProgress::AcceptedChunk {
+                            next_chunk: entry.next_chunk,
+                            chunk_count: entry.chunk_count,
+                        }
+                    }
+                };
+                let sequence =
+                    &mut self.socket_mut(socket).expect("socket exists").recv_seq[direction_index];
+                *sequence = sequence
+                    .checked_add(1)
+                    .ok_or(TransferError::ProtocolViolation)?;
+                Ok(outcome)
+            }
+            BinaryRecordType::Cancel => {
+                let sequence = &mut self
+                    .socket_mut(socket)
+                    .ok_or(TransferError::UnknownConnection)?
+                    .recv_seq[direction_index];
+                *sequence = sequence
+                    .checked_add(1)
+                    .ok_or(TransferError::ProtocolViolation)?;
+                self.release_permit(permit_index, now_ms)?;
+                Ok(TransferProgress::Cancelled)
+            }
+            BinaryRecordType::Ack => {
+                if entry.permit.direction == direction
+                    || entry.state != PermitState::CompleteAwaitingAck
+                    || entry.next_chunk != entry.chunk_count
+                {
+                    return Err(TransferError::ProtocolViolation);
+                }
+                let sequence = &mut self
+                    .socket_mut(socket)
+                    .ok_or(TransferError::UnknownConnection)?
+                    .recv_seq[direction_index];
+                *sequence = sequence
+                    .checked_add(1)
+                    .ok_or(TransferError::ProtocolViolation)?;
+                self.release_permit(permit_index, now_ms)?;
+                Ok(TransferProgress::Acknowledged)
+            }
+        }
+    }
+
+    /// Call only after the generated ACK bytes have been accepted by the
+    /// WebSocket sink. This is the sole payload handoff path for received data.
+    pub fn acknowledge_received(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: CanonicalUuid,
+        now_ms: u64,
+    ) -> Result<CompletedTransfer, TransferError> {
+        let index = self
+            .find_permit(socket, &transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.state != PermitState::AckSentAwaitingConsumer {
+            return Err(TransferError::NotReady);
+        }
+        let entry = self.permits[index].take().expect("permit exists");
+        self.finish_assembly(&entry)?;
+        self.add_tombstone(transfer_id.clone(), now_ms)?;
+        let payload = entry.payload.ok_or(TransferError::ProtocolViolation)?;
+        let reservation = entry.reservation.ok_or(TransferError::ProtocolViolation)?;
+        self.pending_handoffs.fetch_add(1, Ordering::Relaxed);
+        let connection_handoffs = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?
+            .handoffs
+            .clone();
+        connection_handoffs.fetch_add(1, Ordering::Relaxed);
+        Ok(CompletedTransfer {
+            transfer_id,
+            kind: entry.permit.kind,
+            consumer: entry.permit.consumer,
+            request_id: entry.permit.request_id,
+            bytes: payload,
+            _reservation: reservation,
+            _handoff: HandoffLease {
+                global: self.pending_handoffs.clone(),
+                connection: connection_handoffs,
+            },
+        })
+    }
+
+    /// Queue bounded immutable DATA for transmission. The sender retains its
+    /// zeroizing owner until a matching peer ACK is accepted.
+    pub fn queue_outbound(
+        &mut self,
+        socket: TransferSocketId,
+        permit: TransferPermit,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        if payload.len() > permit.kind.max_total_bytes()
+            || payload.len() > u32::MAX as usize
+            || (payload.is_empty() && !permit.kind.allows_empty())
+            || permit.kind.is_secret()
+        {
+            return Err(TransferError::ResourceLimit);
+        }
+        if permit.kind == TransferKindDto::ClipboardText && std::str::from_utf8(payload).is_err() {
+            return Err(TransferError::InvalidPermit);
+        }
+        self.preflight_transfer(socket, payload.len())?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(payload.len())
+            .map_err(|_| TransferError::AllocationFailed)?;
+        owned.extend_from_slice(payload);
+        self.queue_outbound_owned(socket, permit, TransferPayload::new(owned), now_ms)
+    }
+
+    /// Secret uploads enter by moving their zeroizing owner. This avoids
+    /// copying a password, key, or passphrase into an ordinary retry buffer.
+    pub fn queue_secret_outbound(
+        &mut self,
+        socket: TransferSocketId,
+        permit: TransferPermit,
+        payload: TransferPayload,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        if !permit.kind.is_secret()
+            || permit.direction != TransferDirection::BrowserToGateway
+            || payload.len() > permit.kind.max_total_bytes()
+            || payload.len() > u32::MAX as usize
+            || (payload.is_empty() && !permit.kind.allows_empty())
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        self.queue_outbound_owned(socket, permit, payload, now_ms)
+    }
+
+    pub fn queue_outbound_owned(
+        &mut self,
+        socket: TransferSocketId,
+        permit: TransferPermit,
+        payload: TransferPayload,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        if self.socket(socket).is_none() {
+            return Err(TransferError::UnknownConnection);
+        }
+        let size = payload.len();
+        if size > permit.kind.max_total_bytes()
+            || payload.capacity() > permit.kind.max_total_bytes()
+            || payload.len() > u32::MAX as usize
+            || (payload.is_empty() && !permit.kind.allows_empty())
+            || !permit.consumer.accepts(permit.kind)
+            || validate_direction(permit.kind, permit.direction).is_err()
+        {
+            return Err(TransferError::ResourceLimit);
+        }
+        if permit.kind == TransferKindDto::ClipboardText
+            && std::str::from_utf8(payload.as_bytes()).is_err()
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        let reservation = self.reserve_transfer(socket, payload.capacity())?;
+        self.register_permit(socket, permit.clone(), now_ms)?;
+        let index = self
+            .find_permit(socket, &permit.transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let total_bytes = size as u32;
+        let chunk_count = (size.div_ceil(MAX_BINARY_PAYLOAD_BYTES)).max(1) as u32;
+        let entry = self.permits[index].as_mut().expect("permit exists");
+        entry.queued_for_send = Some(payload);
+        entry.state = PermitState::CompleteAwaitingAck;
+        entry.reservation = Some(reservation);
+        entry.total_bytes = total_bytes;
+        entry.chunk_count = chunk_count;
+        Ok(())
+    }
+
+    /// Creates one bounded DATA record. The caller must call
+    /// `outbound_record_sent` only after the WebSocket accepts these bytes.
+    pub fn prepare_outbound_record(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: CanonicalUuid,
+    ) -> Result<PreparedTransferRecord, TransferError> {
+        let index = self
+            .find_permit(socket, &transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        let payload = entry
+            .queued_for_send
+            .as_ref()
+            .ok_or(TransferError::NotReady)?;
+        if entry.next_chunk >= entry.chunk_count {
+            return Err(TransferError::NotReady);
+        }
+        let send_direction = direction_index(entry.permit.direction);
+        if socket_state.send_pending[send_direction].load(Ordering::Relaxed) {
+            return Err(TransferError::NotReady);
+        }
+        if socket_state.active[send_direction].is_some_and(|active| active != index) {
+            return Err(TransferError::NotReady);
+        }
+        if socket_state.send_seq[send_direction] == u32::MAX {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let start = entry.next_chunk as usize * MAX_BINARY_PAYLOAD_BYTES;
+        let end = (start + MAX_BINARY_PAYLOAD_BYTES).min(payload.len());
+        let chunk = &payload.as_bytes()[start..end];
+        let final_chunk = entry.next_chunk + 1 == entry.chunk_count;
+        let transfer_direction = entry.permit.direction;
+        let chunk_index = entry.next_chunk;
+        let header = BinaryRecordHeader {
+            kind: entry.permit.kind,
+            record_type: BinaryRecordType::Data { final_chunk },
+            record_seq: socket_state.send_seq[send_direction],
+            gateway_epoch: socket_state.context.gateway_epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index,
+            chunk_count: entry.chunk_count,
+            total_bytes: entry.total_bytes,
+        };
+        let encoded = encode_binary_record_header(&header, chunk, transfer_direction)
+            .map_err(|_| TransferError::ProtocolViolation)?;
+        let mut staging = self.reserve_frame(socket, BINARY_RECORD_HEADER_BYTES + chunk.len())?;
+        let mut frame = Vec::new();
+        frame
+            .try_reserve_exact(BINARY_RECORD_HEADER_BYTES + chunk.len())
+            .map_err(|_| TransferError::AllocationFailed)?;
+        frame.extend_from_slice(&encoded);
+        frame.extend_from_slice(chunk);
+        staging.resize(frame.capacity())?;
+        let pending =
+            self.socket(socket).expect("socket exists").send_pending[send_direction].clone();
+        pending.store(true, Ordering::Relaxed);
+        self.socket_mut(socket).expect("socket exists").active[send_direction] = Some(index);
+        self.permits[index]
+            .as_mut()
+            .expect("permit exists")
+            .active_send = true;
+        Ok(PreparedTransferRecord {
+            socket,
+            transfer_id,
+            direction: transfer_direction,
+            record_seq: header.record_seq,
+            chunk_index,
+            record_type: BinaryRecordType::Data { final_chunk },
+            bytes: Zeroizing::new(frame),
+            _staging: staging,
+            pending,
+            committed: false,
+        })
+    }
+
+    pub fn outbound_record_bytes<'a>(&self, record: &'a PreparedTransferRecord) -> &'a [u8] {
+        record.bytes.as_slice()
+    }
+
+    /// A failed or uncertain transport write invalidates the socket and its
+    /// retained transfers; WIRE2 does not retry prepared payload bytes.
+    pub fn outbound_record_failed(
+        &mut self,
+        record: PreparedTransferRecord,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        self.close_connection(record.socket, now_ms)
+    }
+
+    pub fn outbound_record_sent(
+        &mut self,
+        mut record: PreparedTransferRecord,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        let index = self
+            .find_permit(record.socket, &record.transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        {
+            let entry = self.permits[index]
+                .as_ref()
+                .ok_or(TransferError::ProtocolViolation)?;
+            let expected_direction = match record.record_type {
+                BinaryRecordType::Ack => opposite_direction(entry.permit.direction),
+                BinaryRecordType::Data { .. } | BinaryRecordType::Cancel => record.direction,
+            };
+            let direction_index = direction_index(record.direction);
+            let socket_state = self
+                .socket(record.socket)
+                .ok_or(TransferError::UnknownConnection)?;
+            if record.direction != expected_direction
+                || socket_state.send_seq[direction_index] != record.record_seq
+                || !socket_state.send_pending[direction_index].load(Ordering::Relaxed)
+                || (record.record_type == BinaryRecordType::Ack
+                    && entry.state != PermitState::AckPending)
+                || (matches!(record.record_type, BinaryRecordType::Data { .. })
+                    && (entry.state != PermitState::CompleteAwaitingAck
+                        || entry.permit.direction != record.direction
+                        || entry.next_chunk != record.chunk_index))
+                || (record.record_type == BinaryRecordType::Cancel
+                    && entry.state == PermitState::AckSentAwaitingConsumer)
+            {
+                return Err(TransferError::ProtocolViolation);
+            }
+        }
+        let socket = self
+            .socket_mut(record.socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        let sequence = &mut socket.send_seq[direction_index(record.direction)];
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let data_direction = match record.record_type {
+            BinaryRecordType::Ack => {
+                let entry = self.permits[index].as_mut().expect("permit exists");
+                entry.state = PermitState::AckSentAwaitingConsumer;
+                Some(direction_index(entry.permit.direction))
+            }
+            BinaryRecordType::Data { .. } => {
+                self.permits[index]
+                    .as_mut()
+                    .expect("permit exists")
+                    .next_chunk += 1;
+                None
+            }
+            BinaryRecordType::Cancel => None,
+        };
+        let send_direction = direction_index(record.direction);
+        let socket = self.socket_mut(record.socket).expect("socket exists");
+        socket.send_pending[send_direction].store(false, Ordering::Relaxed);
+        if let Some(data_direction) = data_direction {
+            self.active_assemblers[data_direction] =
+                self.active_assemblers[data_direction].saturating_sub(1);
+            if let Some(socket) = self.socket_mut(record.socket) {
+                socket.active[data_direction] = None;
+            }
+        }
+        if matches!(
+            record.record_type,
+            BinaryRecordType::Data { final_chunk: true }
+        ) {
+            let data_direction = direction_index(record.direction);
+            self.socket_mut(record.socket)
+                .expect("socket exists")
+                .active[data_direction] = None;
+            self.permits[index]
+                .as_mut()
+                .expect("permit exists")
+                .active_send = false;
+        }
+        if record.record_type == BinaryRecordType::Cancel {
+            self.release_permit(index, now_ms)?;
+        }
+        record.committed = true;
+        Ok(())
+    }
+
+    /// Prepare the required ACK for a fully validated inbound transfer.
+    pub fn prepare_ack(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: CanonicalUuid,
+    ) -> Result<PreparedTransferRecord, TransferError> {
+        let index = self
+            .find_permit(socket, &transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.state != PermitState::AckPending {
+            return Err(TransferError::NotReady);
+        }
+        let send_direction = opposite_direction(entry.permit.direction);
+        let direction = direction_index(send_direction);
+        if socket_state.send_pending[direction].load(Ordering::Relaxed) {
+            return Err(TransferError::NotReady);
+        }
+        if socket_state.send_seq[direction] == u32::MAX {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let header = BinaryRecordHeader {
+            kind: entry.permit.kind,
+            record_type: BinaryRecordType::Ack,
+            record_seq: socket_state.send_seq[direction],
+            gateway_epoch: socket_state.context.gateway_epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let encoded = encode_binary_record_header(&header, &[], send_direction)
+            .map_err(|_| TransferError::ProtocolViolation)?;
+        let mut staging = self.reserve_frame(socket, encoded.len())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(encoded.len())
+            .map_err(|_| TransferError::AllocationFailed)?;
+        bytes.extend_from_slice(&encoded);
+        staging.resize(bytes.capacity())?;
+        let pending = self.socket(socket).expect("socket exists").send_pending[direction].clone();
+        pending.store(true, Ordering::Relaxed);
+        Ok(PreparedTransferRecord {
+            socket,
+            transfer_id,
+            direction: send_direction,
+            record_seq: header.record_seq,
+            chunk_index: 0,
+            record_type: BinaryRecordType::Ack,
+            bytes: Zeroizing::new(bytes),
+            _staging: staging,
+            pending,
+            committed: false,
+        })
+    }
+
+    /// Prepare a local cancellation record in either WIRE2 direction.
+    pub fn prepare_cancel(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: CanonicalUuid,
+        direction: TransferDirection,
+    ) -> Result<PreparedTransferRecord, TransferError> {
+        let index = self
+            .find_permit(socket, &transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.state == PermitState::AckSentAwaitingConsumer {
+            return Err(TransferError::NotReady);
+        }
+        let direction_slot = direction_index(direction);
+        if socket_state.send_pending[direction_slot].load(Ordering::Relaxed) {
+            return Err(TransferError::NotReady);
+        }
+        if socket_state.send_seq[direction_slot] == u32::MAX {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let header = BinaryRecordHeader {
+            kind: entry.permit.kind,
+            record_type: BinaryRecordType::Cancel,
+            record_seq: socket_state.send_seq[direction_slot],
+            gateway_epoch: socket_state.context.gateway_epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let encoded = encode_binary_record_header(&header, &[], direction)
+            .map_err(|_| TransferError::ProtocolViolation)?;
+        let mut staging = self.reserve_frame(socket, encoded.len())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(encoded.len())
+            .map_err(|_| TransferError::AllocationFailed)?;
+        bytes.extend_from_slice(&encoded);
+        staging.resize(bytes.capacity())?;
+        let pending =
+            self.socket(socket).expect("socket exists").send_pending[direction_slot].clone();
+        pending.store(true, Ordering::Relaxed);
+        Ok(PreparedTransferRecord {
+            socket,
+            transfer_id,
+            direction,
+            record_seq: header.record_seq,
+            chunk_index: 0,
+            record_type: BinaryRecordType::Cancel,
+            bytes: Zeroizing::new(bytes),
+            _staging: staging,
+            pending,
+            committed: false,
+        })
+    }
+
+    pub fn close_connection(
+        &mut self,
+        socket: TransferSocketId,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        let slot = self
+            .sockets
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|state| state.id == socket))
+            .ok_or(TransferError::UnknownConnection)?;
+        *slot = None;
+        for index in 0..MAX_PROCESS_PERMITS {
+            if self.permits[index]
+                .as_ref()
+                .is_some_and(|entry| entry.socket == socket)
+            {
+                self.release_permit(index, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn expire(&mut self, now_ms: u64) -> ExpirationBatch {
+        let mut expired = ExpirationBatch::new();
+        for slot in &mut self.tombstones {
+            if slot
+                .as_ref()
+                .is_some_and(|tombstone| tombstone.expires_ms <= now_ms)
+            {
+                *slot = None;
+            }
+        }
+        for index in 0..MAX_PROCESS_PERMITS {
+            let Some(entry) = self.permits[index].as_ref() else {
+                continue;
+            };
+            let absolute_expired = now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS;
+            let idle_expired = entry.state == PermitState::Assembling
+                && now_ms.saturating_sub(entry.last_progress_ms) >= ASSEMBLY_IDLE_TTL_MS;
+            if absolute_expired || idle_expired {
+                let event = ExpiredTransfer {
+                    transfer_id: entry.permit.transfer_id.clone(),
+                    kind: entry.permit.kind,
+                    consumer: entry.permit.consumer,
+                    request_id: entry.permit.request_id.clone(),
+                };
+                if self.release_permit(index, now_ms).is_ok() {
+                    expired.items[expired.len] = Some(event);
+                    expired.len += 1;
+                }
+            }
+        }
+        expired
+    }
+
+    /// Epoch or lease changes invalidate all permits on the socket before new
+    /// authority becomes active. Sequence counters reset only for a new epoch.
+    pub fn update_context(
+        &mut self,
+        socket: TransferSocketId,
+        context: TransferSocketContext,
+        now_ms: u64,
+    ) -> Result<usize, TransferError> {
+        let old = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?
+            .context
+            .clone();
+        if old == context {
+            return Ok(0);
+        }
+        if old.gateway_epoch != context.gateway_epoch {
+            self.close_connection(socket, now_ms)?;
+            return Err(TransferError::UnknownConnection);
+        }
+        let mut removed = 0;
+        for index in 0..MAX_PROCESS_PERMITS {
+            if self.permits[index]
+                .as_ref()
+                .is_some_and(|entry| entry.socket == socket)
+            {
+                self.release_permit(index, now_ms)?;
+                removed += 1;
+            }
+        }
+        let state = self
+            .socket_mut(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        state.context = context;
+        Ok(removed)
+    }
+
+    /// Invalidate transfers bound to a session generation that is no longer
+    /// current; `None` means the session is closed.
+    pub fn update_session_generation(
+        &mut self,
+        socket: TransferSocketId,
+        session_id: &CanonicalUuid,
+        current_generation: Option<u64>,
+        now_ms: u64,
+    ) -> Result<usize, TransferError> {
+        if self.socket(socket).is_none() {
+            return Err(TransferError::UnknownConnection);
+        }
+        let mut removed = 0;
+        for index in 0..MAX_PROCESS_PERMITS {
+            let invalid = self.permits[index].as_ref().is_some_and(|entry| {
+                entry.socket == socket
+                    && entry.permit.session.as_ref().is_some_and(|binding| {
+                        &binding.session_id == session_id
+                            && Some(binding.generation) != current_generation
+                    })
+            });
+            if invalid {
+                self.release_permit(index, now_ms)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn socket(&self, socket: TransferSocketId) -> Option<&SocketState> {
+        self.sockets
+            .iter()
+            .flatten()
+            .find(|state| state.id == socket)
+    }
+
+    fn socket_mut(&mut self, socket: TransferSocketId) -> Option<&mut SocketState> {
+        self.sockets
+            .iter_mut()
+            .flatten()
+            .find(|state| state.id == socket)
+    }
+
+    fn find_permit(&self, socket: TransferSocketId, transfer_id: &CanonicalUuid) -> Option<usize> {
+        self.permits.iter().position(|entry| {
+            entry.as_ref().is_some_and(|entry| {
+                entry.socket == socket && &entry.permit.transfer_id == transfer_id
+            })
+        })
+    }
+
+    fn preflight_transfer(
+        &self,
+        socket: TransferSocketId,
+        bytes: usize,
+    ) -> Result<(), TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if socket_state
+            .reserved_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes)
+            > MAX_CONNECTION_RESERVED_BYTES
+            || self
+                .reserved_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(bytes)
+                > MAX_PROCESS_RESERVED_BYTES
+        {
+            return Err(TransferError::ResourceLimit);
+        }
+        Ok(())
+    }
+
+    fn reserve_frame(
+        &self,
+        socket: TransferSocketId,
+        requested: usize,
+    ) -> Result<FrameReservation, TransferError> {
+        let state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        FrameReservation::reserve(
+            &self.frame_staging_bytes,
+            &state.frame_staging_bytes,
+            requested,
+        )
+    }
+
+    fn reserve_transfer(
+        &self,
+        socket: TransferSocketId,
+        bytes: usize,
+    ) -> Result<TransferReservation, TransferError> {
+        self.preflight_transfer(socket, bytes)?;
+        let connection = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?
+            .reserved_bytes
+            .clone();
+        self.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
+        connection.fetch_add(bytes, Ordering::Relaxed);
+        Ok(TransferReservation {
+            global: self.reserved_bytes.clone(),
+            connection,
+            bytes,
+        })
+    }
+
+    fn finish_assembly(&mut self, entry: &PermitEntry) -> Result<(), TransferError> {
+        if entry.state == PermitState::Assembling || entry.state == PermitState::AckPending {
+            let direction = direction_index(entry.permit.direction);
+            self.active_assemblers[direction] = self.active_assemblers[direction].saturating_sub(1);
+            if let Some(socket) = self.socket_mut(entry.socket) {
+                socket.active[direction] = None;
+            }
+        }
+        if entry.active_send {
+            let direction = direction_index(entry.permit.direction);
+            if let Some(socket) = self.socket_mut(entry.socket) {
+                socket.active[direction] = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_permit(&mut self, index: usize, now_ms: u64) -> Result<(), TransferError> {
+        let entry = self.permits[index]
+            .take()
+            .ok_or(TransferError::ProtocolViolation)?;
+        self.finish_assembly(&entry)?;
+        self.add_tombstone(entry.permit.transfer_id, now_ms)
+    }
+
+    fn add_tombstone(&mut self, id: CanonicalUuid, now_ms: u64) -> Result<(), TransferError> {
+        if self
+            .tombstones
+            .iter()
+            .flatten()
+            .any(|tombstone| tombstone.id == id)
+        {
+            return Err(TransferError::DuplicateTransferId);
+        }
+        let Some(slot) = self.tombstones.iter_mut().find(|slot| slot.is_none()) else {
+            return Err(TransferError::TombstoneLimit);
+        };
+        *slot = Some(Tombstone {
+            id,
+            expires_ms: now_ms.saturating_add(TOMBSTONE_TTL_MS),
+        });
+        Ok(())
+    }
+}
+
+fn direction_index(direction: TransferDirection) -> usize {
+    match direction {
+        TransferDirection::BrowserToGateway => 0,
+        TransferDirection::GatewayToBrowser => 1,
+    }
+}
+
+fn opposite_direction(direction: TransferDirection) -> TransferDirection {
+    match direction {
+        TransferDirection::BrowserToGateway => TransferDirection::GatewayToBrowser,
+        TransferDirection::GatewayToBrowser => TransferDirection::BrowserToGateway,
+    }
+}
+
+/// A one-record WebSocket staging buffer. It owns no retry copy of the full
+/// transfer and zeroizes even the bounded frame copy when dropped.
+pub struct PreparedTransferRecord {
+    socket: TransferSocketId,
+    transfer_id: CanonicalUuid,
+    direction: TransferDirection,
+    record_seq: u32,
+    chunk_index: u32,
+    record_type: BinaryRecordType,
+    bytes: Zeroizing<Vec<u8>>,
+    _staging: FrameReservation,
+    pending: Arc<AtomicBool>,
+    committed: bool,
+}
+
+impl Drop for PreparedTransferRecord {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.pending.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl fmt::Debug for PreparedTransferRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedTransferRecord")
+            .field("transfer_id", &self.transfer_id)
+            .field("direction", &self.direction)
+            .field("chunk_index", &self.chunk_index)
+            .field(
+                "bytes",
+                &format_args!("<redacted: {} bytes>", self.bytes.len()),
+            )
+            .finish()
+    }
 }
