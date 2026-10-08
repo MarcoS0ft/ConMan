@@ -252,6 +252,7 @@ async function main() {
   const safe = { baseUrl: args.base.origin, browser: path.basename(args.browser), startedAt: new Date().toISOString(), checks: {}, network: { responses: [] }, wire: { receivedKinds: latestSnapshots.receivedTypes } };
   const responseBodies = new Map();
   const ticketRequests = new Set();
+  const websocketStatuses = [];
   let expectedBuildId;
   let phase = 'chromium-start';
   try {
@@ -278,6 +279,9 @@ async function main() {
       if (!ticketRequests.has(requestId)) return;
       ticketRequests.delete(requestId);
       try { responseBodies.set('ticket', await cdp.send('Network.getResponseBody', { requestId })); } catch {}
+    });
+    cdp.on('Network.webSocketHandshakeResponseReceived', ({ response }) => {
+      websocketStatuses.push(response.status);
     });
     cdp.on('Network.webSocketFrameReceived', ({ response }) => {
       if (response.opcode === 2) latestSnapshots.push(response.payloadData, Date.now());
@@ -358,8 +362,10 @@ async function main() {
     if (typeof ticket !== 'string' || ticket.length < 16) throw new Error('Gateway ws-ticket response was invalid');
     ticketBody.body = '';
     responseBodies.delete('ticket');
-    const reuse = await evaluate(cdp, `new Promise(resolve=>{const s=new WebSocket(${JSON.stringify(new URL('/api/v1/ws', args.base).href).replace('http:', 'ws:').replace('https:', 'wss:')});let done=false;const finish=v=>{if(!done){done=true;resolve(v)}};const t=setTimeout(()=>{s.close();finish({opened:s.readyState!==0,timeout:true})},8000);s.onopen=()=>s.send(JSON.stringify({ticket:${JSON.stringify(ticket)},build_id:${JSON.stringify(manifestBuild)},schema:1}));s.onclose=e=>{clearTimeout(t);finish({opened:true,code:e.code,clean:e.wasClean})};s.onerror=()=>{};})`);
-    safe.checks.reusedTicketRejected = reuse.timeout !== true && (reuse.code === 1008 || reuse.code >= 4000 || reuse.opened === false);
+    const replayStatusIndex = websocketStatuses.length;
+    const reuse = await evaluate(cdp, `new Promise(resolve=>{const s=new WebSocket(${JSON.stringify(new URL('/api/v1/ws', args.base).href).replace('http:', 'ws:').replace('https:', 'wss:')});let done=false;let opened=false;const finish=v=>{if(!done){done=true;resolve(v)}};const t=setTimeout(()=>{s.close();finish({opened,timeout:true})},8000);s.onopen=()=>{opened=true;s.send(JSON.stringify({ticket:${JSON.stringify(ticket)},build_id:${JSON.stringify(manifestBuild)},schema:1}))};s.onclose=e=>{clearTimeout(t);finish({opened,code:e.code,clean:e.wasClean})};s.onerror=()=>{clearTimeout(t);finish({opened,error:true})}})`);
+    safe.checks.reusedTicketHandshakeStatus = websocketStatuses[replayStatusIndex] ?? null;
+    safe.checks.reusedTicketRejected = reuse.timeout !== true && (reuse.code === 1008 || reuse.code >= 4000 || (reuse.opened === false && reuse.error === true) || (safe.checks.reusedTicketHandshakeStatus !== null && safe.checks.reusedTicketHandshakeStatus !== 101));
     if (!safe.checks.reusedTicketRejected) throw new Error('Reused one-use ticket was not rejected');
     ticketJson.ticket = '';
 
