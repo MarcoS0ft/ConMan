@@ -46,6 +46,9 @@ impl SessionNetworkTarget {
         let Self::ApprovedAddresses(addresses) = self else {
             return Ok(());
         };
+        if port == 0 {
+            return Err(DestinationError::Denied);
+        }
         if addresses.is_empty() {
             return Err(DestinationError::Denied);
         }
@@ -83,7 +86,10 @@ impl AuthorizedDestination {
         normalized_host: String,
         addresses: Box<[SocketAddr]>,
     ) -> Result<Self, DestinationError> {
-        if normalized_host.is_empty() || addresses.is_empty() {
+        if normalized_host.is_empty()
+            || addresses.is_empty()
+            || addresses.iter().any(|address| address.port() == 0)
+        {
             return Err(DestinationError::Denied);
         }
         if addresses.len() > MAX_APPROVED_DESTINATION_ADDRESSES {
@@ -262,6 +268,22 @@ mod destination_tests {
         assert_eq!(
             authorized.into_network_target(),
             SessionNetworkTarget::ApprovedAddresses(vec![address].into_boxed_slice())
+        );
+    }
+
+    #[test]
+    fn approved_destination_rejects_zero_service_ports() {
+        let target = SessionNetworkTarget::ApprovedAddresses(
+            vec!["127.0.0.1:0".parse().unwrap()].into_boxed_slice(),
+        );
+        assert_eq!(target.validate_for_port(0), Err(DestinationError::Denied));
+        assert_eq!(target.validate_for_port(22), Err(DestinationError::Denied));
+        assert_eq!(
+            AuthorizedDestination::new(
+                "ssh.example.invalid".to_owned(),
+                vec!["127.0.0.1:0".parse().unwrap()].into_boxed_slice(),
+            ),
+            Err(DestinationError::Denied)
         );
     }
 }
