@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::session_registry::SessionOwner;
 use cm_core::application::NotificationDelivery;
 use cm_core::{
     AppNotification, Cell, Color, CursorShape as CoreCursorShape, GridSnapshot, SessionId,
@@ -46,13 +47,14 @@ pub(crate) enum TerminalStreamError {
     DuplicateSession,
     UnknownSession,
     StaleGeneration,
-    InvalidSequence,
+    SequenceExhausted,
     InvalidSurface,
     ResourceLimit,
     BudgetExceeded,
     NotReady,
     TransferMismatch,
     Closed,
+    BudgetMismatch,
 }
 
 /// Payload handoff for `TransferRegistry::queue_outbound_owned`.
@@ -73,6 +75,14 @@ impl TerminalTransferPayload {
 
     pub(crate) fn into_parts(self) -> (Vec<u8>, StagingCredit) {
         (self.bytes, self.credit)
+    }
+}
+
+impl TerminalSessionKey {
+    fn is_owned_by(&self, owner: SessionOwner) -> bool {
+        self.auth_session_id == owner.auth_session_id
+            && self.socket_instance == owner.socket_instance
+            && self.lease_generation == owner.lease_generation
     }
 }
 
@@ -107,8 +117,9 @@ struct PendingSurface {
     payload: Option<TerminalTransferPayload>,
     /// The C1 receipt is retained until the exact transfer ACK is validated.
     receipt: Option<NotificationDelivery>,
-    /// Counts the native snapshot's actual owned body capacity until its C1
-    /// receipt is settled, separately from the encoded transfer allocation.
+    /// Clone of the receipt's identity-deduplicated path credit for the exact
+    /// immutable surface Arc. It keeps that body charge paired with this
+    /// pending surface without reserving the same allocation a second time.
     _source_credit: StagingCredit,
     announced_at: Option<Instant>,
     queued: bool,
@@ -174,7 +185,6 @@ impl TerminalStreamRegistry {
     pub(crate) fn enqueue(
         &mut self,
         key: &TerminalSessionKey,
-        sequence: u64,
         transfer_id: CanonicalUuid,
         delivery: NotificationDelivery,
     ) -> Result<(), TerminalStreamError> {
@@ -183,9 +193,14 @@ impl TerminalStreamRegistry {
         if slot.closed {
             return Err(TerminalStreamError::Closed);
         }
-        if sequence == 0 || sequence <= slot.last_sequence {
-            return Err(TerminalStreamError::InvalidSequence);
-        }
+        let Some(sequence) = slot.last_sequence.checked_add(1) else {
+            // Stop producing immediately. The caller maps this typed error to
+            // native session cancellation and uses `close` to cancel any
+            // transfer that was already in flight.
+            slot.closed = true;
+            slot.latest.take();
+            return Err(TerminalStreamError::SequenceExhausted);
+        };
         let (session_id, generation) = match delivery.notification() {
             AppNotification::TerminalSurface {
                 session_id,
@@ -214,12 +229,10 @@ impl TerminalStreamRegistry {
         if slot.in_flight.is_some() {
             slot.latest.take();
         }
-        let source_credit = match delivery.notification() {
-            AppNotification::TerminalSurface { surface, .. } => {
-                reserve_grid_snapshot(&self.budget, surface)?
-            }
-            _ => return Err(TerminalStreamError::InvalidSurface),
-        };
+        let source_credit = delivery
+            .staging_credit()
+            .filter(|credit| credit.belongs_to(&self.budget))
+            .ok_or(TerminalStreamError::BudgetMismatch)?;
         let payload = match delivery.notification() {
             AppNotification::TerminalSurface { surface, .. } => {
                 encode_grid_snapshot(&self.budget, surface)?
@@ -248,12 +261,18 @@ impl TerminalStreamRegistry {
     /// Return the next unsent control announcement in round-robin order.
     /// The caller must invoke `announcement_sent` only after its actual
     /// awaited WebSocket write succeeds.
-    pub(crate) fn next_announcement(&mut self) -> Option<TerminalAnnouncement> {
+    pub(crate) fn next_announcement_for_owner(
+        &mut self,
+        owner: SessionOwner,
+    ) -> Option<TerminalAnnouncement> {
         for step in 0..MAX_SESSIONS {
             let index = (self.round_robin + step) % MAX_SESSIONS;
             let Some(slot) = self.slots[index].as_ref() else {
                 continue;
             };
+            if !slot.key.is_owned_by(owner) {
+                continue;
+            }
             let Some(pending) = slot.in_flight.as_ref() else {
                 continue;
             };
@@ -268,6 +287,19 @@ impl TerminalStreamRegistry {
             });
         }
         None
+    }
+
+    /// Whether this exact socket owner must close to settle a transfer whose
+    /// cancellation has been requested. A WIRE2 Cancel write alone is not a
+    /// settlement; only the transfer registry's release callback clears it.
+    pub(crate) fn has_pending_cancel_for_owner(&self, owner: SessionOwner) -> bool {
+        self.slots.iter().flatten().any(|slot| {
+            slot.key.is_owned_by(owner)
+                && slot
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|pending| pending.cancel_requested)
+        })
     }
 
     /// Start the ACK deadline after the notification really reaches the peer.
@@ -409,6 +441,46 @@ impl TerminalStreamRegistry {
         Ok(())
     }
 
+    /// Settle a peer-initiated cancellation only after the transfer registry
+    /// validates it and releases the exact queued payload permit. If this
+    /// generation is still live, return the same bounded resync/close action
+    /// used for a rejected transfer.
+    pub(crate) fn peer_transfer_cancelled(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_ref()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if !pending.queued || pending.payload.is_some() || &pending.transfer_id != transfer_id {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        slot.in_flight.take();
+        if slot.closed {
+            return Ok(None);
+        }
+        slot.failures = slot.failures.saturating_add(1);
+        if slot.failures >= MAX_RESYNC_FAILURES {
+            slot.closed = true;
+            slot.latest.take();
+            Ok(Some(TerminalRecoveryAction::CancelSession {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            }))
+        } else {
+            Self::promote_latest(slot);
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            }))
+        }
+    }
+
     /// Mark one exact generation closed and return the transfer cancellation
     /// the gateway must execute before dropping a queued payload's credit.
     pub(crate) fn close(
@@ -420,6 +492,16 @@ impl TerminalStreamRegistry {
             .ok_or(TerminalStreamError::UnknownSession)?;
         slot.closed = true;
         slot.latest.take();
+        if slot
+            .in_flight
+            .as_ref()
+            .is_some_and(|pending| !pending.queued)
+        {
+            // The encoded payload and notification are still private to this
+            // registry, so no TransferRegistry permit can refer to them.
+            slot.in_flight.take();
+            return Ok(None);
+        }
         let Some(pending) = slot.in_flight.as_mut() else {
             return Ok(None);
         };
@@ -532,33 +614,6 @@ fn encode_grid_snapshot(
     Ok(TerminalTransferPayload { bytes, credit })
 }
 
-/// Reserve the native snapshot's retained body using the allocation owners
-/// that stay reachable through `NotificationDelivery`. The budget deliberately
-/// charges every receipt independently; shared `Arc` pointer identity is not
-/// used to discount this conservative per-receipt accounting.
-fn reserve_grid_snapshot(
-    budget: &StreamStagingBudget,
-    grid: &GridSnapshot,
-) -> Result<StagingCredit, TerminalStreamError> {
-    let cells_bytes = grid
-        .cells
-        .capacity()
-        .checked_mul(std::mem::size_of::<Cell>())
-        .ok_or(TerminalStreamError::ResourceLimit)?;
-    let grapheme_bytes = grid.cells.iter().try_fold(0usize, |total, cell| {
-        total
-            .checked_add(cell.grapheme.capacity())
-            .ok_or(TerminalStreamError::ResourceLimit)
-    })?;
-    let actual = std::mem::size_of::<GridSnapshot>()
-        .checked_add(cells_bytes)
-        .and_then(|n| n.checked_add(grapheme_bytes))
-        .ok_or(TerminalStreamError::ResourceLimit)?;
-    let mut reservation = budget.try_reserve(actual).map_err(map_budget_error)?;
-    reservation.reconcile(actual).map_err(map_budget_error)?;
-    Ok(reservation.commit())
-}
-
 fn snapshot_upper_bound(grid: &GridSnapshot) -> Result<usize, TerminalStreamError> {
     let rows = grid.size.rows;
     let cols = grid.size.cols;
@@ -641,7 +696,9 @@ mod tests {
 
     use cm_core::application::NotificationBudget;
     use cm_core::terminal::TerminalEngine;
-    use cm_core::{AppNotification, CellAttrs, CursorState, TerminalOptions, TerminalSize};
+    use cm_core::{
+        AppNotification, CellAttrs, CursorState, StagedArc, TerminalOptions, TerminalSize,
+    };
     use cm_web_protocol::{
         CursorShape, TerminalCell, TerminalColor, TerminalSnapshot, decode_terminal_snapshot,
         encode_terminal_snapshot,
@@ -655,6 +712,14 @@ mod tests {
             lease_generation: 9,
             wire_session_id: CanonicalUuid(Uuid::from_u128(0x202 + socket_instance as u128)),
             session_generation: generation,
+        }
+    }
+
+    fn owner(key: &TerminalSessionKey) -> SessionOwner {
+        SessionOwner {
+            auth_session_id: key.auth_session_id,
+            socket_instance: key.socket_instance,
+            lease_generation: key.lease_generation,
         }
     }
 
@@ -702,6 +767,7 @@ mod tests {
 
     fn grid_owned_capacity(grid: &GridSnapshot) -> usize {
         std::mem::size_of::<GridSnapshot>()
+            + 2 * std::mem::size_of::<usize>()
             + grid.cells.capacity() * std::mem::size_of::<Cell>()
             + grid
                 .cells
@@ -721,6 +787,22 @@ mod tests {
                 session_generation: generation,
                 surface: Arc::new(grid()),
             })
+            .unwrap()
+    }
+
+    fn staged_delivery(
+        budget: &NotificationBudget,
+        staging: &StreamStagingBudget,
+        id: SessionId,
+        generation: u64,
+    ) -> NotificationDelivery {
+        let surface = grid();
+        let credit = staging
+            .try_reserve(grid_owned_capacity(&surface))
+            .unwrap()
+            .commit();
+        budget
+            .prepare_staged_surface(id, generation, StagedArc::new(surface, credit))
             .unwrap()
     }
 
@@ -783,20 +865,30 @@ mod tests {
     #[test]
     fn native_surface_maps_borrowed_and_credit_survives_until_ack_owner_drops_it() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(1, 4);
         let session_id = SessionId(7);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
         stream.register(key.clone(), session_id).unwrap();
-        stream
-            .enqueue(
-                &key,
-                1,
-                transfer_id(1),
-                delivery(&notifications, session_id, 4),
-            )
+        let notification_baseline = notifications.retained_bytes();
+        let surface = grid();
+        let surface_bytes = grid_owned_capacity(&surface);
+        let credit = staging.try_reserve(surface_bytes).unwrap().commit();
+        let receipt = notifications
+            .prepare_staged_surface(session_id, 4, StagedArc::new(surface, credit))
             .unwrap();
-        let announcement = stream.next_announcement().unwrap();
+        let body_credit = receipt.staging_credit().unwrap();
+        assert!(body_credit.belongs_to(&staging));
+        assert_eq!(body_credit.bytes(), surface_bytes);
+        let receipt_bytes = notifications
+            .retained_bytes()
+            .checked_sub(notification_baseline)
+            .unwrap();
+        let inline_bytes = receipt_bytes.checked_sub(body_credit.bytes()).unwrap();
+        assert!(inline_bytes > 0);
+        assert_eq!(staging.used_bytes(), body_credit.bytes() + inline_bytes);
+        stream.enqueue(&key, transfer_id(1), receipt).unwrap();
+        let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
         assert_eq!(announcement.surface_sequence, 1);
         assert_eq!(announcement.key, key);
         let sent_at = Instant::now();
@@ -805,8 +897,10 @@ mod tests {
         let (wire, credit) = payload.into_parts();
         assert_eq!(wire, encode_terminal_snapshot(&expected_grid()).unwrap());
         assert_eq!(credit.bytes(), wire.capacity());
-        let source_bytes = grid_owned_capacity(&grid());
-        assert_eq!(staging.used_bytes(), source_bytes + wire.capacity());
+        assert_eq!(
+            staging.used_bytes(),
+            body_credit.bytes() + inline_bytes + credit.bytes()
+        );
         assert_eq!(notifications.retained_records(), 1);
 
         // This call represents TransferRegistry's validated Acknowledged
@@ -814,28 +908,30 @@ mod tests {
         // permit releases the moved allocation.
         stream.acknowledged(&key, &transfer_id(1)).unwrap();
         assert_eq!(notifications.retained_records(), 0);
-        assert_eq!(staging.used_bytes(), wire.capacity());
-        drop((wire, credit));
+        assert_eq!(staging.used_bytes(), body_credit.bytes() + credit.bytes());
+        drop((wire, credit, body_credit));
         assert_eq!(staging.used_bytes(), 0);
     }
 
     #[test]
     fn rejected_transfer_queue_releases_receipt_and_reports_exact_resync() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(4, 10);
         let session_id = SessionId(44);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
         stream.register(key.clone(), session_id).unwrap();
-        stream
-            .enqueue(
-                &key,
-                1,
-                transfer_id(200),
-                delivery(&notifications, session_id, 10),
-            )
+        let notification_baseline = notifications.retained_bytes();
+        let receipt = staged_delivery(&notifications, &staging, session_id, 10);
+        let receipt_bytes = notifications
+            .retained_bytes()
+            .checked_sub(notification_baseline)
             .unwrap();
-        let announcement = stream.next_announcement().unwrap();
+        assert_eq!(staging.used_bytes(), receipt_bytes);
+        let body_credit = receipt.staging_credit().unwrap();
+        assert_eq!(staging.used_bytes(), receipt_bytes);
+        stream.enqueue(&key, transfer_id(200), receipt).unwrap();
+        let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
         stream
             .announcement_sent(&announcement, Instant::now())
             .unwrap();
@@ -844,14 +940,13 @@ mod tests {
             .unwrap();
         let (bytes, credit) = payload.into_parts();
         let capacity = bytes.capacity();
-        let source_bytes = grid_owned_capacity(&grid());
-        assert_eq!(staging.used_bytes(), source_bytes + capacity);
+        assert_eq!(staging.used_bytes(), receipt_bytes + capacity);
 
         // Models a queue API which consumes and drops a rejected payload. The
         // module then releases the matching delivery receipt without waiting
         // for a browser ACK that can never arrive.
         drop((bytes, credit));
-        assert_eq!(staging.used_bytes(), source_bytes);
+        assert_eq!(staging.used_bytes(), receipt_bytes);
         assert_eq!(
             stream.transfer_rejected(&key, &transfer_id(200)),
             Ok(Some(TerminalRecoveryAction::ResyncSurface {
@@ -859,14 +954,16 @@ mod tests {
                 generation: 10,
             }))
         );
-        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(staging.used_bytes(), body_credit.bytes());
         assert_eq!(notifications.retained_records(), 0);
+        drop(body_credit);
+        assert_eq!(staging.used_bytes(), 0);
     }
 
     #[test]
     fn one_in_flight_and_one_replaceable_latest_preserve_exact_surface_sequence() {
         let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(2, 8);
         let session_id = SessionId(22);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
@@ -875,12 +972,11 @@ mod tests {
         stream
             .enqueue(
                 &key,
-                1,
                 transfer_id(10),
-                delivery(&notifications, session_id, 8),
+                staged_delivery(&notifications, &staging, session_id, 8),
             )
             .unwrap();
-        let first = stream.next_announcement().unwrap();
+        let first = stream.next_announcement_for_owner(owner(&key)).unwrap();
         stream.announcement_sent(&first, Instant::now()).unwrap();
         let first_payload = stream
             .take_transfer_payload(&key, &transfer_id(10))
@@ -890,25 +986,23 @@ mod tests {
         stream
             .enqueue(
                 &key,
-                2,
                 transfer_id(11),
-                delivery(&notifications, session_id, 8),
+                staged_delivery(&notifications, &staging, session_id, 8),
             )
             .unwrap();
         let after_second = staging.used_bytes();
         stream
             .enqueue(
                 &key,
-                3,
                 transfer_id(12),
-                delivery(&notifications, session_id, 8),
+                staged_delivery(&notifications, &staging, session_id, 8),
             )
             .unwrap();
         assert_eq!(staging.used_bytes(), after_second);
         assert_eq!(notifications.retained_records(), 2);
 
         stream.acknowledged(&key, &transfer_id(10)).unwrap();
-        let latest = stream.next_announcement().unwrap();
+        let latest = stream.next_announcement_for_owner(owner(&key)).unwrap();
         assert_eq!(latest.surface_sequence, 3);
         assert_eq!(latest.transfer_id, transfer_id(12));
         stream.announcement_sent(&latest, Instant::now()).unwrap();
@@ -920,13 +1014,13 @@ mod tests {
         assert_eq!(notifications.retained_records(), 0);
         drop((first_bytes, first_credit, latest_bytes, latest_credit));
         assert_eq!(staging.used_bytes(), 0);
-        assert!(stream.next_announcement().is_none());
+        assert!(stream.next_announcement_for_owner(owner(&key)).is_none());
     }
 
     #[test]
     fn close_invalidates_selected_announcement_and_delayed_payload_take() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(8, 17);
         let session_id = SessionId(88);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
@@ -934,37 +1028,33 @@ mod tests {
         stream
             .enqueue(
                 &key,
-                1,
                 transfer_id(801),
-                delivery(&notifications, session_id, 17),
+                staged_delivery(&notifications, &staging, session_id, 17),
             )
             .unwrap();
-        let stale = stream.next_announcement().unwrap();
+        let stale = stream.next_announcement_for_owner(owner(&key)).unwrap();
         let held = staging.used_bytes();
         assert!(held > 0);
 
-        assert!(matches!(
-            stream.close(&key),
-            Ok(Some(TerminalRecoveryAction::CancelTransfer { .. }))
-        ));
+        assert_eq!(stream.close(&key), Ok(None));
         assert_eq!(
             stream.announcement_sent(&stale, Instant::now()),
-            Err(TerminalStreamError::Closed)
+            Err(TerminalStreamError::NotReady)
         );
         assert!(matches!(
             stream.take_transfer_payload(&key, &transfer_id(801)),
             Err(TerminalStreamError::Closed)
         ));
-        assert_eq!(staging.used_bytes(), held);
-        stream.transfer_cancelled(&key, &transfer_id(801)).unwrap();
+        assert!(held > 0);
         assert_eq!(staging.used_bytes(), 0);
         assert_eq!(notifications.retained_records(), 0);
+        stream.unregister(&key).unwrap();
     }
 
     #[test]
     fn timeout_invalidates_delayed_payload_take_until_transfer_settles() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(9, 18);
         let session_id = SessionId(99);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
@@ -972,12 +1062,11 @@ mod tests {
         stream
             .enqueue(
                 &key,
-                1,
                 transfer_id(901),
-                delivery(&notifications, session_id, 18),
+                staged_delivery(&notifications, &staging, session_id, 18),
             )
             .unwrap();
-        let announcement = stream.next_announcement().unwrap();
+        let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
         let sent_at = Instant::now();
         stream.announcement_sent(&announcement, sent_at).unwrap();
         let held = staging.used_bytes();
@@ -999,7 +1088,7 @@ mod tests {
     #[test]
     fn rejected_queue_after_close_releases_without_recovering_closed_session() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(10, 19);
         let session_id = SessionId(100);
         let mut stream = TerminalStreamRegistry::new(staging.clone());
@@ -1007,12 +1096,11 @@ mod tests {
         stream
             .enqueue(
                 &key,
-                1,
                 transfer_id(1001),
-                delivery(&notifications, session_id, 19),
+                staged_delivery(&notifications, &staging, session_id, 19),
             )
             .unwrap();
-        let announcement = stream.next_announcement().unwrap();
+        let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
         stream
             .announcement_sent(&announcement, Instant::now())
             .unwrap();
@@ -1033,7 +1121,7 @@ mod tests {
     #[test]
     fn actor_slot_limit_and_stale_generation_are_enforced() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let mut stream = TerminalStreamRegistry::new(staging);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
         for index in 0..MAX_SESSIONS {
             stream
                 .register(key(index as u64, 1), SessionId(index as u64))
@@ -1047,9 +1135,12 @@ mod tests {
         assert_eq!(
             stream.enqueue(
                 &key(0, 1),
-                1,
                 transfer_id(50),
-                delivery(&NotificationBudget::new(), SessionId(0), 2),
+                delivery(
+                    &NotificationBudget::with_stream_staging_budget(staging.clone()),
+                    SessionId(0),
+                    2
+                ),
             ),
             Err(TerminalStreamError::StaleGeneration)
         );
@@ -1057,26 +1148,188 @@ mod tests {
     }
 
     #[test]
+    fn surface_receipt_must_carry_credit_from_the_registry_budget() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let other_staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(other_staging.clone());
+        let key = key(11, 20);
+        let session_id = SessionId(111);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+
+        assert_eq!(
+            stream.enqueue(
+                &key,
+                transfer_id(1101),
+                delivery(&notifications, session_id, 20),
+            ),
+            Err(TerminalStreamError::BudgetMismatch)
+        );
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(other_staging.used_bytes(), 0);
+        assert_eq!(notifications.retained_records(), 0);
+    }
+
+    #[test]
+    fn announcements_are_filtered_to_exact_socket_owner() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let first_key = key(12, 21);
+        let second_key = key(13, 22);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(first_key.clone(), SessionId(121)).unwrap();
+        stream.register(second_key.clone(), SessionId(131)).unwrap();
+        stream
+            .enqueue(
+                &first_key,
+                transfer_id(1201),
+                staged_delivery(&notifications, &staging, SessionId(121), 21),
+            )
+            .unwrap();
+        stream
+            .enqueue(
+                &second_key,
+                transfer_id(1301),
+                staged_delivery(&notifications, &staging, SessionId(131), 22),
+            )
+            .unwrap();
+
+        let first = stream
+            .next_announcement_for_owner(owner(&first_key))
+            .unwrap();
+        assert_eq!(first.key, first_key);
+        let first_owner = owner(&first_key);
+        stream.announcement_sent(&first, Instant::now()).unwrap();
+        assert!(stream.next_announcement_for_owner(first_owner).is_none());
+        let second = stream
+            .next_announcement_for_owner(owner(&second_key))
+            .unwrap();
+        assert_eq!(second.key, second_key);
+    }
+
+    #[test]
+    fn pending_cancel_is_visible_only_to_exact_owner_until_transfer_settles() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let first_key = key(15, 24);
+        let other_key = key(16, 25);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(first_key.clone(), SessionId(151)).unwrap();
+        stream.register(other_key.clone(), SessionId(161)).unwrap();
+        stream
+            .enqueue(
+                &first_key,
+                transfer_id(1501),
+                staged_delivery(&notifications, &staging, SessionId(151), 24),
+            )
+            .unwrap();
+        let announcement = stream
+            .next_announcement_for_owner(owner(&first_key))
+            .unwrap();
+        stream
+            .announcement_sent(&announcement, Instant::now())
+            .unwrap();
+        drop(
+            stream
+                .take_transfer_payload(&first_key, &transfer_id(1501))
+                .unwrap(),
+        );
+
+        assert!(stream.close(&first_key).unwrap().is_some());
+        assert!(stream.has_pending_cancel_for_owner(owner(&first_key)));
+        assert!(!stream.has_pending_cancel_for_owner(owner(&other_key)));
+
+        stream
+            .transfer_cancelled(&first_key, &transfer_id(1501))
+            .unwrap();
+        assert!(!stream.has_pending_cancel_for_owner(owner(&first_key)));
+        stream.unregister(&first_key).unwrap();
+    }
+
+    #[test]
+    fn validated_peer_cancel_settles_exact_queued_transfer_and_requests_resync() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let key = key(17, 26);
+        let session_id = SessionId(171);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                transfer_id(1701),
+                staged_delivery(&notifications, &staging, session_id, 26),
+            )
+            .unwrap();
+        let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
+        stream
+            .announcement_sent(&announcement, Instant::now())
+            .unwrap();
+        let payload = stream
+            .take_transfer_payload(&key, &transfer_id(1701))
+            .unwrap();
+        drop(payload);
+
+        assert_eq!(
+            stream.peer_transfer_cancelled(&key, &transfer_id(1701)),
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id,
+                generation: 26,
+            }))
+        );
+        assert_eq!(notifications.retained_records(), 0);
+        assert!(stream.next_announcement_for_owner(owner(&key)).is_none());
+    }
+
+    #[test]
+    fn sequence_exhaustion_closes_slot_without_wrapping() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let key = key(14, 23);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), SessionId(141)).unwrap();
+        stream.slot_mut(&key).unwrap().last_sequence = u64::MAX;
+
+        assert_eq!(
+            stream.enqueue(
+                &key,
+                transfer_id(1401),
+                staged_delivery(&notifications, &staging, SessionId(141), 23),
+            ),
+            Err(TerminalStreamError::SequenceExhausted)
+        );
+        assert!(stream.next_announcement_for_owner(owner(&key)).is_none());
+        assert_eq!(
+            stream.enqueue(
+                &key,
+                transfer_id(1402),
+                staged_delivery(&notifications, &staging, SessionId(141), 23),
+            ),
+            Err(TerminalStreamError::Closed)
+        );
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(notifications.retained_records(), 0);
+    }
+
+    #[test]
     fn timeout_returns_exact_cancel_and_resync_then_exact_session_cancel() {
         let staging = StreamStagingBudget::with_limit(1024 * 1024);
-        let notifications = NotificationBudget::new();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let key = key(3, 6);
         let session_id = SessionId(33);
-        let mut stream = TerminalStreamRegistry::new(staging);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
         stream.register(key.clone(), session_id).unwrap();
         let origin = Instant::now();
         for failure in 1..=MAX_RESYNC_FAILURES {
-            let sequence = u64::from(failure);
             let id = transfer_id(100 + u128::from(failure));
             stream
                 .enqueue(
                     &key,
-                    sequence,
                     id.clone(),
-                    delivery(&notifications, session_id, 6),
+                    staged_delivery(&notifications, &staging, session_id, 6),
                 )
                 .unwrap();
-            let announcement = stream.next_announcement().unwrap();
+            let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
             stream.announcement_sent(&announcement, origin).unwrap();
             let payload = stream.take_transfer_payload(&key, &id).unwrap();
             let actions = stream.timeouts(origin + ACK_TIMEOUT);
