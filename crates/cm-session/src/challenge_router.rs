@@ -439,8 +439,11 @@ impl SessionChallengeRouter {
             }
         }
 
-        let timeout = Duration::from_millis(SESSION_CHALLENGE_TTL_MS);
-        match reply_rx.recv_timeout(timeout) {
+        let remaining = expires_at_ms.saturating_sub(inner.clock.now_ms());
+        if remaining == 0 {
+            return SessionChallengeRouter::expire_waiter(inner, id, &reply_rx);
+        }
+        match reply_rx.recv_timeout(Duration::from_millis(remaining)) {
             Ok(reply) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = inner
@@ -501,6 +504,32 @@ impl SessionChallengeRouter {
                 } else {
                     reply_rx.try_recv().ok()
                 }
+            }
+        }
+    }
+
+    fn expire_waiter(
+        inner: &Arc<Inner>,
+        id: ChallengeId,
+        reply_rx: &Receiver<DriverReply>,
+    ) -> Option<DriverReply> {
+        // A response admitted before the deadline may already be queued even
+        // if this thread was descheduled until after the absolute expiry.
+        if let Ok(reply) = reply_rx.try_recv() {
+            return Some(reply);
+        }
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active.as_ref().is_some_and(|active| active.id == id) {
+            let active = state.active.take().expect("active id was checked");
+            record(&mut state, id, ChallengeOutcome::Expired);
+            Some(default_reply(active.expected))
+        } else {
+            match find_outcome(&state, id) {
+                Some(ChallengeOutcome::Answered) => reply_rx.try_recv().ok(),
+                Some(ChallengeOutcome::Expired | ChallengeOutcome::Cancelled) | None => None,
             }
         }
     }
@@ -646,6 +675,18 @@ mod tests {
     impl ChallengeClock for TestClock {
         fn now_ms(&self) -> u64 {
             self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ExpiresBeforeFirstWaitClock(AtomicU64);
+
+    impl ChallengeClock for ExpiresBeforeFirstWaitClock {
+        fn now_ms(&self) -> u64 {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                0
+            } else {
+                SESSION_CHALLENGE_TTL_MS
+            }
         }
     }
 
@@ -945,6 +986,38 @@ mod tests {
         assert_eq!(driver.join().unwrap(), HostKeyDecision::Reject);
         assert_eq!(cancelled.0, 2);
         assert!(router.is_closed());
+    }
+
+    #[test]
+    fn deadline_elapsed_before_initial_wait_expires_without_waiting_another_ttl() {
+        let router = SessionChallengeRouter::new(
+            SessionId(9),
+            3,
+            Arc::new(ChallengeIdAllocator::default()),
+            Arc::new(ExpiresBeforeFirstWaitClock(AtomicU64::new(0))),
+        );
+        let verifier = router.host_key_verifier();
+        let (result_tx, result_rx) = mpsc::channel();
+        let driver = thread::spawn(move || {
+            let result = verifier.decide(&host_info());
+            let _ = result_tx.send(result);
+        });
+
+        let completed_before_close = matches!(
+            result_rx.recv_timeout(Duration::from_millis(250)),
+            Ok(HostKeyDecision::Reject)
+        );
+        if !completed_before_close {
+            // Let the pre-fix implementation escape its full fresh TTL so
+            // this regression fails promptly instead of leaving a thread
+            // blocked for two minutes.
+            router.close();
+        }
+        driver.join().unwrap();
+        assert!(
+            completed_before_close,
+            "driver waited after its absolute challenge deadline"
+        );
     }
 
     #[test]
