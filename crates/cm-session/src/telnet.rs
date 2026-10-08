@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use cm_core::SessionCancelHandle;
 use cm_core::TelnetSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::{LatestReceiver, latest_channel};
@@ -176,10 +177,8 @@ pub struct TelnetTerminalSession {
     admission: AdmissionProducer,
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
-    shutdown_tx: watch::Sender<bool>,
-    shutdown_flag: Arc<AtomicBool>,
-    remote: RemoteSender,
     response_limit: Arc<AtomicBool>,
+    cancellation: SessionCancelHandle,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     driver_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -206,6 +205,18 @@ impl TelnetTerminalSession {
         let out_credits = OutputCredits::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let cancel_admission = admission.clone();
+        let cancel_remote = remote.clone();
+        let cancel_shutdown = shutdown_tx.clone();
+        let cancel_flag = Arc::clone(&shutdown_flag);
+        let cancel_control = control_tx.clone();
+        let cancellation = SessionCancelHandle::new(move || {
+            cancel_admission.close();
+            cancel_remote.close();
+            cancel_flag.store(true, Ordering::Release);
+            let _ = cancel_shutdown.send(true);
+            let _ = cancel_control.try_send(Msg::Shutdown);
+        });
         let owner_remote = remote.clone();
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let response_limit = Arc::new(AtomicBool::new(false));
@@ -296,10 +307,8 @@ impl TelnetTerminalSession {
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
-            shutdown_tx,
-            shutdown_flag,
-            remote,
             response_limit,
+            cancellation,
             owner_handle: Mutex::new(Some(owner_handle)),
             driver_handle: Mutex::new(Some(driver_handle)),
         })
@@ -327,8 +336,7 @@ impl TelnetTerminalSession {
                     &self.status,
                     SessionStatus::Failed(CONTROL_OVERLOAD_REASON.to_owned()),
                 );
-                self.shutdown_flag.store(true, Ordering::Release);
-                let _ = self.shutdown_tx.send(true);
+                self.cancellation.cancel();
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -338,11 +346,7 @@ impl TelnetTerminalSession {
 
 impl Drop for TelnetTerminalSession {
     fn drop(&mut self) {
-        self.admission.close();
-        self.remote.close();
-        self.shutdown_flag.store(true, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.control_tx.try_send(Msg::Shutdown);
+        self.cancellation.cancel();
     }
 }
 
@@ -363,10 +367,7 @@ impl Session for TelnetTerminalSession {
     }
 
     fn shutdown(&self) {
-        self.admission.close();
-        self.remote.close();
-        self.shutdown_flag.store(true, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
+        self.cancellation.cancel();
         if let Some(handle) = self
             .driver_handle
             .lock()
@@ -375,7 +376,6 @@ impl Session for TelnetTerminalSession {
         {
             let _ = handle.join();
         }
-        let _ = self.control_tx.send(Msg::Shutdown);
         if let Some(handle) = self
             .owner_handle
             .lock()
@@ -389,6 +389,10 @@ impl Session for TelnetTerminalSession {
         {
             *status = SessionStatus::Disconnected;
         }
+    }
+
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
@@ -683,15 +687,26 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (admission, _admission_rx) = admission::channel();
         let (remote, _remote_rx) = remote::channel();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let cancel_admission = admission.clone();
+        let cancel_remote = remote.clone();
+        let cancel_shutdown = shutdown_tx.clone();
+        let cancel_flag = Arc::clone(&shutdown_flag);
+        let cancel_control = control_tx.clone();
+        let cancellation = SessionCancelHandle::new(move || {
+            cancel_admission.close();
+            cancel_remote.close();
+            cancel_flag.store(true, Ordering::Release);
+            let _ = cancel_shutdown.send(true);
+            let _ = cancel_control.try_send(Msg::Shutdown);
+        });
         let session = TelnetTerminalSession {
             control_tx,
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status: Arc::new(Mutex::new(SessionStatus::Connected)),
-            shutdown_tx,
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            remote,
             response_limit: Arc::new(AtomicBool::new(false)),
+            cancellation,
             owner_handle: Mutex::new(None),
             driver_handle: Mutex::new(None),
         };
@@ -712,7 +727,7 @@ mod tests {
             SessionStatus::Failed(CONTROL_OVERLOAD_REASON.to_owned())
         );
         assert!(*shutdown_rx.borrow());
-        assert!(session.shutdown_flag.load(Ordering::Acquire));
+        assert!(session.cancel_handle().is_cancelled());
         assert!(matches!(control_rx.try_recv(), Ok(Msg::SetScroll(1))));
     }
 

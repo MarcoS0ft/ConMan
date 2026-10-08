@@ -51,8 +51,8 @@ pub use session::{
     AdmissionResult, ClipboardPublishResult, ClipboardSnapshot, ExitStatus, FailedSession,
     FrameUpdate, LocalClipboardRevision, RdpClipboardCommand, RdpClipboardEvent, RdpCursor,
     RdpInputEvent, RdpMouseButton, RemoteClipboardContent, RemoteClipboardRevision, Session,
-    SessionCommand, SessionCommandKind, SessionEndpointId, SessionInput, SessionKind,
-    SessionStatus, Surface,
+    SessionCancelHandle, SessionCommand, SessionCommandKind, SessionEndpointId, SessionInput,
+    SessionKind, SessionStatus, Surface,
 };
 pub use session_ports::{SessionProvider, SessionSetupError, TerminalOptions};
 pub use settings::{

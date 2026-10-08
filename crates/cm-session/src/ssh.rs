@@ -21,9 +21,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use cm_core::Secret;
-use cm_core::TerminalOptions;
 use cm_core::latest::latest_channel;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
+use cm_core::{SessionCancelHandle, TerminalOptions};
 #[cfg(test)]
 use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::known_hosts::{check_known_hosts_path, known_host_keys_path};
@@ -415,14 +415,13 @@ impl Transport for SshTransport {
 pub struct SshTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
-    remote: RemoteSender,
     response_limit: Arc<std::sync::atomic::AtomicBool>,
+    cancellation: SessionCancelHandle,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     driver_handle: Mutex<Option<JoinHandle<()>>>,
-    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SshTerminalSession {
@@ -451,6 +450,16 @@ impl SshTerminalSession {
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
         let out_credits = OutputCredits::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cancel_admission = admission.clone();
+        let cancel_remote = remote.clone();
+        let cancel_shutdown = shutdown_tx.clone();
+        let cancel_control = control_tx.clone();
+        let cancellation = SessionCancelHandle::new(move || {
+            cancel_admission.close();
+            cancel_remote.close();
+            let _ = cancel_shutdown.send(true);
+            let _ = cancel_control.send(Msg::Shutdown);
+        });
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let response_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let start = Instant::now();
@@ -543,13 +552,12 @@ impl SshTerminalSession {
         Ok(Self {
             control_tx,
             admission,
-            remote,
             response_limit,
+            cancellation,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
             owner_handle: Mutex::new(Some(owner_handle)),
             driver_handle: Mutex::new(Some(driver_handle)),
-            shutdown_tx,
         })
     }
 }
@@ -573,10 +581,7 @@ impl Drop for SshTerminalSession {
         if already_done {
             return;
         }
-        self.admission.close();
-        self.remote.close();
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.control_tx.send(Msg::Shutdown);
+        self.cancellation.cancel();
     }
 }
 
@@ -606,10 +611,7 @@ impl Session for SshTerminalSession {
     }
 
     fn shutdown(&self) {
-        self.admission.close();
-        self.remote.close();
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.control_tx.send(Msg::Shutdown);
+        self.cancellation.cancel();
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
         }
@@ -621,6 +623,10 @@ impl Session for SshTerminalSession {
         {
             *s = SessionStatus::Disconnected;
         }
+    }
+
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {

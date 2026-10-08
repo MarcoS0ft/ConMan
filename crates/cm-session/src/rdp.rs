@@ -107,8 +107,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::admission::AdmittedCommand;
 use crate::admission::{self, AdmissionProducer};
-use cm_core::RdpSettings;
 use cm_core::latest::{LatestSender, latest_channel};
+use cm_core::{RdpSettings, SessionCancelHandle};
 
 use crate::session::{
     FrameUpdate, RdpInputEvent, RdpMouseButton, Session, SessionInput, SessionStatus, Surface,
@@ -445,8 +445,8 @@ pub struct RdpSession {
     surface: Surface,
     cursor: Arc<CursorMailbox>,
     status: Arc<Mutex<SessionStatus>>,
-    cmd_tx: UnboundedSender<RdpCmd>,
     admission: AdmissionProducer,
+    cancellation: SessionCancelHandle,
     admission_pump: Mutex<Option<JoinHandle<()>>>,
     driver: Mutex<Option<JoinHandle<()>>>,
     clipboard_events: Arc<ClipboardEventMailbox>,
@@ -472,6 +472,12 @@ impl RdpSession {
         let (frame_tx, frame_rx) = latest_channel::<FrameUpdate>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<RdpCmd>();
         let (admission, admission_rx) = admission::channel();
+        let cancel_admission = admission.clone();
+        let cancel_commands = cmd_tx.clone();
+        let cancellation = SessionCancelHandle::new(move || {
+            cancel_admission.close();
+            let _ = cancel_commands.send(RdpCmd::Shutdown);
+        });
         let pump_tx = cmd_tx.clone();
         let admission_pump = thread::Builder::new()
             .name("rdp-admission".to_owned())
@@ -536,8 +542,8 @@ impl RdpSession {
             surface: Surface::Framebuffer(frame_rx),
             cursor,
             status,
-            cmd_tx,
             admission,
+            cancellation,
             admission_pump: Mutex::new(Some(admission_pump)),
             driver: Mutex::new(Some(driver_handle)),
             clipboard_events,
@@ -565,8 +571,7 @@ impl Session for RdpSession {
     }
 
     fn shutdown(&self) {
-        self.admission.close();
-        let _ = self.cmd_tx.send(RdpCmd::Shutdown);
+        self.cancellation.cancel();
         if let Some(h) = self.driver.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
         }
@@ -580,6 +585,10 @@ impl Session for RdpSession {
         }
     }
 
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
+    }
+
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
         self.admission.try_admit(command, cm_core::SessionKind::Rdp)
     }
@@ -591,11 +600,7 @@ impl Session for RdpSession {
 
 impl Drop for RdpSession {
     fn drop(&mut self) {
-        self.admission.close();
-        let already_done = self.driver.lock().map(|g| g.is_none()).unwrap_or(true);
-        if !already_done {
-            let _ = self.cmd_tx.send(RdpCmd::Shutdown);
-        }
+        self.cancellation.cancel();
     }
 }
 

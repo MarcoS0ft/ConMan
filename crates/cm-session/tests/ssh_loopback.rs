@@ -1123,6 +1123,40 @@ fn ssh_host_trust_rejects_through_owned_challenge_router() {
 }
 
 #[test]
+fn cancellation_handle_and_router_close_wake_blocked_ssh_host_challenge() {
+    let dir = scratch_dir("router-cancel-blocked-host-key");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    let server = LoopbackSshServer::spawn(cfg);
+    let router = challenge_router();
+    let session = SshTerminalSession::connect(
+        &ssh_settings(server.port, "tester"),
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        router.host_key_verifier(),
+        known_hosts_in(&dir),
+        default_size(),
+    )
+    .expect("spawn SSH session");
+
+    let challenge = next_router_challenge(&router, Duration::from_secs(5));
+    assert!(matches!(challenge.kind, ChallengeKind::SshHost { .. }));
+    let cancel_started = Instant::now();
+    session.cancel_handle().cancel();
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(250),
+        "provider cancellation handle blocked on driver teardown"
+    );
+    router.close();
+    assert!(matches!(
+        wait_for_terminal_status(&session, Duration::from_secs(5)),
+        SessionStatus::Failed(_) | SessionStatus::Disconnected
+    ));
+    assert!(session.cancel_handle().is_cancelled());
+    session.shutdown();
+}
+
+#[test]
 fn ssh_host_key_mismatch_prompts_verifier_over_full_connect() {
     let dir = scratch_dir("hk-mismatch");
     // Two distinct host identities: the server actually runs key B, but the

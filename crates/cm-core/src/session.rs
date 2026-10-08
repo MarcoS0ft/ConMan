@@ -14,6 +14,7 @@
 //!
 //! [`SessionProvider`]: crate::session_ports::SessionProvider
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use std::path::PathBuf;
@@ -47,6 +48,78 @@ pub enum SessionStatus {
     Exited(ExitStatus),
     /// Setup failed; the string is a user-facing reason (never contains secrets).
     Failed(String),
+}
+
+struct SessionCancelState {
+    cancelled: std::sync::atomic::AtomicBool,
+    signal: Box<dyn Fn() + Send + Sync + 'static>,
+}
+
+/// Immutable signal-only cancellation handle owned by a concrete session
+/// provider. Calling it is idempotent, nonblocking, and wakes the provider's
+/// existing driver/owner shutdown path. It does not join worker threads;
+/// [`Session::shutdown`] performs that explicit teardown after cancellation.
+#[derive(Clone)]
+pub struct SessionCancelHandle(Arc<SessionCancelState>);
+
+impl SessionCancelHandle {
+    /// Build a handle around a provider's existing nonblocking stop signals.
+    #[must_use]
+    pub fn new(signal: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(SessionCancelState {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            signal: Box::new(signal),
+        }))
+    }
+
+    /// Request cancellation once without waiting for provider threads to exit.
+    pub fn cancel(&self) {
+        if !self
+            .0
+            .cancelled
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            (self.0.signal)();
+        }
+    }
+
+    /// Whether cancellation has already been signalled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl std::fmt::Debug for SessionCancelHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionCancelHandle")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod cancel_handle_tests {
+    use super::SessionCancelHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cloned_cancel_handle_signals_once_without_exposing_callback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signal_calls = Arc::clone(&calls);
+        let handle = SessionCancelHandle::new(move || {
+            signal_calls.fetch_add(1, Ordering::SeqCst);
+        });
+        let clone = handle.clone();
+        assert!(!handle.is_cancelled());
+        handle.cancel();
+        clone.cancel();
+        assert!(handle.is_cancelled());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!format!("{handle:?}").contains("callback"));
+    }
 }
 
 // Neutral RDP input types live here so SessionInput can
@@ -383,6 +456,9 @@ pub trait Session: Send {
     fn status(&self) -> SessionStatus;
     /// Signal graceful shutdown and release resources.
     fn shutdown(&self);
+    /// Provider-owned, signal-only cancellation for nonblocking owner paths.
+    /// The returned handle is immutable and may be cloned by the actor.
+    fn cancel_handle(&self) -> &SessionCancelHandle;
     /// Admit one ordered command without waiting for capacity or I/O.
     /// Rejections consume and synchronously drop the command and its payload.
     fn try_admit(&self, command: SessionCommand) -> AdmissionResult;
@@ -419,6 +495,7 @@ pub trait Session: Send {
 pub struct FailedSession {
     reason: String,
     surface: Surface,
+    cancellation: SessionCancelHandle,
 }
 
 impl FailedSession {
@@ -429,6 +506,7 @@ impl FailedSession {
         Self {
             reason: reason.into(),
             surface: Surface::TerminalGrid(rx),
+            cancellation: SessionCancelHandle::new(|| {}),
         }
     }
 }
@@ -442,7 +520,12 @@ impl Session for FailedSession {
         SessionStatus::Failed(self.reason.clone())
     }
 
-    fn shutdown(&self) {}
+    fn shutdown(&self) {
+        self.cancellation.cancel();
+    }
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
+    }
     fn try_admit(&self, command: SessionCommand) -> AdmissionResult {
         let kind = match command {
             SessionCommand::Input(_) => SessionCommandKind::Input,

@@ -16,12 +16,12 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use cm_core::LocalSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::latest_channel;
 #[cfg(test)]
 use cm_core::terminal::KeyEvent;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
+use cm_core::{LocalSettings, SessionCancelHandle};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::admission::{self, AdmissionProducer};
@@ -111,13 +111,13 @@ impl Transport for PtyTransport {
 pub struct LocalTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
-    remote: RemoteSender,
     response_limit: Arc<std::sync::atomic::AtomicBool>,
+    cancellation: SessionCancelHandle,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     /// D5 fire-once guard: `status` is polled repeatedly (every UI
     /// tick) once the shell exits, but the "shell exited" line must log
     /// exactly once, not on every poll.
@@ -153,13 +153,14 @@ impl LocalTerminalSession {
             SessionError::OpenPty(e.to_string())
         })?;
 
-        let mut child = pair.slave.spawn_command(build_command(cfg)).map_err(|e| {
+        let child = pair.slave.spawn_command(build_command(cfg)).map_err(|e| {
             tracing::warn!(error = %e, "local: shell spawn failed");
             SessionError::Spawn(e.to_string())
         })?;
         // Drop our slave handle so the child is the sole slave owner; the master
         // then sees EOF when the child exits.
         drop(pair.slave);
+        let child = Arc::new(Mutex::new(child));
 
         let reader = pair.master.try_clone_reader().map_err(|e| {
             tracing::warn!(error = %e, "local: pty open failed");
@@ -218,30 +219,51 @@ impl LocalTerminalSession {
             .map_err(SessionError::Thread)?;
 
         // Wait for the owner thread to construct the engine (or report failure).
+        let cancel_child = Arc::clone(&child);
+        let cancel_admission = admission.clone();
+        let cancel_remote = remote.clone();
+        let cancel_control = control_tx.clone();
+        let cancellation = SessionCancelHandle::new(move || {
+            if let Ok(mut child) = cancel_child.lock() {
+                let _ = child.kill();
+            }
+            cancel_admission.close();
+            cancel_remote.close();
+            let _ = cancel_control.send(Msg::Shutdown);
+        });
+
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 control_tx,
                 admission,
-                remote,
                 response_limit,
+                cancellation,
                 surface: Surface::TerminalGrid(snapshot_rx),
                 owner_handle: Mutex::new(Some(owner_handle)),
                 reader_handle: Mutex::new(Some(reader_handle)),
-                child: Mutex::new(child),
+                child: Arc::clone(&child),
                 exit_logged: std::sync::atomic::AtomicBool::new(false),
             }),
             Ok(Err(engine_err)) => {
-                let _ = child.kill();
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                }
                 let _ = reader_handle.join();
                 let _ = owner_handle.join();
-                let _ = child.wait();
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.wait();
+                }
                 Err(SessionError::Engine(engine_err))
             }
             Err(_) => {
-                let _ = child.kill();
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                }
                 let _ = reader_handle.join();
                 let _ = owner_handle.join();
-                let _ = child.wait();
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.wait();
+                }
                 Err(SessionError::EngineStartup)
             }
         }
@@ -283,12 +305,7 @@ impl Drop for LocalTerminalSession {
         if already_done {
             return;
         }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
-        self.admission.close();
-        self.remote.close();
-        let _ = self.control_tx.send(Msg::Shutdown);
+        self.cancellation.cancel();
     }
 }
 
@@ -331,12 +348,7 @@ impl Session for LocalTerminalSession {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
-        self.admission.close();
-        self.remote.close();
-        let _ = self.control_tx.send(Msg::Shutdown);
+        self.cancellation.cancel();
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
         }
@@ -346,6 +358,10 @@ impl Session for LocalTerminalSession {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.wait();
         }
+    }
+
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
