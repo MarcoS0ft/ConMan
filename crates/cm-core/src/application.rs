@@ -2421,6 +2421,27 @@ mod tests {
     }
 
     #[test]
+    fn path_budget_charges_each_inline_notification_capacity() {
+        let path = StreamStagingBudget::with_limit(4096);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let notification = |revision| AppNotification::RemoteClipboardOfferedText {
+            session_id: SessionId(31),
+            session_generation: 7,
+            revision,
+            text: String::with_capacity(128),
+        };
+        let (owned, allocation) = notification_cost(&notification(1)).unwrap();
+        assert!(allocation.is_none());
+        let first = budget.prepare(notification(1)).unwrap();
+        let second = budget.prepare(notification(2)).unwrap();
+        assert_eq!(path.used_bytes(), 2 * owned);
+        drop(first);
+        assert_eq!(path.used_bytes(), owned);
+        drop(second);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
     fn reserved_overflow_marker_remains_deliverable_at_the_receipt_cap() {
         let budget = NotificationBudget::new();
         let _receipts = (0..NOTIFICATION_DELIVERY_RECORDS)
