@@ -218,7 +218,6 @@ impl ApplicationDeliverySource for NativeApplicationDeliverySource {
             action: cm_core::application::OverflowAction::CancelSession,
         };
         self.overflow_signals.signal_worker(cancellation);
-        self.overflow_signals.signal_owner(cancellation);
         Ok(())
     }
 }
@@ -1510,19 +1509,21 @@ mod tests {
                 action: cm_core::application::OverflowAction::CancelSession,
             }
         );
-        assert!(matches!(
-            delivery.try_recv_delivery(),
-            Some(ApplicationDeliveryEvent::Notification(delivery))
-                if matches!(
-                    delivery.notification(),
-                    AppNotification::SessionFailed {
-                        session_id,
-                        session_generation,
-                        ..
-                    } if *session_id == allocation.session_id
-                        && *session_generation == allocation.generation
-                )
-        ));
+        while let Some(event) = delivery.try_recv_delivery() {
+            assert!(!matches!(
+                event,
+                ApplicationDeliveryEvent::Notification(delivery)
+                    if matches!(
+                        delivery.notification(),
+                        AppNotification::SessionFailed {
+                            session_id,
+                            session_generation,
+                            reason: cm_core::application::SessionFailureKind::ResourceLimit,
+                        } if *session_id == allocation.session_id
+                            && *session_generation == allocation.generation
+                    )
+            ));
+        }
 
         retired.send(allocation).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
