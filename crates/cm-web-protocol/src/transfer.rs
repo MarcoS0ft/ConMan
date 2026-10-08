@@ -448,17 +448,17 @@ pub struct TransferSessionBinding {
     pub generation: u64,
 }
 
-/// Immutable authority scope captured with a completed handoff. The consumer
-/// must compare it with current socket/lease/session authority immediately
-/// before dispatching the payload.
+/// Private immutable authority captured with a completed handoff. Only the
+/// registry may compare socket/lease authority; session authority comes from
+/// the caller's current session actor binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferHandoffContext {
-    pub endpoint: TransferEndpoint,
-    pub socket: TransferSocketId,
-    pub gateway_epoch: CanonicalUuid,
-    pub lease_generation: u64,
-    pub direction: TransferDirection,
-    pub session: Option<TransferSessionBinding>,
+struct TransferHandoffContext {
+    endpoint: TransferEndpoint,
+    socket: TransferSocketId,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    direction: TransferDirection,
+    session: Option<TransferSessionBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -486,6 +486,7 @@ pub enum TransferError {
     AllocationFailed,
     Expired,
     NotReady,
+    AuthorityChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +584,7 @@ pub struct CompletedTransfer {
     bytes: TransferPayload,
     _reservation: TransferReservation,
     _handoff: HandoffLease,
+    handoff_validity: Arc<AtomicBool>,
 }
 
 struct HandoffLease {
@@ -598,22 +600,10 @@ impl Drop for HandoffLease {
 }
 
 impl CompletedTransfer {
-    pub fn context(&self) -> &TransferHandoffContext {
-        &self.context
-    }
-
-    /// Consume the handoff only when the caller supplies current authority
-    /// matching the exact socket, epoch, lease, direction and optional session
-    /// generation that authorized the transfer.
-    pub fn validate(
-        self,
-        current: &TransferHandoffContext,
-    ) -> Result<ValidatedCompletedTransfer, Box<Self>> {
-        if &self.context == current {
-            Ok(ValidatedCompletedTransfer { transfer: self })
-        } else {
-            Err(Box::new(self))
-        }
+    /// Socket identity is exposed only to locate its current session actor.
+    /// It is never sufficient authority for dispatch.
+    pub const fn target_socket(&self) -> TransferSocketId {
+        self.context.socket
     }
 }
 
@@ -656,10 +646,6 @@ impl ValidatedCompletedTransfer {
         self.transfer.request_id.as_ref()
     }
 
-    pub fn context(&self) -> &TransferHandoffContext {
-        &self.transfer.context
-    }
-
     pub fn as_bytes(&self) -> &[u8] {
         self.transfer.bytes.as_bytes()
     }
@@ -683,6 +669,7 @@ struct SocketState {
     reserved_bytes: Arc<AtomicUsize>,
     frame_staging_bytes: Arc<AtomicUsize>,
     handoffs: Arc<AtomicUsize>,
+    handoff_validity: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -880,6 +867,14 @@ impl Default for TransferRegistry {
     }
 }
 
+impl Drop for TransferRegistry {
+    fn drop(&mut self) {
+        for socket in self.sockets.iter().flatten() {
+            socket.handoff_validity.store(false, Ordering::Release);
+        }
+    }
+}
+
 impl TransferRegistry {
     pub fn new() -> Self {
         Self {
@@ -902,6 +897,29 @@ impl TransferRegistry {
             reserved_transfer_bytes: self.reserved_bytes.load(Ordering::Relaxed),
             outbound_frame_staging_bytes: self.frame_staging_bytes.load(Ordering::Relaxed),
             active_assemblers_by_direction: self.active_assemblers,
+        }
+    }
+
+    /// Validate a payload against authority currently held by this registry.
+    /// Session-bound consumers must pass the binding looked up immediately
+    /// before this call from the current session actor; the registry does not
+    /// own session truth. A stale handoff is terminally dropped and zeroized.
+    pub fn validate_completed(
+        &self,
+        transfer: CompletedTransfer,
+        current_session: Option<&TransferSessionBinding>,
+    ) -> Result<ValidatedCompletedTransfer, TransferError> {
+        let context_matches = self.socket(transfer.context.socket).is_some_and(|socket| {
+            socket.context.endpoint == transfer.context.endpoint
+                && socket.context.gateway_epoch == transfer.context.gateway_epoch
+                && socket.context.lease_generation == transfer.context.lease_generation
+        });
+        let session_matches = transfer.context.session.as_ref() == current_session;
+        if context_matches && session_matches && transfer.handoff_validity.load(Ordering::Acquire) {
+            Ok(ValidatedCompletedTransfer { transfer })
+        } else {
+            drop(transfer);
+            Err(TransferError::AuthorityChanged)
         }
     }
 
@@ -929,6 +947,7 @@ impl TransferRegistry {
             reserved_bytes: Arc::new(AtomicUsize::new(0)),
             frame_staging_bytes: Arc::new(AtomicUsize::new(0)),
             handoffs: Arc::new(AtomicUsize::new(0)),
+            handoff_validity: Arc::new(AtomicBool::new(true)),
         });
         Ok(id)
     }
@@ -1213,6 +1232,11 @@ impl TransferRegistry {
             .ok_or(TransferError::UnknownConnection)?
             .handoffs
             .clone();
+        let handoff_validity = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?
+            .handoff_validity
+            .clone();
         connection_handoffs.fetch_add(1, Ordering::Relaxed);
         Ok(CompletedTransfer {
             transfer_id,
@@ -1233,6 +1257,7 @@ impl TransferRegistry {
                 global: self.pending_handoffs.clone(),
                 connection: connection_handoffs,
             },
+            handoff_validity,
         })
     }
 
@@ -1667,6 +1692,9 @@ impl TransferRegistry {
             .iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|state| state.id == socket))
             .ok_or(TransferError::UnknownConnection)?;
+        if let Some(state) = slot.as_ref() {
+            state.handoff_validity.store(false, Ordering::Release);
+        }
         *slot = None;
         for index in 0..MAX_PROCESS_PERMITS {
             if self.permits[index]
@@ -1733,6 +1761,9 @@ impl TransferRegistry {
             return Err(TransferError::UnknownConnection);
         }
         let mut removed = 0;
+        if let Some(state) = self.socket(socket) {
+            state.handoff_validity.store(false, Ordering::Release);
+        }
         for index in 0..MAX_PROCESS_PERMITS {
             if self.permits[index]
                 .as_ref()
@@ -1746,6 +1777,7 @@ impl TransferRegistry {
             .socket_mut(socket)
             .ok_or(TransferError::UnknownConnection)?;
         state.context = context;
+        state.handoff_validity = Arc::new(AtomicBool::new(true));
         Ok(removed)
     }
 

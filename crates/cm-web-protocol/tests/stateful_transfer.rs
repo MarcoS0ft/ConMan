@@ -188,8 +188,10 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
     let completed = registry
         .acknowledge_received(socket, id.clone(), 3)
         .unwrap();
-    let current = completed.context().clone();
-    let completed = completed.validate(&current).unwrap();
+    let session = permit(1, TransferDirection::GatewayToBrowser).session;
+    let completed = registry
+        .validate_completed(completed, session.as_ref())
+        .unwrap();
     assert_eq!(completed.as_bytes().len(), MAX_BINARY_PAYLOAD_BYTES + 1);
     assert_eq!(completed.as_bytes()[0], b'a');
     assert_eq!(completed.as_bytes().last(), Some(&b'z'));
@@ -428,8 +430,7 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
     let ack = registry.prepare_ack(socket, id.clone()).unwrap();
     registry.outbound_record_sent(ack, 2).unwrap();
     let completed = registry.acknowledge_received(socket, id, 2).unwrap();
-    let current = completed.context().clone();
-    let completed = completed.validate(&current).unwrap();
+    let completed = registry.validate_completed(completed, None).unwrap();
     assert_eq!(completed.as_bytes(), b"pw");
     let diagnostics = format!("{completed:?}");
     assert!(!diagnostics.contains("pw"));
@@ -592,19 +593,69 @@ fn gateway_endpoint_rejects_forged_browser_outbound() {
 fn session_bound_handoff_must_match_current_session_generation() {
     let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     let completed = complete_empty_clipboard(&mut registry, socket, 21_000);
-    let current = completed.context().clone();
-    let validated = completed.validate(&current).unwrap();
+    let current = permit(21_000, TransferDirection::GatewayToBrowser)
+        .session
+        .unwrap();
+    let validated = registry
+        .validate_completed(completed, Some(&current))
+        .unwrap();
     assert_eq!(validated.as_bytes(), b"");
-    assert_eq!(validated.context().session.as_ref().unwrap().generation, 1);
 
     let completed = complete_empty_clipboard(&mut registry, socket, 21_001);
-    let mut stale = completed.context().clone();
-    stale.session.as_mut().unwrap().generation = 2;
-    let rejected = completed.validate(&stale).unwrap_err();
-    assert_eq!(rejected.context().session.as_ref().unwrap().generation, 1);
-    assert_eq!(registry.usage().pending_handoffs, 2);
-    drop(rejected);
+    let current = permit(21_001, TransferDirection::GatewayToBrowser)
+        .session
+        .unwrap();
+    let mut changed = current.clone();
+    changed.generation = 2;
+    assert!(matches!(
+        registry.validate_completed(completed, Some(&changed)),
+        Err(cm_web_protocol::TransferError::AuthorityChanged)
+    ));
     assert_eq!(registry.usage().pending_handoffs, 1);
+}
+
+#[test]
+fn registry_context_update_invalidates_completed_handoff_and_releases_credits() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
+    let completed = complete_empty_clipboard(&mut registry, socket, 21_100);
+    assert_eq!(registry.usage().pending_handoffs, 1);
+    assert_eq!(registry.usage().live_permits, 0);
+    registry
+        .update_context(
+            socket,
+            TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: uuid(EPOCH),
+                lease_generation: 2,
+            },
+            21_101,
+        )
+        .unwrap();
+    let current = permit(21_100, TransferDirection::GatewayToBrowser)
+        .session
+        .unwrap();
+    assert!(matches!(
+        registry.validate_completed(completed, Some(&current)),
+        Err(cm_web_protocol::TransferError::AuthorityChanged)
+    ));
+    assert_eq!(registry.usage().pending_handoffs, 0);
+    assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+}
+
+#[test]
+fn registry_close_invalidates_completed_handoff_and_releases_credits() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
+    let completed = complete_empty_clipboard(&mut registry, socket, 21_200);
+    registry.close_connection(socket, 21_102).unwrap();
+    let current = permit(21_200, TransferDirection::GatewayToBrowser)
+        .session
+        .unwrap();
+    assert!(matches!(
+        registry.validate_completed(completed, Some(&current)),
+        Err(cm_web_protocol::TransferError::AuthorityChanged)
+    ));
+    assert_eq!(registry.usage().pending_handoffs, 0);
+    assert_eq!(registry.usage().reserved_transfer_bytes, 0);
 }
 
 #[test]
