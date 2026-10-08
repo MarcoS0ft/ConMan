@@ -37,6 +37,7 @@ MIME_BY_ROUTE = {
     "/": "text/html; charset=utf-8",
     "/assets/bootstrap.js": "text/javascript; charset=utf-8",
     "/assets/bootstrap.css": "text/css; charset=utf-8",
+    "/assets/auth-protocol.mjs": "text/javascript; charset=utf-8",
     "/assets/pkg/conman_web.js": "text/javascript; charset=utf-8",
     "/assets/pkg/conman_web_bg.wasm": "application/wasm",
 }
@@ -402,6 +403,7 @@ def assemble(args: argparse.Namespace) -> None:
         regular_file_size(source_assets, "index.html"),
         len(bootstrap),
         regular_file_size(source_assets, "bootstrap.css"),
+        regular_file_size(source_assets, "auth-protocol.mjs"),
     ]
     gateway_source = Path(args.gateway_binary)
     gateway_source_root = gateway_source.parent
@@ -417,6 +419,7 @@ def assemble(args: argparse.Namespace) -> None:
 
     source_index = read_regular(source_assets, "index.html")
     bootstrap_css = read_regular(source_assets, "bootstrap.css")
+    auth_protocol = read_regular(source_assets, "auth-protocol.mjs")
     gateway_bytes = read_regular(gateway_source_root, gateway_source_rel)
     generated_bytes = {relative: read_regular(generated_root, relative) for relative in sorted(expected_generated)}
     generated_root_resolved = generated_root.resolve(strict=True)
@@ -445,6 +448,7 @@ def assemble(args: argparse.Namespace) -> None:
         add("/", "assets/index.html", source_index)
         add("/assets/bootstrap.js", "assets/bootstrap.js", bootstrap)
         add("/assets/bootstrap.css", "assets/bootstrap.css", bootstrap_css)
+        add("/assets/auth-protocol.mjs", "assets/auth-protocol.mjs", auth_protocol)
         for relative in generated_modules:
             route = "/assets/pkg/" + relative
             package_file = route.lstrip("/")
@@ -557,6 +561,8 @@ def verify_package(package_root: Path, *, scanner: Path) -> tuple[dict[str, Any]
     index, _ = read_index(root)
     public, public_bytes = read_public(root)
     build_id, route_files, gateway_file, gateway_hash = validate_index(index)
+    if not MIME_BY_ROUTE.keys() <= route_files.keys():
+        fail("package is missing required browser routes")
     if public["build_id"] != build_id:
         fail("public and private build IDs differ")
     actual_files = actual_package_files(root)

@@ -33,6 +33,7 @@ def fixture(root: Path) -> tuple[Path, Path]:
         "assets/index.html": b"<!doctype html>\n",
         "assets/bootstrap.js": f'const EXPECTED_BUILD_ID = "{build_id}";\nconst MAX_ASSET_HASHES = 513;\n'.encode(),
         "assets/bootstrap.css": b"body{}\n",
+        "assets/auth-protocol.mjs": b"export const schema = 1;\n",
         "assets/pkg/conman_web.js": b'new URL("conman_web_bg.wasm", import.meta.url);\n',
         "assets/pkg/conman_web_bg.wasm": b"wasm-fixture",
         "bin/conman-gateway": b"gateway-fixture",
@@ -77,6 +78,30 @@ class PackageToolTests(unittest.TestCase):
             pkg, scanner = fixture(Path(directory))
             put(pkg, "assets/unlisted.js", b"extra")
             with self.assertRaisesRegex(pt.PackageError, "exactly match"):
+                pt.verify_package(pkg, scanner=scanner)
+
+    def test_auth_module_is_hashed_and_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pkg, scanner = fixture(Path(directory))
+            pt.verify_package(pkg, scanner=scanner)
+            put(pkg, "assets/auth-protocol.mjs", b"export const schema = 2;\n")
+            with self.assertRaisesRegex(pt.PackageError, "digest"):
+                pt.verify_package(pkg, scanner=scanner)
+        with tempfile.TemporaryDirectory() as directory:
+            pkg, scanner = fixture(Path(directory))
+            (pkg / "assets/auth-protocol.mjs").unlink()
+            with self.assertRaisesRegex(pt.PackageError, "exactly match"):
+                pt.verify_package(pkg, scanner=scanner)
+        with tempfile.TemporaryDirectory() as directory:
+            pkg, scanner = fixture(Path(directory))
+            index = json.loads((pkg / pt.INDEX_REL).read_text())
+            index["assets"] = [item for item in index["assets"]
+                               if item["route"] != "/assets/auth-protocol.mjs"]
+            put(pkg, pt.INDEX_REL, pt.canonical_json(index))
+            put(pkg, pt.PUBLIC_REL, pt.canonical_json(pt.build_manifest(
+                index["build_id"], index["assets"], index["gateway"]["sha256"])))
+            (pkg / "assets/auth-protocol.mjs").unlink()
+            with self.assertRaisesRegex(pt.PackageError, "missing required browser routes"):
                 pt.verify_package(pkg, scanner=scanner)
 
     def test_rejects_noncanonical_duplicate_json_keys_and_public_extras(self):
@@ -157,6 +182,7 @@ class PackageToolTests(unittest.TestCase):
             assets.mkdir(parents=True)
             (assets / "index.html").write_bytes(b"index")
             (assets / "bootstrap.css").write_bytes(b"css")
+            (assets / "auth-protocol.mjs").write_bytes(b"export const schema = 1;\n")
             (assets / "bootstrap.js").write_bytes(
                 b'const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";\n'
                 b'const MAX_ASSET_HASHES = 513;\n'
