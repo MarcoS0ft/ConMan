@@ -26,6 +26,7 @@ pub mod session;
 pub mod session_ports;
 mod settings;
 pub mod ssh;
+pub mod stream_budget;
 pub mod terminal;
 
 pub use app_settings::{
@@ -61,6 +62,10 @@ pub use session_ports::{
 };
 pub use settings::{
     ConnectionSettings, LocalSettings, RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
+};
+pub use stream_budget::{
+    BROWSER_STREAM_PATH_BUDGET_BYTES, NATIVE_GATEWAY_STREAM_PATH_BUDGET_BYTES, StagedArc,
+    StagingCredit, StagingReservation, StreamStagingBudget, StreamStagingBudgetError,
 };
 pub use terminal::{
     Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers,
