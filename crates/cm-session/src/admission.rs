@@ -269,12 +269,14 @@ impl Drop for AdmittedCommand {
             state.in_flight_fixed_bytes = 0;
             state.in_flight = false;
             if state.queue.len() < MAX_ITEMS
-                && let Some(entry) = state.overflow.take()
-                && state
-                    .queued_bytes
-                    .checked_add(entry.bytes)
-                    .is_some_and(|n| n <= MAX_QUEUE_BYTES)
+                && state.overflow.as_ref().is_some_and(|entry| {
+                    state
+                        .queued_bytes
+                        .checked_add(entry.bytes)
+                        .is_some_and(|n| n <= MAX_QUEUE_BYTES)
+                })
             {
+                let entry = state.overflow.take().expect("checked above");
                 state.queued_bytes += entry.bytes;
                 state.queue.push_back(entry);
                 state.overflow_bytes = 0;
@@ -406,6 +408,46 @@ mod tests {
             );
             drop(item);
         }
+    }
+
+    #[test]
+    fn full_payload_lane_keeps_accepted_overflow_until_it_fits_in_fifo_order() {
+        let (tx, rx) = channel();
+        let payload = || {
+            let mut bytes = Vec::with_capacity(MAX_COMMAND_BYTES);
+            bytes.resize(MAX_COMMAND_BYTES, 7);
+            SessionCommand::Input(SessionInput::Paste(bytes))
+        };
+
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        for sequence in 2..=3 {
+            assert_eq!(
+                tx.try_admit(payload(), SessionKind::Terminal),
+                AdmissionResult::Accepted { sequence }
+            );
+        }
+        assert_eq!(
+            tx.try_admit(payload(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 4 }
+        );
+
+        for sequence in 1..=4 {
+            let item = rx.recv().unwrap();
+            assert_eq!(item.sequence, sequence);
+            if sequence == 1 || sequence == 2 {
+                // The reserve does not fit yet. It must stay accepted while
+                // queue payload credits are still occupied.
+                assert_eq!(tx.0.state.lock().unwrap().overflow_bytes, MAX_COMMAND_BYTES);
+            }
+            drop(item);
+        }
+        let state = tx.0.state.lock().unwrap();
+        assert_eq!(state.queued_bytes, 0);
+        assert_eq!(state.overflow_bytes, 0);
+        assert_eq!(state.in_flight_bytes, 0);
     }
 
     #[test]
