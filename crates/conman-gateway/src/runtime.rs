@@ -15,14 +15,16 @@ use std::{
 
 use cm_app_service::{
     BackendInitError, NativeApplicationService, NativeCommandBackend, NativeSessionAllocation,
-    ShutdownProgress, prepare_workspace_backend,
+    ShutdownProgress, WorkspaceBackendDependencies, prepare_workspace_backend,
 };
-use cm_core::AppConfigStore;
 use cm_core::application::{
     AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
     ApplicationDeliverySource, CriticalOverflow, RequestId,
 };
+use cm_core::{AppConfigStore, CredentialStore, SessionDestinationAuthorizer, SessionProvider};
 use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
+use cm_secrets::{KeyringStore, initialize_native_keyring};
+use cm_session::{ProcessChallengeClock, SessionProviderImpl, SessionTrustStorePaths};
 use cm_storage::SqliteRepository;
 use cm_web_protocol::{CanonicalUuid, TransferRegistry};
 use tokio::{
@@ -37,6 +39,7 @@ use crate::{
     assets::VerifiedPackage,
     auth::{AuthManager, PasswordVerifier, RevocationReason},
     config::GatewayConfig,
+    destination_policy::{DestinationPolicy, PolicySessionDestinationAuthorizer},
     http::{GatewayLease, HttpState, serve_listener},
 };
 
@@ -325,8 +328,10 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         let gateway_epoch = wire_uuid_from_random()
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
         let workspace = config.workspace_dir.clone();
-        let mut owner =
-            spawn_native_owner(bridge_epoch, move || prepare_guarded_workspace(&workspace))?;
+        let destination_policy = config.destination_policy.clone();
+        let mut owner = spawn_native_owner(bridge_epoch, move || {
+            prepare_guarded_workspace(&workspace, destination_policy)
+        })?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
             auth: auth.clone(),
@@ -411,11 +416,12 @@ async fn shutdown_signal() -> Result<(), String> {
 /// application identity.
 pub(crate) fn prepare_guarded_workspace(
     workspace: &Path,
+    destination_policy: DestinationPolicy,
 ) -> Result<(WorkspaceGuard, Box<dyn NativeCommandBackend>), String> {
     let guard = WorkspaceGuard::acquire(workspace)
         .map_err(|_| "could not acquire gateway workspace".to_owned())?;
     let workspace_dir = guard.workspace().to_path_buf();
-    let _trust_store_paths = prepare_gateway_trust_store_paths(&workspace_dir)?;
+    let (ssh_known_hosts, rdp_cert_trust) = prepare_gateway_trust_store_paths(&workspace_dir)?;
     let database_path = workspace_dir.join("conman.sqlite");
     let config_path = workspace_dir.join("conman.ini");
     ensure_private_workspace_file(&database_path)?;
@@ -423,8 +429,27 @@ pub(crate) fn prepare_guarded_workspace(
     let repository = SqliteRepository::open(&database_path)
         .map_err(|_| "workspace database is unavailable".to_owned())?;
     let config: Arc<dyn AppConfigStore> = Arc::new(TextConfigStore::new(&config_path));
-    let backend = prepare_workspace_backend(repository, config)
-        .map_err(|_| "workspace application backend is unavailable".to_owned())?;
+    let session_trust_paths = SessionTrustStorePaths::new(ssh_known_hosts, None, rdp_cert_trust);
+    let session_provider: Arc<dyn SessionProvider> =
+        Arc::new(SessionProviderImpl::new(None, session_trust_paths));
+    initialize_native_keyring();
+    let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
+    let destination_authorizer: Arc<dyn SessionDestinationAuthorizer> = Arc::new(
+        PolicySessionDestinationAuthorizer::new(destination_policy)
+            .map_err(|_| "workspace destination authorizer is unavailable".to_owned())?,
+    );
+    let challenge_clock: Arc<dyn cm_session::ChallengeClock> = Arc::new(ProcessChallengeClock);
+    let backend = prepare_workspace_backend(
+        repository,
+        config,
+        WorkspaceBackendDependencies {
+            session_provider,
+            credentials,
+            destination_authorizer,
+            challenge_clock,
+        },
+    )
+    .map_err(|_| "workspace application backend is unavailable".to_owned())?;
     Ok((guard, backend))
 }
 

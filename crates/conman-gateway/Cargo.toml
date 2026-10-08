@@ -13,6 +13,10 @@ path = "src/main.rs"
 cm-core = { path = "../cm-core" }
 cm-app-service = { path = "../cm-app-service" }
 cm-platform = { path = "../cm-platform" }
+cm-secrets = { path = "../cm-secrets" }
+cm-session = { path = "../cm-session", default-features = false, features = [
+    "engine-libghostty",
+] }
 cm-storage = { path = "../cm-storage" }
 cm-web-protocol = { path = "../cm-web-protocol" }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }

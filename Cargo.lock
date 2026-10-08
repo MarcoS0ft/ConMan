@@ -1401,6 +1401,8 @@ dependencies = [
  "cm-app-service",
  "cm-core",
  "cm-platform",
+ "cm-secrets",
+ "cm-session",
  "cm-storage",
  "cm-web-protocol",
  "getrandom 0.4.3",
