@@ -39,6 +39,13 @@ body > canvas#canvas {
   pointer-events: all;
 }
 
+/* Author display styles override the browser's built-in [hidden] rule. Keep
+   the authenticated bootstrap shell out of layout once the live workspace is
+   mounted. */
+#browser-startup[hidden] {
+  display: none;
+}
+
 #browser-startup h1,
 #browser-startup p {
   max-width: 44rem;
