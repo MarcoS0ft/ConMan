@@ -450,6 +450,16 @@ impl AuthManager {
         mutex(&self.inner.state).sessions.len()
     }
 
+    pub(crate) fn is_session_active(&self, session_id: AuthSessionId) -> bool {
+        let now = self.inner.clock.now();
+        let mut state = mutex(&self.inner.state);
+        self.revoke_expired_locked(&mut state, now);
+        state
+            .sessions
+            .values()
+            .any(|session| session.id == session_id)
+    }
+
     pub fn websocket_slot_count(&self) -> usize {
         mutex(&self.inner.state).websocket_slots
     }

@@ -2,7 +2,13 @@
 //! package. Runtime routes exist only when the private package index names
 //! them and every indexed byte matches its digest.
 
-use std::{collections::HashMap, fs, io::Read, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::Path,
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -17,6 +23,14 @@ const MAX_INDEX_BYTES: usize = 128 * 1024;
 const MAX_PUBLIC_BYTES: usize = 64 * 1024;
 const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const REQUIRED_ROUTES: [&str; 6] = [
+    "/",
+    "/assets/auth-protocol.mjs",
+    "/assets/bootstrap.css",
+    "/assets/bootstrap.js",
+    "/assets/pkg/conman_web.js",
+    "/assets/pkg/conman_web_bg.wasm",
+];
 
 #[derive(Debug, Error)]
 pub(crate) enum PackageError {
@@ -63,6 +77,7 @@ pub(crate) struct VerifiedPackage {
 pub(crate) struct Asset {
     pub(crate) bytes: Box<[u8]>,
     pub(crate) content_type: &'static str,
+    pub(crate) etag: String,
 }
 
 pub(crate) struct AssetBody(Arc<Asset>);
@@ -112,12 +127,28 @@ impl VerifiedPackage {
         {
             return Err(PackageError::Invalid);
         }
+        drop(executable_bytes);
+
+        let gateway_bytes = read_regular_bounded(&root, GATEWAY_PATH, MAX_FILE_BYTES)?;
+        if hex_sha256(&gateway_bytes) != index.gateway.sha256 {
+            return Err(PackageError::Invalid);
+        }
 
         let mut used = index_bytes
             .len()
             .checked_add(public_bytes.len())
-            .and_then(|size| size.checked_add(executable_bytes.len()))
+            .and_then(|size| size.checked_add(gateway_bytes.len()))
             .ok_or(PackageError::Invalid)?;
+        let mut expected_files = HashSet::with_capacity(index.assets.len() + 3);
+        expected_files.insert(INDEX_PATH.to_owned());
+        expected_files.insert(PUBLIC_PATH.to_owned());
+        expected_files.insert(GATEWAY_PATH.to_owned());
+        for item in &index.assets {
+            expected_files.insert(item.file.clone());
+        }
+        if enumerate_package_files(&root)? != expected_files {
+            return Err(PackageError::Invalid);
+        }
         let mut routes = HashMap::with_capacity(index.assets.len());
         let mut hashes = vec![index.gateway.sha256.clone()];
         let mut previous_route: Option<String> = None;
@@ -151,6 +182,7 @@ impl VerifiedPackage {
             if used > MAX_PACKAGE_BYTES {
                 return Err(PackageError::Invalid);
             }
+            let etag = format!("\"{}\"", item.sha256);
             hashes.push(item.sha256);
             if routes
                 .insert(
@@ -158,6 +190,7 @@ impl VerifiedPackage {
                     Arc::new(Asset {
                         bytes: bytes.into_boxed_slice(),
                         content_type,
+                        etag,
                     }),
                 )
                 .is_some()
@@ -166,6 +199,12 @@ impl VerifiedPackage {
             }
         }
         if !routes.contains_key("/") {
+            return Err(PackageError::Invalid);
+        }
+        if REQUIRED_ROUTES
+            .iter()
+            .any(|route| !routes.contains_key(*route))
+        {
             return Err(PackageError::Invalid);
         }
         hashes.sort();
@@ -255,10 +294,49 @@ fn read_nofollow_bounded(candidate: &Path, cap: usize) -> Result<Vec<u8>, Packag
     Ok(bytes)
 }
 
+fn enumerate_package_files(root: &Path) -> Result<HashSet<String>, PackageError> {
+    let mut files = HashSet::with_capacity(64);
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries_seen = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).map_err(|_| PackageError::Invalid)? {
+            entries_seen = entries_seen.checked_add(1).ok_or(PackageError::Invalid)?;
+            if entries_seen > 2048 {
+                return Err(PackageError::Invalid);
+            }
+            let entry = entry.map_err(|_| PackageError::Invalid)?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|_| PackageError::Invalid)?;
+            if metadata.file_type().is_symlink() {
+                return Err(PackageError::Invalid);
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                let relative = path.strip_prefix(root).map_err(|_| PackageError::Invalid)?;
+                let relative = relative
+                    .components()
+                    .map(|part| match part {
+                        std::path::Component::Normal(value) => {
+                            value.to_str().ok_or(PackageError::Invalid)
+                        }
+                        _ => Err(PackageError::Invalid),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("/");
+                files.insert(relative);
+            } else {
+                return Err(PackageError::Invalid);
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn expected_mime(route: &str) -> Option<&'static str> {
     match route {
         "/" => Some("text/html; charset=utf-8"),
-        "/assets/bootstrap.js" | "/assets/pkg/conman_web.js" => {
+        "/assets/bootstrap.js" | "/assets/auth-protocol.mjs" | "/assets/pkg/conman_web.js" => {
             Some("text/javascript; charset=utf-8")
         }
         "/assets/bootstrap.css" => Some("text/css; charset=utf-8"),
@@ -271,15 +349,16 @@ fn expected_mime(route: &str) -> Option<&'static str> {
 }
 
 fn valid_route(route: &str) -> bool {
-    route.len() <= 1024
-        && route.starts_with('/')
-        && route.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'~')
-        })
-        && route
-            .split('/')
-            .skip(1)
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    route == "/"
+        || (route.len() <= 1024
+            && route.starts_with('/')
+            && route.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'~')
+            })
+            && route
+                .split('/')
+                .skip(1)
+                .all(|part| !part.is_empty() && part != "." && part != ".."))
 }
 
 fn valid_build_id(value: &str) -> bool {
@@ -296,4 +375,150 @@ fn hex_sha256(bytes: &[u8]) -> String {
         let _ = write!(result, "{byte:02x}");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    struct TempPackage(PathBuf);
+
+    impl TempPackage {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "conman-g3b-assets-{label}-{}",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn root(&self) -> &Path {
+            &self.0
+        }
+
+        fn write_fixture(&self, include_auth: bool) -> (PathBuf, String) {
+            let build_id = "a".repeat(64);
+            let executable = self.0.join(GATEWAY_PATH);
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(&executable, b"verified fixture executable").unwrap();
+            let gateway_digest = hex_sha256(b"verified fixture executable");
+            let mut assets = vec![
+                (
+                    "/",
+                    "assets/index.html",
+                    "text/html; charset=utf-8",
+                    b"<html></html>".as_slice(),
+                ),
+                (
+                    "/assets/bootstrap.js",
+                    "assets/bootstrap.js",
+                    "text/javascript; charset=utf-8",
+                    b"export {};".as_slice(),
+                ),
+                (
+                    "/assets/bootstrap.css",
+                    "assets/bootstrap.css",
+                    "text/css; charset=utf-8",
+                    b"body{}".as_slice(),
+                ),
+                (
+                    "/assets/pkg/conman_web.js",
+                    "assets/pkg/conman_web.js",
+                    "text/javascript; charset=utf-8",
+                    b"export {};".as_slice(),
+                ),
+                (
+                    "/assets/pkg/conman_web_bg.wasm",
+                    "assets/pkg/conman_web_bg.wasm",
+                    "application/wasm",
+                    b"\0asm\x01\0\0\0".as_slice(),
+                ),
+            ];
+            if include_auth {
+                assets.push((
+                    "/assets/auth-protocol.mjs",
+                    "assets/auth-protocol.mjs",
+                    "text/javascript; charset=utf-8",
+                    b"export {};".as_slice(),
+                ));
+            }
+            assets.sort_by_key(|(route, ..)| *route);
+            let mut records = Vec::new();
+            let mut digests = vec![gateway_digest.clone()];
+            for (route, file, mime, bytes) in &assets {
+                let path = self.0.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, bytes).unwrap();
+                let digest = hex_sha256(bytes);
+                digests.push(digest.clone());
+                records.push(serde_json::json!({
+                    "route": route,
+                    "file": file,
+                    "sha256": digest,
+                    "mime": mime,
+                    "encoding": "identity"
+                }));
+            }
+            fs::create_dir_all(self.0.join("private")).unwrap();
+            fs::write(
+                self.0.join(INDEX_PATH),
+                serde_json::to_vec(&serde_json::json!({
+                    "format": 1,
+                    "build_id": build_id,
+                    "schema": 1,
+                    "gateway": {"file": GATEWAY_PATH, "sha256": gateway_digest},
+                    "assets": records,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            digests.sort();
+            fs::write(
+                self.0.join(PUBLIC_PATH),
+                serde_json::to_vec(&serde_json::json!({
+                    "build_id": build_id,
+                    "schema": 1,
+                    "asset_hashes": digests,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            (executable, build_id)
+        }
+    }
+
+    impl Drop for TempPackage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn package_loader_requires_auth_asset_and_exact_indexed_file_inventory() {
+        let package = TempPackage::new("positive");
+        let (executable, build_id) = package.write_fixture(true);
+        let verified = VerifiedPackage::load(package.root(), &build_id, &executable).unwrap();
+        let auth_asset = verified.get("/assets/auth-protocol.mjs").unwrap();
+        assert_eq!(
+            auth_asset.etag,
+            format!("\"{}\"", hex_sha256(b"export {};"))
+        );
+
+        let missing = TempPackage::new("missing-auth");
+        let (missing_executable, missing_build) = missing.write_fixture(false);
+        assert!(
+            VerifiedPackage::load(missing.root(), &missing_build, &missing_executable).is_err()
+        );
+
+        fs::write(package.root().join("assets/unindexed.txt"), b"extra").unwrap();
+        assert!(VerifiedPackage::load(package.root(), &build_id, &executable).is_err());
+        fs::remove_file(package.root().join("assets/unindexed.txt")).unwrap();
+        fs::write(package.root().join("assets/auth-protocol.mjs"), b"changed").unwrap();
+        assert!(VerifiedPackage::load(package.root(), &build_id, &executable).is_err());
+    }
 }

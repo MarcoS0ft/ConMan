@@ -206,9 +206,53 @@ pub(crate) enum IdempotentSubmission {
     Existing(RequestId),
 }
 
+pub(crate) struct MutationAdmission {
+    pub(crate) auth_session: Uuid,
+    pub(crate) idempotency_id: Uuid,
+    pub(crate) descriptor: [u8; 32],
+    pub(crate) now_ms: u64,
+    pub(crate) dispatch_guard: DispatchGuard,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rejection {
     Submit(SubmitError),
+    Dispatch(DispatchFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchFailure {
+    Unauthorized,
+    NotController,
+    StaleSession,
+    Disconnected,
+}
+
+#[derive(Clone)]
+pub(crate) struct DispatchGuard(Arc<dyn Fn() -> Result<(), DispatchFailure> + Send + Sync>);
+
+impl DispatchGuard {
+    pub(crate) fn new(
+        check: impl Fn() -> Result<(), DispatchFailure> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(check))
+    }
+
+    fn validate(&self) -> Result<(), DispatchFailure> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for DispatchGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DispatchGuard([authority redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BridgeFailure {
+    Submit(SubmitError),
+    Dispatch(DispatchFailure),
 }
 
 pub(crate) enum BridgeResponse {
@@ -222,9 +266,10 @@ pub(crate) enum BridgeResponse {
 impl BridgeResponse {
     pub(crate) fn into_completion(
         self,
-    ) -> Result<(Box<Result<AppResult, AppError>>, CompletionReceipt), SubmitError> {
+    ) -> Result<(Box<Result<AppResult, AppError>>, CompletionReceipt), BridgeFailure> {
         match self {
-            Self::Rejected(Rejection::Submit(error)) => Err(error),
+            Self::Rejected(Rejection::Submit(error)) => Err(BridgeFailure::Submit(error)),
+            Self::Rejected(Rejection::Dispatch(error)) => Err(BridgeFailure::Dispatch(error)),
             Self::Completed {
                 result,
                 writer_receipt,
@@ -266,6 +311,7 @@ struct BridgeRequest {
     result_reservation: ByteReservation,
     frame_reservation: SlotReservation,
     idempotency: Option<IdempotencyReservation>,
+    dispatch_guard: Option<DispatchGuard>,
     reply: mpsc::Sender<BridgeResponse>,
 }
 
@@ -315,7 +361,7 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None)
+        self.try_admit_inner(key, command, None, None)
     }
 
     pub(crate) fn resolve_idempotency(
@@ -334,12 +380,19 @@ impl BridgeSender {
         &self,
         key: RequestOwnerKey,
         command: AppCommand,
-        auth_session: Uuid,
-        id: Uuid,
-        descriptor: [u8; 32],
-        now_ms: u64,
+        admission: MutationAdmission,
     ) -> Result<IdempotentSubmission, AdmissionError> {
-        let idempotency_key = IdempotencyKey { auth_session, id };
+        let MutationAdmission {
+            auth_session,
+            idempotency_id,
+            descriptor,
+            now_ms,
+            dispatch_guard,
+        } = admission;
+        let idempotency_key = IdempotencyKey {
+            auth_session,
+            id: idempotency_id,
+        };
         let reservation = {
             let mut table = self
                 .idempotency
@@ -359,7 +412,7 @@ impl BridgeSender {
                 IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
             }
         };
-        match self.try_admit_inner(key, command, reservation) {
+        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard)) {
             Ok(submission) => Ok(IdempotentSubmission::Submitted(submission)),
             Err(error) => {
                 self.idempotency
@@ -376,6 +429,7 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
         idempotency: Option<IdempotencyReservation>,
+        dispatch_guard: Option<DispatchGuard>,
     ) -> Result<BridgeSubmission, AdmissionError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
@@ -419,6 +473,7 @@ impl BridgeSender {
             result_reservation,
             frame_reservation,
             idempotency,
+            dispatch_guard,
             reply,
         };
 
@@ -1007,10 +1062,48 @@ impl<A: Application> BridgeOwner<A> {
             result_reservation,
             frame_reservation,
             idempotency,
+            dispatch_guard,
             reply,
         } = request;
         debug_assert_eq!(key.epoch(), self.epoch);
         debug_assert_eq!(credit.pool.issuer, self.issuer);
+        if !delivery_live.load(Ordering::Acquire) {
+            if let Some(reservation) = idempotency {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(reservation.key);
+            }
+            let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::Disconnected,
+            )));
+            drop((
+                credit,
+                command_reservation,
+                result_reservation,
+                frame_reservation,
+            ));
+            return;
+        }
+        if let Some(guard) = dispatch_guard
+            && let Err(failure) = guard.validate()
+        {
+            if let Some(reservation) = idempotency {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(reservation.key);
+            }
+            delivery_live.store(false, Ordering::Release);
+            let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(failure)));
+            drop((
+                credit,
+                command_reservation,
+                result_reservation,
+                frame_reservation,
+            ));
+            return;
+        }
         let submitted = self.application.submit(command);
         drop(command_reservation);
         match submitted {
@@ -1371,10 +1464,13 @@ mod tests {
             .try_admit_mutation(
                 first_key,
                 AppCommand::RequestControl,
-                auth_session,
-                idempotency_id,
-                [8; 32],
-                100,
+                MutationAdmission {
+                    auth_session,
+                    idempotency_id,
+                    descriptor: [8; 32],
+                    now_ms: 100,
+                    dispatch_guard: DispatchGuard::new(|| Ok(())),
+                },
             )
             .unwrap();
         let IdempotentSubmission::Submitted(submission) = submitted else {
@@ -1388,10 +1484,13 @@ mod tests {
             .try_admit_mutation(
                 key(31, 102),
                 AppCommand::RequestControl,
-                auth_session,
-                idempotency_id,
-                [8; 32],
-                102,
+                MutationAdmission {
+                    auth_session,
+                    idempotency_id,
+                    descriptor: [8; 32],
+                    now_ms: 102,
+                    dispatch_guard: DispatchGuard::new(|| Ok(())),
+                },
             )
             .unwrap();
         assert!(matches!(duplicate, IdempotentSubmission::Existing(id) if id == request_id));
@@ -1401,6 +1500,119 @@ mod tests {
             .complete_one(&mut backend)
             .expect("execute accepted C1 request");
         owner.pump_after(PumpReport::default());
+    }
+
+    #[test]
+    fn revoked_dispatch_authority_rejects_queued_mutation_before_c1() {
+        let app = LocalApplication::new();
+        let completion_app = app.clone();
+        let (sender, mut owner) = bridge_channel(33, app).unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let pending = Arc::clone(&enabled);
+        let guard = DispatchGuard::new(move || {
+            if pending.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(DispatchFailure::NotController)
+            }
+        });
+        let rejected_key = key(33, 501);
+        let session = Uuid::from_u128(502);
+        let idempotency = Uuid::from_u128(503);
+        let queued = sender
+            .try_admit_mutation(
+                rejected_key,
+                AppCommand::RequestControl,
+                MutationAdmission {
+                    auth_session: session,
+                    idempotency_id: idempotency,
+                    descriptor: [9; 32],
+                    now_ms: 1,
+                    dispatch_guard: guard.clone(),
+                },
+            )
+            .unwrap();
+        // Simulate logout or controller-socket loss after transport ingress
+        // but before the owner reaches C1.
+        enabled.store(false, Ordering::Release);
+        owner.process_wake_turn();
+        let IdempotentSubmission::Submitted(mut queued) = queued else {
+            panic!("first request should enter the bounded bridge");
+        };
+        assert!(matches!(
+            queued.response.try_recv(),
+            Ok(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::NotController
+            )))
+        ));
+        assert_eq!(sender.resolve_idempotency(session, idempotency, 2), None);
+
+        // The same idempotency tuple can be admitted after authority is valid
+        // again, proving the terminal rejection did not leave an in-flight
+        // reservation behind.
+        enabled.store(true, Ordering::Release);
+        let accepted = sender
+            .try_admit_mutation(
+                key(33, 502),
+                AppCommand::RequestControl,
+                MutationAdmission {
+                    auth_session: session,
+                    idempotency_id: idempotency,
+                    descriptor: [9; 32],
+                    now_ms: 3,
+                    dispatch_guard: guard,
+                },
+            )
+            .unwrap();
+        let IdempotentSubmission::Submitted(mut accepted) = accepted else {
+            panic!("valid dispatch should be admitted");
+        };
+        owner.process_wake_turn();
+        assert!(
+            sender
+                .resolve_idempotency(session, idempotency, 4)
+                .is_some()
+        );
+        let mut backend = ImmediateBackend;
+        completion_app.complete_one(&mut backend).unwrap();
+        owner.pump_after(PumpReport::default());
+        let response = accepted.response.try_recv().unwrap();
+        let (_, receipt) = response.into_completion().unwrap();
+        receipt.written();
+        owner.process_wake_turn();
+    }
+
+    #[test]
+    fn disconnected_writer_rejects_queued_mutation_before_c1() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(34, app).unwrap();
+        let session = Uuid::from_u128(602);
+        let idempotency = Uuid::from_u128(603);
+        let IdempotentSubmission::Submitted(mut submission) = sender
+            .try_admit_mutation(
+                key(34, 601),
+                AppCommand::RequestControl,
+                MutationAdmission {
+                    auth_session: session,
+                    idempotency_id: idempotency,
+                    descriptor: [7; 32],
+                    now_ms: 1,
+                    dispatch_guard: DispatchGuard::new(|| Ok(())),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("request should enter the bounded bridge");
+        };
+        drop(submission.delivery);
+        owner.process_wake_turn();
+        assert!(matches!(
+            submission.response.try_recv(),
+            Ok(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::Disconnected
+            )))
+        ));
+        assert_eq!(sender.resolve_idempotency(session, idempotency, 2), None);
     }
     fn admit(sender: &BridgeSender, epoch: u64, n: u128) -> BridgeSubmission {
         sender
@@ -1841,7 +2053,6 @@ mod tests {
                 });
 
                 let submission = admit(&sender, 22, 1);
-                drop(submission); // exercise a receipt wake while C1 work remains tick-driven
                 tokio::time::timeout(Duration::from_millis(250), async {
                     while observed_executions.load(Ordering::SeqCst) == 0 {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1851,6 +2062,7 @@ mod tests {
                 .expect("coalesced wake traffic does not starve the 16 ms service tick");
 
                 storm.abort();
+                drop(submission); // settle the completed request's socket receipt
                 let _ = stop_tx.send(());
                 owner_task.await.expect("owner loop and shutdown complete");
             })

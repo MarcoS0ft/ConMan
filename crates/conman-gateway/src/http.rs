@@ -12,8 +12,8 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Extension, State,
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -36,14 +36,17 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    application_bridge::{AdmissionError, BridgeSender, RequestOwnerKey},
+    application_bridge::{
+        AdmissionError, BridgeSender, DispatchFailure, DispatchGuard, MutationAdmission,
+        RequestOwnerKey,
+    },
     assets::VerifiedPackage,
     auth::{
         AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
@@ -51,7 +54,7 @@ use crate::{
 };
 
 pub(crate) const MAX_HTTP_CONNECTIONS: usize = 64;
-const MAX_ACTIVE_HTTP_REQUESTS: usize = 32;
+pub(crate) const MAX_ACTIVE_HTTP_REQUESTS: usize = 32;
 const MAX_HTTP_BODY: usize = 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_HEADER_BUFFER: usize = 16 * 1024;
@@ -68,6 +71,20 @@ pub(crate) struct HttpState {
     pub transfers: Arc<Mutex<TransferRegistry>>,
     pub bridge_epoch: u64,
     pub(crate) requests: Arc<Semaphore>,
+    pub(crate) connection_permit: Option<ConnectionPermit>,
+    pub(crate) ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionPermit {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl std::fmt::Debug for ConnectionPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionPermit([shared])")
+    }
 }
 
 impl std::fmt::Debug for HttpState {
@@ -125,6 +142,26 @@ impl GatewayLease {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    fn validate_dispatch(
+        &self,
+        auth_session_id: AuthSessionId,
+        socket_instance: u64,
+        expected_generation: u64,
+    ) -> Result<(), DispatchFailure> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != expected_generation {
+            return Err(DispatchFailure::StaleSession);
+        }
+        if state.owner == Some(auth_session_id) && state.active_socket == Some(socket_instance) {
+            Ok(())
+        } else {
+            Err(DispatchFailure::NotController)
+        }
     }
 
     pub(crate) fn open_socket(
@@ -207,17 +244,28 @@ impl Drop for SocketAuthority {
 }
 
 pub(crate) fn router(state: HttpState) -> Router {
-    let mut state = state;
-    state.requests = Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS));
     Router::new()
         .route("/healthz", get(health))
         .route("/api/v1/manifest", get(manifest))
-        .route("/api/v1/login", post(login))
-        .route("/api/v1/logout", post(logout))
-        .route("/api/v1/ws-ticket", post(ws_ticket))
+        .route(
+            "/api/v1/login",
+            post(login).layer(DefaultBodyLimit::max(crate::auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/logout",
+            post(logout).layer(DefaultBodyLimit::max(0)),
+        )
+        .route(
+            "/api/v1/ws-ticket",
+            post(ws_ticket).layer(DefaultBodyLimit::max(crate::auth::MAX_LOGIN_BODY_BYTES)),
+        )
         .route("/api/v1/ws", get(websocket))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            attach_connection_permit,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             validate_host_origin,
@@ -227,7 +275,7 @@ pub(crate) fn router(state: HttpState) -> Router {
 
 pub(crate) async fn serve_listener(
     listener: TcpListener,
-    app: Router,
+    state: HttpState,
     shutdown: tokio::sync::watch::Receiver<bool>,
     connections: Arc<Semaphore>,
 ) -> std::io::Result<()> {
@@ -243,9 +291,12 @@ pub(crate) async fn serve_listener(
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else { drop(stream); continue; };
-                let service = TowerToHyperService::new(app.clone());
+                let mut connection_state = state.clone();
+                connection_state.connection_permit = Some(ConnectionPermit {
+                    _permit: Arc::new(permit),
+                });
+                let service = TowerToHyperService::new(router(connection_state));
                 tasks.spawn(async move {
-                    let _permit = permit;
                     let io = TokioIo::new(stream);
                     let mut builder = http1::Builder::new();
                     builder.keep_alive(false).max_headers(MAX_HEADER_COUNT).max_header_size(MAX_HEADER_BUFFER)
@@ -283,13 +334,26 @@ async fn validate_host_origin(
             == Some(state.external_authority.as_ref());
     let is_api = request.uri().path().starts_with("/api/v1/");
     let origin_values = request.headers().get_all(header::ORIGIN);
-    let origin_allowed = !is_api
-        || (origin_values.iter().count() == 1
+    let public_manifest =
+        request.method() == Method::GET && request.uri().path() == "/api/v1/manifest";
+    let origin_allowed = if !is_api {
+        true
+    } else if public_manifest {
+        origin_values.iter().count() == 0
+            || (origin_values.iter().count() == 1
+                && origin_values
+                    .iter()
+                    .next()
+                    .and_then(|value| value.to_str().ok())
+                    == Some(state.external_origin.as_ref()))
+    } else {
+        origin_values.iter().count() == 1
             && origin_values
                 .iter()
                 .next()
                 .and_then(|value| value.to_str().ok())
-                == Some(state.external_origin.as_ref()));
+                == Some(state.external_origin.as_ref())
+    };
     if !host_allowed || !origin_allowed {
         return error_response(StatusCode::FORBIDDEN, "origin_denied");
     }
@@ -312,7 +376,13 @@ async fn validate_host_origin(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if is_api {
+    response
+        .headers_mut()
+        .insert("x-frame-options", HeaderValue::from_static("DENY"));
+    response
+        .headers_mut()
+        .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if is_api || path == "/healthz" {
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -323,7 +393,15 @@ async fn validate_host_origin(
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        response.headers_mut().insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+        let policy = format!(
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://{}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            state.external_authority
+        );
+        if let Ok(value) = HeaderValue::from_str(&policy) {
+            response
+                .headers_mut()
+                .insert("content-security-policy", value);
+        }
     } else {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -342,8 +420,64 @@ async fn validate_host_origin(
 struct HealthResponse {
     status: &'static str,
 }
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
+async fn health(State(state): State<HttpState>) -> Response {
+    let ready = state.ready.load(Ordering::Acquire);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(HealthResponse {
+            status: if ready { "ok" } else { "starting" },
+        }),
+    )
+        .into_response()
+}
+
+fn json_request_headers(headers: &HeaderMap) -> bool {
+    if headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .next()
+            .is_some()
+    {
+        return false;
+    }
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mut parts = content_type.split(';');
+    if !parts
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(charset) => {
+            parts.next().is_none()
+                && (charset.trim().eq_ignore_ascii_case("charset=utf-8")
+                    || charset.trim().eq_ignore_ascii_case("charset=\"utf-8\""))
+        }
+    }
+}
+
+async fn attach_connection_permit(
+    State(state): State<HttpState>,
+    mut request: axum::http::Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(permit) = state.connection_permit {
+        request.extensions_mut().insert(permit);
+    }
+    next.run(request).await
 }
 
 async fn manifest(State(state): State<HttpState>) -> Json<AssetManifestDto> {
@@ -351,6 +485,9 @@ async fn manifest(State(state): State<HttpState>) -> Json<AssetManifestDto> {
 }
 
 async fn login(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !json_request_headers(&headers) {
+        return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
     if body.len() > crate::auth::MAX_LOGIN_BODY_BYTES {
         return protocol_error(cm_web_protocol::ProtocolError::MessageTooLarge);
     }
@@ -397,7 +534,10 @@ fn login_success(mut success: LoginSuccess, build_id: cm_web_protocol::BuildId) 
     }
 }
 
-async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+async fn logout(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !body.is_empty() {
+        return protocol_error(cm_web_protocol::ProtocolError::InvalidRequest);
+    }
     let Some(cookie) = cookie_value(&headers) else {
         return auth_error(AuthError::Unauthorized);
     };
@@ -418,6 +558,12 @@ async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response 
 }
 
 async fn ws_ticket(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !json_request_headers(&headers) {
+        return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    if body.len() > crate::auth::MAX_LOGIN_BODY_BYTES {
+        return protocol_error(cm_web_protocol::ProtocolError::MessageTooLarge);
+    }
     let Some(cookie) = cookie_value(&headers) else {
         return auth_error(AuthError::Unauthorized);
     };
@@ -447,9 +593,13 @@ async fn ws_ticket(State(state): State<HttpState>, headers: HeaderMap, body: Byt
 
 async fn websocket(
     State(state): State<HttpState>,
+    connection_permit: Option<Extension<ConnectionPermit>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let Some(Extension(connection_permit)) = connection_permit else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "rate_limited");
+    };
     let Some(cookie) = cookie_value(&headers) else {
         return auth_error(AuthError::Unauthorized);
     };
@@ -458,15 +608,25 @@ async fn websocket(
         Err(error) => return auth_error(error),
     };
     upgrade
+        .max_frame_size(cm_web_protocol::MAX_CONTROL_JSON_BYTES)
         .max_message_size(cm_web_protocol::MAX_CONTROL_JSON_BYTES)
-        .on_upgrade(move |socket| websocket_session(socket, pending, state))
+        .on_upgrade(move |socket| websocket_session(socket, pending, state, connection_permit))
 }
 
-async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, state: HttpState) {
+async fn websocket_session(
+    mut socket: WebSocket,
+    pending: PendingWebSocket,
+    state: HttpState,
+    _connection_permit: ConnectionPermit,
+) {
     let first = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
     let Ok(Some(Ok(Message::Text(text)))) = first else {
         return;
     };
+    if text.len() > 256 {
+        let _ = send_auth_failure(&mut socket).await;
+        return;
+    }
     let request = match parse_ws_authenticate(text.as_bytes(), state.package.build_id()) {
         Ok(value) => value,
         Err(_) => {
@@ -493,6 +653,7 @@ async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, sta
     };
     let (lease_generation, _) = authority.current_context();
     let mut lease_changes = state.lease.subscribe();
+    let mut shutdown = state.shutdown.clone();
     let transfer_socket_result = {
         let mut transfers = state
             .transfers
@@ -615,6 +776,7 @@ async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, sta
         close_transfer_socket(&state, transfer_socket);
         return;
     }
+    state.ready.store(true, Ordering::Release);
     loop {
         tokio::select! {
             reason = authenticated.revoked() => {
@@ -623,6 +785,15 @@ async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, sta
             }
             changed = lease_changes.changed() => {
                 if changed.is_err() || *lease_changes.borrow() != lease_generation {
+                    break;
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    let _ = socket.send(Message::Close(Some(CloseFrame {
+                        code: 1001,
+                        reason: "server shutdown".into(),
+                    }))).await;
                     break;
                 }
             }
@@ -656,7 +827,9 @@ async fn websocket_session(mut socket: WebSocket, pending: PendingWebSocket, sta
         }
     }
     close_transfer_socket(&state, transfer_socket);
-    let _ = socket.send(Message::Close(None)).await;
+    if !*state.shutdown.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+    }
 }
 
 async fn send_auth_failure(socket: &mut WebSocket) -> Result<(), ()> {
@@ -754,13 +927,27 @@ async fn handle_command_text(
         _ => None,
     };
     let admission = if let Some((id, descriptor)) = idempotency {
+        let auth = state.auth.clone();
+        let lease = Arc::clone(&state.lease);
+        let auth_session_id = authority.auth_session_id;
+        let socket_instance = authority.socket_instance;
+        let expected_generation = authority.lease_generation;
+        let dispatch_guard = DispatchGuard::new(move || {
+            if !auth.is_session_active(auth_session_id) {
+                return Err(DispatchFailure::Unauthorized);
+            }
+            lease.validate_dispatch(auth_session_id, socket_instance, expected_generation)
+        });
         match state.bridge.try_admit_mutation(
             key,
             command,
-            authority.auth_session_id.as_uuid(),
-            id,
-            descriptor,
-            monotonic_ms(),
+            MutationAdmission {
+                auth_session: authority.auth_session_id.as_uuid(),
+                idempotency_id: id,
+                descriptor,
+                now_ms: monotonic_ms(),
+                dispatch_guard,
+            },
         ) {
             Ok(crate::application_bridge::IdempotentSubmission::Submitted(value)) => Ok(value),
             Ok(crate::application_bridge::IdempotentSubmission::Existing(original_request_id)) => {
@@ -811,7 +998,25 @@ async fn handle_command_text(
     };
     let (result, receipt) = match response.into_completion() {
         Ok(value) => value,
-        Err(error) => {
+        Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
+            let code = match failure {
+                DispatchFailure::Unauthorized => cm_web_protocol::WireErrorCode::Unauthenticated,
+                DispatchFailure::NotController => cm_web_protocol::WireErrorCode::LeaseRevoked,
+                DispatchFailure::StaleSession => cm_web_protocol::WireErrorCode::StaleSession,
+                DispatchFailure::Disconnected => cm_web_protocol::WireErrorCode::ServiceStopping,
+            };
+            let error = wire_error(code, "request authority is no longer valid");
+            return send_wire_reply(
+                socket,
+                &original_request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        }
+        Err(crate::application_bridge::BridgeFailure::Submit(error)) => {
             let code = match error {
                 cm_core::application::SubmitError::QueueFull => {
                     cm_web_protocol::WireErrorCode::RateLimited
@@ -963,6 +1168,9 @@ fn mapping_error(error: crate::wire_mapping::MappingError, request_id: Canonical
                 }
                 cm_web_protocol::ProtocolError::BuildMismatch => {
                     cm_web_protocol::WireErrorCode::BuildMismatch
+                }
+                cm_web_protocol::ProtocolError::ResourceLimit => {
+                    cm_web_protocol::WireErrorCode::ResourceLimit
                 }
                 _ => cm_web_protocol::WireErrorCode::InvalidRequest,
             };
@@ -1181,13 +1389,41 @@ async fn asset(
     let Some(asset) = state.package.get(route) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if request
+        .headers()
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .count()
+        == 1
+        && request
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            == Some(asset.etag.as_str())
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, asset.etag.clone())],
+        )
+            .into_response();
+    }
     let content_type = asset.content_type;
     let body = if request.method() == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(Bytes::from_owner(crate::assets::AssetBody::new(asset)))
+        Body::from(Bytes::from_owner(crate::assets::AssetBody::new(
+            Arc::clone(&asset),
+        )))
     };
-    (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::ETAG, asset.etag.as_str()),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 fn cookie_value(headers: &HeaderMap) -> Option<&str> {

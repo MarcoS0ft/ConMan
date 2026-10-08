@@ -6,6 +6,7 @@ use std::{
     io,
     path::Path,
     pin::Pin,
+    sync::atomic::Ordering,
     sync::mpsc as std_mpsc,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -17,7 +18,7 @@ use cm_app_service::{
     prepare_workspace_backend,
 };
 use cm_core::AppConfigStore;
-use cm_core::application::{AppCommand, AppError, AppResult, RequestId};
+use cm_core::application::{AppCommand, AppError, AppEvent, AppResult, Application, RequestId};
 use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
 use cm_storage::SqliteRepository;
 use cm_web_protocol::{CanonicalUuid, TransferRegistry};
@@ -33,7 +34,7 @@ use crate::{
     assets::VerifiedPackage,
     auth::{AuthManager, PasswordVerifier, RevocationReason},
     config::GatewayConfig,
-    http::{GatewayLease, HttpState, router, serve_listener},
+    http::{GatewayLease, HttpState, serve_listener},
 };
 
 struct BoxedBackend(Box<dyn NativeCommandBackend>);
@@ -114,6 +115,19 @@ where
                     return Box::pin(async {});
                 }
             };
+            if let Err(error) = verify_startup_bootstrap(&mut service) {
+                let _ = ready_tx.send(Err(error));
+                service.begin_shutdown();
+                return Box::pin(async move {
+                    loop {
+                        if service.poll_shutdown() == ShutdownProgress::WorkerFinished {
+                            let _ = service.finish_shutdown();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    }
+                });
+            }
             let (bridge, owner) = match bridge_channel(gateway_epoch, service.application()) {
                 Ok(value) => value,
                 Err(_) => {
@@ -150,15 +164,84 @@ where
         },
     )
     .map_err(|error| format!("could not start native owner: {error}"))?;
-    let bridge = ready_rx
-        .recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "native owner startup did not complete".to_owned())??;
+    let bridge = match ready_rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(Ok(bridge)) => bridge,
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = stop_tx.send(());
+            let _ = thread.join();
+            return Err("native owner startup did not complete".to_owned());
+        }
+    };
     Ok(NativeOwnerHandle {
         bridge,
         gateway_epoch,
         stop: Some(stop_tx),
         thread: Some(thread),
     })
+}
+
+fn verify_startup_bootstrap(service: &mut NativeApplicationService) -> Result<(), String> {
+    let application = service.application();
+    let request_id = application
+        .submit(AppCommand::Bootstrap)
+        .map_err(|_| "workspace bootstrap could not be admitted".to_owned())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        service.pump();
+        while let Some(event) = application.try_recv() {
+            if let AppEvent::Completed {
+                request_id: completed_id,
+                result,
+            } = event
+            {
+                if completed_id != request_id {
+                    continue;
+                }
+                let result = result.map_err(|_| "workspace bootstrap failed".to_owned())?;
+                let build_id = option_env!("CONMAN_BROWSER_BUILD_ID")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        "gateway build has no packaged browser build identity".to_owned()
+                    })?;
+                let build_id = serde_json::from_str(&format!("\"{build_id}\""))
+                    .map_err(|_| "gateway build identity is invalid".to_owned())?;
+                let mapped = crate::wire_mapping::map_result(
+                    result,
+                    crate::wire_mapping::ResultContext {
+                        build_id,
+                        gateway_epoch: wire_epoch_from_random()
+                            .map_err(|_| "gateway identity could not be initialized".to_owned())?,
+                        lease_generation: 1,
+                        control_state: cm_web_protocol::ControlStateDto::Available,
+                        transfer_id: Some(
+                            wire_epoch_from_random().map_err(|_| {
+                                "gateway identity could not be initialized".to_owned()
+                            })?,
+                        ),
+                        delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
+                        original_request_id: wire_epoch_from_random()
+                            .map_err(|_| "gateway identity could not be initialized".to_owned())?,
+                    },
+                )
+                .map_err(|_| "workspace bootstrap exceeded gateway protocol limits".to_owned())?;
+                if !matches!(
+                    mapped,
+                    crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. }
+                ) {
+                    return Err("workspace bootstrap contract failed".to_owned());
+                }
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("workspace bootstrap timed out".to_owned());
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
 }
 
 pub(crate) fn bridge_epoch_from_random() -> Result<u64, io::Error> {
@@ -205,15 +288,20 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
     runtime.block_on(async move {
         let mut listeners = Vec::with_capacity(config.listen_addresses.len());
         for address in &config.listen_addresses {
-            listeners.push(TcpListener::bind(address).await
-                .map_err(|_| "gateway loopback listener could not bind".to_owned())?);
+            listeners.push(
+                TcpListener::bind(address)
+                    .await
+                    .map_err(|_| "gateway loopback listener could not bind".to_owned())?,
+            );
         }
         let bridge_epoch = bridge_epoch_from_random()
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
         let gateway_epoch = wire_epoch_from_random()
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
         let workspace = config.workspace_dir.clone();
-        let mut owner = spawn_native_owner(bridge_epoch, move || prepare_guarded_workspace(&workspace))?;
+        let mut owner =
+            spawn_native_owner(bridge_epoch, move || prepare_guarded_workspace(&workspace))?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
             auth: auth.clone(),
             package,
@@ -224,19 +312,19 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             gateway_epoch,
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
-            requests: Arc::new(Semaphore::new(32)),
+            requests: Arc::new(Semaphore::new(crate::http::MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown: shutdown_rx.clone(),
         };
-        let app = router(state);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut server_tasks = JoinSet::new();
         let connections = Arc::new(Semaphore::new(crate::http::MAX_HTTP_CONNECTIONS));
         for listener in listeners {
-            let app = app.clone();
+            let state = state.clone();
             let shutdown = shutdown_rx.clone();
             let connections = Arc::clone(&connections);
-            server_tasks.spawn(async move {
-                serve_listener(listener, app, shutdown, connections).await
-            });
+            server_tasks
+                .spawn(async move { serve_listener(listener, state, shutdown, connections).await });
         }
         let (expiry_shutdown_tx, expiry_shutdown_rx) = watch::channel(false);
         let expiry_auth = auth.clone();
@@ -245,13 +333,14 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         });
 
         let outcome = tokio::select! {
-            signal = tokio::signal::ctrl_c() => signal.map_err(|_| "gateway signal handler failed".to_owned()),
+            signal = shutdown_signal() => signal,
             task = server_tasks.join_next() => match task {
                 Some(Ok(Ok(()))) => Err("gateway listener stopped unexpectedly".to_owned()),
                 Some(Ok(Err(_))) | Some(Err(_)) | None => Err("gateway listener failed".to_owned()),
             }
         };
         auth.revoke_all(RevocationReason::Shutdown);
+        state.ready.store(false, Ordering::Release);
         let _ = shutdown_tx.send(true);
         let _ = expiry_shutdown_tx.send(true);
         while let Some(task) = server_tasks.join_next().await {
@@ -267,6 +356,25 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             .map_err(|_| "gateway owner thread panicked".to_owned())?;
         outcome
     })
+}
+
+async fn shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| "gateway SIGTERM handler failed".to_owned())?;
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal.map_err(|_| "gateway signal handler failed".to_owned()),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|_| "gateway signal handler failed".to_owned())
+    }
 }
 
 /// Acquire the workspace identity before creating or opening either mutable
