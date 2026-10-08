@@ -3182,7 +3182,14 @@ pub(super) fn open_ssh_tab(
         AuthProvenance::Credential(id) => SshAuthSource::Credential(id),
     };
     let provider = state.borrow().session_provider.clone();
-    match provider.connect_ssh(&settings, auth, verifier, size, terminal_options) {
+    match provider.connect_ssh(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        auth,
+        verifier,
+        size,
+        terminal_options,
+    ) {
         Ok(session) => {
             let ci = SshConnectInfo {
                 settings,
@@ -3275,7 +3282,12 @@ pub(super) fn open_telnet_tab(
     }
 
     let provider = state.borrow().session_provider.clone();
-    match provider.connect_telnet(&settings, size, terminal_options) {
+    match provider.connect_telnet(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        size,
+        terminal_options,
+    ) {
         Ok(session) => {
             tabs::push_tab(
                 state,
@@ -3401,7 +3413,13 @@ pub(super) fn open_rdp_tab(
         tracing::error!("session endpoint ID space exhausted");
         return;
     };
-    let session = match provider.connect_rdp(&settings, auth, verifier, endpoint_id) {
+    let session = match provider.connect_rdp(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        auth,
+        verifier,
+        endpoint_id,
+    ) {
         Ok(s) => s,
         Err(e) => {
             // mirrors open_ssh_tab's synchronous-setup-error handling
@@ -3515,7 +3533,13 @@ pub(super) fn reconnect_rdp_tab(
         );
         return;
     };
-    match provider.connect_rdp(&settings, auth, verifier, endpoint_id) {
+    match provider.connect_rdp(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        auth,
+        verifier,
+        endpoint_id,
+    ) {
         Ok(new_session) => {
             let ci = RdpConnectInfo {
                 settings,
@@ -3613,7 +3637,14 @@ pub(super) fn reconnect_ssh_tab(
         AuthProvenance::Credential(id) => SshAuthSource::Credential(id),
     };
     let provider = state.borrow().session_provider.clone();
-    match provider.connect_ssh(&settings, auth, verifier, size, terminal_options) {
+    match provider.connect_ssh(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        auth,
+        verifier,
+        size,
+        terminal_options,
+    ) {
         Ok(new_session) => {
             let ci = SshConnectInfo {
                 settings,
@@ -3688,7 +3719,12 @@ pub(super) fn reconnect_telnet_tab(
     }
 
     let provider = state.borrow().session_provider.clone();
-    match provider.connect_telnet(&settings, size, terminal_options) {
+    match provider.connect_telnet(
+        &settings,
+        cm_core::SessionNetworkTarget::NativeResolution,
+        size,
+        terminal_options,
+    ) {
         Ok(new_session) => {
             {
                 let mut st = state.borrow_mut();

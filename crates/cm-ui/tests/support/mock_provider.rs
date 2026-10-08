@@ -446,6 +446,7 @@ impl SessionProvider for MockSessionProvider {
     fn connect_ssh(
         &self,
         _settings: &SshSettings,
+        _target: cm_core::SessionNetworkTarget,
         _auth: SshAuthInput,
         verifier: Arc<dyn HostKeyVerifier>,
         _size: TerminalSize,
@@ -473,6 +474,7 @@ impl SessionProvider for MockSessionProvider {
     fn connect_telnet(
         &self,
         _settings: &TelnetSettings,
+        _target: cm_core::SessionNetworkTarget,
         _size: TerminalSize,
         _options: cm_core::TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
@@ -494,6 +496,7 @@ impl SessionProvider for MockSessionProvider {
     fn connect_rdp(
         &self,
         _settings: &RdpSettings,
+        _target: cm_core::SessionNetworkTarget,
         _auth: RdpAuthInput,
         verifier: Arc<dyn CertVerifier>,
         _endpoint_id: cm_core::SessionEndpointId,

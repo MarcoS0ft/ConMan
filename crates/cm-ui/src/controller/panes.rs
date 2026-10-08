@@ -1126,7 +1126,12 @@ pub(super) fn connect_in_split(
             let options = cm_core::TerminalOptions {
                 max_scrollback: state.borrow().scrollback_limit,
             };
-            let session = match provider.connect_telnet(settings, size, options) {
+            let session = match provider.connect_telnet(
+                settings,
+                cm_core::SessionNetworkTarget::NativeResolution,
+                size,
+                options,
+            ) {
                 Ok(session) => session,
                 Err(e) => {
                     tracing::warn!("connect-in-split Telnet connect failed: {e}");
@@ -1257,16 +1262,22 @@ pub(super) fn connect_in_split(
             let options = cm_core::TerminalOptions {
                 max_scrollback: state.borrow().scrollback_limit,
             };
-            let session =
-                match provider.connect_ssh(&effective_settings, auth, verifier, size, options) {
-                    Ok(sess) => sess,
-                    Err(e) => {
-                        tracing::warn!("connect-in-split SSH connect failed: {e}");
-                        rollback_split_slot(state);
-                        push_toast(toast_model, toast_next_id, format!("{}: {e}", conn.name));
-                        return;
-                    }
-                };
+            let session = match provider.connect_ssh(
+                &effective_settings,
+                cm_core::SessionNetworkTarget::NativeResolution,
+                auth,
+                verifier,
+                size,
+                options,
+            ) {
+                Ok(sess) => sess,
+                Err(e) => {
+                    tracing::warn!("connect-in-split SSH connect failed: {e}");
+                    rollback_split_slot(state);
+                    push_toast(toast_model, toast_next_id, format!("{}: {e}", conn.name));
+                    return;
+                }
+            };
 
             commit_split_pane(
                 state,
@@ -1394,7 +1405,13 @@ pub(super) fn connect_in_split(
                 tracing::error!("session endpoint ID space exhausted");
                 return;
             };
-            let session = match provider.connect_rdp(&s, auth, verifier, endpoint_id) {
+            let session = match provider.connect_rdp(
+                &s,
+                cm_core::SessionNetworkTarget::NativeResolution,
+                auth,
+                verifier,
+                endpoint_id,
+            ) {
                 Ok(sess) => sess,
                 Err(e) => {
                     tracing::warn!("connect-in-split RDP connect failed: {e}");
