@@ -1,6 +1,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{BuildId, Sha256Hex};
 
@@ -12,12 +13,25 @@ impl SecretText {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Moves the secret into an owner that zeroizes its allocation on drop.
+    #[must_use]
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl TryFrom<String> for SecretText {
     type Error = AuthDtoValidationError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn try_from(mut value: String) -> Result<Self, Self::Error> {
         if value.len() > 256 {
+            value.zeroize();
             Err(AuthDtoValidationError)
         } else {
             Ok(Self(value))
@@ -39,11 +53,23 @@ impl SensitiveHexToken {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Moves the token into an owner that zeroizes its allocation on drop.
+    #[must_use]
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for SensitiveHexToken {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl TryFrom<String> for SensitiveHexToken {
     type Error = AuthDtoValidationError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn try_from(mut value: String) -> Result<Self, Self::Error> {
         if value.len() == 64
             && value
                 .bytes()
@@ -51,6 +77,7 @@ impl TryFrom<String> for SensitiveHexToken {
         {
             Ok(Self(value))
         } else {
+            value.zeroize();
             Err(AuthDtoValidationError)
         }
     }
@@ -59,6 +86,50 @@ impl TryFrom<String> for SensitiveHexToken {
 impl fmt::Debug for SensitiveHexToken {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("SensitiveHexToken(<redacted>)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsed_auth_secrets_are_redacted_and_transfer_to_zeroizing_owners() {
+        let login: LoginRequestDto = serde_json::from_str(
+            r#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1,"password":"correct-horse-test"}"#,
+        )
+        .unwrap();
+        assert_eq!(format!("{:?}", login.password), "SecretText(<redacted>)");
+        let password = login.password.into_zeroizing();
+        assert_eq!(password.as_str(), "correct-horse-test");
+        drop(password);
+
+        let ticket: WsAuthenticateDto = serde_json::from_str(
+            r#"{"ticket":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{:?}", ticket.ticket),
+            "SensitiveHexToken(<redacted>)"
+        );
+        let ticket = ticket.ticket.into_zeroizing();
+        assert_eq!(
+            ticket.as_str(),
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+        drop(ticket);
+    }
+
+    #[test]
+    fn invalid_auth_secrets_are_rejected_without_plaintext_in_errors() {
+        let error = SecretText::try_from("p".repeat(257)).unwrap_err();
+        assert_eq!(error.to_string(), "invalid authentication value");
+        assert_eq!(
+            SensitiveHexToken::try_from("C".repeat(64))
+                .unwrap_err()
+                .to_string(),
+            "invalid authentication value"
+        );
     }
 }
 
