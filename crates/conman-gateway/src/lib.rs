@@ -3,6 +3,7 @@
 pub(crate) mod assets;
 pub mod auth;
 pub mod config;
+pub mod destination_policy;
 pub(crate) mod http;
 pub mod runtime;
 pub(crate) mod wire_mapping;

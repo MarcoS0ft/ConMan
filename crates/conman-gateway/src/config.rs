@@ -9,6 +9,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
+use crate::destination_policy::{DestinationPolicy, DestinationPolicyError, RawDestinationPolicy};
+
 pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_LISTEN_ADDRESSES: [&str; 2] = ["127.0.0.1:39080", "[::1]:39080"];
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -23,6 +25,8 @@ pub enum ConfigError {
     Toml(#[from] toml::de::Error),
     #[error("configuration is invalid: {0}")]
     Invalid(&'static str),
+    #[error(transparent)]
+    DestinationPolicy(#[from] DestinationPolicyError),
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -99,6 +103,7 @@ struct RawConfig {
     listen_addresses: Vec<String>,
     external_origin: String,
     owner_verifier_file: PathBuf,
+    destination_policy: RawDestinationPolicy,
 }
 
 fn default_listen_addresses() -> Vec<String> {
@@ -116,6 +121,7 @@ pub struct GatewayConfig {
     pub external_origin: String,
     pub external_authority: String,
     pub owner_verifier_file: PathBuf,
+    pub destination_policy: DestinationPolicy,
 }
 
 impl GatewayConfig {
@@ -141,6 +147,7 @@ impl GatewayConfig {
         let package_dir = canonical_directory(&raw.package_dir)?;
         let owner_verifier_file = canonical_file(&raw.owner_verifier_file)?;
         validate_owner_only_file(&owner_verifier_file)?;
+        let destination_policy = DestinationPolicy::parse(raw.destination_policy)?;
 
         let mut listen_addresses = Vec::with_capacity(raw.listen_addresses.len());
         let mut unique = HashSet::with_capacity(raw.listen_addresses.len());
@@ -172,6 +179,7 @@ impl GatewayConfig {
             external_origin,
             external_authority,
             owner_verifier_file,
+            destination_policy,
         })
     }
 
@@ -310,8 +318,27 @@ workspace_dir = {:?}
 package_dir = {:?}
 external_origin = "https://connections.example.invalid"
 owner_verifier_file = {:?}
+{destination_policy}
 {extra}"#,
-                self.workspace, self.package, self.verifier
+                self.workspace,
+                self.package,
+                self.verifier,
+                destination_policy = r#"[destination_policy.ssh]
+cidrs = []
+dns_names = []
+ports = []
+
+[destination_policy.telnet]
+cidrs = []
+dns_names = []
+ports = []
+
+[destination_policy.rdp]
+cidrs = []
+dns_names = []
+ports = []
+allow_redirects = false
+"#
             )
         }
     }
@@ -342,6 +369,33 @@ owner_verifier_file = {:?}
         assert!(!config.host_is_allowed(Some("evil.example.invalid")));
         assert!(config.origin_is_allowed(Some("https://connections.example.invalid")));
         assert!(!config.origin_is_allowed(Some("https://connections.example.invalid/")));
+    }
+
+    #[test]
+    fn destination_policy_is_required_validated_and_exposed_as_socket_policy() {
+        let fixture = Fixture::new();
+        let base = fixture.config("");
+        let configured = base
+            .replacen("cidrs = []", "cidrs = [\"192.0.2.0/24\"]", 1)
+            .replacen("dns_names = []", "dns_names = [\"gateway.example\"]", 1)
+            .replacen("ports = []", "ports = [22]", 1);
+        let config = GatewayConfig::parse(&configured).expect("destination policy parsed");
+        assert_eq!(
+            config.destination_policy.authorize(
+                crate::destination_policy::DestinationProtocol::Ssh,
+                "gateway.example",
+                22,
+                &["192.0.2.9".parse().expect("ip")],
+            ),
+            Ok(vec!["192.0.2.9:22".parse().expect("socket address")])
+        );
+        let missing_policy = base
+            .split("\n[destination_policy.ssh]\n")
+            .next()
+            .expect("fixture prefix");
+        assert!(GatewayConfig::parse(missing_policy).is_err());
+        let incomplete_policy = base.replace("cidrs = []\n", "");
+        assert!(GatewayConfig::parse(&incomplete_policy).is_err());
     }
 
     #[test]
