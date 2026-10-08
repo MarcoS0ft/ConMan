@@ -1,4 +1,5 @@
 const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
+const CLIENT_POLICY_CLOSE_CODE = 4008;
 // Match cm-web-protocol::CanonicalUuid: lowercase, hyphenated Uuid spelling.
 // The wire contract does not require RFC version or variant bits.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -139,6 +140,10 @@ export function secureSocketUrl(pageUrl) {
 
 export function authenticateMessage(ticket, manifest) {
   return JSON.stringify({ ticket, build_id: manifest.build_id, schema: manifest.schema });
+}
+
+export function closeClientPolicy(socket) {
+  socket?.close(CLIENT_POLICY_CLOSE_CODE);
 }
 
 // The mounted Slint canvas and its controller belong to one authenticated

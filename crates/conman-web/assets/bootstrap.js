@@ -1,5 +1,6 @@
 import {
   authenticateMessage,
+  closeClientPolicy,
   handleAuthenticatedDisconnect,
   secureSocketUrl,
   validateAuthenticated,
@@ -172,7 +173,7 @@ async function authenticate(manifest) {
             clearTimeout(firstMessageTimer);
             if (typeof event.data !== "string" || new TextEncoder().encode(event.data).byteLength > 1024 * 1024) {
               reject(new Error("The gateway handshake is invalid."));
-              socket.close(1008);
+              closeClientPolicy(socket);
               return;
             }
             try {
@@ -187,7 +188,7 @@ async function authenticate(manifest) {
               resolve();
             } catch {
               reject(new Error("Gateway authentication failed. Check the gateway and try again."));
-              socket.close(1008);
+              closeClientPolicy(socket);
             }
             return;
           }
@@ -220,7 +221,7 @@ async function authenticate(manifest) {
             }
           } catch (error) {
             if (isWinitControlFlow(error)) return;
-            socket.close(1008);
+            closeClientPolicy(socket);
             showFailure("The authenticated gateway session ended because its data could not be validated.");
           }
         });
@@ -258,7 +259,7 @@ async function authenticate(manifest) {
       csrfToken = undefined;
     }, { once: true });
   } catch (error) {
-    socket?.close(1008);
+    closeClientPolicy(socket);
     if (csrfToken && !socketAuthenticated) {
       const logoutSignal = AbortSignal.timeout(2000);
       try {

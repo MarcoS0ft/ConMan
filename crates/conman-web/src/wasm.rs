@@ -42,7 +42,7 @@ export function random_uuid() { return crypto.randomUUID(); }
 export function monotonic_millis() { return performance.now(); }
 export function close_socket() {
   const socket = globalThis.__conmanWireSocket;
-  try { socket?.close(1008); } catch { }
+  try { socket?.close(4008); } catch { }
   delete globalThis.__conmanWireSocket;
 }
 "#)]
@@ -393,7 +393,7 @@ pub fn socket_closed() {
 }
 
 #[wasm_bindgen(
-    inline_js = "export function close_socket() { const s=globalThis.__conmanWireSocket; try{s?.close(1008)}catch{} delete globalThis.__conmanWireSocket; }"
+    inline_js = "export function close_socket() { const s=globalThis.__conmanWireSocket; try{s?.close(4008)}catch{} delete globalThis.__conmanWireSocket; }"
 )]
 extern "C" {
     #[wasm_bindgen(js_name = close_socket)]

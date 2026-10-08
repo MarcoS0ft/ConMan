@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   authenticateMessage,
+  closeClientPolicy,
   handleAuthenticatedDisconnect,
   secureSocketUrl,
   validateAuthenticated,
@@ -96,6 +97,21 @@ test("secure socket URL stays same-origin and ticket is carried only in the firs
   assert.deepEqual(message, { ticket, build_id: manifest.build_id, schema: manifest.schema });
   assert.equal(socket.search, "");
   assert.equal(socket.href.includes(ticket), false);
+});
+
+test("browser policy close uses a code accepted by WebSocket.close", () => {
+  let actualCode;
+  const socket = {
+    close(code) {
+      if (code !== 1000 && (code < 3000 || code > 4999)) {
+        throw new DOMException("InvalidAccessError", "InvalidAccessError");
+      }
+      actualCode = code;
+    },
+  };
+
+  assert.doesNotThrow(() => closeClientPolicy(socket));
+  assert.equal(actualCode, 4008);
 });
 
 test("authenticated disconnect shows the shell, disables the canvas, and requires reload", () => {
