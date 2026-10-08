@@ -58,7 +58,7 @@ use cm_platform::{
     prepare_app_db_path,
 };
 use cm_secrets::KeyringStore;
-use cm_session::SessionProviderImpl;
+use cm_session::{SessionProviderImpl, SessionTrustStorePaths};
 use cm_storage::SqliteRepository;
 use cm_ui::AppConfig;
 use startup_error::{
@@ -565,8 +565,19 @@ fn build_config(
     let (secure_clipboard_root, provider_clipboard_root) =
         compose_clipboard_dependencies(cm_platform::secure_temp::SecureClipboardRoot::bootstrap);
 
-    let session_provider: Arc<dyn cm_core::SessionProvider> =
-        Arc::new(SessionProviderImpl::new(provider_clipboard_root));
+    let trust_store_paths = SessionTrustStorePaths::new(
+        dirs::data_dir()
+            .ok_or(cm_platform::PlatformError::NoDataDir)?
+            .join("conman/known_hosts"),
+        dirs::home_dir().map(|home| home.join(".ssh/known_hosts")),
+        dirs::data_local_dir()
+            .ok_or(cm_platform::PlatformError::NoDataDir)?
+            .join("conman/cert_trust.json"),
+    );
+    let session_provider: Arc<dyn cm_core::SessionProvider> = Arc::new(SessionProviderImpl::new(
+        provider_clipboard_root,
+        trust_store_paths,
+    ));
 
     Ok(AppConfig {
         repo,

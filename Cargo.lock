@@ -1372,6 +1372,7 @@ dependencies = [
  "cm-session",
  "cm-storage",
  "cm-ui",
+ "dirs",
  "httparse",
  "libghostty-vt-sys",
  "rfd",

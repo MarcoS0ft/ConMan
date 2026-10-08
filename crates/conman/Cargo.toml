@@ -50,6 +50,7 @@ rfd = "0.17"
 # concrete `SessionProviderImpl` adapter, injected into `cm-ui` as
 # `Arc<dyn cm_core::SessionProvider>` (mirrors `cm-storage`/`cm-secrets` above).
 cm-session = { path = "../cm-session" }
+dirs = "6"
 # The composition root selects the real Slint backend + renderers. femtovg is the GPU path
 # The software renderer is the `SLINT_BACKEND=software` fallback for
 # headless/CI. Feature unification enables these on the single shared `slint` build for the
