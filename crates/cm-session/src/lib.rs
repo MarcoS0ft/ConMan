@@ -85,4 +85,4 @@ pub use telnet::{TelnetError, TelnetTerminalSession};
 #[cfg(feature = "engine-libghostty")]
 mod provider;
 #[cfg(feature = "engine-libghostty")]
-pub use provider::SessionProviderImpl;
+pub use provider::{SessionProviderImpl, SessionTrustStorePaths};

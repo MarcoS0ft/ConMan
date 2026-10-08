@@ -4,6 +4,7 @@
 //! construction (`KnownHosts`, `CertStore`). Callers therefore do not need to
 //! know where either store lives or how it is initialized.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cm_core::rdp::{CertVerifier, RdpAuthInput};
@@ -21,33 +22,67 @@ use crate::rdp::{CertStore, RdpSession};
 use crate::ssh::{KnownHosts, SshTerminalSession};
 use crate::telnet::TelnetTerminalSession;
 
-/// Default `cm-session` [`SessionProvider`]. Stateless — every call resolves
-/// its own trust-store defaults, matching the `cm-ui` call sites
-/// did inline (`KnownHosts::with_defaults`,
-/// `CertStore::new_persistent(<app-data dir>/conman/cert_trust.json)`).
-#[derive(Debug)]
-pub struct SessionProviderImpl {
-    clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+/// Persistent SSH and RDP trust-store paths selected by the composition root.
+///
+/// Workspace-backed gateway providers use workspace-private paths and omit
+/// the user's OpenSSH known-hosts file. Desktop composition may explicitly
+/// select its per-user paths. The provider does not create or validate these
+/// paths; the caller must prepare them under its own trust policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTrustStorePaths {
+    pub ssh_known_hosts: PathBuf,
+    pub ssh_user_known_hosts: Option<PathBuf>,
+    pub rdp_cert_trust: PathBuf,
 }
 
-impl SessionProviderImpl {
-    /// Construct the provider. No setup performed here — trust stores are
-    /// resolved per-connect.
+impl SessionTrustStorePaths {
     #[must_use]
-    pub fn new(clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>) -> Self {
-        Self { clipboard_root }
+    pub fn new(
+        ssh_known_hosts: PathBuf,
+        ssh_user_known_hosts: Option<PathBuf>,
+        rdp_cert_trust: PathBuf,
+    ) -> Self {
+        Self {
+            ssh_known_hosts,
+            ssh_user_known_hosts,
+            rdp_cert_trust,
+        }
     }
 }
 
-/// Persistent RDP cert-trust store in the OS app-data dir, so accepted certs
-/// survive restarts. Moved here from `cm-ui`'s `default_cert_store`
-/// (`controller/sessions.rs`) — same path, same defaults.
-fn default_cert_store() -> Arc<CertStore> {
-    let path = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("conman")
-        .join("cert_trust.json");
-    CertStore::new_persistent(path)
+/// `cm-session` [`SessionProvider`] using the explicitly selected trust paths.
+#[derive(Debug)]
+pub struct SessionProviderImpl {
+    clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+    trust_store_paths: SessionTrustStorePaths,
+}
+
+impl SessionProviderImpl {
+    /// Construct the provider from explicit trust-store locations.
+    ///
+    /// No filesystem setup is performed here; the composition root prepares
+    /// and validates paths under the selected desktop or workspace policy.
+    #[must_use]
+    pub fn new(
+        clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+        trust_store_paths: SessionTrustStorePaths,
+    ) -> Self {
+        Self {
+            clipboard_root,
+            trust_store_paths,
+        }
+    }
+
+    fn ssh_known_hosts(&self) -> KnownHosts {
+        KnownHosts::with_paths(
+            self.trust_store_paths.ssh_known_hosts.clone(),
+            self.trust_store_paths.ssh_user_known_hosts.clone(),
+        )
+    }
+
+    fn rdp_cert_store(&self) -> Arc<CertStore> {
+        CertStore::new_persistent(self.trust_store_paths.rdp_cert_trust.clone())
+    }
 }
 
 impl SessionProvider for SessionProviderImpl {
@@ -76,7 +111,7 @@ impl SessionProvider for SessionProviderImpl {
             target,
             auth,
             verifier,
-            KnownHosts::with_defaults(),
+            self.ssh_known_hosts(),
             size,
             options,
         )
@@ -109,11 +144,44 @@ impl SessionProvider for SessionProviderImpl {
             target,
             auth,
             verifier,
-            default_cert_store(),
+            self.rdp_cert_store(),
             endpoint_id,
             self.clipboard_root.clone(),
         )
         .map(|s| Box::new(s) as Box<dyn Session>)
         .map_err(|e| SessionSetupError::new(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_uses_only_the_explicit_trust_store_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SessionTrustStorePaths::new(
+            root.path().join("workspace/known_hosts"),
+            None,
+            root.path().join("workspace/rdp-cert-trust.json"),
+        );
+        let provider = SessionProviderImpl::new(None, paths.clone());
+        assert_eq!(provider.trust_store_paths, paths);
+
+        let known_hosts = format!("{:?}", provider.ssh_known_hosts());
+        assert!(known_hosts.contains(&paths.ssh_known_hosts.display().to_string()));
+        assert!(!known_hosts.contains(".ssh/known_hosts"));
+
+        let cert_store = provider.rdp_cert_store();
+        cert_store
+            .store("rdp.example.invalid", 3389, "SHA256:test")
+            .unwrap();
+        assert!(paths.rdp_cert_trust.exists());
+        assert_eq!(
+            CertStore::new_persistent(paths.rdp_cert_trust.clone())
+                .lookup("rdp.example.invalid", 3389)
+                .as_deref(),
+            Some("SHA256:test")
+        );
     }
 }
