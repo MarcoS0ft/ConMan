@@ -173,6 +173,7 @@ pub enum WorkspaceMutation {
     UpsertConnection {
         value: Connection,
         secret_intent: InlineSecretIntent,
+        local_settings_intent: LocalSettingsIntent,
     },
     DeleteConnection {
         id: ConnectionId,
@@ -355,6 +356,15 @@ pub enum InlineSecretIntent {
     Keep,
     Replace(Secret),
     Clear,
+}
+/// How a connection mutation handles native Local terminal settings.
+///
+/// This intent is Core-only: wire callers cannot select `Replace` or supply
+/// native program, argument, working-directory, or environment values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSettingsIntent {
+    Preserve,
+    Replace,
 }
 #[derive(Debug)]
 pub enum SecretChange {
@@ -1331,6 +1341,7 @@ fn command_capacity(value: &AppCommand) -> Result<usize, SubmitError> {
             WorkspaceMutation::UpsertConnection {
                 value,
                 secret_intent,
+                local_settings_intent: _,
             } => {
                 add_connection(&mut n, value)?;
                 match secret_intent {
@@ -2010,6 +2021,7 @@ mod tests {
             operation: WorkspaceMutation::UpsertConnection {
                 value,
                 secret_intent: InlineSecretIntent::Replace(secret),
+                local_settings_intent: LocalSettingsIntent::Replace,
             },
         };
         let expected = size_of::<AppCommand>()
@@ -2058,6 +2070,7 @@ mod tests {
             operation: WorkspaceMutation::UpsertConnection {
                 value: connection,
                 secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Replace,
             },
         };
         assert_eq!(

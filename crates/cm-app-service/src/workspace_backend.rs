@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use cm_core::application::{
     AppCommand, AppError, AppField, AppResult, BundledFont, Capability, CredentialSecretIntent,
-    GatewayPreferences, InlineSecretIntent, MutationMeta, MutationOutcome, MutationResult,
-    RequestId, SessionTarget, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+    GatewayPreferences, InlineSecretIntent, LocalSettingsIntent, MutationMeta, MutationOutcome,
+    MutationResult, RequestId, SessionTarget, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
-    Credential, CredentialKind, CredentialSource, DEFAULT_TERMINAL_FONT_FAMILY, DomainError, Group,
-    GroupId, RepositoryError, SettingKey, SettingsService, WorkspaceResultOverhead,
+    ConnectionSettings, Credential, CredentialKind, CredentialSource, DEFAULT_TERMINAL_FONT_FAMILY,
+    DomainError, Group, GroupId, RepositoryError, SettingKey, SettingsService,
+    WorkspaceResultOverhead,
 };
 use cm_storage::{SqliteRepository, WorkspaceSnapshotError};
 
@@ -264,7 +265,8 @@ impl WorkspaceCommandBackend {
             WorkspaceMutation::UpsertConnection {
                 value,
                 secret_intent,
-            } => self.upsert_connection(&snapshot, value, secret_intent),
+                local_settings_intent,
+            } => self.upsert_connection(&snapshot, value, secret_intent, local_settings_intent),
             WorkspaceMutation::DeleteConnection { id } => {
                 if !snapshot.connections.iter().any(|value| value.id == id) {
                     return Err(AppError::NotFound);
@@ -433,9 +435,40 @@ impl WorkspaceCommandBackend {
     fn upsert_connection(
         &mut self,
         snapshot: &WorkspaceDto,
-        value: Connection,
+        mut value: Connection,
         secret_intent: InlineSecretIntent,
+        local_settings_intent: LocalSettingsIntent,
     ) -> Result<(MutationResult, bool), AppError> {
+        let existing = if value.id.is_unsaved() {
+            None
+        } else {
+            Some(
+                snapshot
+                    .connections
+                    .iter()
+                    .find(|current| current.id == value.id)
+                    .ok_or(AppError::NotFound)?,
+            )
+        };
+        match (value.kind, local_settings_intent) {
+            (ConnectionKind::LocalTerminal, LocalSettingsIntent::Preserve) => {
+                let settings = existing
+                    .filter(|current| current.kind == ConnectionKind::LocalTerminal)
+                    .map(|current| match &current.settings {
+                        ConnectionSettings::Local(settings) => Ok(settings.clone()),
+                        _ => Err(AppError::PersistenceFailed),
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                value.settings = ConnectionSettings::Local(settings);
+            }
+            (_, LocalSettingsIntent::Preserve) => {
+                return Err(AppError::Validation {
+                    field: AppField::Settings,
+                });
+            }
+            (_, LocalSettingsIntent::Replace) => {}
+        }
         value.validate().map_err(map_connection_validation)?;
         if value
             .group_id
@@ -451,17 +484,6 @@ impl WorkspaceCommandBackend {
         {
             return Err(AppError::NotFound);
         }
-        let existing = if value.id.is_unsaved() {
-            None
-        } else {
-            Some(
-                snapshot
-                    .connections
-                    .iter()
-                    .find(|current| current.id == value.id)
-                    .ok_or(AppError::NotFound)?,
-            )
-        };
         let InlineSecretIntent::Keep = secret_intent else {
             return Err(unavailable(Capability::SecretStore));
         };
@@ -975,6 +997,31 @@ mod tests {
         }
     }
 
+    fn new_local_connection(name: &str, settings: LocalSettings) -> Connection {
+        Connection {
+            id: ConnectionId::UNSAVED,
+            group_id: None,
+            name: name.to_owned(),
+            kind: ConnectionKind::LocalTerminal,
+            settings: ConnectionSettings::Local(settings),
+            credential_source: None,
+            sort: 0,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    trait WithConnectionId {
+        fn with_id(self, id: ConnectionId) -> Self;
+    }
+
+    impl WithConnectionId for Connection {
+        fn with_id(mut self, id: ConnectionId) -> Self {
+            self.id = id;
+            self
+        }
+    }
+
     fn query(backend: &mut WorkspaceCommandBackend, request_id: RequestId) -> MutationOutcome {
         match backend
             .execute(
@@ -1074,6 +1121,7 @@ mod tests {
             WorkspaceMutation::UpsertConnection {
                 value: connection.clone(),
                 secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Replace,
             },
         )
         .unwrap()
@@ -1095,6 +1143,7 @@ mod tests {
             WorkspaceMutation::UpsertConnection {
                 value: connection,
                 secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Replace,
             },
         )
         .unwrap();
@@ -1102,6 +1151,206 @@ mod tests {
             matches!(no_op, AppResult::MutationCommitted { revision: WorkspaceRevision(2), result: MutationResult::ConnectionId(id) } if id == connection_id)
         );
         assert_eq!(backend.revision, WorkspaceRevision(2));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn local_preserve_merges_authoritative_settings_before_noop_and_write() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(4);
+        let settings = LocalSettings {
+            program: Some("/opt/tools/diagnostic-shell".to_owned()),
+            args: vec!["--profile".to_owned(), "production".to_owned()],
+            working_dir: Some("/srv/workspace".to_owned()),
+            env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+        };
+        let mut stored = new_local_connection("original", settings.clone());
+        stored.id = backend.repository.upsert_connection(&stored).unwrap();
+        let connection_id = stored.id;
+
+        let no_op = mutate(
+            &mut backend,
+            ids[0],
+            0,
+            WorkspaceMutation::UpsertConnection {
+                value: new_local_connection("original", LocalSettings::default())
+                    .with_id(connection_id),
+                secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Preserve,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(no_op, AppResult::MutationCommitted { revision: WorkspaceRevision(0), result: MutationResult::ConnectionId(id) } if id == connection_id)
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(0));
+
+        let updated = mutate(
+            &mut backend,
+            ids[1],
+            0,
+            WorkspaceMutation::UpsertConnection {
+                value: new_local_connection("renamed", LocalSettings::default())
+                    .with_id(connection_id),
+                secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Preserve,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(updated, AppResult::MutationCommitted { revision: WorkspaceRevision(1), result: MutationResult::ConnectionId(id) } if id == connection_id)
+        );
+        let snapshot = backend
+            .repository
+            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .unwrap();
+        let persisted = snapshot
+            .connections
+            .iter()
+            .find(|value| value.id == connection_id)
+            .unwrap();
+        assert_eq!(persisted.name, "renamed");
+        assert_eq!(persisted.settings, ConnectionSettings::Local(settings));
+
+        let replacement = LocalSettings {
+            program: Some("/bin/sh".to_owned()),
+            args: vec!["-l".to_owned()],
+            working_dir: Some("/tmp".to_owned()),
+            env: vec![("LANG".to_owned(), "C".to_owned())],
+        };
+        mutate(
+            &mut backend,
+            ids[2],
+            1,
+            WorkspaceMutation::UpsertConnection {
+                value: new_local_connection("renamed", replacement.clone()).with_id(connection_id),
+                secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Replace,
+            },
+        )
+        .unwrap();
+        let snapshot = backend
+            .repository
+            .load_workspace_snapshot(WorkspaceRevision(2), WorkspaceResultOverhead::Workspace)
+            .unwrap();
+        assert_eq!(
+            snapshot.connections[0].settings,
+            ConnectionSettings::Local(replacement)
+        );
+        remove_config(&path);
+    }
+
+    #[test]
+    fn local_preserve_defaults_for_new_and_kind_changed_records() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(3);
+        let new_id = match mutate(
+            &mut backend,
+            ids[0],
+            0,
+            WorkspaceMutation::UpsertConnection {
+                value: new_local_connection("new local", LocalSettings::default()),
+                secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Preserve,
+            },
+        )
+        .unwrap()
+        {
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ConnectionId(id),
+            } => id,
+            other => panic!("unexpected upsert result: {other:?}"),
+        };
+        let mut ssh = new_connection("ssh", None);
+        ssh.id = backend.repository.upsert_connection(&ssh).unwrap();
+        let changed_id = ssh.id;
+        mutate(
+            &mut backend,
+            ids[1],
+            1,
+            WorkspaceMutation::UpsertConnection {
+                value: new_local_connection("converted", LocalSettings::default())
+                    .with_id(changed_id),
+                secret_intent: InlineSecretIntent::Keep,
+                local_settings_intent: LocalSettingsIntent::Preserve,
+            },
+        )
+        .unwrap();
+        let snapshot = backend
+            .repository
+            .load_workspace_snapshot(WorkspaceRevision(2), WorkspaceResultOverhead::Workspace)
+            .unwrap();
+        for id in [new_id, changed_id] {
+            let local = snapshot
+                .connections
+                .iter()
+                .find(|value| value.id == id)
+                .unwrap();
+            assert_eq!(local.kind, ConnectionKind::LocalTerminal);
+            assert_eq!(
+                local.settings,
+                ConnectionSettings::Local(LocalSettings::default())
+            );
+        }
+        remove_config(&path);
+    }
+
+    #[test]
+    fn local_preserve_rejects_nonlocal_and_stale_revision_before_database_write() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(2);
+        let settings = LocalSettings {
+            program: Some("/opt/keep".to_owned()),
+            args: vec!["--keep".to_owned()],
+            working_dir: Some("/srv/keep".to_owned()),
+            env: vec![("KEEP".to_owned(), "yes".to_owned())],
+        };
+        let mut stored = new_local_connection("stable", settings.clone());
+        stored.id = backend.repository.upsert_connection(&stored).unwrap();
+        let id = stored.id;
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[0],
+                0,
+                WorkspaceMutation::UpsertConnection {
+                    value: new_connection("nonlocal", None),
+                    secret_intent: InlineSecretIntent::Keep,
+                    local_settings_intent: LocalSettingsIntent::Preserve,
+                },
+            ),
+            Err(AppError::Validation {
+                field: AppField::Settings,
+            })
+        );
+        backend.revision = WorkspaceRevision(1);
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[1],
+                0,
+                WorkspaceMutation::UpsertConnection {
+                    value: new_local_connection("stale rename", LocalSettings::default())
+                        .with_id(id),
+                    secret_intent: InlineSecretIntent::Keep,
+                    local_settings_intent: LocalSettingsIntent::Preserve,
+                },
+            ),
+            Err(AppError::RevisionConflict {
+                current_revision: WorkspaceRevision(1),
+            })
+        );
+        let snapshot = backend
+            .repository
+            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .unwrap();
+        assert_eq!(snapshot.connections.len(), 1);
+        assert_eq!(snapshot.connections[0].name, "stable");
+        assert_eq!(
+            snapshot.connections[0].settings,
+            ConnectionSettings::Local(settings)
+        );
         remove_config(&path);
     }
 
@@ -1164,6 +1413,7 @@ mod tests {
                 WorkspaceMutation::UpsertConnection {
                     value: invalid,
                     secret_intent: InlineSecretIntent::Keep,
+                    local_settings_intent: LocalSettingsIntent::Replace,
                 },
             ),
             Err(AppError::Validation {
@@ -1187,6 +1437,7 @@ mod tests {
                 WorkspaceMutation::UpsertConnection {
                     value: inline,
                     secret_intent: InlineSecretIntent::Keep,
+                    local_settings_intent: LocalSettingsIntent::Replace,
                 },
             ),
             Err(unavailable(Capability::SecretStore))
@@ -1219,6 +1470,7 @@ mod tests {
                 WorkspaceMutation::UpsertConnection {
                     value: stored_inline,
                     secret_intent: InlineSecretIntent::Keep,
+                    local_settings_intent: LocalSettingsIntent::Replace,
                 },
             ),
             Err(unavailable(Capability::SecretStore))
@@ -1233,6 +1485,7 @@ mod tests {
                     secret_intent: InlineSecretIntent::Replace(cm_core::Secret::from_string(
                         "secret".to_owned(),
                     )),
+                    local_settings_intent: LocalSettingsIntent::Replace,
                 },
             ),
             Err(unavailable(Capability::SecretStore))
