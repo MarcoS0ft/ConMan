@@ -130,6 +130,7 @@ const WAKE_TURN_BUDGET: usize = 64;
 const MAX_NOTIFICATION_WRITERS: usize = 16;
 const NOTIFICATION_QUEUE_CAPACITY: usize = 8;
 const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
+const MAX_CANCELLED_PREOPEN_SESSIONS: usize = REQUEST_CREDITS;
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -1005,6 +1006,8 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     sessions: Arc<Mutex<SessionRegistry>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
     preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
+    cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
+    cancelled_preopen_overflow: bool,
     pending: HashMap<RequestOwnerKey, PendingRequest>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
     _local: PhantomData<Rc<()>>,
@@ -1069,6 +1072,8 @@ pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
             sessions,
             notification_writers,
             preopen_notifications: std::array::from_fn(|_| None),
+            cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
+            cancelled_preopen_overflow: false,
             pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
             _local: PhantomData,
@@ -1336,12 +1341,14 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 let Some(key) = self.by_request_id.get(&request_id).copied() else {
                     self.cancel_open_result(&result);
                     drop(result);
+                    self.clear_preopen_cancellations_after_open_completions();
                     return;
                 };
                 let Some(pending) = self.pending.get(&key) else {
                     self.cancel_open_result(&result);
                     drop(result);
                     self.by_request_id.remove(&request_id);
+                    self.clear_preopen_cancellations_after_open_completions();
                     return;
                 };
                 if pending.request_id != request_id
@@ -1350,37 +1357,43 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     self.cancel_open_result(&result);
                     drop(result);
                     self.remove_pending(key);
+                    self.clear_preopen_cancellations_after_open_completions();
                     return;
                 }
 
                 let mut result = result;
                 let mut session_wire_id = None;
                 if let Ok(AppResult::SessionOpened(session)) = &result {
-                    let owner = key.session_owner();
-                    let wire_id = owner.and_then(|owner| {
-                        self.notification_writers
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .sender(owner)
-                            .map(|_| owner)
-                    });
-                    let wire_id = wire_id.zip(crate::runtime::wire_uuid_from_random().ok());
-                    match wire_id {
-                        Some((owner, wire_id))
-                            if lock(&self.sessions)
-                                .register(&wire_id, session.id, session.generation, owner)
-                                .is_ok() =>
-                        {
-                            session_wire_id = Some(wire_id);
-                            if let Some(pending) = self.pending.get_mut(&key) {
-                                pending.session = Some((session.id, session.generation));
+                    if self.preopen_session_was_cancelled(session.id, session.generation) {
+                        self.cancel_held_session(session.id, session.generation);
+                        self.cancel_session(session.id, session.generation);
+                        result = Err(AppError::ResourceLimit);
+                    } else {
+                        let owner = key.session_owner();
+                        let wire_id = owner.and_then(|owner| {
+                            self.notification_writers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .sender(owner)
+                                .map(|_| owner)
+                        });
+                        let wire_id = wire_id.zip(crate::runtime::wire_uuid_from_random().ok());
+                        match wire_id {
+                            Some((owner, wire_id))
+                                if lock(&self.sessions)
+                                    .register(&wire_id, session.id, session.generation, owner)
+                                    .is_ok() =>
+                            {
+                                session_wire_id = Some(wire_id);
+                                if let Some(pending) = self.pending.get_mut(&key) {
+                                    pending.session = Some((session.id, session.generation));
+                                }
                             }
-                        }
-                        _ => {
-                            let _ = self
-                                .delivery_source
-                                .cancel_session(session.id, session.generation);
-                            result = Err(AppError::ResourceLimit);
+                            _ => {
+                                self.cancel_held_session(session.id, session.generation);
+                                self.cancel_session(session.id, session.generation);
+                                result = Err(AppError::ResourceLimit);
+                            }
                         }
                     }
                 }
@@ -1389,6 +1402,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     self.cancel_open_result(&result);
                     drop(result);
                     self.by_request_id.remove(&request_id);
+                    self.clear_preopen_cancellations_after_open_completions();
                     return;
                 };
 
@@ -1416,6 +1430,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         self.remove_pending(key);
                     }
                 }
+                self.clear_preopen_cancellations_after_open_completions();
             }
             ApplicationDeliveryEvent::Notification(delivery) => self.route_notification(delivery),
         }
@@ -1426,10 +1441,59 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             pending.open_session
                 && match (pending.session, session, pending.state) {
                     (Some(opened), Some(target), PendingState::Writing) => opened == target,
-                    (None, _, PendingState::C1Accepted) => true,
+                    (
+                        None,
+                        _,
+                        PendingState::C1Accepted | PendingState::DisconnectedAwaitingCompletion,
+                    ) => true,
                     _ => false,
                 }
         })
+    }
+
+    fn mark_preopen_session_cancelled(&mut self, session_id: SessionId, generation: u64) {
+        if self
+            .cancelled_preopen_sessions
+            .contains(&Some((session_id, generation)))
+        {
+            return;
+        }
+        if let Some(slot) = self
+            .cancelled_preopen_sessions
+            .iter_mut()
+            .find(|entry| entry.is_none())
+        {
+            *slot = Some((session_id, generation));
+        } else {
+            // This can only occur if the source violates its 64-delivery
+            // ceiling or an invariant permits more than 64 admitted opens.
+            // Conservatively deny every still-pending open completion.
+            self.cancelled_preopen_overflow = true;
+        }
+    }
+
+    fn preopen_session_was_cancelled(&self, session_id: SessionId, generation: u64) -> bool {
+        self.cancelled_preopen_overflow
+            || self
+                .cancelled_preopen_sessions
+                .contains(&Some((session_id, generation)))
+    }
+
+    fn has_incomplete_open_completion(&self) -> bool {
+        self.pending.values().any(|pending| {
+            pending.open_session
+                && matches!(
+                    pending.state,
+                    PendingState::C1Accepted | PendingState::DisconnectedAwaitingCompletion
+                )
+        })
+    }
+
+    fn clear_preopen_cancellations_after_open_completions(&mut self) {
+        if !self.has_incomplete_open_completion() {
+            self.cancelled_preopen_sessions.fill(None);
+            self.cancelled_preopen_overflow = false;
+        }
     }
 
     fn hold_preopen_notification(
@@ -1449,6 +1513,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 delivery,
             });
         } else {
+            self.mark_preopen_session_cancelled(session_id, generation);
             self.cancel_held_session(session_id, generation);
             self.cancel_session(session_id, generation);
             drop(delivery);
@@ -1849,6 +1914,7 @@ mod tests {
         mailbox: Rc<RefCell<ApplicationMailbox>>,
         closed: Rc<Cell<bool>>,
         cancelled_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
+        retirements: Rc<RefCell<std::collections::VecDeque<SessionRetirement>>>,
     }
 
     impl LocalApplication {
@@ -1857,6 +1923,7 @@ mod tests {
                 mailbox: Rc::new(RefCell::new(ApplicationMailbox::default())),
                 closed: Rc::new(Cell::new(false)),
                 cancelled_sessions: Rc::new(RefCell::new(Vec::new())),
+                retirements: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             }
         }
 
@@ -1904,7 +1971,7 @@ mod tests {
         }
 
         fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
-            None
+            self.retirements.borrow_mut().pop_front()
         }
 
         fn cancel_session(
@@ -3116,5 +3183,119 @@ mod tests {
                 .wire_for_core(SessionId(71), 12)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn overflow_cancel_survives_retirement_and_rejects_late_open_success() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(44, app.clone()).unwrap();
+        let request_key = key(44, 304);
+        let socket_owner = request_key.session_owner().expect("wire owner");
+        let mut writer = sender
+            .register_notification_writer(socket_owner)
+            .expect("register socket writer");
+        let mut submission = sender
+            .try_admit(
+                request_key,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::GatewayTerminal,
+                    size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                },
+            )
+            .expect("accept open request");
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&request_key].request_id;
+
+        for raw_id in 1..=MAX_PREOPEN_NOTIFICATIONS {
+            let budget = cm_core::application::NotificationBudget::new();
+            let delivery = budget
+                .prepare(AppNotification::SessionChanged {
+                    session_id: SessionId(raw_id as u64),
+                    session_generation: 13,
+                    status: ApplicationSessionStatus::Connecting,
+                })
+                .expect("credit held notification");
+            owner.consume_event(
+                ApplicationDeliveryEvent::Notification(delivery),
+                &mut BridgePumpReport::default(),
+            );
+        }
+
+        let overflow_budget = cm_core::application::NotificationBudget::new();
+        let overflow = overflow_budget
+            .prepare(AppNotification::SessionChanged {
+                session_id: SessionId(65),
+                session_generation: 14,
+                status: ApplicationSessionStatus::Connected,
+            })
+            .expect("credit the overflow delivery");
+        owner.consume_event(
+            ApplicationDeliveryEvent::Notification(overflow),
+            &mut BridgePumpReport::default(),
+        );
+        assert!(
+            owner
+                .cancelled_preopen_sessions
+                .contains(&Some((SessionId(65), 14)))
+        );
+
+        app.retirements.borrow_mut().push_back(SessionRetirement {
+            session_id: SessionId(65),
+            session_generation: 14,
+        });
+        owner.pump_after(PumpReport::default());
+        assert!(
+            owner
+                .cancelled_preopen_sessions
+                .contains(&Some((SessionId(65), 14)))
+        );
+
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id,
+                result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: SessionId(65),
+                    generation: 14,
+                    kind: cm_core::ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connected,
+                })),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        assert!(owner.preopen_notifications.iter().all(Option::is_some));
+        assert!(
+            !owner
+                .cancelled_preopen_sessions
+                .contains(&Some((SessionId(65), 14)))
+        );
+        assert!(
+            lock(&owner.sessions)
+                .wire_for_core(SessionId(65), 14)
+                .is_none()
+        );
+        assert!(writer.receiver.try_recv().is_err());
+        assert!(
+            app.cancelled_sessions
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (SessionId(65), 14))
+                .count()
+                >= 2
+        );
+
+        let response = submission
+            .response
+            .try_recv()
+            .expect("typed failed open reply");
+        let (result, session_wire_id, receipt) = response.into_completion().unwrap();
+        assert!(matches!(*result, Err(AppError::ResourceLimit)));
+        assert!(session_wire_id.is_none());
+        receipt.written();
+        owner.process_wake_turn();
+        owner.process_wake_turn();
+        assert!(owner.preopen_notifications.iter().all(Option::is_none));
+        assert_eq!(lock(&owner.sessions).len(), 0);
+        assert!(writer.receiver.try_recv().is_err());
+        drop(submission.delivery);
     }
 }
