@@ -18,8 +18,9 @@ use cm_core::application::SessionId;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
     ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationFailureKind,
-    ApplicationMailbox, CriticalOverflowSignals, NotificationBudget, NotificationDelivery,
-    NotificationError, RequestId, ResultClass, SubmitError,
+    ApplicationMailbox, CriticalOverflow, CriticalOverflowSignals, NotificationBudget,
+    NotificationDelivery, NotificationError, RequestId, ResultClass, SessionCancelError,
+    SessionRetirement, SubmitError,
 };
 use cm_platform::WorkspaceGuard;
 
@@ -167,6 +168,7 @@ pub struct NativeApplication {
 #[derive(Clone, Debug)]
 pub struct NativeApplicationDeliverySource {
     shared: Rc<RefCell<Shared>>,
+    overflow_signals: Arc<CriticalOverflowSignals>,
 }
 
 impl ApplicationDeliverySource for NativeApplicationDeliverySource {
@@ -183,6 +185,41 @@ impl ApplicationDeliverySource for NativeApplicationDeliverySource {
 
     fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
         self.shared.borrow_mut().mailbox.try_recv_delivery()
+    }
+
+    fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
+        self.shared.borrow_mut().retirements.pop()
+    }
+
+    fn cancel_session(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Result<(), SessionCancelError> {
+        let mut shared = self.shared.borrow_mut();
+        if shared.closed {
+            return Err(SessionCancelError::ServiceStopping);
+        }
+        let Some(slot) = shared.sessions.iter_mut().flatten().find(|slot| {
+            slot.allocation.session_id == session_id
+                && slot.allocation.generation == session_generation
+        }) else {
+            return Err(SessionCancelError::NotFound);
+        };
+        match slot.state {
+            SessionSlotState::Opening { .. } => return Err(SessionCancelError::NotFound),
+            SessionSlotState::Active => slot.state = SessionSlotState::Retiring,
+            SessionSlotState::Retiring => return Ok(()),
+        }
+        drop(shared);
+        let cancellation = CriticalOverflow {
+            session_id,
+            generation: session_generation,
+            action: cm_core::application::OverflowAction::CancelSession,
+        };
+        self.overflow_signals.signal_worker(cancellation);
+        self.overflow_signals.signal_owner(cancellation);
+        Ok(())
     }
 }
 
@@ -221,7 +258,46 @@ struct Shared {
     requests: HashMap<RequestId, DispatchState>,
     closed: bool,
     sessions: [Option<SessionSlot>; MAX_SERVICE_SESSIONS],
+    retirements: RetirementQueue,
     next_session_id: u64,
+}
+
+#[derive(Debug)]
+struct RetirementQueue {
+    entries: [Option<SessionRetirement>; MAX_SERVICE_SESSIONS],
+    head: usize,
+    len: usize,
+}
+
+impl RetirementQueue {
+    fn new() -> Self {
+        Self {
+            entries: [None; MAX_SERVICE_SESSIONS],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, retirement: SessionRetirement) -> Result<(), SessionRetirement> {
+        if self.len == MAX_SERVICE_SESSIONS {
+            return Err(retirement);
+        }
+        let tail = (self.head + self.len) % MAX_SERVICE_SESSIONS;
+        debug_assert!(self.entries[tail].is_none());
+        self.entries[tail] = Some(retirement);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<SessionRetirement> {
+        if self.len == 0 {
+            return None;
+        }
+        let retirement = self.entries[self.head].take();
+        self.head = (self.head + 1) % MAX_SERVICE_SESSIONS;
+        self.len -= 1;
+        retirement
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +320,7 @@ impl Shared {
             requests: HashMap::with_capacity(CHANNEL_CAPACITY),
             closed: false,
             sessions: [None; MAX_SERVICE_SESSIONS],
+            retirements: RetirementQueue::new(),
             next_session_id: 1,
         }
     }
@@ -359,6 +436,7 @@ impl NativeApplicationService {
     pub fn delivery_source(&self) -> NativeApplicationDeliverySource {
         NativeApplicationDeliverySource {
             shared: Rc::clone(&self.shared),
+            overflow_signals: Arc::clone(&self.overflow_signals),
         }
     }
 
@@ -709,7 +787,7 @@ impl NativeApplicationService {
             match self.retirement_rx.try_recv() {
                 Ok(allocation) => {
                     *remaining -= 1;
-                    if !self.release_session(allocation) {
+                    if !self.publish_retirement(allocation) {
                         self.retirement_failure.store(true, Ordering::Release);
                         self.fail_service();
                         break;
@@ -718,6 +796,32 @@ impl NativeApplicationService {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+    }
+
+    fn publish_retirement(&mut self, allocation: NativeSessionAllocation) -> bool {
+        let mut shared = self.shared.borrow_mut();
+        let Some(index) = shared
+            .sessions
+            .iter()
+            .position(|slot| slot.is_some_and(|slot| slot.allocation == allocation))
+        else {
+            return false;
+        };
+        if shared
+            .retirements
+            .push(SessionRetirement {
+                session_id: allocation.session_id,
+                session_generation: allocation.generation,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        shared.sessions[index] = None;
+        shared
+            .mailbox
+            .unregister_session_marker(allocation.session_id);
+        true
     }
 
     /// Drain at most the remaining per-pump budget. `true` means the worker
@@ -1078,6 +1182,7 @@ mod tests {
         started: SyncSender<NativeSessionAllocation>,
         replies: Receiver<OpenReply>,
         retired: Receiver<NativeSessionAllocation>,
+        cancellations: SyncSender<CriticalOverflow>,
         rollback_complete: Arc<AtomicBool>,
     }
 
@@ -1130,7 +1235,9 @@ mod tests {
             self.retired.try_recv().ok()
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+            let _ = self.cancellations.try_send(overflow);
+        }
 
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -1142,19 +1249,23 @@ mod tests {
         }
     }
 
-    fn lifecycle_service() -> (
+    type LifecycleServiceParts = (
         TempDir,
         NativeApplicationService,
         Receiver<NativeSessionAllocation>,
         SyncSender<OpenReply>,
         SyncSender<NativeSessionAllocation>,
         Arc<AtomicBool>,
-    ) {
+        Receiver<CriticalOverflow>,
+    );
+
+    fn lifecycle_service() -> LifecycleServiceParts {
         let workspace = TempDir::new();
         let path = workspace.canonical();
         let (started_tx, started_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let (reply_tx, reply_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let (retired_tx, retired_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let (cancellation_tx, cancellation_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let rollback_complete = Arc::new(AtomicBool::new(false));
         let backend_rollback_complete = Arc::clone(&rollback_complete);
         let service =
@@ -1163,6 +1274,7 @@ mod tests {
                     started: started_tx,
                     replies: reply_rx,
                     retired: retired_rx,
+                    cancellations: cancellation_tx,
                     rollback_complete: backend_rollback_complete,
                 })
             })
@@ -1174,6 +1286,7 @@ mod tests {
             reply_tx,
             retired_tx,
             rollback_complete,
+            cancellation_rx,
         )
     }
 
@@ -1202,7 +1315,8 @@ mod tests {
 
     #[test]
     fn open_allocates_marker_before_dispatch_and_failed_open_releases_slot() {
-        let (_workspace, mut service, started, replies, _retired, rollback) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, rollback, _cancellations) =
+            lifecycle_service();
         let application = service.application();
         let request_id = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1248,8 +1362,10 @@ mod tests {
 
     #[test]
     fn eighth_open_is_last_and_only_backend_retirement_releases_committed_slot() {
-        let (_workspace, mut service, started, replies, retired, _rollback) = lifecycle_service();
+        let (_workspace, mut service, started, replies, retired, _rollback, _cancellations) =
+            lifecycle_service();
         let application = service.application();
+        let delivery = service.delivery_source();
         let mut allocations = Vec::new();
         for expected in 1..=MAX_SERVICE_SESSIONS as u64 {
             let request = application.submit(open_session_command()).unwrap();
@@ -1325,6 +1441,202 @@ mod tests {
                     .flatten()
                     .any(|slot| slot.allocation == *allocation))
         );
+        assert_eq!(
+            delivery.try_recv_retired_session(),
+            Some(SessionRetirement {
+                session_id: closing.session_id,
+                session_generation: closing.generation,
+            })
+        );
+        assert!(delivery.try_recv_retired_session().is_none());
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn delivery_cancellation_is_exact_nonblocking_and_retires_only_after_worker_signal() {
+        let (_workspace, mut service, started, replies, retired, _rollback, cancellations) =
+            lifecycle_service();
+        let application = service.application();
+        let delivery = service.delivery_source();
+        let request = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::Commit).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, request),
+            Ok(AppResult::SessionOpened(_))
+        ));
+
+        assert_eq!(
+            delivery.cancel_session(allocation.session_id, allocation.generation + 1),
+            Err(SessionCancelError::NotFound)
+        );
+        // Saturate normal C1 admission. Lifecycle cancellation uses its fixed
+        // worker signal and remains available without a command slot.
+        for _ in 0..CHANNEL_CAPACITY {
+            application.submit(request_control()).unwrap();
+        }
+        assert_eq!(
+            delivery.cancel_session(allocation.session_id, allocation.generation),
+            Ok(())
+        );
+        assert_eq!(
+            delivery.cancel_session(allocation.session_id, allocation.generation),
+            Ok(())
+        );
+        assert!(
+            service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .any(|slot| slot.allocation == allocation
+                    && slot.state == SessionSlotState::Retiring)
+        );
+        assert!(delivery.try_recv_retired_session().is_none());
+
+        service.pump();
+        let worker_cancellation = cancellations
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker receives durable cancel request");
+        assert_eq!(
+            worker_cancellation,
+            CriticalOverflow {
+                session_id: allocation.session_id,
+                generation: allocation.generation,
+                action: cm_core::application::OverflowAction::CancelSession,
+            }
+        );
+        assert!(matches!(
+            delivery.try_recv_delivery(),
+            Some(ApplicationDeliveryEvent::Notification(delivery))
+                if matches!(
+                    delivery.notification(),
+                    AppNotification::SessionFailed {
+                        session_id,
+                        session_generation,
+                        ..
+                    } if *session_id == allocation.session_id
+                        && *session_generation == allocation.generation
+                )
+        ));
+
+        retired.send(allocation).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut retirement = None;
+        while retirement.is_none() && Instant::now() < deadline {
+            service.pump();
+            retirement = delivery.try_recv_retired_session();
+            if retirement.is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(
+            retirement,
+            Some(SessionRetirement {
+                session_id: allocation.session_id,
+                session_generation: allocation.generation,
+            })
+        );
+        assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+        service.begin_shutdown();
+        assert_eq!(
+            delivery.cancel_session(allocation.session_id, allocation.generation),
+            Err(SessionCancelError::ServiceStopping)
+        );
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn undelivered_eighth_retirement_fills_fixed_queue_and_ninth_fails_closed() {
+        let (_workspace, mut service, started, replies, retired, _rollback, _cancellations) =
+            lifecycle_service();
+        let application = service.application();
+        let delivery = service.delivery_source();
+        let mut last_allocation = None;
+
+        for expected in 1..=MAX_SERVICE_SESSIONS as u64 {
+            let request = application.submit(open_session_command()).unwrap();
+            service.pump();
+            let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(allocation.session_id, SessionId(expected));
+            replies.send(OpenReply::Commit).unwrap();
+            assert!(matches!(
+                wait_for_completion(&mut service, request),
+                Ok(AppResult::SessionOpened(_))
+            ));
+            retired.send(allocation).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .next()
+                .is_some()
+                && Instant::now() < deadline
+            {
+                service.pump();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+            last_allocation = Some(allocation);
+        }
+        assert_eq!(
+            service.shared.borrow().retirements.len,
+            MAX_SERVICE_SESSIONS
+        );
+        assert_eq!(
+            service.shared.borrow().retirements.entries.len(),
+            MAX_SERVICE_SESSIONS
+        );
+
+        let ninth_request = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let ninth = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::Commit).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, ninth_request),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        retired.send(ninth).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !service.failure_handled && Instant::now() < deadline {
+            service.pump();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            service.failure_handled,
+            "full delivery queue fails the service closed"
+        );
+        assert!(
+            service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .any(|slot| slot.allocation == ninth)
+        );
+        let delivered = (0..MAX_SERVICE_SESSIONS)
+            .map(|_| delivery.try_recv_retired_session().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            delivered,
+            (1..=MAX_SERVICE_SESSIONS as u64)
+                .map(|session_id| SessionRetirement {
+                    session_id: SessionId(session_id),
+                    session_generation: 1,
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(delivery.try_recv_retired_session().is_none());
+        assert_ne!(last_allocation, Some(ninth));
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
         service.finish_shutdown().unwrap();
@@ -1332,7 +1644,8 @@ mod tests {
 
     #[test]
     fn stale_retirement_fails_closed_without_releasing_another_generation() {
-        let (_workspace, mut service, started, replies, retired, _rollback) = lifecycle_service();
+        let (_workspace, mut service, started, replies, retired, _rollback, _cancellations) =
+            lifecycle_service();
         let application = service.application();
         let request = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1370,7 +1683,8 @@ mod tests {
 
     #[test]
     fn failed_open_releases_marker_capacity_for_all_eight_new_sessions() {
-        let (_workspace, mut service, started, replies, _retired, _rollback) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, _rollback, _cancellations) =
+            lifecycle_service();
         let application = service.application();
         let failed = application.submit(open_session_command()).unwrap();
         service.pump();
@@ -1404,7 +1718,8 @@ mod tests {
 
     #[test]
     fn mismatched_open_completion_fails_closed_without_freeing_another_session() {
-        let (_workspace, mut service, started, replies, _retired, _rollback) = lifecycle_service();
+        let (_workspace, mut service, started, replies, _retired, _rollback, _cancellations) =
+            lifecycle_service();
         let application = service.application();
         let first_request = application.submit(open_session_command()).unwrap();
         service.pump();

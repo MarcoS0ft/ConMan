@@ -54,6 +54,22 @@ pub struct WorkspaceRevision(pub u64);
 pub struct SessionId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChallengeId(pub u64);
+
+/// A session generation whose provider and actor teardown have completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionRetirement {
+    pub session_id: SessionId,
+    pub session_generation: u64,
+}
+
+/// Failure from a nonblocking session cancellation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SessionCancelError {
+    #[error("session was not found")]
+    NotFound,
+    #[error("application service is stopping")]
+    ServiceStopping,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreviewId(pub u64);
 
@@ -835,6 +851,20 @@ impl NotificationDelivery {
 pub trait ApplicationDeliverySource {
     fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError>;
     fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent>;
+
+    /// Return one generation whose worker/provider teardown completed.
+    /// Implementations must not synthesize retirement from a close result or
+    /// status notification.
+    fn try_recv_retired_session(&self) -> Option<SessionRetirement>;
+
+    /// Request nonblocking cancellation of one exact admitted generation.
+    /// This does not wait for teardown; observe that later through
+    /// [`Self::try_recv_retired_session`].
+    fn cancel_session(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Result<(), SessionCancelError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
