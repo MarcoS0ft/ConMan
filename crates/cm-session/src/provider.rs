@@ -163,6 +163,7 @@ mod tests {
     #[test]
     fn provider_uses_only_the_explicit_trust_store_paths() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("workspace")).unwrap();
         let paths = SessionTrustStorePaths::new(
             root.path().join("workspace/known_hosts"),
             None,
@@ -187,5 +188,19 @@ mod tests {
                 .as_deref(),
             Some("SHA256:test")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_fails_closed_when_rdp_trust_path_is_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let trust_path = root.path().join("rdp-cert-trust.json");
+        symlink(root.path().join("absent.json"), &trust_path).unwrap();
+        let paths = SessionTrustStorePaths::new(root.path().join("known_hosts"), None, trust_path);
+        let provider = SessionProviderImpl::new(None, paths);
+
+        assert!(provider.rdp_cert_store().is_err());
     }
 }

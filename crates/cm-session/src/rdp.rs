@@ -183,6 +183,61 @@ pub struct CertStore {
 /// Maximum persisted certificate-trust JSON accepted by the provider.
 pub(crate) const MAX_CERT_STORE_FILE_BYTES: usize = 1024 * 1024;
 
+fn read_persistent_cert_store_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use cm_platform::secure_temp::{SecureTempError, open_regular_file_nofollow};
+
+    let file = match open_regular_file_nofollow(path) {
+        Ok(file) => file,
+        Err(SecureTempError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The no-follow open reports ENOENT for a missing final component
+            // and can also report it for a missing parent. Only the former is
+            // an uninitialized store; a dangling link is visible to
+            // symlink_metadata and therefore never treated as absent.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "certificate trust store exists but cannot be opened safely",
+                    ));
+                }
+                Err(path_error) if path_error.kind() == std::io::ErrorKind::NotFound => {
+                    let parent = path.parent().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "certificate trust store path has no parent",
+                        )
+                    })?;
+                    if !std::fs::metadata(parent)?.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "certificate trust store parent is not a directory",
+                        ));
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(std::io::Error::other(error)),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "certificate trust store is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(MAX_CERT_STORE_FILE_BYTES + 1);
+    file.take((MAX_CERT_STORE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CERT_STORE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "certificate trust store exceeds 1 MiB",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 impl Default for CertStore {
     fn default() -> Self {
         Self {
@@ -203,17 +258,8 @@ impl CertStore {
     /// Existing entries are loaded from the file if it exists. A missing file
     /// starts empty; I/O, size, and JSON errors fail construction closed.
     pub fn new_persistent(path: std::path::PathBuf) -> std::io::Result<Arc<Self>> {
-        let entries = match std::fs::File::open(&path) {
-            Ok(file) => {
-                let mut bytes = Vec::with_capacity(MAX_CERT_STORE_FILE_BYTES + 1);
-                file.take((MAX_CERT_STORE_FILE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_CERT_STORE_FILE_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "certificate trust store exceeds 1 MiB",
-                    ));
-                }
+        let entries = match read_persistent_cert_store_file(&path)? {
+            Some(bytes) => {
                 serde_json::from_slice::<std::collections::HashMap<String, String>>(&bytes)
                     .map_err(|error| {
                         std::io::Error::new(
@@ -222,10 +268,7 @@ impl CertStore {
                         )
                     })?
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::collections::HashMap::new()
-            }
-            Err(error) => return Err(error),
+            None => std::collections::HashMap::new(),
         };
         Ok(Arc::new(Self {
             entries: Mutex::new(entries),
@@ -2547,6 +2590,23 @@ mod tests {
                 .as_deref(),
             Some("SHA256:test")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_cert_store_rejects_regular_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let regular_link = dir.path().join("regular-link.json");
+        let dangling_link = dir.path().join("dangling-link.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink(&target, &regular_link).unwrap();
+        symlink(dir.path().join("absent.json"), &dangling_link).unwrap();
+
+        assert!(CertStore::new_persistent(regular_link).is_err());
+        assert!(CertStore::new_persistent(dangling_link).is_err());
     }
 
     #[test]
