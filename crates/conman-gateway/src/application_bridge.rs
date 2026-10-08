@@ -17,7 +17,8 @@ use std::{
 use crate::auth::AuthSessionId;
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
-    AppCommand, AppError, AppEvent, AppResult, Application, RequestId, ResultClass, SubmitError,
+    AppCommand, AppError, AppResult, ApplicationDeliveryEvent, ApplicationDeliverySource,
+    RequestId, ResultClass, SubmitError,
 };
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
@@ -841,10 +842,10 @@ enum PendingState {
 
 /// Event-loop-local bridge owner. The `Rc` marker deliberately keeps this
 /// value (and its native application facade) on its construction thread.
-pub(crate) struct BridgeOwner<A: Application> {
+pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     epoch: u64,
     issuer: u64,
-    application: A,
+    delivery_source: A,
     ingress: mpsc::Receiver<BridgeRequest>,
     receipts: mpsc::Receiver<BoundWriterReceipt>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
@@ -856,15 +857,15 @@ pub(crate) struct BridgeOwner<A: Application> {
     _local: PhantomData<Rc<()>>,
 }
 
-impl<A: Application> std::fmt::Debug for BridgeOwner<A> {
+impl<A: ApplicationDeliverySource> std::fmt::Debug for BridgeOwner<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BridgeOwner([local, owner-bound state redacted])")
     }
 }
 
-pub(crate) fn bridge_channel<A: Application>(
+pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
     gateway_epoch: u64,
-    application: A,
+    delivery_source: A,
 ) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
     let issuer = NEXT_ISSUER
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -901,7 +902,7 @@ pub(crate) fn bridge_channel<A: Application>(
         BridgeOwner {
             epoch: gateway_epoch,
             issuer,
-            application,
+            delivery_source,
             ingress: ingress_rx,
             receipts: receipt_rx,
             receipt_sender: receipt_tx,
@@ -930,7 +931,7 @@ impl BridgePumpReport {
     }
 }
 
-impl<A: Application> BridgeOwner<A> {
+impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     pub(crate) fn begin_shutdown(&mut self, service: &mut NativeApplicationService) {
         self.stop_ingress();
         service.begin_shutdown();
@@ -1039,7 +1040,7 @@ impl<A: Application> BridgeOwner<A> {
                 }
                 continue;
             }
-            if let Some(event) = self.application.try_recv() {
+            if let Some(event) = self.delivery_source.try_recv_delivery() {
                 remaining -= 1;
                 report.bridge_operations += 1;
                 self.consume_event(event, &mut report);
@@ -1104,7 +1105,7 @@ impl<A: Application> BridgeOwner<A> {
             ));
             return;
         }
-        let submitted = self.application.submit(command);
+        let submitted = self.delivery_source.submit(command);
         drop(command_reservation);
         match submitted {
             Ok(request_id) => {
@@ -1147,10 +1148,10 @@ impl<A: Application> BridgeOwner<A> {
         }
     }
 
-    fn consume_event(&mut self, event: AppEvent, report: &mut BridgePumpReport) {
+    fn consume_event(&mut self, event: ApplicationDeliveryEvent, report: &mut BridgePumpReport) {
         let receipt_sender = self.receipt_sender.clone();
         match event {
-            AppEvent::Completed { request_id, result } => {
+            ApplicationDeliveryEvent::Completed { request_id, result } => {
                 let Some(key) = self.by_request_id.get(&request_id).copied() else {
                     drop(result);
                     return;
@@ -1188,10 +1189,10 @@ impl<A: Application> BridgeOwner<A> {
                     }
                 }
             }
-            // G3a owns no notification fanout. Consuming and dropping a
-            // bounded notification is explicit until the separate delivery
-            // lease/overflow contract is implemented.
-            AppEvent::Notification(notification) => drop(notification),
+            // No WIRE notification route is frozen yet. Dropping this
+            // non-cloneable delivery here returns its shared capacity credit
+            // immediately instead of retaining an unconsumed notification.
+            ApplicationDeliveryEvent::Notification(delivery) => drop(delivery),
         }
     }
 
@@ -1229,7 +1230,7 @@ impl<A: Application> BridgeOwner<A> {
     }
 }
 
-impl<A: Application> Drop for BridgeOwner<A> {
+impl<A: ApplicationDeliverySource> Drop for BridgeOwner<A> {
     fn drop(&mut self) {
         self.stop_ingress();
         debug_assert!(
@@ -1269,8 +1270,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cm_app_service::{NativeApplication, NativeCommandBackend, ShutdownProgress};
-    use cm_core::application::{ApplicationMailbox, ImportFormat};
+    use cm_app_service::{NativeApplicationDeliverySource, NativeCommandBackend, ShutdownProgress};
+    use cm_core::application::{
+        AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
+        ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat, RequestId,
+        SessionId, SubmitError,
+    };
     use cm_platform::{WorkspaceGuard, WorkspaceLockError};
     use std::{
         cell::{Cell, RefCell},
@@ -1329,20 +1334,33 @@ mod tests {
         }
     }
 
+    impl ApplicationDeliverySource for LocalApplication {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            if self.closed.get() {
+                return Err(SubmitError::Closed);
+            }
+            self.mailbox.borrow_mut().accept(command)
+        }
+
+        fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
+            self.mailbox.borrow_mut().try_recv_delivery()
+        }
+    }
+
     struct ObservedApplication {
-        inner: NativeApplication,
+        inner: NativeApplicationDeliverySource,
         submitted: std_mpsc::SyncSender<()>,
     }
 
-    impl Application for ObservedApplication {
+    impl ApplicationDeliverySource for ObservedApplication {
         fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
             let request_id = self.inner.submit(command)?;
             let _ = self.submitted.try_send(());
             Ok(request_id)
         }
 
-        fn try_recv(&self) -> Option<AppEvent> {
-            self.inner.try_recv()
+        fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
+            self.inner.try_recv_delivery()
         }
     }
 
@@ -1351,6 +1369,12 @@ mod tests {
         fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
         }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
     }
 
     struct CountingBackend(Arc<AtomicUsize>);
@@ -1360,6 +1384,12 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(AppResult::SessionClosed)
         }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
     }
 
     struct BlockingBackend {
@@ -1373,6 +1403,12 @@ mod tests {
             let _ = self.release.recv_timeout(Duration::from_secs(10));
             Ok(AppResult::SessionClosed)
         }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
     }
 
     struct TempWorkspace(PathBuf);
@@ -1439,7 +1475,7 @@ mod tests {
         );
 
         let application = LocalApplication::new();
-        let request_id = application.submit(AppCommand::RequestControl).unwrap();
+        let request_id = Application::submit(&application, AppCommand::RequestControl).unwrap();
         table.assign(key, request_id);
         assert_eq!(
             table.reserve(key, descriptor, 13),
@@ -1935,7 +1971,7 @@ mod tests {
             .expect("start test service");
         let (submitted_tx, submitted_rx) = std_mpsc::sync_channel(1);
         let app = ObservedApplication {
-            inner: service.application(),
+            inner: service.delivery_source(),
             submitted: submitted_tx,
         };
         let (sender, mut owner) = bridge_channel(21, app).unwrap();
@@ -2016,7 +2052,7 @@ mod tests {
             Ok(CountingBackend(observed_executions))
         })
         .expect("start counting test backend");
-        let (sender, mut owner) = bridge_channel(22, service.application()).unwrap();
+        let (sender, mut owner) = bridge_channel(22, service.delivery_source()).unwrap();
         let wake_storm = Arc::clone(&owner.wake);
         let observed_executions = Arc::clone(&executions);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -2090,7 +2126,7 @@ mod tests {
                     })
                 })
                 .expect("start test-only fake backend");
-                let (sender, mut owner) = bridge_channel(12, service.application()).unwrap();
+                let (sender, mut owner) = bridge_channel(12, service.delivery_source()).unwrap();
                 let submission = admit(&sender, 12, 1);
                 let _ = owner.pump(&mut service); // move bridge request into C1
                 let _ = owner.pump(&mut service); // dispatch to blocking test backend
@@ -2156,5 +2192,25 @@ mod tests {
                 .expect("owner reports final guard release")
         );
         owner_thread.join().expect("owner thread exits cleanly");
+    }
+
+    #[test]
+    fn owner_consumes_and_releases_credited_notification_delivery() {
+        let app = LocalApplication::new();
+        app.mailbox
+            .borrow_mut()
+            .enqueue_notification(AppNotification::RemoteClipboardOfferedText {
+                session_id: SessionId(7),
+                session_generation: 3,
+                revision: 1,
+                text: "bounded clipboard notification".to_owned(),
+            })
+            .expect("reserve bounded notification");
+        let bytes_before = app.mailbox.borrow().notification_bytes();
+        let (_sender, mut owner) = bridge_channel(32, app.clone()).unwrap();
+
+        let report = owner.pump_after(PumpReport::default());
+        assert_eq!(report.bridge_operations, 1);
+        assert!(app.mailbox.borrow().notification_bytes() < bytes_before);
     }
 }

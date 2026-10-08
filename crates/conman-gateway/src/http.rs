@@ -1489,7 +1489,10 @@ fn wire_error_response(status: StatusCode, code: WireErrorCode) -> Response {
 #[cfg(test)]
 mod authority_tests {
     use super::*;
-    use cm_core::application::{Application, ApplicationMailbox, SubmitError};
+    use cm_core::application::{
+        Application, ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationMailbox,
+        SubmitError,
+    };
     use std::{
         cell::RefCell,
         io::{Read, Write},
@@ -1512,6 +1515,19 @@ mod authority_tests {
 
         fn try_recv(&self) -> Option<cm_core::application::AppEvent> {
             self.0.borrow_mut().try_recv()
+        }
+    }
+
+    impl ApplicationDeliverySource for TestApplication {
+        fn submit(
+            &self,
+            command: AppCommand,
+        ) -> Result<cm_core::application::RequestId, SubmitError> {
+            self.0.borrow_mut().accept(command)
+        }
+
+        fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
+            self.0.borrow_mut().try_recv_delivery()
         }
     }
 

@@ -18,7 +18,10 @@ use cm_app_service::{
     prepare_workspace_backend,
 };
 use cm_core::AppConfigStore;
-use cm_core::application::{AppCommand, AppError, AppEvent, AppResult, Application, RequestId};
+use cm_core::application::{
+    AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
+    ApplicationDeliverySource, CriticalOverflow, RequestId,
+};
 use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
 use cm_storage::SqliteRepository;
 use cm_web_protocol::{CanonicalUuid, TransferRegistry};
@@ -46,6 +49,14 @@ impl NativeCommandBackend for BoxedBackend {
         command: AppCommand,
     ) -> Result<AppResult, AppError> {
         self.0.execute(request_id, command)
+    }
+
+    fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        self.0.try_recv_notification()
+    }
+
+    fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+        self.0.handle_notification_overflow(overflow);
     }
 }
 
@@ -128,7 +139,7 @@ where
                     }
                 });
             }
-            let (bridge, owner) = match bridge_channel(gateway_epoch, service.application()) {
+            let (bridge, owner) = match bridge_channel(gateway_epoch, service.delivery_source()) {
                 Ok(value) => value,
                 Err(_) => {
                     let _ =
@@ -185,57 +196,59 @@ where
 }
 
 fn verify_startup_bootstrap(service: &mut NativeApplicationService) -> Result<(), String> {
-    let application = service.application();
-    let request_id = application
+    let delivery_source = service.delivery_source();
+    let request_id = delivery_source
         .submit(AppCommand::Bootstrap)
         .map_err(|_| "workspace bootstrap could not be admitted".to_owned())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         service.pump();
-        while let Some(event) = application.try_recv() {
-            if let AppEvent::Completed {
+        while let Some(event) = delivery_source.try_recv_delivery() {
+            let ApplicationDeliveryEvent::Completed {
                 request_id: completed_id,
                 result,
             } = event
-            {
-                if completed_id != request_id {
-                    continue;
+            else {
+                if let ApplicationDeliveryEvent::Notification(delivery) = event {
+                    drop(delivery);
                 }
-                let result = result.map_err(|_| "workspace bootstrap failed".to_owned())?;
-                let build_id = option_env!("CONMAN_BROWSER_BUILD_ID")
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        "gateway build has no packaged browser build identity".to_owned()
-                    })?;
-                let build_id = serde_json::from_str(&format!("\"{build_id}\""))
-                    .map_err(|_| "gateway build identity is invalid".to_owned())?;
-                let mapped = crate::wire_mapping::map_result(
-                    result,
-                    crate::wire_mapping::ResultContext {
-                        build_id,
-                        gateway_epoch: wire_uuid_from_random()
-                            .map_err(|_| "gateway identity could not be initialized".to_owned())?,
-                        lease_generation: 1,
-                        control_state: cm_web_protocol::ControlStateDto::Available,
-                        transfer_id: Some(
-                            wire_uuid_from_random().map_err(|_| {
-                                "gateway identity could not be initialized".to_owned()
-                            })?,
-                        ),
-                        delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
-                        original_request_id: wire_uuid_from_random()
-                            .map_err(|_| "gateway identity could not be initialized".to_owned())?,
-                    },
-                )
-                .map_err(|_| "workspace bootstrap exceeded gateway protocol limits".to_owned())?;
-                if !matches!(
-                    mapped,
-                    crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. }
-                ) {
-                    return Err("workspace bootstrap contract failed".to_owned());
-                }
-                return Ok(());
+                continue;
+            };
+            if completed_id != request_id {
+                drop(result);
+                continue;
             }
+            let result = result.map_err(|_| "workspace bootstrap failed".to_owned())?;
+            let build_id = option_env!("CONMAN_BROWSER_BUILD_ID")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "gateway build has no packaged browser build identity".to_owned())?;
+            let build_id = serde_json::from_str(&format!("\"{build_id}\""))
+                .map_err(|_| "gateway build identity is invalid".to_owned())?;
+            let mapped = crate::wire_mapping::map_result(
+                result,
+                crate::wire_mapping::ResultContext {
+                    build_id,
+                    gateway_epoch: wire_uuid_from_random()
+                        .map_err(|_| "gateway identity could not be initialized".to_owned())?,
+                    lease_generation: 1,
+                    control_state: cm_web_protocol::ControlStateDto::Available,
+                    transfer_id: Some(
+                        wire_uuid_from_random()
+                            .map_err(|_| "gateway identity could not be initialized".to_owned())?,
+                    ),
+                    delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
+                    original_request_id: wire_uuid_from_random()
+                        .map_err(|_| "gateway identity could not be initialized".to_owned())?,
+                },
+            )
+            .map_err(|_| "workspace bootstrap exceeded gateway protocol limits".to_owned())?;
+            if !matches!(
+                mapped,
+                crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. }
+            ) {
+                return Err("workspace bootstrap contract failed".to_owned());
+            }
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err("workspace bootstrap timed out".to_owned());
@@ -254,10 +267,8 @@ pub(crate) fn bridge_epoch_from_random() -> Result<u64, io::Error> {
 pub(crate) fn wire_uuid_from_random() -> Result<CanonicalUuid, io::Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    // Keep the protocol IDs inside the UUID v4 namespace. CanonicalUuid only
-    // validates spelling, but emitting valid RFC 4122 UUIDs also matches the
-    // browser's UUID contract and avoids treating arbitrary random bits as a
-    // UUID version/variant.
+    // Use RFC v4 bits for server-created wire IDs, keeping them in the
+    // conventional UUID namespace while retaining fallible OS entropy.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(CanonicalUuid(Uuid::from_bytes(bytes)))
@@ -462,5 +473,70 @@ mod uuid_tests {
         let bytes = uuid.into_bytes();
         assert_eq!(bytes[6] >> 4, 4);
         assert_eq!(bytes[8] >> 6, 0b10);
+    }
+}
+
+#[cfg(test)]
+mod backend_adapter_tests {
+    use std::sync::{Arc, Mutex};
+
+    use cm_core::application::{
+        AppNotification, ApplicationFailureKind, CriticalOverflow, OverflowAction, SessionId,
+    };
+
+    use super::{BoxedBackend, NativeCommandBackend};
+
+    struct NotificationBackend {
+        notification: Option<AppNotification>,
+        handled_overflow: Arc<Mutex<Option<CriticalOverflow>>>,
+    }
+
+    impl NativeCommandBackend for NotificationBackend {
+        fn execute(
+            &mut self,
+            _request_id: cm_core::application::RequestId,
+            _command: cm_core::application::AppCommand,
+        ) -> Result<cm_core::application::AppResult, cm_core::application::AppError> {
+            Err(cm_core::application::AppError::ResourceLimit)
+        }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            self.notification.take()
+        }
+
+        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+            *self.handled_overflow.lock().expect("overflow test mutex") = Some(overflow);
+        }
+    }
+
+    #[test]
+    fn boxed_backend_forwards_notification_and_exact_overflow_action() {
+        let notification = AppNotification::ApplicationFailure {
+            reason: ApplicationFailureKind::ServiceStopping,
+        };
+        let handled_overflow = Arc::new(Mutex::new(None));
+        let mut backend = BoxedBackend(Box::new(NotificationBackend {
+            notification: Some(notification),
+            handled_overflow: Arc::clone(&handled_overflow),
+        }));
+
+        assert!(matches!(
+            backend.try_recv_notification(),
+            Some(AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::ServiceStopping
+            })
+        ));
+        assert!(backend.try_recv_notification().is_none());
+
+        let overflow = CriticalOverflow {
+            session_id: SessionId(17),
+            generation: 9,
+            action: OverflowAction::CancelChallenge,
+        };
+        backend.handle_notification_overflow(overflow);
+        assert_eq!(
+            *handled_overflow.lock().expect("overflow test mutex"),
+            Some(overflow)
+        );
     }
 }
