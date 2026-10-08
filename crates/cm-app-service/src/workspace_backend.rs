@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cm_core::application::{
-    AppCommand, AppError, AppField, AppResult, BundledFont, Capability, CredentialSecretIntent,
-    GatewayPreferences, InlineSecretIntent, LocalSettingsIntent, MutationMeta, MutationOutcome,
-    MutationResult, RequestId, SessionTarget, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+    AppCommand, AppError, AppField, AppResult, ApplicationControl, BundledFont, Capability,
+    CredentialSecretIntent, GatewayPreferences, InlineSecretIntent, LocalSettingsIntent,
+    MutationMeta, MutationOutcome, MutationResult, RequestId, SessionTarget, WorkspaceDto,
+    WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
@@ -217,6 +218,7 @@ impl WorkspaceCommandBackend {
         })?;
         Ok(cm_core::application::BootstrapDto {
             workspace_revision: self.revision,
+            control: ApplicationControl::ControlledByThisApplication,
             capabilities,
             workspace,
             preferences: self.preferences.clone(),
@@ -1055,6 +1057,10 @@ mod tests {
             panic!("expected bootstrap")
         };
         assert_eq!(bootstrap.workspace_revision, WorkspaceRevision(0));
+        assert_eq!(
+            bootstrap.control,
+            ApplicationControl::ControlledByThisApplication
+        );
         assert!(bootstrap.capabilities.is_empty());
         assert!(bootstrap.sessions.is_empty());
         assert_eq!(bootstrap.limits.max_sessions, 0);

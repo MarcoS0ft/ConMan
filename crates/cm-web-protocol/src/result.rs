@@ -170,7 +170,9 @@ pub enum NotificationDto {
     ApplicationFailure {
         reason: ApplicationFailureKindDto,
     },
-    ControlTransferred {},
+    ControlChanged {
+        control: ControlStateDto,
+    },
     RemoteClipboardOfferedText {
         session_id: CanonicalUuid,
         session_generation: DecimalU64,

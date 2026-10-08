@@ -344,6 +344,7 @@ pub struct WorkspaceDto {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapDto {
     pub workspace_revision: WorkspaceRevision,
+    pub control: ApplicationControl,
     pub capabilities: Vec<Capability>,
     pub workspace: WorkspaceDto,
     pub preferences: GatewayPreferences,
@@ -424,6 +425,13 @@ pub enum Capability {
     Search,
     ControlTransfer,
     SecretStore,
+}
+/// Whether this application instance currently has workspace write authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationControl {
+    Available,
+    ControlledByThisApplication,
+    ReadOnlyOtherApplication,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppField {
@@ -513,6 +521,9 @@ pub enum AppError {
     CapabilityUnavailable {
         capability: Capability,
     },
+    NotController,
+    StaleEpoch,
+    StaleSession,
     PersistenceFailed,
     SecretStoreUnavailable,
     SecretMutationFailed,
@@ -606,7 +617,9 @@ pub enum AppNotification {
     ApplicationFailure {
         reason: ApplicationFailureKind,
     },
-    ControlTransferred,
+    ControlChanged {
+        control: ApplicationControl,
+    },
     RemoteClipboardOfferedText {
         session_id: SessionId,
         session_generation: u64,
@@ -866,7 +879,7 @@ impl ApplicationMailbox {
         let critical = critical_overflow_for(&event);
         let global_reason = match &event {
             AppNotification::ApplicationFailure { reason } => Some(*reason),
-            AppNotification::ControlTransferred => {
+            AppNotification::ControlChanged { .. } => {
                 Some(ApplicationFailureKind::NotificationOverflow)
             }
             _ => None,
@@ -1237,6 +1250,9 @@ fn add_app_error(total: &mut usize, value: &AppError) -> Result<(), SubmitError>
         | AppError::NotFound
         | AppError::Validation { .. }
         | AppError::CapabilityUnavailable { .. }
+        | AppError::NotController
+        | AppError::StaleEpoch
+        | AppError::StaleSession
         | AppError::PersistenceFailed
         | AppError::SecretStoreUnavailable
         | AppError::SecretMutationFailed
@@ -1488,7 +1504,7 @@ fn critical_overflow_for(event: &AppNotification) -> Option<CriticalOverflow> {
             OverflowAction::ResyncSurface,
         ),
         AppNotification::ApplicationFailure { .. }
-        | AppNotification::ControlTransferred
+        | AppNotification::ControlChanged { .. }
         | AppNotification::TerminalSurface { .. }
         | AppNotification::RdpFrame { .. }
         | AppNotification::RemoteClipboardOfferedText { .. } => return None,
@@ -1531,7 +1547,7 @@ fn notification_key(event: &AppNotification) -> Option<(SessionId, u64, u8)> {
         | AppNotification::ChallengeCancelled { .. }
         | AppNotification::SessionFailed { .. }
         | AppNotification::ApplicationFailure { .. }
-        | AppNotification::ControlTransferred => None,
+        | AppNotification::ControlChanged { .. } => None,
     }
 }
 
@@ -1606,7 +1622,7 @@ fn notification_cost(
         | AppNotification::ChallengeCancelled { .. }
         | AppNotification::SessionFailed { .. }
         | AppNotification::ApplicationFailure { .. }
-        | AppNotification::ControlTransferred => {}
+        | AppNotification::ControlChanged { .. } => {}
     }
     Ok((bytes, arc))
 }
@@ -1784,20 +1800,37 @@ mod tests {
         ));
         for _ in 0..(EVENT_CAPACITY - COMPLETION_RESERVATIONS) {
             mailbox
-                .enqueue_notification(AppNotification::ControlTransferred)
+                .enqueue_notification(AppNotification::ControlChanged {
+                    control: ApplicationControl::Available,
+                })
                 .unwrap();
         }
         assert_eq!(
-            mailbox.enqueue_notification(AppNotification::ControlTransferred),
+            mailbox.enqueue_notification(AppNotification::ControlChanged {
+                control: ApplicationControl::Available,
+            }),
             Err(NotificationError::ResourceLimit)
         );
+    }
+
+    #[test]
+    fn authority_errors_fit_the_fixed_completion_reservation() {
+        for error in [
+            AppError::NotController,
+            AppError::StaleEpoch,
+            AppError::StaleSession,
+        ] {
+            assert!(error_capacity(&error).unwrap() <= ERROR_RESERVATION);
+        }
     }
 
     #[test]
     fn critical_overflow_uses_out_of_band_marker_before_normal_events() {
         let mut mailbox = ApplicationMailbox::default();
         mailbox
-            .enqueue_notification(AppNotification::ControlTransferred)
+            .enqueue_notification(AppNotification::ControlChanged {
+                control: ApplicationControl::Available,
+            })
             .unwrap();
         mailbox.register_session_marker(SessionId(9)).unwrap();
         let marker = CriticalOverflow {
@@ -1817,7 +1850,9 @@ mod tests {
         ));
         assert!(matches!(
             mailbox.try_recv(),
-            Some(AppEvent::Notification(AppNotification::ControlTransferred))
+            Some(AppEvent::Notification(AppNotification::ControlChanged {
+                control: ApplicationControl::Available,
+            }))
         ));
     }
 
