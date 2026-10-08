@@ -3,6 +3,7 @@
 mod frame;
 mod png;
 mod state;
+mod terminal;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,1056 @@
+//! Credited full-surface producer for the browser terminal transfer path.
+//!
+//! A single registry is owned by the gateway's process-level session actor.
+//! The eight fixed session slots match that actor's fixed cardinality. The
+//! supplied staging ledger must be the process-wide native-gateway budget;
+//! this module never creates an implicit budget or broadcasts a surface.
+
+use std::{
+    array,
+    time::{Duration, Instant},
+};
+
+use cm_core::application::NotificationDelivery;
+use cm_core::{
+    AppNotification, Cell, Color, CursorShape as CoreCursorShape, GridSnapshot, SessionId,
+    StagingCredit, StreamStagingBudget, StreamStagingBudgetError,
+};
+use cm_web_protocol::{
+    CanonicalUuid, MAX_TERMINAL_COLS, MAX_TERMINAL_GRAPHEME_BYTES, MAX_TERMINAL_ROWS,
+    MAX_TERMINAL_SNAPSHOT_BYTES, TerminalCellRef, TerminalColor, TerminalSnapshotError,
+    TerminalSnapshotHeader, encode_terminal_snapshot_borrowed,
+};
+use uuid::Uuid;
+
+const MAX_SESSIONS: usize = 8;
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RESYNC_FAILURES: u8 = 3;
+const TERMINAL_HEADER_BYTES: usize = 32;
+const TERMINAL_CELL_HEADER_BYTES: usize = 14;
+
+/// Gateway identity for the exact authenticated socket which owns a session.
+/// The HTTP/bridge caller passes the crate-private gateway `SessionOwner`
+/// fields unchanged, followed by its exact wire binding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct TerminalSessionKey {
+    pub(super) auth_session_id: Uuid,
+    pub(super) socket_instance: u64,
+    pub(super) lease_generation: u64,
+    pub(super) wire_session_id: CanonicalUuid,
+    pub(super) session_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalStreamError {
+    Capacity,
+    DuplicateSession,
+    UnknownSession,
+    StaleGeneration,
+    InvalidSequence,
+    InvalidSurface,
+    ResourceLimit,
+    BudgetExceeded,
+    NotReady,
+    TransferMismatch,
+    Closed,
+}
+
+/// Payload handoff for `TransferRegistry::queue_outbound_owned`.
+///
+/// The bytes are moved exactly once. The credit represents that exact Vec's
+/// actual capacity and must move with it into the transfer permit; retaining
+/// the credit beside a second allocation would undercount memory.
+#[derive(Debug)]
+pub(super) struct TerminalTransferPayload {
+    pub(super) bytes: Vec<u8>,
+    pub(super) credit: StagingCredit,
+}
+
+impl TerminalTransferPayload {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<u8>, StagingCredit) {
+        (self.bytes, self.credit)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TerminalAnnouncement {
+    pub(super) key: TerminalSessionKey,
+    pub(super) surface_sequence: u64,
+    pub(super) transfer_id: CanonicalUuid,
+}
+
+/// Actions are descriptions for the gateway owner to perform through its
+/// actual session actor and transfer registry ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TerminalRecoveryAction {
+    CancelTransfer {
+        key: TerminalSessionKey,
+        transfer_id: CanonicalUuid,
+    },
+    ResyncSurface {
+        session_id: SessionId,
+        generation: u64,
+    },
+    CancelSession {
+        session_id: SessionId,
+        generation: u64,
+    },
+}
+
+struct PendingSurface {
+    sequence: u64,
+    transfer_id: CanonicalUuid,
+    payload: Option<TerminalTransferPayload>,
+    /// The C1 receipt is retained until the exact transfer ACK is validated.
+    receipt: Option<NotificationDelivery>,
+    announced_at: Option<Instant>,
+    queued: bool,
+    cancel_requested: bool,
+}
+
+struct SessionSlot {
+    key: TerminalSessionKey,
+    session_id: SessionId,
+    last_sequence: u64,
+    failures: u8,
+    closed: bool,
+    in_flight: Option<PendingSurface>,
+    latest: Option<PendingSurface>,
+}
+
+/// Process-wide bounded staging owner for terminal surfaces. Construct it
+/// with one clone of the path owner's `StreamStagingBudget::native_gateway()`.
+pub(super) struct TerminalStreamRegistry {
+    budget: StreamStagingBudget,
+    slots: [Option<SessionSlot>; MAX_SESSIONS],
+    round_robin: usize,
+}
+
+impl TerminalStreamRegistry {
+    pub(super) fn new(budget: StreamStagingBudget) -> Self {
+        Self {
+            budget,
+            slots: array::from_fn(|_| None),
+            round_robin: 0,
+        }
+    }
+
+    /// Bind one actor-backed native generation to its exact socket/wire key.
+    pub(super) fn register(
+        &mut self,
+        key: TerminalSessionKey,
+        session_id: SessionId,
+    ) -> Result<(), TerminalStreamError> {
+        if self.find(&key).is_some() {
+            return Err(TerminalStreamError::DuplicateSession);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(TerminalStreamError::Capacity)?;
+        *slot = Some(SessionSlot {
+            key,
+            session_id,
+            last_sequence: 0,
+            failures: 0,
+            closed: false,
+            in_flight: None,
+            latest: None,
+        });
+        Ok(())
+    }
+
+    /// Retain a full surface from the exact native generation. There is one
+    /// in-flight surface and one replaceable latest surface per registered
+    /// session; replacing latest drops its receipt and staging credit.
+    pub(super) fn enqueue(
+        &mut self,
+        key: &TerminalSessionKey,
+        sequence: u64,
+        transfer_id: CanonicalUuid,
+        delivery: NotificationDelivery,
+    ) -> Result<(), TerminalStreamError> {
+        let index = self.find(key).ok_or(TerminalStreamError::UnknownSession)?;
+        let slot = self.slots[index].as_mut().expect("found occupied slot");
+        if slot.closed {
+            return Err(TerminalStreamError::Closed);
+        }
+        if sequence == 0 || sequence <= slot.last_sequence {
+            return Err(TerminalStreamError::InvalidSequence);
+        }
+        let (session_id, generation) = match delivery.notification() {
+            AppNotification::TerminalSurface {
+                session_id,
+                session_generation,
+                ..
+            } => (*session_id, *session_generation),
+            _ => return Err(TerminalStreamError::InvalidSurface),
+        };
+        if session_id != slot.session_id || generation != key.session_generation {
+            return Err(TerminalStreamError::StaleGeneration);
+        }
+        if slot
+            .in_flight
+            .as_ref()
+            .is_some_and(|pending| pending.transfer_id == transfer_id)
+            || slot
+                .latest
+                .as_ref()
+                .is_some_and(|pending| pending.transfer_id == transfer_id)
+        {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+
+        // A superseded latest receipt must release before reserving its
+        // replacement, or the shared path budget can spuriously reject it.
+        if slot.in_flight.is_some() {
+            slot.latest.take();
+        }
+        let payload = match delivery.notification() {
+            AppNotification::TerminalSurface { surface, .. } => {
+                encode_grid_snapshot(&self.budget, surface)?
+            }
+            _ => return Err(TerminalStreamError::InvalidSurface),
+        };
+        let pending = PendingSurface {
+            sequence,
+            transfer_id,
+            payload: Some(payload),
+            receipt: Some(delivery),
+            announced_at: None,
+            queued: false,
+            cancel_requested: false,
+        };
+        slot.last_sequence = sequence;
+        if slot.in_flight.is_none() {
+            slot.in_flight = Some(pending);
+        } else {
+            slot.latest = Some(pending);
+        }
+        Ok(())
+    }
+
+    /// Return the next unsent control announcement in round-robin order.
+    /// The caller must invoke `announcement_sent` only after its actual
+    /// awaited WebSocket write succeeds.
+    pub(super) fn next_announcement(&mut self) -> Option<TerminalAnnouncement> {
+        for step in 0..MAX_SESSIONS {
+            let index = (self.round_robin + step) % MAX_SESSIONS;
+            let Some(slot) = self.slots[index].as_ref() else {
+                continue;
+            };
+            let Some(pending) = slot.in_flight.as_ref() else {
+                continue;
+            };
+            if slot.closed || pending.announced_at.is_some() {
+                continue;
+            }
+            self.round_robin = (index + 1) % MAX_SESSIONS;
+            return Some(TerminalAnnouncement {
+                key: slot.key.clone(),
+                surface_sequence: pending.sequence,
+                transfer_id: pending.transfer_id.clone(),
+            });
+        }
+        None
+    }
+
+    /// Start the ACK deadline after the notification really reaches the peer.
+    pub(super) fn announcement_sent(
+        &mut self,
+        announcement: &TerminalAnnouncement,
+        now: Instant,
+    ) -> Result<(), TerminalStreamError> {
+        let slot = self
+            .slot_mut(&announcement.key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_mut()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if pending.sequence != announcement.surface_sequence
+            || pending.transfer_id != announcement.transfer_id
+            || pending.announced_at.is_some()
+        {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        pending.announced_at = Some(now);
+        Ok(())
+    }
+
+    /// Move the encoded Vec into the transfer registry. Its credit and C1
+    /// receipt remain retained here until the exact transfer ACK/cancel result.
+    pub(super) fn take_transfer_payload(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<TerminalTransferPayload, TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_mut()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if pending.announced_at.is_none() || &pending.transfer_id != transfer_id || pending.queued {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        pending.queued = true;
+        pending.payload.take().ok_or(TerminalStreamError::NotReady)
+    }
+
+    /// Settle a surface only after `TransferRegistry` returns `Acknowledged`.
+    pub(super) fn acknowledged(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<(), TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_ref()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if !pending.queued || &pending.transfer_id != transfer_id {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        slot.in_flight.take();
+        slot.failures = 0;
+        Self::promote_latest(slot);
+        Ok(())
+    }
+
+    /// Settle a payload whose move-only queue operation was rejected before a
+    /// transfer permit became live. The caller must have dropped the consumed
+    /// `TransferPayload` first so its staging guard has released.
+    pub(super) fn transfer_rejected(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<TerminalRecoveryAction, TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_ref()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if !pending.queued || pending.payload.is_some() || &pending.transfer_id != transfer_id {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        slot.in_flight.take();
+        slot.failures = slot.failures.saturating_add(1);
+        if slot.failures >= MAX_RESYNC_FAILURES {
+            slot.closed = true;
+            slot.latest.take();
+            Ok(TerminalRecoveryAction::CancelSession {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            })
+        } else {
+            Self::promote_latest(slot);
+            Ok(TerminalRecoveryAction::ResyncSurface {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            })
+        }
+    }
+
+    /// Record the transfer registry's actual cancellation/close settlement.
+    /// This is the only timeout path which releases the in-flight receipt.
+    pub(super) fn transfer_cancelled(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<(), TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_ref()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if (!pending.cancel_requested && !slot.closed) || &pending.transfer_id != transfer_id {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        slot.in_flight.take();
+        if !slot.closed {
+            Self::promote_latest(slot);
+        }
+        Ok(())
+    }
+
+    /// Mark one exact generation closed and return the transfer cancellation
+    /// the gateway must execute before dropping a queued payload's credit.
+    pub(super) fn close(
+        &mut self,
+        key: &TerminalSessionKey,
+    ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        slot.closed = true;
+        slot.latest.take();
+        let Some(pending) = slot.in_flight.as_mut() else {
+            return Ok(None);
+        };
+        if pending.cancel_requested {
+            return Ok(None);
+        }
+        pending.cancel_requested = true;
+        Ok(Some(TerminalRecoveryAction::CancelTransfer {
+            key: slot.key.clone(),
+            transfer_id: pending.transfer_id.clone(),
+        }))
+    }
+
+    /// Remove a closed session after its transfer permit has been settled.
+    pub(super) fn unregister(
+        &mut self,
+        key: &TerminalSessionKey,
+    ) -> Result<(), TerminalStreamError> {
+        let index = self.find(key).ok_or(TerminalStreamError::UnknownSession)?;
+        let slot = self.slots[index].as_ref().expect("found occupied slot");
+        if !slot.closed || slot.in_flight.is_some() {
+            return Err(TerminalStreamError::NotReady);
+        }
+        self.slots[index] = None;
+        Ok(())
+    }
+
+    /// Poll each timed-out session at most once. The gateway executes returned
+    /// transfer/session actions through its real owner ports.
+    pub(super) fn timeouts(&mut self, now: Instant) -> Vec<TerminalRecoveryAction> {
+        let mut actions = Vec::with_capacity(MAX_SESSIONS * 2);
+        for slot in self.slots.iter_mut().flatten() {
+            let Some(pending) = slot.in_flight.as_mut() else {
+                continue;
+            };
+            let Some(sent_at) = pending.announced_at else {
+                continue;
+            };
+            if pending.cancel_requested || now.saturating_duration_since(sent_at) < ACK_TIMEOUT {
+                continue;
+            }
+            pending.cancel_requested = true;
+            slot.failures = slot.failures.saturating_add(1);
+            actions.push(TerminalRecoveryAction::CancelTransfer {
+                key: slot.key.clone(),
+                transfer_id: pending.transfer_id.clone(),
+            });
+            if slot.failures >= MAX_RESYNC_FAILURES {
+                slot.closed = true;
+                slot.latest.take();
+                actions.push(TerminalRecoveryAction::CancelSession {
+                    session_id: slot.session_id,
+                    generation: slot.key.session_generation,
+                });
+            } else {
+                actions.push(TerminalRecoveryAction::ResyncSurface {
+                    session_id: slot.session_id,
+                    generation: slot.key.session_generation,
+                });
+            }
+        }
+        actions
+    }
+
+    fn promote_latest(slot: &mut SessionSlot) {
+        if !slot.closed {
+            slot.in_flight = slot.latest.take();
+        }
+    }
+
+    fn find(&self, key: &TerminalSessionKey) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|slot| &slot.key == key))
+    }
+
+    fn slot_mut(&mut self, key: &TerminalSessionKey) -> Option<&mut SessionSlot> {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| &slot.key == key)
+    }
+}
+
+fn encode_grid_snapshot(
+    budget: &StreamStagingBudget,
+    grid: &GridSnapshot,
+) -> Result<TerminalTransferPayload, TerminalStreamError> {
+    let upper_bound = snapshot_upper_bound(grid)?;
+    let mut reservation = budget.try_reserve(upper_bound).map_err(map_budget_error)?;
+    let header = TerminalSnapshotHeader {
+        rows: grid.size.rows,
+        cols: grid.size.cols,
+        cursor_row: grid.cursor.row,
+        cursor_col: grid.cursor.col,
+        cursor_shape: map_cursor_shape(grid.cursor.shape),
+        cursor_visible: grid.cursor.visible,
+        mouse_tracking: grid.mouse_tracking,
+        scrollback_len: grid.scrollback_len,
+        scroll_offset: grid.scroll_offset,
+    };
+    let bytes = encode_terminal_snapshot_borrowed(header, grid.cells.len(), |index| {
+        grid.cells.get(index).map(map_cell)
+    })
+    .map_err(map_codec_error)?;
+    reservation
+        .reconcile(bytes.capacity())
+        .map_err(map_budget_error)?;
+    let credit = reservation.commit();
+    Ok(TerminalTransferPayload { bytes, credit })
+}
+
+fn snapshot_upper_bound(grid: &GridSnapshot) -> Result<usize, TerminalStreamError> {
+    let rows = grid.size.rows;
+    let cols = grid.size.cols;
+    if rows == 0 || rows > MAX_TERMINAL_ROWS || cols == 0 || cols > MAX_TERMINAL_COLS {
+        return Err(TerminalStreamError::InvalidSurface);
+    }
+    if grid.cells.len() != grid.size.cell_count()
+        || grid.cursor.row >= rows
+        || grid.cursor.col >= cols
+        || grid.scroll_offset > grid.scrollback_len
+    {
+        return Err(TerminalStreamError::InvalidSurface);
+    }
+    let mut total = TERMINAL_HEADER_BYTES;
+    for cell in &grid.cells {
+        if cell.grapheme.len() > MAX_TERMINAL_GRAPHEME_BYTES
+            || cell.attrs.bits() & !0x00ff != 0
+            || !matches!(cell.width, 1 | 2)
+        {
+            return Err(TerminalStreamError::InvalidSurface);
+        }
+        total = total
+            .checked_add(TERMINAL_CELL_HEADER_BYTES)
+            .and_then(|n| n.checked_add(cell.grapheme.len()))
+            .ok_or(TerminalStreamError::ResourceLimit)?;
+        if total > MAX_TERMINAL_SNAPSHOT_BYTES {
+            return Err(TerminalStreamError::ResourceLimit);
+        }
+    }
+    Ok(total)
+}
+
+fn map_cell(cell: &Cell) -> TerminalCellRef<'_> {
+    TerminalCellRef {
+        foreground: map_color(cell.fg),
+        background: map_color(cell.bg),
+        attributes: cell.attrs.bits(),
+        width: cell.width,
+        grapheme: &cell.grapheme,
+    }
+}
+
+fn map_color(color: Color) -> TerminalColor {
+    match color {
+        Color::Default => TerminalColor::Default,
+        Color::Palette(index) => TerminalColor::Palette(index),
+        Color::Rgb { r, g, b } => TerminalColor::Rgb {
+            red: r,
+            green: g,
+            blue: b,
+        },
+    }
+}
+
+fn map_cursor_shape(shape: CoreCursorShape) -> cm_web_protocol::CursorShape {
+    match shape {
+        CoreCursorShape::Block => cm_web_protocol::CursorShape::Block,
+        CoreCursorShape::Underline => cm_web_protocol::CursorShape::Underline,
+        CoreCursorShape::Bar => cm_web_protocol::CursorShape::Bar,
+    }
+}
+
+fn map_budget_error(_: StreamStagingBudgetError) -> TerminalStreamError {
+    TerminalStreamError::BudgetExceeded
+}
+
+fn map_codec_error(error: TerminalSnapshotError) -> TerminalStreamError {
+    match error {
+        TerminalSnapshotError::MessageTooLarge
+        | TerminalSnapshotError::GraphemeTooLarge
+        | TerminalSnapshotError::DecodedCapacityExceeded
+        | TerminalSnapshotError::LengthOverflow => TerminalStreamError::ResourceLimit,
+        _ => TerminalStreamError::InvalidSurface,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use cm_core::application::NotificationBudget;
+    use cm_core::terminal::TerminalEngine;
+    use cm_core::{AppNotification, CellAttrs, CursorState, TerminalOptions, TerminalSize};
+    use cm_web_protocol::{
+        CursorShape, TerminalCell, TerminalColor, TerminalSnapshot, decode_terminal_snapshot,
+        encode_terminal_snapshot,
+    };
+    use std::sync::Arc;
+
+    fn key(socket_instance: u64, generation: u64) -> TerminalSessionKey {
+        TerminalSessionKey {
+            auth_session_id: Uuid::from_u128(0x101),
+            socket_instance,
+            lease_generation: 9,
+            wire_session_id: CanonicalUuid(Uuid::from_u128(0x202 + socket_instance as u128)),
+            session_generation: generation,
+        }
+    }
+
+    fn grid() -> GridSnapshot {
+        let mut attrs = CellAttrs::empty();
+        attrs.insert(CellAttrs::BOLD);
+        attrs.insert(CellAttrs::ITALIC);
+        GridSnapshot {
+            size: TerminalSize { rows: 2, cols: 2 },
+            cells: vec![
+                Cell {
+                    grapheme: "A".to_owned(),
+                    fg: Color::Palette(5),
+                    bg: Color::Rgb { r: 9, g: 8, b: 7 },
+                    attrs,
+                    width: 1,
+                },
+                Cell {
+                    grapheme: "界".to_owned(),
+                    fg: Color::Default,
+                    bg: Color::Palette(4),
+                    attrs: CellAttrs::empty(),
+                    width: 2,
+                },
+                Cell {
+                    grapheme: "e\u{301}".to_owned(),
+                    fg: Color::Rgb { r: 1, g: 2, b: 3 },
+                    bg: Color::Default,
+                    attrs: CellAttrs::STRIKETHROUGH,
+                    width: 1,
+                },
+                Cell::default(),
+            ],
+            cursor: CursorState {
+                row: 1,
+                col: 1,
+                visible: true,
+                shape: CoreCursorShape::Bar,
+            },
+            scrollback_len: 19,
+            scroll_offset: 7,
+            mouse_tracking: true,
+        }
+    }
+
+    fn delivery(
+        budget: &NotificationBudget,
+        id: SessionId,
+        generation: u64,
+    ) -> NotificationDelivery {
+        budget
+            .prepare(AppNotification::TerminalSurface {
+                session_id: id,
+                session_generation: generation,
+                surface: Arc::new(grid()),
+            })
+            .unwrap()
+    }
+
+    fn expected_grid() -> TerminalSnapshot {
+        TerminalSnapshot {
+            rows: 2,
+            cols: 2,
+            cursor_row: 1,
+            cursor_col: 1,
+            cursor_shape: CursorShape::Bar,
+            cursor_visible: true,
+            mouse_tracking: true,
+            scrollback_len: 19,
+            scroll_offset: 7,
+            cells: vec![
+                TerminalCell {
+                    foreground: TerminalColor::Palette(5),
+                    background: TerminalColor::Rgb {
+                        red: 9,
+                        green: 8,
+                        blue: 7,
+                    },
+                    attributes: CellAttrs::BOLD.bits() | CellAttrs::ITALIC.bits(),
+                    width: 1,
+                    grapheme: "A".to_owned(),
+                },
+                TerminalCell {
+                    foreground: TerminalColor::Default,
+                    background: TerminalColor::Palette(4),
+                    attributes: 0,
+                    width: 2,
+                    grapheme: "界".to_owned(),
+                },
+                TerminalCell {
+                    foreground: TerminalColor::Rgb {
+                        red: 1,
+                        green: 2,
+                        blue: 3,
+                    },
+                    background: TerminalColor::Default,
+                    attributes: CellAttrs::STRIKETHROUGH.bits(),
+                    width: 1,
+                    grapheme: "e\u{301}".to_owned(),
+                },
+                TerminalCell {
+                    foreground: TerminalColor::Default,
+                    background: TerminalColor::Default,
+                    attributes: 0,
+                    width: 1,
+                    grapheme: String::new(),
+                },
+            ],
+        }
+    }
+
+    fn transfer_id(n: u128) -> CanonicalUuid {
+        CanonicalUuid(Uuid::from_u128(n))
+    }
+
+    #[test]
+    fn native_surface_maps_borrowed_and_credit_survives_until_ack_owner_drops_it() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(1, 4);
+        let session_id = SessionId(7);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(1),
+                delivery(&notifications, session_id, 4),
+            )
+            .unwrap();
+        let announcement = stream.next_announcement().unwrap();
+        assert_eq!(announcement.surface_sequence, 1);
+        assert_eq!(announcement.key, key);
+        let sent_at = Instant::now();
+        stream.announcement_sent(&announcement, sent_at).unwrap();
+        let payload = stream.take_transfer_payload(&key, &transfer_id(1)).unwrap();
+        let (wire, credit) = payload.into_parts();
+        assert_eq!(wire, encode_terminal_snapshot(&expected_grid()).unwrap());
+        assert_eq!(credit.bytes(), wire.capacity());
+        assert_eq!(staging.used_bytes(), wire.capacity());
+        assert_eq!(notifications.retained_records(), 1);
+
+        // This call represents TransferRegistry's validated Acknowledged
+        // result. The transfer payload owner keeps its same credit until its
+        // permit releases the moved allocation.
+        stream.acknowledged(&key, &transfer_id(1)).unwrap();
+        assert_eq!(notifications.retained_records(), 0);
+        assert_eq!(staging.used_bytes(), wire.capacity());
+        drop((wire, credit));
+        assert_eq!(staging.used_bytes(), 0);
+    }
+
+    #[test]
+    fn rejected_transfer_queue_releases_receipt_and_reports_exact_resync() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(4, 10);
+        let session_id = SessionId(44);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(200),
+                delivery(&notifications, session_id, 10),
+            )
+            .unwrap();
+        let announcement = stream.next_announcement().unwrap();
+        stream
+            .announcement_sent(&announcement, Instant::now())
+            .unwrap();
+        let payload = stream
+            .take_transfer_payload(&key, &transfer_id(200))
+            .unwrap();
+        let (bytes, credit) = payload.into_parts();
+        let capacity = bytes.capacity();
+        assert_eq!(staging.used_bytes(), capacity);
+
+        // Models a queue API which consumes and drops a rejected payload. The
+        // module then releases the matching delivery receipt without waiting
+        // for a browser ACK that can never arrive.
+        drop((bytes, credit));
+        assert_eq!(staging.used_bytes(), 0);
+        assert_eq!(
+            stream.transfer_rejected(&key, &transfer_id(200)),
+            Ok(TerminalRecoveryAction::ResyncSurface {
+                session_id,
+                generation: 10,
+            })
+        );
+        assert_eq!(notifications.retained_records(), 0);
+    }
+
+    #[test]
+    fn one_in_flight_and_one_replaceable_latest_preserve_exact_surface_sequence() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(2, 8);
+        let session_id = SessionId(22);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+
+        stream
+            .enqueue(
+                &key,
+                1,
+                transfer_id(10),
+                delivery(&notifications, session_id, 8),
+            )
+            .unwrap();
+        let first = stream.next_announcement().unwrap();
+        stream.announcement_sent(&first, Instant::now()).unwrap();
+        let first_payload = stream
+            .take_transfer_payload(&key, &transfer_id(10))
+            .unwrap();
+        let (first_bytes, first_credit) = first_payload.into_parts();
+
+        stream
+            .enqueue(
+                &key,
+                2,
+                transfer_id(11),
+                delivery(&notifications, session_id, 8),
+            )
+            .unwrap();
+        let after_second = staging.used_bytes();
+        stream
+            .enqueue(
+                &key,
+                3,
+                transfer_id(12),
+                delivery(&notifications, session_id, 8),
+            )
+            .unwrap();
+        assert_eq!(staging.used_bytes(), after_second);
+        assert_eq!(notifications.retained_records(), 2);
+
+        stream.acknowledged(&key, &transfer_id(10)).unwrap();
+        let latest = stream.next_announcement().unwrap();
+        assert_eq!(latest.surface_sequence, 3);
+        assert_eq!(latest.transfer_id, transfer_id(12));
+        stream.announcement_sent(&latest, Instant::now()).unwrap();
+        let latest_payload = stream
+            .take_transfer_payload(&key, &transfer_id(12))
+            .unwrap();
+        let (latest_bytes, latest_credit) = latest_payload.into_parts();
+        stream.acknowledged(&key, &transfer_id(12)).unwrap();
+        assert_eq!(notifications.retained_records(), 0);
+        drop((first_bytes, first_credit, latest_bytes, latest_credit));
+        assert_eq!(staging.used_bytes(), 0);
+        assert!(stream.next_announcement().is_none());
+    }
+
+    #[test]
+    fn actor_slot_limit_and_stale_generation_are_enforced() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let mut stream = TerminalStreamRegistry::new(staging);
+        for index in 0..MAX_SESSIONS {
+            stream
+                .register(key(index as u64, 1), SessionId(index as u64))
+                .unwrap();
+        }
+        assert_eq!(
+            stream.register(key(99, 1), SessionId(99)),
+            Err(TerminalStreamError::Capacity)
+        );
+        let wrong_generation_key = key(0, 2);
+        assert_eq!(
+            stream.enqueue(
+                &key(0, 1),
+                1,
+                transfer_id(50),
+                delivery(&NotificationBudget::new(), SessionId(0), 2),
+            ),
+            Err(TerminalStreamError::StaleGeneration)
+        );
+        assert_eq!(wrong_generation_key.session_generation, 2);
+    }
+
+    #[test]
+    fn timeout_returns_exact_cancel_and_resync_then_exact_session_cancel() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::new();
+        let key = key(3, 6);
+        let session_id = SessionId(33);
+        let mut stream = TerminalStreamRegistry::new(staging);
+        stream.register(key.clone(), session_id).unwrap();
+        let origin = Instant::now();
+        for failure in 1..=MAX_RESYNC_FAILURES {
+            let sequence = u64::from(failure);
+            let id = transfer_id(100 + u128::from(failure));
+            stream
+                .enqueue(
+                    &key,
+                    sequence,
+                    id.clone(),
+                    delivery(&notifications, session_id, 6),
+                )
+                .unwrap();
+            let announcement = stream.next_announcement().unwrap();
+            stream.announcement_sent(&announcement, origin).unwrap();
+            let payload = stream.take_transfer_payload(&key, &id).unwrap();
+            let actions = stream.timeouts(origin + ACK_TIMEOUT);
+            assert_eq!(
+                actions[0],
+                TerminalRecoveryAction::CancelTransfer {
+                    key: key.clone(),
+                    transfer_id: id.clone(),
+                }
+            );
+            if failure < MAX_RESYNC_FAILURES {
+                assert_eq!(
+                    actions[1],
+                    TerminalRecoveryAction::ResyncSurface {
+                        session_id,
+                        generation: 6,
+                    }
+                );
+            } else {
+                assert_eq!(
+                    actions[1],
+                    TerminalRecoveryAction::CancelSession {
+                        session_id,
+                        generation: 6,
+                    }
+                );
+            }
+            drop(payload);
+            stream.transfer_cancelled(&key, &id).unwrap();
+        }
+        assert_eq!(notifications.retained_records(), 0);
+        assert_eq!(stream.close(&key), Ok(None));
+        stream.unregister(&key).unwrap();
+    }
+
+    #[test]
+    fn libghostty_native_vt_surface_round_trips_renderer_fields_through_borrowed_codec() {
+        use cm_session::LibghosttyEngine;
+
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 4, cols: 20 },
+            TerminalOptions::default(),
+        )
+        .expect("native VT engine initializes");
+        engine.feed(b"\x1b[1;3;4;5;7;8;9mA\x1b[0m");
+        engine.feed(b"\x1b[38;5;196mP\x1b[0m");
+        engine.feed(b"\x1b[38;2;1;2;3;48;2;4;5;6mR\x1b[0m");
+        engine.feed("e\u{301}界".as_bytes());
+        engine.feed(b"\x1b[5 q\x1b[?25l\x1b[?1000h");
+        engine.feed(b"\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5");
+
+        let history_lines = engine.snapshot(0).scrollback_len;
+        assert!(history_lines > 0);
+        let before_resize = engine.snapshot(history_lines);
+        let budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let payload = encode_grid_snapshot(&budget, &before_resize).unwrap();
+        let (decoded, _) = decode_terminal_snapshot(payload.as_bytes()).unwrap();
+        assert_eq!(decoded.rows, before_resize.size.rows);
+        assert_eq!(decoded.cols, before_resize.size.cols);
+        assert_eq!(decoded.cursor_row, before_resize.cursor.row);
+        assert_eq!(decoded.cursor_col, before_resize.cursor.col);
+        assert_eq!(decoded.cursor_visible, before_resize.cursor.visible);
+        assert_eq!(decoded.mouse_tracking, before_resize.mouse_tracking);
+        assert_eq!(decoded.scrollback_len, before_resize.scrollback_len);
+        assert_eq!(decoded.scroll_offset, before_resize.scroll_offset);
+        assert_eq!(decoded.cells.len(), before_resize.cells.len());
+        for (native, wire) in before_resize.cells.iter().zip(&decoded.cells) {
+            assert_eq!(wire.foreground, map_color(native.fg));
+            assert_eq!(wire.background, map_color(native.bg));
+            assert_eq!(wire.attributes, native.attrs.bits());
+            assert_eq!(wire.width, native.width);
+            assert_eq!(wire.grapheme, native.grapheme);
+        }
+        assert!(decoded.scrollback_len > 0);
+        assert_eq!(decoded.scroll_offset, history_lines);
+        assert_eq!(decoded.cursor_shape, CursorShape::Block);
+        assert!(!decoded.cursor_visible);
+        assert!(decoded.mouse_tracking);
+        let find_cell = |text: &str| {
+            decoded
+                .cells
+                .iter()
+                .find(|cell| cell.grapheme == text)
+                .unwrap_or_else(|| panic!("missing native terminal grapheme {text:?}"))
+        };
+        let styled = find_cell("A");
+        assert_eq!(
+            styled.attributes,
+            CellAttrs::BOLD.bits()
+                | CellAttrs::ITALIC.bits()
+                | CellAttrs::UNDERLINE.bits()
+                | CellAttrs::BLINK.bits()
+                | CellAttrs::REVERSE.bits()
+                | CellAttrs::HIDDEN.bits()
+                | CellAttrs::STRIKETHROUGH.bits()
+        );
+        assert_eq!(find_cell("P").foreground, TerminalColor::Palette(196));
+        assert_eq!(
+            find_cell("R").foreground,
+            TerminalColor::Rgb {
+                red: 1,
+                green: 2,
+                blue: 3,
+            }
+        );
+        assert_eq!(
+            find_cell("R").background,
+            TerminalColor::Rgb {
+                red: 4,
+                green: 5,
+                blue: 6,
+            }
+        );
+        assert_eq!(find_cell("e\u{301}").grapheme, "e\u{301}");
+        assert_eq!(find_cell("界").width, 2);
+
+        // The current native adapter exposes a block cursor. Independently
+        // exercise every wire-supported cursor shape through the same mapper.
+        for shape in [
+            CoreCursorShape::Block,
+            CoreCursorShape::Underline,
+            CoreCursorShape::Bar,
+        ] {
+            let mut shaped = before_resize.clone();
+            shaped.cursor.shape = shape;
+            let encoded = encode_grid_snapshot(&budget, &shaped).unwrap();
+            let (decoded_shape, _) = decode_terminal_snapshot(encoded.as_bytes()).unwrap();
+            assert_eq!(decoded_shape.cursor_shape, map_cursor_shape(shape));
+        }
+
+        engine.resize(TerminalSize { rows: 3, cols: 16 });
+        let resized_history_lines = engine.snapshot(0).scrollback_len;
+        let after_resize = engine.snapshot(resized_history_lines.min(1));
+        let resized = encode_grid_snapshot(&budget, &after_resize).unwrap();
+        let (decoded_resized, _) = decode_terminal_snapshot(resized.as_bytes()).unwrap();
+        assert_eq!(decoded_resized.rows, 3);
+        assert_eq!(decoded_resized.cols, 16);
+        assert_eq!(decoded_resized.cells.len(), 48);
+        for (native, wire) in after_resize.cells.iter().zip(&decoded_resized.cells) {
+            assert_eq!(wire.foreground, map_color(native.fg));
+            assert_eq!(wire.background, map_color(native.bg));
+            assert_eq!(wire.attributes, native.attrs.bits());
+            assert_eq!(wire.width, native.width);
+            assert_eq!(wire.grapheme, native.grapheme);
+        }
+    }
+}
