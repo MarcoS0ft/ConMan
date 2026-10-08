@@ -52,9 +52,10 @@
 //! `RdpInputEvent` and `RdpMouseButton` are defined in `session.rs` as shared
 //! neutral types.
 //!
-//! Cert store persistence: `CertStore::new_persistent(path)` loads existing
-//! entries from a JSON file and saves on every accepted fingerprint. Call it
-//! with a path in the app-data directory so TOFU survives restarts.
+//! Cert store persistence: `CertStore::new_persistent(path)?` loads a bounded
+//! String-to-String JSON map and fails closed on oversized, malformed, or
+//! unreadable files. It saves on every accepted fingerprint. Call it with a
+//! path in the app-data directory so TOFU survives restarts.
 //!
 //! Deactivation-Reactivation Sequence: when the server sends `DeactivateAll`,
 //! `active_loop` disambiguates the target by peeking at the next PDU:
@@ -76,7 +77,7 @@
 //! can be encoded, so a resize during that short window is intentionally a
 //! no-op.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -179,6 +180,9 @@ pub struct CertStore {
     save_path: Option<std::path::PathBuf>,
 }
 
+/// Maximum persisted certificate-trust JSON accepted by the provider.
+pub(crate) const MAX_CERT_STORE_FILE_BYTES: usize = 1024 * 1024;
+
 impl Default for CertStore {
     fn default() -> Self {
         Self {
@@ -196,18 +200,37 @@ impl CertStore {
 
     /// Create a persistent cert store backed by `path`.
     ///
-    /// Existing entries are loaded from the file if it exists; missing or
-    /// unparseable files start empty. The file is created / updated on each
-    /// accepted fingerprint.
-    pub fn new_persistent(path: std::path::PathBuf) -> Arc<Self> {
-        let entries: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Arc::new(Self {
+    /// Existing entries are loaded from the file if it exists. A missing file
+    /// starts empty; I/O, size, and JSON errors fail construction closed.
+    pub fn new_persistent(path: std::path::PathBuf) -> std::io::Result<Arc<Self>> {
+        let entries = match std::fs::File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::with_capacity(MAX_CERT_STORE_FILE_BYTES + 1);
+                file.take((MAX_CERT_STORE_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_CERT_STORE_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "certificate trust store exceeds 1 MiB",
+                    ));
+                }
+                serde_json::from_slice::<std::collections::HashMap<String, String>>(&bytes)
+                    .map_err(|error| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid certificate trust store JSON: {error}"),
+                        )
+                    })?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::collections::HashMap::new()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Arc::new(Self {
             entries: Mutex::new(entries),
             save_path: Some(path),
-        })
+        }))
     }
 
     fn key(host: &str, port: u16) -> String {
@@ -237,7 +260,7 @@ impl CertStore {
         Ok(())
     }
 
-    /// Serialize `map` as pretty JSON and write to `path` atomically.
+    /// Serialize a bounded map as pretty JSON and write to `path` atomically.
     ///
     /// Writes to a sibling `.tmp` file first, then renames into place so a
     /// crash mid-write leaves the previous version intact (crash-safe).
@@ -250,7 +273,13 @@ impl CertStore {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         std::fs::create_dir_all(parent)?;
-        let json = serde_json::to_string_pretty(map).map_err(std::io::Error::other)?;
+        let json = serde_json::to_vec_pretty(map).map_err(std::io::Error::other)?;
+        if json.len() > MAX_CERT_STORE_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "certificate trust store exceeds 1 MiB",
+            ));
+        }
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
         {
@@ -259,7 +288,7 @@ impl CertStore {
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        temporary.write_all(json.as_bytes())?;
+        temporary.write_all(&json)?;
         temporary.as_file().sync_all()?;
         temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
@@ -2502,6 +2531,60 @@ mod tests {
         assert!(store.lookup("other", 3389).is_none());
     }
 
+    #[test]
+    fn persistent_cert_store_accepts_absent_file_and_round_trips_valid_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cert_trust.json");
+        let empty = CertStore::new_persistent(path.clone()).unwrap();
+        assert!(empty.lookup("rdp.example.invalid", 3389).is_none());
+        empty
+            .store("rdp.example.invalid", 3389, "SHA256:test")
+            .unwrap();
+        assert_eq!(
+            CertStore::new_persistent(path)
+                .unwrap()
+                .lookup("rdp.example.invalid", 3389)
+                .as_deref(),
+            Some("SHA256:test")
+        );
+    }
+
+    #[test]
+    fn persistent_cert_store_accepts_the_exact_input_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cert_trust.json");
+        let mut json = b"{}".to_vec();
+        json.resize(MAX_CERT_STORE_FILE_BYTES, b' ');
+        std::fs::write(&path, json).unwrap();
+        assert!(CertStore::new_persistent(path).is_ok());
+    }
+
+    #[test]
+    fn persistent_cert_store_fails_closed_on_invalid_or_oversized_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cert_trust.json");
+
+        std::fs::write(&path, b"{not-json").unwrap();
+        assert_eq!(
+            CertStore::new_persistent(path.clone()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::write(&path, br#"{"host":42}"#).unwrap();
+        assert_eq!(
+            CertStore::new_persistent(path.clone()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::write(&path, vec![b' '; MAX_CERT_STORE_FILE_BYTES + 1]).unwrap();
+        assert_eq!(
+            CertStore::new_persistent(path.clone()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert!(CertStore::new_persistent(dir.path().to_path_buf()).is_err());
+    }
+
     // CertVerifier decision tests
 
     #[test]
@@ -2753,19 +2836,22 @@ mod tests {
     #[test]
     fn verify_cert_accept_fails_honestly_when_pin_cannot_be_persisted() {
         install_ring_provider();
-        let cert = parse_test_cert(TEST_CERT_A_DER);
         let dir = tempfile::tempdir().unwrap();
-        let blocked_parent = dir.path().join("not-a-directory");
+        let parent = dir.path().join("trust");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("cert_trust.json");
+        std::fs::write(&path, "{}").unwrap();
+        let store = CertStore::new_persistent(path).unwrap();
+        std::fs::remove_file(parent.join("cert_trust.json")).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+        let blocked_parent = dir.path().join("trust");
         std::fs::write(&blocked_parent, "occupied").unwrap();
-        let store = CertStore::new_persistent(blocked_parent.join("cert_trust.json"));
-        let verifier = RecordingCertVerifier::new(CertDecision::AcceptAndRemember);
 
+        let cert = parse_test_cert(TEST_CERT_A_DER);
+        let verifier = RecordingCertVerifier::new(CertDecision::AcceptAndRemember);
         let error = verify_cert(&cert, "host.test", 3389, &verifier, &store).unwrap_err();
         assert!(error.to_string().contains("could not remember"));
-        assert!(
-            store.lookup("host.test", 3389).is_none(),
-            "a failed disk write must not leave a process-only pin that looks persistent"
-        );
+        assert!(store.lookup("host.test", 3389).is_none());
     }
 
     // map_negotiation_error

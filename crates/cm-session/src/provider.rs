@@ -80,7 +80,7 @@ impl SessionProviderImpl {
         )
     }
 
-    fn rdp_cert_store(&self) -> Arc<CertStore> {
+    fn rdp_cert_store(&self) -> std::io::Result<Arc<CertStore>> {
         CertStore::new_persistent(self.trust_store_paths.rdp_cert_trust.clone())
     }
 }
@@ -139,12 +139,15 @@ impl SessionProvider for SessionProviderImpl {
         verifier: Arc<dyn CertVerifier>,
         endpoint_id: SessionEndpointId,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
+        let cert_store = self
+            .rdp_cert_store()
+            .map_err(|error| SessionSetupError::new(error.to_string()))?;
         RdpSession::connect(
             settings,
             target,
             auth,
             verifier,
-            self.rdp_cert_store(),
+            cert_store,
             endpoint_id,
             self.clipboard_root.clone(),
         )
@@ -172,13 +175,14 @@ mod tests {
         assert!(known_hosts.contains(&paths.ssh_known_hosts.display().to_string()));
         assert!(!known_hosts.contains(".ssh/known_hosts"));
 
-        let cert_store = provider.rdp_cert_store();
+        let cert_store = provider.rdp_cert_store().unwrap();
         cert_store
             .store("rdp.example.invalid", 3389, "SHA256:test")
             .unwrap();
         assert!(paths.rdp_cert_trust.exists());
         assert_eq!(
             CertStore::new_persistent(paths.rdp_cert_trust.clone())
+                .unwrap()
                 .lookup("rdp.example.invalid", 3389)
                 .as_deref(),
             Some("SHA256:test")
