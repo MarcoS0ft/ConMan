@@ -213,17 +213,17 @@ fn verify_startup_bootstrap(service: &mut NativeApplicationService) -> Result<()
                     result,
                     crate::wire_mapping::ResultContext {
                         build_id,
-                        gateway_epoch: wire_epoch_from_random()
+                        gateway_epoch: wire_uuid_from_random()
                             .map_err(|_| "gateway identity could not be initialized".to_owned())?,
                         lease_generation: 1,
                         control_state: cm_web_protocol::ControlStateDto::Available,
                         transfer_id: Some(
-                            wire_epoch_from_random().map_err(|_| {
+                            wire_uuid_from_random().map_err(|_| {
                                 "gateway identity could not be initialized".to_owned()
                             })?,
                         ),
                         delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
-                        original_request_id: wire_epoch_from_random()
+                        original_request_id: wire_uuid_from_random()
                             .map_err(|_| "gateway identity could not be initialized".to_owned())?,
                     },
                 )
@@ -251,9 +251,15 @@ pub(crate) fn bridge_epoch_from_random() -> Result<u64, io::Error> {
     Ok(value.max(1))
 }
 
-fn wire_epoch_from_random() -> Result<CanonicalUuid, io::Error> {
+pub(crate) fn wire_uuid_from_random() -> Result<CanonicalUuid, io::Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    // Keep the protocol IDs inside the UUID v4 namespace. CanonicalUuid only
+    // validates spelling, but emitting valid RFC 4122 UUIDs also matches the
+    // browser's UUID contract and avoids treating arbitrary random bits as a
+    // UUID version/variant.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(CanonicalUuid(Uuid::from_bytes(bytes)))
 }
 
@@ -296,7 +302,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         }
         let bridge_epoch = bridge_epoch_from_random()
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
-        let gateway_epoch = wire_epoch_from_random()
+        let gateway_epoch = wire_uuid_from_random()
             .map_err(|_| "gateway identity could not be initialized".to_owned())?;
         let workspace = config.workspace_dir.clone();
         let mut owner =
@@ -444,4 +450,17 @@ fn ensure_private_workspace_file(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod uuid_tests {
+    use super::wire_uuid_from_random;
+
+    #[test]
+    fn generated_wire_uuid_has_rfc_v4_version_and_variant() {
+        let uuid = wire_uuid_from_random().expect("OS randomness available").0;
+        let bytes = uuid.into_bytes();
+        assert_eq!(bytes[6] >> 4, 4);
+        assert_eq!(bytes[8] >> 6, 0b10);
+    }
 }

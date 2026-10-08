@@ -39,7 +39,6 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
 };
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -702,7 +701,7 @@ async fn websocket_session(
         let _ = send_auth_failure(&mut socket).await;
         return;
     };
-    let transfer_id = match random_canonical_uuid() {
+    let transfer_id = match crate::runtime::wire_uuid_from_random() {
         Ok(value) => value,
         Err(_) => {
             close_transfer_socket(&state, transfer_socket);
@@ -710,7 +709,7 @@ async fn websocket_session(
             return;
         }
     };
-    let original_request_id = match random_canonical_uuid() {
+    let original_request_id = match crate::runtime::wire_uuid_from_random() {
         Ok(value) => value,
         Err(_) => {
             close_transfer_socket(&state, transfer_socket);
@@ -1058,7 +1057,7 @@ async fn handle_command_text(
             return sent;
         }
     };
-    let transfer_id = match random_canonical_uuid() {
+    let transfer_id = match crate::runtime::wire_uuid_from_random() {
         Ok(value) => value,
         Err(_) => return false,
     };
@@ -1331,12 +1330,6 @@ fn close_transfer_socket(state: &HttpState, socket: cm_web_protocol::TransferSoc
         .close_connection(socket, monotonic_ms());
 }
 
-fn random_canonical_uuid() -> Result<CanonicalUuid, ()> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| ())?;
-    Ok(CanonicalUuid(Uuid::from_bytes(bytes)))
-}
-
 fn monotonic_ms() -> u64 {
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1504,6 +1497,7 @@ mod authority_tests {
         rc::Rc,
         sync::atomic::AtomicBool,
     };
+    use uuid::Uuid;
 
     #[derive(Clone)]
     struct TestApplication(Rc<RefCell<ApplicationMailbox>>);
