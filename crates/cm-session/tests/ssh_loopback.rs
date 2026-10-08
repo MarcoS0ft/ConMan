@@ -33,7 +33,7 @@ use cm_core::application::{AppCommand, ChallengeKind, ChallengeResponse, Session
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
     AdmissionResult, CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret,
-    Session, SessionCommand, SessionInput, SshSettings, TerminalOptions,
+    Session, SessionCommand, SessionInput, SessionNetworkTarget, SshSettings, TerminalOptions,
 };
 
 trait TerminalInputTestExt {
@@ -81,8 +81,27 @@ impl SshTerminalSession {
         known_hosts: KnownHosts,
         size: TerminalSize,
     ) -> Result<RealSshTerminalSession, cm_session::SshError> {
+        Self::connect_target(
+            settings,
+            SessionNetworkTarget::NativeResolution,
+            auth,
+            verifier,
+            known_hosts,
+            size,
+        )
+    }
+
+    fn connect_target(
+        settings: &SshSettings,
+        target: SessionNetworkTarget,
+        auth: SshAuthInput,
+        verifier: Arc<dyn HostKeyVerifier>,
+        known_hosts: KnownHosts,
+        size: TerminalSize,
+    ) -> Result<RealSshTerminalSession, cm_session::SshError> {
         RealSshTerminalSession::connect(
             settings,
+            target,
             auth,
             verifier,
             known_hosts,
@@ -466,6 +485,38 @@ fn ssh_password_auth_success_and_echo_round_trip() {
         session.status(),
         SessionStatus::Disconnected | SessionStatus::Exited(_)
     ));
+}
+
+#[test]
+fn approved_address_dials_without_resolving_hostname_and_keeps_host_identity() {
+    let dir = scratch_dir("approved-address");
+    let (_, host_key, _) = gen_keypair(&dir, "hostkey");
+    let mut server_cfg = SshServerConfig::new(host_key);
+    server_cfg.accept_password = Some("s3cret".to_owned());
+    let server = LoopbackSshServer::spawn(server_cfg);
+    let verifier = FixedVerifier::new(HostKeyDecision::Accept);
+    let mut cfg = ssh_settings(server.port, "tester");
+    cfg.host = "must-not-resolve.invalid".to_owned();
+    let session = SshTerminalSession::connect_target(
+        &cfg,
+        SessionNetworkTarget::ApprovedAddresses(
+            vec![format!("127.0.0.1:{}", server.port).parse().unwrap()].into_boxed_slice(),
+        ),
+        SshAuthInput::Password(Secret::from_string("s3cret".to_owned())),
+        verifier.clone(),
+        known_hosts_in(&dir),
+        default_size(),
+    )
+    .expect("start explicitly approved connection");
+    wait_for_connected(&session, Duration::from_secs(5));
+    let seen = verifier.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].host, "must-not-resolve.invalid");
+    assert_eq!(seen[0].port, server.port);
+    drop(seen);
+    session.shutdown();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

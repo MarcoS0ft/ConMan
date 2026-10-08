@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cm_core::SessionCancelHandle;
+use cm_core::SessionNetworkTarget;
 use cm_core::TelnetSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::{LatestReceiver, latest_channel};
@@ -193,9 +194,13 @@ impl TelnetTerminalSession {
     /// Terminal options are captured for this session's lifetime.
     pub fn connect(
         cfg: &TelnetSettings,
+        target: SessionNetworkTarget,
         size: TerminalSize,
         options: TerminalOptions,
     ) -> Result<Self, TelnetError> {
+        target
+            .validate_for_port(cfg.port)
+            .map_err(|error| TelnetError::Connect(error.to_string()))?;
         let (control_tx, control_rx) = mpsc::sync_channel::<Msg>(CONTROL_QUEUE_CAPACITY);
         let (admission, admission_rx) = admission::channel();
         let (remote, remote_rx) = remote::channel();
@@ -261,6 +266,7 @@ impl TelnetTerminalSession {
         }
 
         let driver_cfg = cfg.clone();
+        let driver_target = target;
         let driver_status = Arc::clone(&status);
         let driver_admission = admission.clone();
         let driver_shutdown_tx = shutdown_tx.clone();
@@ -287,6 +293,7 @@ impl TelnetTerminalSession {
                 };
                 runtime.block_on(drive(
                     driver_cfg,
+                    driver_target,
                     size,
                     &driver_remote,
                     out_rx,
@@ -418,8 +425,10 @@ fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     cfg: TelnetSettings,
+    target: SessionNetworkTarget,
     size: TerminalSize,
     remote_tx: &RemoteSender,
     out_rx: TokioReceiver<Outbound>,
@@ -427,7 +436,18 @@ async fn drive(
     status: &Arc<Mutex<SessionStatus>>,
     start: Instant,
 ) {
-    match drive_inner(&cfg, size, remote_tx, out_rx, shutdown_rx, status, start).await {
+    match drive_inner(
+        &cfg,
+        &target,
+        size,
+        remote_tx,
+        out_rx,
+        shutdown_rx,
+        status,
+        start,
+    )
+    .await
+    {
         Ok(()) => {}
         Err(error) => {
             tracing::warn!(
@@ -444,6 +464,7 @@ async fn drive(
 #[allow(clippy::too_many_arguments)]
 async fn drive_inner(
     cfg: &TelnetSettings,
+    target: &SessionNetworkTarget,
     size: TerminalSize,
     remote_tx: &RemoteSender,
     mut out_rx: TokioReceiver<Outbound>,
@@ -453,7 +474,28 @@ async fn drive_inner(
 ) -> Result<(), TelnetError> {
     tracing::info!(host = %cfg.host, port = cfg.port, "telnet: connecting");
 
-    let connect = TcpStream::connect((cfg.host.as_str(), cfg.port));
+    let connect = async {
+        match target {
+            SessionNetworkTarget::NativeResolution => {
+                TcpStream::connect((cfg.host.as_str(), cfg.port)).await
+            }
+            SessionNetworkTarget::ApprovedAddresses(addresses) => {
+                let mut last_error = None;
+                for address in addresses.iter().copied() {
+                    match TcpStream::connect(address).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                Err(last_error.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "approved address list is empty",
+                    )
+                }))
+            }
+        }
+    };
     let stream = match connect_or_shutdown(connect, &mut shutdown_rx).await? {
         Some(stream) => stream,
         None => {

@@ -54,7 +54,11 @@ pub use session::{
     SessionCancelHandle, SessionCommand, SessionCommandKind, SessionEndpointId, SessionInput,
     SessionKind, SessionStatus, Surface,
 };
-pub use session_ports::{SessionProvider, SessionSetupError, TerminalOptions};
+pub use session_ports::{
+    AuthorizedDestination, DestinationError, MAX_APPROVED_DESTINATION_ADDRESSES,
+    SessionDestinationAuthorizer, SessionNetworkTarget, SessionProvider, SessionSetupError,
+    TerminalOptions,
+};
 pub use settings::{
     ConnectionSettings, LocalSettings, RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
 };

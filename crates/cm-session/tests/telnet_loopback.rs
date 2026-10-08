@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
-    AdmissionResult, Session, SessionCommand, SessionInput, TelnetSettings, TerminalOptions,
+    AdmissionResult, Session, SessionCommand, SessionInput, SessionNetworkTarget, TelnetSettings,
+    TerminalOptions,
 };
 use cm_session::{
     SessionStatus, TelnetTerminalSession as RealTelnetTerminalSession, TerminalSession,
@@ -51,7 +52,12 @@ impl TelnetTerminalSession {
         settings: &TelnetSettings,
         size: TerminalSize,
     ) -> Result<RealTelnetTerminalSession, cm_session::TelnetError> {
-        RealTelnetTerminalSession::connect(settings, size, TerminalOptions::default())
+        RealTelnetTerminalSession::connect(
+            settings,
+            SessionNetworkTarget::NativeResolution,
+            size,
+            TerminalOptions::default(),
+        )
     }
 }
 

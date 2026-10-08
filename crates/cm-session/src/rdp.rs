@@ -108,7 +108,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::admission::AdmittedCommand;
 use crate::admission::{self, AdmissionProducer};
 use cm_core::latest::{LatestSender, latest_channel};
-use cm_core::{RdpSettings, SessionCancelHandle};
+use cm_core::{RdpSettings, SessionCancelHandle, SessionNetworkTarget};
 
 use crate::session::{
     FrameUpdate, RdpInputEvent, RdpMouseButton, Session, SessionInput, SessionStatus, Surface,
@@ -302,6 +302,8 @@ fn is_new_resize_target(last: (u32, u32), requested: (u32, u32)) -> bool {
 /// Typed RDP session errors.
 #[derive(Debug, thiserror::Error)]
 pub enum RdpError {
+    #[error("destination denied: {0}")]
+    Destination(#[from] cm_core::DestinationError),
     #[error("TCP connect failed: {0}")]
     Connect(String),
     #[error("TLS upgrade failed: {0}")]
@@ -461,12 +463,14 @@ impl RdpSession {
     /// Protocol/auth/cert failures surface via [`Self::status`].
     pub fn connect(
         cfg: &RdpSettings,
+        target: SessionNetworkTarget,
         auth: RdpAuthInput,
         verifier: Arc<dyn CertVerifier>,
         cert_store: Arc<CertStore>,
         endpoint_id: cm_core::SessionEndpointId,
         clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
     ) -> Result<Self, RdpError> {
+        target.validate_for_port(cfg.port)?;
         let cursor = Arc::new(CursorMailbox::default());
         let driver_cursor = Arc::clone(&cursor);
         let (frame_tx, frame_rx) = latest_channel::<FrameUpdate>();
@@ -494,6 +498,7 @@ impl RdpSession {
         let driver_clipboard_events = Arc::clone(&clipboard_events);
 
         let driver_cfg = cfg.clone();
+        let driver_target = target;
         let driver_status = Arc::clone(&status);
         let driver_admission = admission.clone();
         let driver_handle = thread::Builder::new()
@@ -517,6 +522,7 @@ impl RdpSession {
                     driver_cfg,
                     auth,
                     DriveCtx {
+                        target: driver_target,
                         verifier,
                         cert_store,
                         frame_tx,
@@ -615,6 +621,7 @@ fn set_status(status: &Arc<Mutex<SessionStatus>>, new: SessionStatus) {
 /// Groups the runtime handles passed to the async driver so `drive_inner` stays
 /// below the clippy `too_many_arguments` threshold.
 struct DriveCtx {
+    target: SessionNetworkTarget,
     verifier: Arc<dyn CertVerifier>,
     cert_store: Arc<CertStore>,
     frame_tx: LatestSender<FrameUpdate>,
@@ -715,6 +722,35 @@ async fn drive(cfg: RdpSettings, auth: RdpAuthInput, ctx: DriveCtx) {
     }
 }
 
+async fn connect_target(
+    cfg: &RdpSettings,
+    target: &SessionNetworkTarget,
+) -> std::io::Result<TcpStream> {
+    match target {
+        SessionNetworkTarget::NativeResolution => {
+            TcpStream::connect((cfg.host.as_str(), cfg.port)).await
+        }
+        SessionNetworkTarget::ApprovedAddresses(addresses) => {
+            // IronRDP does not implement following server redirection. Keep
+            // that behavior fail-closed for authorized targets: the session
+            // never resolves or dials a server-supplied destination.
+            let mut last_error = None;
+            for address in addresses.iter().copied() {
+                match TcpStream::connect(address).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "approved address list is empty",
+                )
+            }))
+        }
+    }
+}
+
 async fn drive_inner(
     cfg: &RdpSettings,
     auth: RdpAuthInput,
@@ -738,12 +774,10 @@ async fn drive_inner(
     );
 
     // 1. TCP connect.
-    let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))
-        .await
-        .map_err(|e| {
-            tracing::warn!(host = %cfg.host, port = cfg.port, error = %e, "rdp: TCP connect failed");
-            RdpError::Connect(e.to_string())
-        })?;
+    let tcp = connect_target(cfg, &ctx.target).await.map_err(|e| {
+        tracing::warn!(host = %cfg.host, port = cfg.port, error = %e, "rdp: TCP connect failed");
+        RdpError::Connect(e.to_string())
+    })?;
 
     // 2. Build connector config (TLS security, CredSSP/NLA enabled —).
     // Password exposed only here, at the IronRDP boundary, then moved.
@@ -3092,6 +3126,7 @@ mod tests {
         let verifier = FixedCertVerifier::new(CertDecision::AcceptAndRemember);
         let session = RdpSession::connect(
             &test_rdp_settings(port),
+            SessionNetworkTarget::NativeResolution,
             test_rdp_auth(),
             verifier,
             CertStore::new(),
@@ -3121,6 +3156,7 @@ mod tests {
         let verifier = FixedCertVerifier::new(CertDecision::AcceptAndRemember);
         let session = RdpSession::connect(
             &test_rdp_settings(port),
+            SessionNetworkTarget::NativeResolution,
             test_rdp_auth(),
             verifier,
             CertStore::new(),
@@ -3158,6 +3194,7 @@ mod tests {
         let verifier = FixedCertVerifier::new(CertDecision::AcceptAndRemember);
         let session = RdpSession::connect(
             &test_rdp_settings(port),
+            SessionNetworkTarget::NativeResolution,
             test_rdp_auth(),
             verifier,
             CertStore::new(),
@@ -3330,6 +3367,7 @@ mod tests {
             let store = CertStore::new();
             let session = RdpSession::connect(
                 cfg,
+                SessionNetworkTarget::NativeResolution,
                 auth,
                 verifier,
                 store,

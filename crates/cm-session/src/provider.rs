@@ -9,7 +9,9 @@ use std::sync::Arc;
 use cm_core::rdp::{CertVerifier, RdpAuthInput};
 use cm_core::session::Session;
 use cm_core::session::SessionEndpointId;
-use cm_core::session_ports::{SessionProvider, SessionSetupError, TerminalOptions};
+use cm_core::session_ports::{
+    SessionNetworkTarget, SessionProvider, SessionSetupError, TerminalOptions,
+};
 use cm_core::ssh::{HostKeyVerifier, SshAuthInput};
 use cm_core::terminal::TerminalSize;
 use cm_core::{LocalSettings, RdpSettings, SshSettings, TelnetSettings};
@@ -63,6 +65,7 @@ impl SessionProvider for SessionProviderImpl {
     fn connect_ssh(
         &self,
         settings: &SshSettings,
+        target: SessionNetworkTarget,
         auth: SshAuthInput,
         verifier: Arc<dyn HostKeyVerifier>,
         size: TerminalSize,
@@ -70,6 +73,7 @@ impl SessionProvider for SessionProviderImpl {
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         SshTerminalSession::connect(
             settings,
+            target,
             auth,
             verifier,
             KnownHosts::with_defaults(),
@@ -83,10 +87,11 @@ impl SessionProvider for SessionProviderImpl {
     fn connect_telnet(
         &self,
         settings: &TelnetSettings,
+        target: SessionNetworkTarget,
         size: TerminalSize,
         options: TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
-        TelnetTerminalSession::connect(settings, size, options)
+        TelnetTerminalSession::connect(settings, target, size, options)
             .map(|session| Box::new(session) as Box<dyn Session>)
             .map_err(|error| SessionSetupError::new(error.to_string()))
     }
@@ -94,12 +99,14 @@ impl SessionProvider for SessionProviderImpl {
     fn connect_rdp(
         &self,
         settings: &RdpSettings,
+        target: SessionNetworkTarget,
         auth: RdpAuthInput,
         verifier: Arc<dyn CertVerifier>,
         endpoint_id: SessionEndpointId,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         RdpSession::connect(
             settings,
+            target,
             auth,
             verifier,
             default_cert_store(),

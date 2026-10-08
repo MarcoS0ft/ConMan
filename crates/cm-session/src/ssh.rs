@@ -29,6 +29,7 @@ use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::known_hosts::{check_known_hosts_path, known_host_keys_path};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
 use tokio::sync::watch;
 
@@ -38,7 +39,7 @@ use crate::libghostty::EngineError;
 use crate::output::{OUTPUT_QUEUE_ITEMS, OutputChunk, OutputCredits};
 use crate::remote::{self, REMOTE_CHUNK_BYTES, RemoteSender};
 use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
-use cm_core::SshSettings;
+use cm_core::{SessionNetworkTarget, SshSettings};
 // the auth-input and host-key-verifier *contract* types moved to
 // `cm_core::ssh` (needed by the `SessionProvider` port, which must be
 // nameable from `cm-core` without a cm-core -> cm-session dependency). Only
@@ -73,6 +74,8 @@ pub enum SshError {
     /// An OS thread could not be started.
     #[error("failed to start session thread: {0}")]
     Thread(#[source] std::io::Error),
+    #[error("invalid SSH network target: {0}")]
+    Target(#[from] cm_core::DestinationError),
     /// The terminal engine failed to initialize.
     #[error("terminal engine init failed: {0}")]
     Engine(#[source] EngineError),
@@ -436,12 +439,14 @@ impl SshTerminalSession {
     /// Terminal options are captured for this session's lifetime.
     pub fn connect(
         cfg: &SshSettings,
+        target: SessionNetworkTarget,
         auth: SshAuthInput,
         verifier: Arc<dyn HostKeyVerifier>,
         known_hosts: KnownHosts,
         size: TerminalSize,
         options: TerminalOptions,
     ) -> Result<Self, SshError> {
+        target.validate_for_port(cfg.port)?;
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
         let (remote, remote_rx) = remote::channel();
@@ -534,6 +539,7 @@ impl SshTerminalSession {
                 };
                 rt.block_on(drive(
                     driver_cfg,
+                    target,
                     auth,
                     verifier,
                     known_hosts,
@@ -649,6 +655,7 @@ fn set_status(status: &Arc<Mutex<SessionStatus>>, new: SessionStatus) {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     cfg: SshSettings,
+    target: SessionNetworkTarget,
     auth: SshAuthInput,
     verifier: Arc<dyn HostKeyVerifier>,
     known_hosts: KnownHosts,
@@ -661,6 +668,7 @@ async fn drive(
 ) {
     match drive_inner(
         &cfg,
+        &target,
         auth,
         verifier,
         known_hosts,
@@ -687,6 +695,7 @@ async fn drive(
 #[allow(clippy::too_many_arguments)]
 async fn drive_inner(
     cfg: &SshSettings,
+    target: &SessionNetworkTarget,
     auth: SshAuthInput,
     verifier: Arc<dyn HostKeyVerifier>,
     known_hosts: KnownHosts,
@@ -714,9 +723,27 @@ async fn drive_inner(
         rejected: Arc::clone(&rejected),
     };
 
-    let mut handle = match russh::client::connect(config, (cfg.host.as_str(), cfg.port), handler)
-        .await
-    {
+    let connection = match target {
+        SessionNetworkTarget::NativeResolution => {
+            russh::client::connect(Arc::clone(&config), (cfg.host.as_str(), cfg.port), handler)
+                .await
+        }
+        SessionNetworkTarget::ApprovedAddresses(addresses) => {
+            let stream = connect_approved_addresses(addresses)
+                .await
+                .map_err(russh::Error::IO);
+            match stream {
+                Ok(stream) => {
+                    if config.as_ref().nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    russh::client::connect_stream(config, stream, handler).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let mut handle = match connection {
         Ok(h) => h,
         Err(e) => {
             let reason = rejected
@@ -782,6 +809,24 @@ async fn drive_inner(
 
     pump(channel, out_rx, status, &cfg.host, shutdown_rx, remote).await;
     Ok(())
+}
+
+async fn connect_approved_addresses(
+    addresses: &[std::net::SocketAddr],
+) -> std::io::Result<TcpStream> {
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect(*address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "approved address list is empty",
+        )
+    }))
 }
 
 /// Candidate RSA signature hash algorithms to try, in order, against

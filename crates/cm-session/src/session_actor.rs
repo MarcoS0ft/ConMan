@@ -869,6 +869,7 @@ mod tests {
         let router = actor.challenge_router(reservation).unwrap();
         let session = SshTerminalSession::connect(
             &settings,
+            cm_core::SessionNetworkTarget::NativeResolution,
             SshAuthInput::Password(Secret::from_string("actor-test-password".to_owned())),
             router.host_key_verifier(),
             KnownHosts::with_paths(dir.join("known-hosts"), None),
@@ -956,6 +957,7 @@ mod tests {
         let router = actor.challenge_router(reservation).unwrap();
         let session = SshTerminalSession::connect(
             &settings,
+            cm_core::SessionNetworkTarget::NativeResolution,
             SshAuthInput::Password(Secret::from_string("actor-test-password".to_owned())),
             router.host_key_verifier(),
             KnownHosts::with_paths(dir.join("held-known-hosts"), None),
