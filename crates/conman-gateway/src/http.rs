@@ -50,6 +50,7 @@ use crate::{
     auth::{
         AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
     },
+    session_registry::SessionOwner,
 };
 
 pub(crate) const MAX_HTTP_CONNECTIONS: usize = 64;
@@ -642,7 +643,23 @@ async fn websocket_session(
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
-    let (lease_generation, _) = authority.current_context();
+    let (lease_generation, control_state) = authority.current_context();
+    let notification_owner =
+        (control_state == ControlStateDto::ControlledByThisBrowser).then_some(SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation,
+        });
+    let mut notifications = match notification_owner {
+        Some(owner) => match state.bridge.register_notification_writer(owner) {
+            Ok(registration) => Some(registration.receiver),
+            Err(_) => {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+        },
+        None => None,
+    };
     let mut lease_changes = state.lease.subscribe();
     let mut shutdown = state.shutdown.clone();
     let transfer_socket_result = {
@@ -684,7 +701,7 @@ async fn websocket_session(
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
-    let Ok((result, receipt)) = response.into_completion() else {
+    let Ok((result, _session_wire_id, receipt)) = response.into_completion() else {
         close_transfer_socket(&state, transfer_socket);
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -720,6 +737,7 @@ async fn websocket_session(
             control_state: current_control,
             transfer_id: Some(transfer_id),
             delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
+            session_wire_id: None,
             original_request_id,
         },
     );
@@ -786,6 +804,36 @@ async fn websocket_session(
                     }))).await;
                     break;
                 }
+            }
+            notification = async {
+                match notifications.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(notification) = notification else { break; };
+                let Some(notification_owner) = notification_owner else { break; };
+                let Some(wire_notification) = crate::wire_mapping::map_notification(
+                    &notification.delivery,
+                    &notification.identity,
+                ) else {
+                    break;
+                };
+                let envelope = cm_web_protocol::NotificationEnvelope {
+                    gateway_epoch: state.gateway_epoch.clone(),
+                    lease_generation: cm_web_protocol::DecimalU64(notification.lease_generation),
+                    notification: wire_notification,
+                };
+                let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+                    break;
+                };
+                if notification_owner.lease_generation != notification.lease_generation
+                    || socket.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+                // Keep `notification.delivery` alive through the actual send attempt.
+                drop(notification);
             }
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break; };
@@ -877,6 +925,77 @@ async fn handle_command_text(
             .resolve_idempotency(authority.auth_session_id.as_uuid(), id.0, monotonic_ms())
     });
     let (lease_generation, control_state) = authority.current_context();
+    if let Err(error) = cm_web_protocol::validate_command_authority(
+        &envelope,
+        &state.gateway_epoch,
+        lease_generation,
+        control_state == ControlStateDto::ControlledByThisBrowser,
+    ) {
+        let error = mapping_error(
+            crate::wire_mapping::MappingError::Protocol(error),
+            request_id.clone(),
+        );
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(error),
+        )
+        .await;
+    }
+    if command_has_session(&envelope.command) {
+        let (Some(session_id), Some(session_generation)) = (
+            envelope.session_id.0.as_ref(),
+            envelope.session_generation.0,
+        ) else {
+            let error = wire_error(WireErrorCode::StaleSession, "session is unavailable");
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        };
+        let owner = SessionOwner {
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation,
+        };
+        let require_input = !matches!(
+            envelope.command,
+            cm_web_protocol::CommandDto::CloseSession {}
+                | cm_web_protocol::CommandDto::DetachSession {}
+        );
+        let sessions = state.bridge.session_registry();
+        let resolved = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(session_id, session_generation.0, owner, require_input);
+        let registry_error = match resolved {
+            Ok(_) => None,
+            Err(crate::session_registry::RegistryError::WrongOwner) => {
+                Some(WireErrorCode::LeaseRevoked)
+            }
+            Err(_) => Some(WireErrorCode::StaleSession),
+        };
+        if let Some(code) = registry_error {
+            let error = wire_error(code, "session is unavailable");
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+        }
+    }
     let mapped = crate::wire_mapping::map_command(
         envelope,
         crate::wire_mapping::CommandContext {
@@ -914,6 +1033,7 @@ async fn handle_command_text(
         state.bridge_epoch,
         authority.socket_instance,
         authority.auth_session_id,
+        lease_generation,
         original_request_id.0,
     );
     let envelope = &mapped.envelope;
@@ -1000,7 +1120,7 @@ async fn handle_command_text(
     let Ok(Some(response)) = received else {
         return false;
     };
-    let (result, receipt) = match response.into_completion() {
+    let (result, session_wire_id, receipt) = match response.into_completion() {
         Ok(value) => value,
         Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
             let code = match failure {
@@ -1082,6 +1202,7 @@ async fn handle_command_text(
             } else {
                 crate::wire_mapping::ResultDelivery::Reply
             },
+            session_wire_id,
             original_request_id: original_request_id.clone(),
         },
     ) {
@@ -1152,6 +1273,21 @@ async fn handle_command_text(
         }
         crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. } => false,
     }
+}
+
+fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
+    matches!(
+        command,
+        cm_web_protocol::CommandDto::CloseSession {}
+            | cm_web_protocol::CommandDto::DetachSession {}
+            | cm_web_protocol::CommandDto::AttachSession {}
+            | cm_web_protocol::CommandDto::SessionInput { .. }
+            | cm_web_protocol::CommandDto::ResizeSession { .. }
+            | cm_web_protocol::CommandDto::SetViewport { .. }
+            | cm_web_protocol::CommandDto::SearchTerminal { .. }
+            | cm_web_protocol::CommandDto::ClipboardPasteText { .. }
+            | cm_web_protocol::CommandDto::RespondChallenge { .. }
+    )
 }
 
 fn mapping_error(error: crate::wire_mapping::MappingError, request_id: CanonicalUuid) -> ErrorDto {
@@ -1498,7 +1634,7 @@ mod authority_tests {
     use super::*;
     use cm_core::application::{
         Application, ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationMailbox,
-        SubmitError,
+        SessionCancelError, SessionId, SessionRetirement, SubmitError,
     };
     use std::{
         cell::RefCell,
@@ -1535,6 +1671,18 @@ mod authority_tests {
 
         fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
             self.0.borrow_mut().try_recv_delivery()
+        }
+
+        fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
+            None
+        }
+
+        fn cancel_session(
+            &self,
+            _session_id: SessionId,
+            _session_generation: u64,
+        ) -> Result<(), SessionCancelError> {
+            Err(SessionCancelError::NotFound)
         }
     }
 

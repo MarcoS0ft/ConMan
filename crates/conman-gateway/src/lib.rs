@@ -6,6 +6,7 @@ pub mod config;
 pub mod destination_policy;
 pub(crate) mod http;
 pub mod runtime;
+pub(crate) mod session_registry;
 pub(crate) mod wire_mapping;
 
 // Reviewed private codec foundation; the WSS consumer is a later integration.

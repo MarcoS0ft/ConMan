@@ -15,10 +15,12 @@ use std::{
 };
 
 use crate::auth::AuthSessionId;
+use crate::session_registry::{SessionOwner, SessionRegistry};
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
-    AppCommand, AppError, AppResult, ApplicationDeliveryEvent, ApplicationDeliverySource,
-    RequestId, ResultClass, SubmitError,
+    AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
+    ApplicationDeliverySource, ApplicationSessionStatus, NotificationDelivery, RequestId,
+    ResultClass, SessionId, SubmitError,
 };
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
@@ -125,6 +127,9 @@ const FRAME_SLOT_BYTES: usize = 1024 * 1024;
 const WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const OWNER_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 const WAKE_TURN_BUDGET: usize = 64;
+const MAX_NOTIFICATION_WRITERS: usize = 16;
+const NOTIFICATION_QUEUE_CAPACITY: usize = 8;
+const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -135,6 +140,7 @@ pub(crate) enum RequestOwnerKey {
         gateway_epoch: u64,
         socket_instance: u64,
         auth_session: AuthSessionId,
+        lease_generation: u64,
         request_id: Uuid,
     },
     Bootstrap {
@@ -152,11 +158,18 @@ impl std::fmt::Debug for RequestOwnerKey {
 }
 
 impl RequestOwnerKey {
-    pub(crate) fn wire(epoch: u64, socket: u64, session: AuthSessionId, request: Uuid) -> Self {
+    pub(crate) fn wire(
+        epoch: u64,
+        socket: u64,
+        session: AuthSessionId,
+        lease_generation: u64,
+        request: Uuid,
+    ) -> Self {
         Self::Wire {
             gateway_epoch: epoch,
             socket_instance: socket,
             auth_session: session,
+            lease_generation,
             request_id: request,
         }
     }
@@ -180,6 +193,22 @@ impl RequestOwnerKey {
             Self::Wire { gateway_epoch, .. } | Self::Bootstrap { gateway_epoch, .. } => {
                 gateway_epoch
             }
+        }
+    }
+
+    fn session_owner(self) -> Option<SessionOwner> {
+        match self {
+            Self::Wire {
+                socket_instance,
+                auth_session,
+                lease_generation,
+                ..
+            } => Some(SessionOwner {
+                auth_session_id: auth_session.as_uuid(),
+                socket_instance,
+                lease_generation,
+            }),
+            Self::Bootstrap { .. } => None,
         }
     }
 
@@ -260,21 +289,31 @@ pub(crate) enum BridgeResponse {
     Rejected(Rejection),
     Completed {
         result: Box<Result<AppResult, AppError>>,
+        session_wire_id: Option<cm_web_protocol::CanonicalUuid>,
         writer_receipt: WriterReceipt,
     },
 }
 
+type Completion = (
+    Box<Result<AppResult, AppError>>,
+    Option<cm_web_protocol::CanonicalUuid>,
+    CompletionReceipt,
+);
+
 impl BridgeResponse {
-    pub(crate) fn into_completion(
-        self,
-    ) -> Result<(Box<Result<AppResult, AppError>>, CompletionReceipt), BridgeFailure> {
+    pub(crate) fn into_completion(self) -> Result<Completion, BridgeFailure> {
         match self {
             Self::Rejected(Rejection::Submit(error)) => Err(BridgeFailure::Submit(error)),
             Self::Rejected(Rejection::Dispatch(error)) => Err(BridgeFailure::Dispatch(error)),
             Self::Completed {
                 result,
+                session_wire_id,
                 writer_receipt,
-            } => Ok((result, CompletionReceipt(Some(writer_receipt)))),
+            } => Ok((
+                result,
+                session_wire_id,
+                CompletionReceipt(Some(writer_receipt)),
+            )),
         }
     }
 }
@@ -307,6 +346,7 @@ struct BridgeRequest {
     binding: u64,
     delivery_live: Arc<AtomicBool>,
     command: AppCommand,
+    open_session: bool,
     credit: RequestCredit,
     command_reservation: ByteReservation,
     result_reservation: ByteReservation,
@@ -337,6 +377,8 @@ pub(crate) struct BridgeSender {
     frame_pool: SlotPool,
     closed: Arc<AtomicBool>,
     idempotency: Arc<Mutex<IdempotencyTable>>,
+    sessions: Arc<Mutex<SessionRegistry>>,
+    notification_writers: Arc<Mutex<NotificationWriters>>,
 }
 
 impl std::fmt::Debug for BridgeSender {
@@ -350,6 +392,94 @@ pub(crate) struct BridgeSubmission {
     pub(crate) delivery: DeliveryHandle,
 }
 
+/// Minimal server-owned IDs needed to project a credited notification into
+/// WIRE. Payload strings remain borrowed from the sole `NotificationDelivery`.
+pub(crate) enum NotificationIdentity {
+    None,
+    Session {
+        session_id: cm_web_protocol::CanonicalUuid,
+    },
+    Challenge {
+        session_id: cm_web_protocol::CanonicalUuid,
+        challenge_id: cm_web_protocol::CanonicalUuid,
+    },
+}
+
+pub(crate) struct QueuedNotification {
+    pub(crate) delivery: NotificationDelivery,
+    pub(crate) identity: NotificationIdentity,
+    pub(crate) lease_generation: u64,
+}
+
+pub(crate) struct NotificationRegistration {
+    pub(crate) receiver: mpsc::Receiver<QueuedNotification>,
+}
+
+struct NotificationWriter {
+    owner: SessionOwner,
+    sender: mpsc::Sender<QueuedNotification>,
+}
+
+struct NotificationWriters {
+    writers: [Option<NotificationWriter>; MAX_NOTIFICATION_WRITERS],
+}
+
+impl NotificationWriters {
+    fn new() -> Self {
+        Self {
+            writers: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn register(
+        &mut self,
+        owner: SessionOwner,
+    ) -> Result<NotificationRegistration, AdmissionError> {
+        if self
+            .writers
+            .iter()
+            .flatten()
+            .any(|writer| writer.owner == owner)
+        {
+            return Err(AdmissionError::Duplicate);
+        }
+        let slot = self
+            .writers
+            .iter_mut()
+            .find(|writer| writer.is_none())
+            .ok_or(AdmissionError::Capacity)?;
+        let (sender, receiver) = mpsc::channel(NOTIFICATION_QUEUE_CAPACITY);
+        *slot = Some(NotificationWriter { owner, sender });
+        Ok(NotificationRegistration { receiver })
+    }
+
+    fn sender(&self, owner: SessionOwner) -> Option<mpsc::Sender<QueuedNotification>> {
+        self.writers
+            .iter()
+            .flatten()
+            .find(|writer| writer.owner == owner && !writer.sender.is_closed())
+            .map(|writer| writer.sender.clone())
+    }
+
+    fn active_owner(&self) -> Option<SessionOwner> {
+        self.writers
+            .iter()
+            .flatten()
+            .find(|writer| !writer.sender.is_closed())
+            .map(|writer| writer.owner)
+    }
+
+    fn take_closed(&mut self) -> [Option<SessionOwner>; MAX_NOTIFICATION_WRITERS] {
+        std::array::from_fn(|index| {
+            let writer = self.writers[index].as_ref()?;
+            if !writer.sender.is_closed() {
+                return None;
+            }
+            self.writers[index].take().map(|writer| writer.owner)
+        })
+    }
+}
+
 impl std::fmt::Debug for BridgeSubmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BridgeSubmission([bounded, receipt-bound])")
@@ -357,6 +487,17 @@ impl std::fmt::Debug for BridgeSubmission {
 }
 
 impl BridgeSender {
+    pub(crate) fn register_notification_writer(
+        &self,
+        owner: SessionOwner,
+    ) -> Result<NotificationRegistration, AdmissionError> {
+        lock(&self.notification_writers).register(owner)
+    }
+
+    pub(crate) fn session_registry(&self) -> Arc<Mutex<SessionRegistry>> {
+        Arc::clone(&self.sessions)
+    }
+
     pub(crate) fn try_admit(
         &self,
         key: RequestOwnerKey,
@@ -468,6 +609,7 @@ impl BridgeSender {
             key,
             binding,
             delivery_live: Arc::clone(&delivery_live),
+            open_session: matches!(&command, AppCommand::OpenSession { .. }),
             command,
             credit,
             command_reservation,
@@ -820,11 +962,19 @@ struct PendingRequest {
     binding: u64,
     delivery_live: Arc<AtomicBool>,
     request_id: RequestId,
+    open_session: bool,
     state: PendingState,
+    session: Option<(SessionId, u64)>,
     _credit: RequestCredit,
     _result_reservation: ByteReservation,
     _frame_reservation: SlotReservation,
     reply: mpsc::Sender<BridgeResponse>,
+}
+
+struct HeldSessionNotification {
+    session_id: SessionId,
+    generation: u64,
+    delivery: NotificationDelivery,
 }
 
 impl std::fmt::Debug for PendingRequest {
@@ -852,6 +1002,9 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     wake: Arc<Notify>,
     closed: Arc<AtomicBool>,
     idempotency: Arc<Mutex<IdempotencyTable>>,
+    sessions: Arc<Mutex<SessionRegistry>>,
+    notification_writers: Arc<Mutex<NotificationWriters>>,
+    preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
     pending: HashMap<RequestOwnerKey, PendingRequest>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
     _local: PhantomData<Rc<()>>,
@@ -884,6 +1037,8 @@ pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
     let (receipt_tx, receipt_rx) = mpsc::channel(REQUEST_CREDITS);
     let wake = Arc::new(Notify::new());
     let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
+    let sessions = Arc::new(Mutex::new(SessionRegistry::new()));
+    let notification_writers = Arc::new(Mutex::new(NotificationWriters::new()));
 
     Ok((
         BridgeSender {
@@ -898,6 +1053,8 @@ pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
             frame_pool,
             closed: Arc::clone(&closed),
             idempotency: Arc::clone(&idempotency),
+            sessions: Arc::clone(&sessions),
+            notification_writers: Arc::clone(&notification_writers),
         },
         BridgeOwner {
             epoch: gateway_epoch,
@@ -909,6 +1066,9 @@ pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
             wake,
             closed,
             idempotency,
+            sessions,
+            notification_writers,
+            preopen_notifications: std::array::from_fn(|_| None),
             pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
             _local: PhantomData,
@@ -997,6 +1157,10 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 self.settle_receipt(receipt);
                 continue;
             }
+            if self.flush_one_preopen_notification() {
+                processed += 1;
+                continue;
+            }
             break;
         }
         if !self.ingress.is_empty() || !self.receipts.is_empty() {
@@ -1006,7 +1170,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        self.pending.is_empty() && self.ingress.is_empty()
+        self.pending.is_empty()
+            && self.ingress.is_empty()
+            && self.preopen_notifications.iter().all(Option::is_none)
     }
 
     /// Run one bounded owner turn. G2a's service and this bridge share a
@@ -1018,6 +1184,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     }
 
     pub(crate) fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
+        self.cancel_sessions_for_closed_writers();
         let used = (service_report.dispatched + service_report.completed).min(REQUEST_CREDITS);
         let mut remaining = REQUEST_CREDITS - used;
         let mut report = BridgePumpReport {
@@ -1046,6 +1213,17 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 self.consume_event(event, &mut report);
                 continue;
             }
+            if let Some(retirement) = self.delivery_source.try_recv_retired_session() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                lock(&self.sessions).retire(retirement.session_id, retirement.session_generation);
+                continue;
+            }
+            if self.flush_one_preopen_notification() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                continue;
+            }
             break;
         }
         debug_assert!(report.total_operations() <= REQUEST_CREDITS);
@@ -1058,6 +1236,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             binding,
             delivery_live,
             command,
+            open_session,
             credit,
             command_reservation,
             result_reservation,
@@ -1122,7 +1301,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         binding,
                         delivery_live,
                         request_id,
+                        open_session,
                         state: PendingState::C1Accepted,
+                        session: None,
                         _credit: credit,
                         _result_reservation: result_reservation,
                         _frame_reservation: frame_reservation,
@@ -1153,10 +1334,12 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         match event {
             ApplicationDeliveryEvent::Completed { request_id, result } => {
                 let Some(key) = self.by_request_id.get(&request_id).copied() else {
+                    self.cancel_open_result(&result);
                     drop(result);
                     return;
                 };
-                let Some(pending) = self.pending.get_mut(&key) else {
+                let Some(pending) = self.pending.get(&key) else {
+                    self.cancel_open_result(&result);
                     drop(result);
                     self.by_request_id.remove(&request_id);
                     return;
@@ -1164,14 +1347,55 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 if pending.request_id != request_id
                     || pending.state == PendingState::DisconnectedAwaitingCompletion
                 {
+                    self.cancel_open_result(&result);
                     drop(result);
                     self.remove_pending(key);
                     return;
                 }
 
+                let mut result = result;
+                let mut session_wire_id = None;
+                if let Ok(AppResult::SessionOpened(session)) = &result {
+                    let owner = key.session_owner();
+                    let wire_id = owner.and_then(|owner| {
+                        self.notification_writers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .sender(owner)
+                            .map(|_| owner)
+                    });
+                    let wire_id = wire_id.zip(crate::runtime::wire_uuid_from_random().ok());
+                    match wire_id {
+                        Some((owner, wire_id))
+                            if lock(&self.sessions)
+                                .register(&wire_id, session.id, session.generation, owner)
+                                .is_ok() =>
+                        {
+                            session_wire_id = Some(wire_id);
+                            if let Some(pending) = self.pending.get_mut(&key) {
+                                pending.session = Some((session.id, session.generation));
+                            }
+                        }
+                        _ => {
+                            let _ = self
+                                .delivery_source
+                                .cancel_session(session.id, session.generation);
+                            result = Err(AppError::ResourceLimit);
+                        }
+                    }
+                }
+
+                let Some(pending) = self.pending.get_mut(&key) else {
+                    self.cancel_open_result(&result);
+                    drop(result);
+                    self.by_request_id.remove(&request_id);
+                    return;
+                };
+
                 pending.state = PendingState::Writing;
                 let response = BridgeResponse::Completed {
                     result: Box::new(result),
+                    session_wire_id,
                     writer_receipt: WriterReceipt {
                         issuer: self.issuer,
                         key,
@@ -1185,14 +1409,294 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     Ok(()) => report.completions_delivered += 1,
                     Err(error) => {
                         drop(error.into_inner());
+                        if let Some((session_id, generation)) = pending.session {
+                            self.cancel_held_session(session_id, generation);
+                            self.cancel_session(session_id, generation);
+                        }
                         self.remove_pending(key);
                     }
                 }
             }
-            // No WIRE notification route is frozen yet. Dropping this
-            // non-cloneable delivery here returns its shared capacity credit
-            // immediately instead of retaining an unconsumed notification.
-            ApplicationDeliveryEvent::Notification(delivery) => drop(delivery),
+            ApplicationDeliveryEvent::Notification(delivery) => self.route_notification(delivery),
+        }
+    }
+
+    fn has_pending_open_for(&self, session: Option<(SessionId, u64)>) -> bool {
+        self.pending.values().any(|pending| {
+            pending.open_session
+                && match (pending.session, session, pending.state) {
+                    (Some(opened), Some(target), PendingState::Writing) => opened == target,
+                    (None, _, PendingState::C1Accepted) => true,
+                    _ => false,
+                }
+        })
+    }
+
+    fn hold_preopen_notification(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        delivery: NotificationDelivery,
+    ) {
+        if let Some(slot) = self
+            .preopen_notifications
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some(HeldSessionNotification {
+                session_id,
+                generation,
+                delivery,
+            });
+        } else {
+            self.cancel_held_session(session_id, generation);
+            self.cancel_session(session_id, generation);
+            drop(delivery);
+        }
+    }
+
+    fn cancel_held_session(&mut self, session_id: SessionId, generation: u64) {
+        for slot in &mut self.preopen_notifications {
+            if slot
+                .as_ref()
+                .is_some_and(|held| held.session_id == session_id && held.generation == generation)
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Move at most one held delivery per bridge operation. A completion may
+    /// register its Core generation before its WIRE reply is written; matching
+    /// notifications stay credited until that one-use writer receipt arrives.
+    fn flush_one_preopen_notification(&mut self) -> bool {
+        let index = self.preopen_notifications.iter().position(|slot| {
+            let Some(held) = slot else { return false };
+            let key = Some((held.session_id, held.generation));
+            let registered = lock(&self.sessions)
+                .owner_for_core(held.session_id, held.generation)
+                .is_some();
+            if registered {
+                !self.has_pending_open_for(key)
+            } else {
+                !self.has_pending_open_for(None)
+            }
+        });
+        let Some(index) = index else { return false };
+        let Some(held) = self.preopen_notifications[index].take() else {
+            return false;
+        };
+        let registered = lock(&self.sessions)
+            .owner_for_core(held.session_id, held.generation)
+            .is_some();
+        if registered {
+            self.route_notification(held.delivery);
+        } else {
+            self.cancel_session(held.session_id, held.generation);
+            drop(held.delivery);
+        }
+        true
+    }
+
+    fn cancel_open_result(&mut self, result: &Result<AppResult, AppError>) {
+        if let Ok(AppResult::SessionOpened(session)) = result {
+            self.cancel_held_session(session.id, session.generation);
+            self.cancel_session(session.id, session.generation);
+        }
+    }
+
+    fn cancel_session(&mut self, session_id: SessionId, generation: u64) {
+        lock(&self.sessions).invalidate(session_id, generation);
+        let _ = self.delivery_source.cancel_session(session_id, generation);
+    }
+
+    fn cancel_sessions_for_closed_writers(&mut self) {
+        let closed = lock(&self.notification_writers).take_closed();
+        for owner in closed.into_iter().flatten() {
+            let sessions = lock(&self.sessions).sessions_for_owner(owner);
+            for (session_id, generation) in sessions.into_iter().flatten() {
+                self.cancel_session(session_id, generation);
+            }
+        }
+    }
+
+    fn route_notification(&mut self, delivery: NotificationDelivery) {
+        if let Some((session_id, generation)) = notification_session_key(delivery.notification()) {
+            let registered = lock(&self.sessions)
+                .owner_for_core(session_id, generation)
+                .is_some();
+            let should_hold = if registered {
+                self.has_pending_open_for(Some((session_id, generation)))
+            } else {
+                self.has_pending_open_for(None)
+            };
+            if should_hold {
+                self.hold_preopen_notification(session_id, generation, delivery);
+                return;
+            }
+            if !registered {
+                self.cancel_session(session_id, generation);
+                return;
+            }
+        }
+        let mut session_to_cancel = None;
+        let mut session_to_invalidate = None;
+        let (owner, identity) = match delivery.notification() {
+            AppNotification::SessionChanged {
+                session_id,
+                session_generation,
+                status,
+            } => {
+                session_to_cancel = Some((*session_id, *session_generation));
+                if terminal_status(*status) {
+                    session_to_invalidate = Some((*session_id, *session_generation));
+                }
+                let sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(*session_id, *session_generation);
+                let wire_id = sessions.wire_for_core(*session_id, *session_generation);
+                match (owner, wire_id) {
+                    (Some(owner), Some(session_id)) => {
+                        (Some(owner), NotificationIdentity::Session { session_id })
+                    }
+                    _ => (None, NotificationIdentity::None),
+                }
+            }
+            AppNotification::SurfaceResyncRequired {
+                session_id,
+                session_generation,
+            } => {
+                session_to_cancel = Some((*session_id, *session_generation));
+                let sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(*session_id, *session_generation);
+                let wire_id = sessions.wire_for_core(*session_id, *session_generation);
+                match (owner, wire_id) {
+                    (Some(owner), Some(session_id)) => {
+                        (Some(owner), NotificationIdentity::Session { session_id })
+                    }
+                    _ => (None, NotificationIdentity::None),
+                }
+            }
+            AppNotification::ChallengeIssued { challenge } => {
+                session_to_cancel = Some((challenge.session_id, challenge.session_generation));
+                let owner_and_session = {
+                    let sessions = lock(&self.sessions);
+                    sessions
+                        .owner_for_core(challenge.session_id, challenge.session_generation)
+                        .zip(
+                            sessions
+                                .wire_for_core(challenge.session_id, challenge.session_generation),
+                        )
+                };
+                let Some((owner, session_id)) = owner_and_session else {
+                    self.cancel_session(challenge.session_id, challenge.session_generation);
+                    return;
+                };
+                let Ok(challenge_id) = crate::runtime::wire_uuid_from_random() else {
+                    self.cancel_session(challenge.session_id, challenge.session_generation);
+                    return;
+                };
+                if lock(&self.sessions)
+                    .register_challenge(
+                        challenge.session_id,
+                        challenge.session_generation,
+                        owner,
+                        &challenge_id,
+                        challenge.challenge_id,
+                    )
+                    .is_err()
+                {
+                    self.cancel_session(challenge.session_id, challenge.session_generation);
+                    return;
+                }
+                (
+                    Some(owner),
+                    NotificationIdentity::Challenge {
+                        session_id,
+                        challenge_id,
+                    },
+                )
+            }
+            AppNotification::ChallengeCancelled {
+                session_id,
+                session_generation,
+                challenge_id,
+            } => {
+                let (owner, wire_id, challenge_wire_id) = {
+                    let mut sessions = lock(&self.sessions);
+                    let owner = sessions.owner_for_core(*session_id, *session_generation);
+                    let wire_id = sessions.wire_for_core(*session_id, *session_generation);
+                    let challenge_wire_id = sessions.cancel_challenge_and_get_wire(
+                        *session_id,
+                        *session_generation,
+                        *challenge_id,
+                    );
+                    (owner, wire_id, challenge_wire_id)
+                };
+                match (owner, wire_id, challenge_wire_id) {
+                    (Some(owner), Some(session_id), Some(challenge_id)) => (
+                        Some(owner),
+                        NotificationIdentity::Challenge {
+                            session_id,
+                            challenge_id,
+                        },
+                    ),
+                    _ => (None, NotificationIdentity::None),
+                }
+            }
+            AppNotification::SessionFailed {
+                session_id,
+                session_generation,
+                ..
+            } => {
+                session_to_invalidate = Some((*session_id, *session_generation));
+                let sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(*session_id, *session_generation);
+                let wire_id = sessions.wire_for_core(*session_id, *session_generation);
+                match (owner, wire_id) {
+                    (Some(owner), Some(session_id)) => {
+                        (Some(owner), NotificationIdentity::Session { session_id })
+                    }
+                    _ => (None, NotificationIdentity::None),
+                }
+            }
+            AppNotification::ApplicationFailure { .. } | AppNotification::ControlChanged { .. } => {
+                (
+                    lock(&self.notification_writers).active_owner(),
+                    NotificationIdentity::None,
+                )
+            }
+            // The stream and clipboard consumers own these payload routes.
+            AppNotification::TerminalSurface { .. }
+            | AppNotification::RdpFrame { .. }
+            | AppNotification::RemoteClipboardOfferedText { .. } => return,
+        };
+
+        if let Some((session_id, generation)) = session_to_invalidate {
+            lock(&self.sessions).invalidate(session_id, generation);
+        }
+        let Some(owner) = owner else {
+            if let Some((session_id, generation)) = session_to_cancel {
+                self.cancel_session(session_id, generation);
+            }
+            return;
+        };
+        let sender = lock(&self.notification_writers).sender(owner);
+        let Some(sender) = sender else {
+            if let Some((session_id, generation)) = session_to_cancel {
+                self.cancel_session(session_id, generation);
+            }
+            return;
+        };
+        let queued = QueuedNotification {
+            delivery,
+            identity,
+            lease_generation: owner.lease_generation,
+        };
+        if let Err(error) = sender.try_send(queued) {
+            drop(error.into_inner());
+            if let Some((session_id, generation)) = session_to_cancel {
+                self.cancel_session(session_id, generation);
+            }
         }
     }
 
@@ -1212,8 +1716,15 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 pending.state = PendingState::DisconnectedAwaitingCompletion;
                 true
             }
-            (PendingState::Writing, _) => {
+            (PendingState::Writing, outcome) => {
+                let cancel_session = (outcome == DeliveryOutcome::Disconnected)
+                    .then_some(pending.session)
+                    .flatten();
                 self.remove_pending(receipt.key);
+                if let Some((session_id, generation)) = cancel_session {
+                    self.cancel_held_session(session_id, generation);
+                    self.cancel_session(session_id, generation);
+                }
                 true
             }
             (PendingState::DisconnectedAwaitingCompletion, _) => false,
@@ -1227,6 +1738,47 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             self.by_request_id.remove(&pending.request_id);
             drop(pending);
         }
+    }
+}
+
+fn terminal_status(status: ApplicationSessionStatus) -> bool {
+    matches!(
+        status,
+        ApplicationSessionStatus::Disconnected
+            | ApplicationSessionStatus::Exited(_)
+            | ApplicationSessionStatus::Failed(_)
+    )
+}
+
+fn notification_session_key(notification: &AppNotification) -> Option<(SessionId, u64)> {
+    match notification {
+        AppNotification::SessionChanged {
+            session_id,
+            session_generation,
+            ..
+        }
+        | AppNotification::SurfaceResyncRequired {
+            session_id,
+            session_generation,
+        }
+        | AppNotification::SessionFailed {
+            session_id,
+            session_generation,
+            ..
+        }
+        | AppNotification::ChallengeCancelled {
+            session_id,
+            session_generation,
+            ..
+        } => Some((*session_id, *session_generation)),
+        AppNotification::ChallengeIssued { challenge } => {
+            Some((challenge.session_id, challenge.session_generation))
+        }
+        AppNotification::ApplicationFailure { .. }
+        | AppNotification::ControlChanged { .. }
+        | AppNotification::TerminalSurface { .. }
+        | AppNotification::RdpFrame { .. }
+        | AppNotification::RemoteClipboardOfferedText { .. } => None,
     }
 }
 
@@ -1277,7 +1829,7 @@ mod tests {
     use cm_core::application::{
         AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
         ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat, RequestId,
-        SessionId, SubmitError,
+        SessionCancelError, SessionId, SessionRetirement, SubmitError,
     };
     use cm_platform::{WorkspaceGuard, WorkspaceLockError};
     use std::{
@@ -1296,6 +1848,7 @@ mod tests {
     struct LocalApplication {
         mailbox: Rc<RefCell<ApplicationMailbox>>,
         closed: Rc<Cell<bool>>,
+        cancelled_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
     }
 
     impl LocalApplication {
@@ -1303,6 +1856,7 @@ mod tests {
             Self {
                 mailbox: Rc::new(RefCell::new(ApplicationMailbox::default())),
                 closed: Rc::new(Cell::new(false)),
+                cancelled_sessions: Rc::new(RefCell::new(Vec::new())),
             }
         }
 
@@ -1348,6 +1902,21 @@ mod tests {
         fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
             self.mailbox.borrow_mut().try_recv_delivery()
         }
+
+        fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
+            None
+        }
+
+        fn cancel_session(
+            &self,
+            session_id: SessionId,
+            session_generation: u64,
+        ) -> Result<(), SessionCancelError> {
+            self.cancelled_sessions
+                .borrow_mut()
+                .push((session_id, session_generation));
+            Err(SessionCancelError::NotFound)
+        }
     }
 
     struct ObservedApplication {
@@ -1364,6 +1933,18 @@ mod tests {
 
         fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
             self.inner.try_recv_delivery()
+        }
+
+        fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
+            self.inner.try_recv_retired_session()
+        }
+
+        fn cancel_session(
+            &self,
+            session_id: SessionId,
+            session_generation: u64,
+        ) -> Result<(), SessionCancelError> {
+            self.inner.cancel_session(session_id, session_generation)
         }
     }
 
@@ -1475,6 +2056,7 @@ mod tests {
             gateway_epoch: epoch,
             socket_instance: 17,
             auth_session: AuthSessionId::from_uuid(Uuid::from_u128(23)),
+            lease_generation: 1,
             request_id: Uuid::from_u128(n),
         }
     }
@@ -1649,7 +2231,7 @@ mod tests {
         completion_app.complete_one(&mut backend).unwrap();
         owner.pump_after(PumpReport::default());
         let response = accepted.response.try_recv().unwrap();
-        let (_, receipt) = response.into_completion().unwrap();
+        let (_, _, receipt) = response.into_completion().unwrap();
         receipt.written();
         owner.process_wake_turn();
     }
@@ -2233,20 +2815,306 @@ mod tests {
     #[test]
     fn owner_consumes_and_releases_credited_notification_delivery() {
         let app = LocalApplication::new();
-        app.mailbox
-            .borrow_mut()
-            .enqueue_notification(AppNotification::RemoteClipboardOfferedText {
+        let (_sender, mut owner) = bridge_channel(32, app.clone()).unwrap();
+        let budget = cm_core::application::NotificationBudget::new();
+        let delivery = budget
+            .prepare(AppNotification::RemoteClipboardOfferedText {
                 session_id: SessionId(7),
                 session_generation: 3,
                 revision: 1,
                 text: "bounded clipboard notification".to_owned(),
             })
-            .expect("reserve bounded notification");
-        let bytes_before = app.mailbox.borrow().notification_bytes();
-        let (_sender, mut owner) = bridge_channel(32, app.clone()).unwrap();
+            .expect("reserve credited notification");
 
-        let report = owner.pump_after(PumpReport::default());
-        assert_eq!(report.bridge_operations, 1);
-        assert!(app.mailbox.borrow().notification_bytes() < bytes_before);
+        assert_eq!(budget.retained_records(), 1);
+        owner.route_notification(delivery);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn credited_session_notification_is_single_owner_and_held_until_writer_drop() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(32, app.clone()).unwrap();
+        let primary = SessionOwner {
+            auth_session_id: Uuid::from_u128(101),
+            socket_instance: 7,
+            lease_generation: 4,
+        };
+        let other = SessionOwner {
+            auth_session_id: Uuid::from_u128(102),
+            socket_instance: 8,
+            lease_generation: 4,
+        };
+        let mut primary_writer = sender
+            .register_notification_writer(primary)
+            .expect("register owner writer");
+        let mut other_writer = sender
+            .register_notification_writer(other)
+            .expect("register unrelated writer");
+        let session_id = SessionId(7);
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(201));
+        lock(&owner.sessions)
+            .register(&wire_id, session_id, 9, primary)
+            .expect("register successful session identity");
+        let budget = cm_core::application::NotificationBudget::new();
+        let delivery = budget
+            .prepare(AppNotification::SessionChanged {
+                session_id,
+                session_generation: 9,
+                status: ApplicationSessionStatus::Connected,
+            })
+            .expect("reserve credited session notification");
+        assert_eq!(budget.retained_records(), 1);
+
+        owner.route_notification(delivery);
+        assert_eq!(budget.retained_records(), 1);
+
+        let queued = primary_writer
+            .receiver
+            .try_recv()
+            .expect("only registered owning writer receives notification");
+        assert!(matches!(
+            queued.identity,
+            NotificationIdentity::Session { .. }
+        ));
+        assert_eq!(queued.lease_generation, primary.lease_generation);
+        assert!(other_writer.receiver.try_recv().is_err());
+        assert_eq!(budget.retained_records(), 1);
+        drop(queued);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn notification_writer_registry_has_a_fixed_socket_ceiling() {
+        let mut writers = NotificationWriters::new();
+        let mut registrations = Vec::new();
+        for index in 0..MAX_NOTIFICATION_WRITERS {
+            registrations.push(
+                writers
+                    .register(SessionOwner {
+                        auth_session_id: Uuid::from_u128(index as u128 + 1),
+                        socket_instance: index as u64 + 1,
+                        lease_generation: 1,
+                    })
+                    .expect("bounded socket registration"),
+            );
+        }
+        assert_eq!(
+            writers.writers.iter().flatten().count(),
+            MAX_NOTIFICATION_WRITERS
+        );
+        assert!(matches!(
+            writers.register(SessionOwner {
+                auth_session_id: Uuid::from_u128(100),
+                socket_instance: 100,
+                lease_generation: 1,
+            }),
+            Err(AdmissionError::Capacity)
+        ));
+        drop(registrations);
+        let closed = writers.take_closed();
+        assert_eq!(closed.iter().flatten().count(), MAX_NOTIFICATION_WRITERS);
+        assert!(writers.writers.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn preopen_status_waits_for_successful_open_reply_receipt() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(41, app).unwrap();
+        let request_key = key(41, 301);
+        let owner_id = request_key.session_owner().expect("wire owner");
+        let mut writer = sender
+            .register_notification_writer(owner_id)
+            .expect("register session owner writer");
+        let mut submission = sender
+            .try_admit(
+                request_key,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::GatewayTerminal,
+                    size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                },
+            )
+            .expect("accept open request");
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&request_key].request_id;
+        assert!(owner.pending[&request_key].open_session);
+
+        let budget = cm_core::application::NotificationBudget::new();
+        let notification = budget
+            .prepare(AppNotification::SessionChanged {
+                session_id: SessionId(70),
+                session_generation: 11,
+                status: ApplicationSessionStatus::Connected,
+            })
+            .expect("credit notification delivered before C1 open completion");
+        owner.consume_event(
+            ApplicationDeliveryEvent::Notification(notification),
+            &mut BridgePumpReport::default(),
+        );
+        assert!(writer.receiver.try_recv().is_err());
+        assert_eq!(budget.retained_records(), 1);
+        assert_eq!(owner.preopen_notifications.iter().flatten().count(), 1);
+
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id,
+                result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: SessionId(70),
+                    generation: 11,
+                    kind: cm_core::ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connected,
+                })),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        assert!(writer.receiver.try_recv().is_err());
+        assert_eq!(budget.retained_records(), 1);
+        let response = submission.response.try_recv().expect("real open response");
+        let (result, session_wire_id, receipt) = response.into_completion().unwrap();
+        assert!(matches!(*result, Ok(AppResult::SessionOpened(_))));
+        assert!(session_wire_id.is_some());
+
+        receipt.written();
+        owner.process_wake_turn();
+        let queued = writer
+            .receiver
+            .try_recv()
+            .expect("notification follows written open reply");
+        assert!(matches!(
+            queued.identity,
+            NotificationIdentity::Session { .. }
+        ));
+        assert_eq!(budget.retained_records(), 1);
+        drop(queued);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn failed_open_drains_bounded_preopen_holds_and_cancels_each_exact_key() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(42, app.clone()).unwrap();
+        let request_key = key(42, 302);
+        let mut submission = sender
+            .try_admit(
+                request_key,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::GatewayTerminal,
+                    size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                },
+            )
+            .expect("accept open request");
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&request_key].request_id;
+        let mut budgets = Vec::new();
+        for raw_id in 1..=MAX_PREOPEN_NOTIFICATIONS {
+            let budget = cm_core::application::NotificationBudget::new();
+            let delivery = budget
+                .prepare(AppNotification::SessionChanged {
+                    session_id: SessionId(raw_id as u64),
+                    session_generation: 11,
+                    status: ApplicationSessionStatus::Connecting,
+                })
+                .expect("credit bounded preopen notification");
+            owner.consume_event(
+                ApplicationDeliveryEvent::Notification(delivery),
+                &mut BridgePumpReport::default(),
+            );
+            budgets.push((budget, SessionId(raw_id as u64)));
+        }
+        assert_eq!(owner.preopen_notifications.iter().flatten().count(), 64);
+
+        let overflow_budget = cm_core::application::NotificationBudget::new();
+        let overflow = overflow_budget
+            .prepare(AppNotification::SessionChanged {
+                session_id: SessionId(65),
+                session_generation: 12,
+                status: ApplicationSessionStatus::Connecting,
+            })
+            .expect("credit overflow candidate independently");
+        owner.consume_event(
+            ApplicationDeliveryEvent::Notification(overflow),
+            &mut BridgePumpReport::default(),
+        );
+        assert_eq!(overflow_budget.retained_records(), 0);
+        assert_eq!(
+            app.cancelled_sessions.borrow().as_slice(),
+            &[(SessionId(65), 12)]
+        );
+
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id,
+                result: Err(AppError::ResourceLimit),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        owner.process_wake_turn();
+        assert!(owner.preopen_notifications.iter().all(Option::is_none));
+        assert!(
+            budgets
+                .iter()
+                .all(|(budget, _)| budget.retained_records() == 0)
+        );
+        let mut cancelled = app.cancelled_sessions.borrow().clone();
+        cancelled.sort_by_key(|(id, generation)| (id.0, *generation));
+        assert_eq!(cancelled.len(), 65);
+        assert_eq!(cancelled.first(), Some(&(SessionId(1), 11)));
+        assert_eq!(cancelled.last(), Some(&(SessionId(65), 12)));
+
+        let response = submission.response.try_recv().expect("failed open reply");
+        let (result, session_wire_id, receipt) = response.into_completion().unwrap();
+        assert!(matches!(*result, Err(AppError::ResourceLimit)));
+        assert!(session_wire_id.is_none());
+        receipt.written();
+        owner.process_wake_turn();
+        drop(submission.delivery);
+    }
+
+    #[test]
+    fn disconnected_open_completion_cancels_exact_generation_before_registration() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(43, app.clone()).unwrap();
+        let request_key = key(43, 303);
+        let submission = sender
+            .try_admit(
+                request_key,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::GatewayTerminal,
+                    size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                },
+            )
+            .expect("accept open request");
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&request_key].request_id;
+        drop(submission.response);
+        drop(submission.delivery);
+        owner.process_wake_turn();
+        assert_eq!(
+            owner.pending[&request_key].state,
+            PendingState::DisconnectedAwaitingCompletion
+        );
+
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id,
+                result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: SessionId(71),
+                    generation: 12,
+                    kind: cm_core::ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connecting,
+                })),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        assert!(!owner.pending.contains_key(&request_key));
+        assert_eq!(
+            app.cancelled_sessions.borrow().as_slice(),
+            &[(SessionId(71), 12)]
+        );
+        assert!(
+            lock(&owner.sessions)
+                .wire_for_core(SessionId(71), 12)
+                .is_none()
+        );
     }
 }

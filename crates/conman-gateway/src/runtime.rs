@@ -249,6 +249,7 @@ fn verify_startup_bootstrap(service: &mut NativeApplicationService) -> Result<()
                             .map_err(|_| "gateway identity could not be initialized".to_owned())?,
                     ),
                     delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
+                    session_wire_id: None,
                     original_request_id: wire_uuid_from_random()
                         .map_err(|_| "gateway identity could not be initialized".to_owned())?,
                 },
