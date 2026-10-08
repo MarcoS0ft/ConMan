@@ -16,7 +16,8 @@ server snapshot.
   initialized. Use the exact launch command and credentials provisioning from
   the gateway owner.
 - Node.js 22 or newer, Chromium, Python 3 with its standard-library `sqlite3`,
-  and a writable task-owned temporary directory. No npm dependencies are used.
+  OpenSSL, and a writable task-owned temporary directory. No npm dependencies
+  are used.
 - The database must be an isolated E2E fixture, never a user's working
   database. Keep screenshots and JSON evidence outside the source tree.
 
@@ -53,7 +54,8 @@ or direct API calls as UI input.
 ```sh
 P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
 node spikes/p13-browser-tools/browser-w2-e2e.mjs \
-  --base-url http://127.0.0.1:PORT/ \
+  --base-url https://localhost:PORT/ \
+  --tls-cert /path/to/task-owned-test-cert.pem \
   --sqlite-db /path/to/disposable/state.sqlite \
   --out-dir /path/to/task-owned/evidence \
   --mutate-group p13-browser-e2e-UNIQUE \
@@ -63,6 +65,12 @@ node spikes/p13-browser-tools/browser-w2-e2e.mjs \
 `out-dir` must not already exist; create its parent first. The driver fixes the
 browser viewport at 1280×800 CSS pixels and DPR 1 so the action coordinates are
 repeatable. Use an action file measured for that exact viewport.
+
+For HTTPS, pass the gateway owner's exact test certificate with `--tls-cert`.
+The runner verifies that the certificate names the loopback host, computes its
+SPKI SHA-256 pin, and gives Chromium only that pin through its isolated-process
+`--ignore-certificate-errors-spki-list` option. It does not alter OS or browser
+trust stores and never uses the broad certificate-ignore option.
 
 The password is read from a terminal prompt with echo disabled, or as one line
 from stdin. It is never accepted in argv or an environment variable. The test

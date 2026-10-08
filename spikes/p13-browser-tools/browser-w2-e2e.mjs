@@ -14,7 +14,7 @@ const MAX_CDP_MESSAGE = 32 * 1024 * 1024;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function usage() {
-  return `Usage: node browser-w2-e2e.mjs --base-url http://127.0.0.1:PORT/ --sqlite-db PATH --out-dir PATH --mutate-group NAME --actions-file PATH [--browser PATH]
+  return `Usage: node browser-w2-e2e.mjs --base-url https://localhost:PORT/ --sqlite-db PATH --out-dir PATH --mutate-group NAME --actions-file PATH [--browser PATH] [--tls-cert PATH]
 
 Reads the gateway password from a hidden terminal prompt (or one line from stdin).
 The browser and gateway must be disposable loopback test instances. The action
@@ -24,9 +24,11 @@ save, and refresh controls. No protocol fixture or fake bootstrap is used.`;
 
 function argumentsFrom(argv) {
   const values = new Map();
+  const allowed = new Set(['--base-url', '--sqlite-db', '--out-dir', '--mutate-group', '--actions-file', '--browser', '--tls-cert']);
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === '--help') return { help: true };
+    if (!allowed.has(key)) throw new Error(`Unknown argument ${key}`);
     if (!key.startsWith('--') || i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
       throw new Error(`Invalid argument near ${key}`);
     }
@@ -43,6 +45,10 @@ function argumentsFrom(argv) {
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) {
     throw new Error('base-url must use a loopback hostname');
   }
+  if (base.protocol === 'https:' && !values.has('--tls-cert')) {
+    throw new Error('HTTPS loopback requires --tls-cert so Chromium can pin only the owned test certificate');
+  }
+  if (base.protocol === 'http:' && values.has('--tls-cert')) throw new Error('--tls-cert is only valid with HTTPS');
   base.pathname = '/';
   return {
     base,
@@ -51,7 +57,16 @@ function argumentsFrom(argv) {
     marker: values.get('--mutate-group'),
     actionsFile: path.resolve(values.get('--actions-file')),
     browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser',
+    tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : undefined,
   };
+}
+
+function certificateSpkiPin(certificate, hostname) {
+  const hostFlag = /^[0-9.]+$/.test(hostname) || hostname.includes(':') ? '-checkip' : '-checkhost';
+  execFileSync('openssl', ['x509', '-in', certificate, hostFlag, hostname, '-noout'], { stdio: 'ignore' });
+  const publicKey = execFileSync('openssl', ['x509', '-in', certificate, '-pubkey', '-noout'], { maxBuffer: 64 * 1024 });
+  const spkiDer = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: publicKey, maxBuffer: 64 * 1024 });
+  return createHash('sha256').update(spkiDer).digest('base64');
 }
 
 async function readPassword() {
@@ -235,6 +250,7 @@ async function main() {
   const args = argumentsFrom(process.argv.slice(2));
   if (args.help) { console.log(usage()); return; }
   if (args.marker.length < 4 || args.marker.length > 128 || !/^[A-Za-z0-9 _.-]+$/.test(args.marker)) throw new Error('mutation group marker must be 4..128 simple ASCII characters');
+  const spkiPin = args.tlsCert ? certificateSpkiPin(args.tlsCert, args.base.hostname.replace(/^\[|\]$/g, '')) : null;
   const outputParent = await realpath(path.dirname(args.outDir));
   const outputPath = path.join(outputParent, path.basename(args.outDir));
   const relativeOutput = path.relative(root, outputPath);
@@ -250,12 +266,14 @@ async function main() {
   const browser = spawn(args.browser, [
     '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-sync', '--disable-extensions', '--remote-debugging-port=0', '--remote-allow-origins=*', `--user-data-dir=${profilePath}`,
+    ...(spkiPin ? [`--ignore-certificate-errors-spki-list=${spkiPin}`] : []),
     'about:blank',
   ], { stdio: 'ignore', detached: process.platform !== 'win32' });
   let cdp;
   let wrongOriginServer;
   let latestSnapshots = snapshotCollector();
   const safe = { baseUrl: args.base.origin, browser: path.basename(args.browser), startedAt: new Date().toISOString(), checks: {}, network: { responses: [] }, wire: { receivedKinds: latestSnapshots.receivedTypes } };
+  if (spkiPin) safe.certificateSpkiSha256 = spkiPin;
   const responseBodies = new Map();
   const ticketRequests = new Set();
   const websocketStatuses = [];
