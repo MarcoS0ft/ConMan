@@ -142,6 +142,7 @@ pub enum TerminalSnapshotError {
     TrailingBytes,
     DecodedCapacityExceeded,
     LengthOverflow,
+    UnstableBorrowedView,
 }
 
 /// Decode a complete CMTS v1 snapshot. The entire byte stream is validated
@@ -230,7 +231,9 @@ pub fn encode_terminal_snapshot(
 /// Encode a full snapshot by borrowing each cell from its owner. The caller
 /// supplies the exact cell count and an indexed view so no intermediate cell
 /// vector or grapheme copies are required. Header, cell and output limits are
-/// the same as [`encode_terminal_snapshot`].
+/// the same as [`encode_terminal_snapshot`]. The indexed view must return the
+/// same cells on both traversals; changes are rejected rather than allowing
+/// the second pass to exceed the preflight size.
 pub fn encode_terminal_snapshot_borrowed<'a>(
     header: TerminalSnapshotHeader,
     cell_count: usize,
@@ -278,11 +281,14 @@ pub fn encode_terminal_snapshot_borrowed<'a>(
         let cell_bytes = 14usize
             .checked_add(cell.grapheme.len())
             .ok_or(TerminalSnapshotError::LengthOverflow)?;
-        if output
+        let next_len = output
             .len()
             .checked_add(cell_bytes)
-            .is_none_or(|length| length > MAX_TERMINAL_SNAPSHOT_BYTES)
-        {
+            .ok_or(TerminalSnapshotError::LengthOverflow)?;
+        if next_len > total {
+            return Err(TerminalSnapshotError::UnstableBorrowedView);
+        }
+        if next_len > MAX_TERMINAL_SNAPSHOT_BYTES {
             return Err(TerminalSnapshotError::MessageTooLarge);
         }
         put_color(&mut output, cell.foreground);
@@ -293,7 +299,9 @@ pub fn encode_terminal_snapshot_borrowed<'a>(
         put_u16(&mut output, cell.grapheme.len() as u16);
         output.extend_from_slice(cell.grapheme.as_bytes());
     }
-    debug_assert_eq!(output.len(), total);
+    if output.len() != total {
+        return Err(TerminalSnapshotError::UnstableBorrowedView);
+    }
     Ok(output)
 }
 
@@ -699,6 +707,50 @@ mod tests {
                 })
             }),
             Err(TerminalSnapshotError::MessageTooLarge)
+        );
+    }
+
+    #[test]
+    fn borrowed_encoder_rejects_changed_indexed_view() {
+        let header = TerminalSnapshotHeader {
+            rows: 1,
+            cols: 1,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_shape: CursorShape::Block,
+            cursor_visible: false,
+            mouse_tracking: false,
+            scrollback_len: 0,
+            scroll_offset: 0,
+        };
+        let mut pass = 0;
+        assert_eq!(
+            encode_terminal_snapshot_borrowed(header, 1, |_| {
+                pass += 1;
+                Some(TerminalCellRef {
+                    foreground: TerminalColor::Default,
+                    background: TerminalColor::Default,
+                    attributes: 0,
+                    width: 1,
+                    grapheme: if pass == 1 { "" } else { "x" },
+                })
+            }),
+            Err(TerminalSnapshotError::UnstableBorrowedView)
+        );
+
+        let mut pass = 0;
+        assert_eq!(
+            encode_terminal_snapshot_borrowed(header, 1, |_| {
+                pass += 1;
+                Some(TerminalCellRef {
+                    foreground: TerminalColor::Default,
+                    background: TerminalColor::Default,
+                    attributes: 0,
+                    width: 1,
+                    grapheme: if pass == 1 { "x" } else { "" },
+                })
+            }),
+            Err(TerminalSnapshotError::UnstableBorrowedView)
         );
     }
 
