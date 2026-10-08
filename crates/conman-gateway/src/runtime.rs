@@ -14,8 +14,8 @@ use std::{
 };
 
 use cm_app_service::{
-    BackendInitError, NativeApplicationService, NativeCommandBackend, ShutdownProgress,
-    prepare_workspace_backend,
+    BackendInitError, NativeApplicationService, NativeCommandBackend, NativeSessionAllocation,
+    ShutdownProgress, prepare_workspace_backend,
 };
 use cm_core::AppConfigStore;
 use cm_core::application::{
@@ -46,9 +46,14 @@ impl NativeCommandBackend for BoxedBackend {
     fn execute(
         &mut self,
         request_id: RequestId,
+        session: Option<NativeSessionAllocation>,
         command: AppCommand,
     ) -> Result<AppResult, AppError> {
-        self.0.execute(request_id, command)
+        self.0.execute(request_id, session, command)
+    }
+
+    fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+        self.0.try_recv_retired_session()
     }
 
     fn try_recv_notification(&mut self) -> Option<AppNotification> {
@@ -487,25 +492,38 @@ mod backend_adapter_tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use cm_core::TerminalSize;
     use cm_core::application::{
-        AppNotification, ApplicationFailureKind, CriticalOverflow, OverflowAction, SessionId,
+        AppCommand, AppNotification, ApplicationFailureKind, ApplicationMailbox, CriticalOverflow,
+        OverflowAction, SessionId, SessionTarget,
     };
 
-    use super::{BoxedBackend, NativeCommandBackend};
+    use super::{BoxedBackend, NativeCommandBackend, NativeSessionAllocation};
 
     struct NotificationBackend {
         notification: Option<AppNotification>,
         handled_overflow: Arc<Mutex<Option<CriticalOverflow>>>,
         failed_closed: Arc<AtomicBool>,
+        executed_session: Arc<Mutex<Option<NativeSessionAllocation>>>,
+        retired_session: Option<NativeSessionAllocation>,
     }
 
     impl NativeCommandBackend for NotificationBackend {
         fn execute(
             &mut self,
             _request_id: cm_core::application::RequestId,
+            session: Option<NativeSessionAllocation>,
             _command: cm_core::application::AppCommand,
         ) -> Result<cm_core::application::AppResult, cm_core::application::AppError> {
+            *self
+                .executed_session
+                .lock()
+                .expect("executed session test mutex") = session;
             Err(cm_core::application::AppError::ResourceLimit)
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            self.retired_session.take()
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
@@ -532,6 +550,8 @@ mod backend_adapter_tests {
             notification: Some(notification),
             handled_overflow: Arc::clone(&handled_overflow),
             failed_closed: Arc::clone(&failed_closed),
+            executed_session: Arc::new(Mutex::new(None)),
+            retired_session: None,
         }));
 
         assert!(matches!(
@@ -554,5 +574,48 @@ mod backend_adapter_tests {
         );
         backend.fail_closed_notification_overflow();
         assert!(failed_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn boxed_backend_forwards_session_allocation_and_retirement() {
+        let allocation = NativeSessionAllocation {
+            session_id: SessionId(17),
+            generation: 3,
+        };
+        let mut mailbox = ApplicationMailbox::default();
+        let request_id = mailbox
+            .accept(AppCommand::OpenSession {
+                target: SessionTarget::GatewayTerminal,
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            })
+            .expect("valid session open");
+        let executed_session = Arc::new(Mutex::new(None));
+        let mut backend = BoxedBackend(Box::new(NotificationBackend {
+            notification: None,
+            handled_overflow: Arc::new(Mutex::new(None)),
+            failed_closed: Arc::new(AtomicBool::new(false)),
+            executed_session: Arc::clone(&executed_session),
+            retired_session: Some(allocation),
+        }));
+
+        assert_eq!(
+            backend.execute(
+                request_id,
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::GatewayTerminal,
+                    size: TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(cm_core::application::AppError::ResourceLimit)
+        );
+        assert_eq!(
+            *executed_session
+                .lock()
+                .expect("executed session test mutex"),
+            Some(allocation)
+        );
+        assert_eq!(backend.try_recv_retired_session(), Some(allocation));
+        assert!(backend.try_recv_retired_session().is_none());
     }
 }

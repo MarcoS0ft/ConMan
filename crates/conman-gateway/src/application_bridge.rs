@@ -1270,7 +1270,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cm_app_service::{NativeApplicationDeliverySource, NativeCommandBackend, ShutdownProgress};
+    use cm_app_service::{
+        NativeApplicationDeliverySource, NativeCommandBackend, NativeSessionAllocation,
+        ShutdownProgress,
+    };
     use cm_core::application::{
         AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
         ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat, RequestId,
@@ -1309,7 +1312,7 @@ mod tests {
                 .borrow_mut()
                 .reserve_result(id, command.result_class())
                 .expect("reserve C1 result before execution");
-            let result = backend.execute(id, command);
+            let result = backend.execute(id, None, command);
             self.mailbox
                 .borrow_mut()
                 .enqueue_completion(id, result)
@@ -1366,8 +1369,17 @@ mod tests {
 
     struct ImmediateBackend;
     impl NativeCommandBackend for ImmediateBackend {
-        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+        fn execute(
+            &mut self,
+            _id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+        ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
@@ -1382,9 +1394,18 @@ mod tests {
     struct CountingBackend(Arc<AtomicUsize>);
 
     impl NativeCommandBackend for CountingBackend {
-        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+        fn execute(
+            &mut self,
+            _id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+        ) -> Result<AppResult, AppError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(AppResult::SessionClosed)
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
@@ -1402,10 +1423,19 @@ mod tests {
     }
 
     impl NativeCommandBackend for BlockingBackend {
-        fn execute(&mut self, _id: RequestId, _command: AppCommand) -> Result<AppResult, AppError> {
+        fn execute(
+            &mut self,
+            _id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+        ) -> Result<AppResult, AppError> {
             let _ = self.started.send(());
             let _ = self.release.recv_timeout(Duration::from_secs(10));
             Ok(AppResult::SessionClosed)
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
