@@ -33,6 +33,7 @@ pub(crate) struct ScriptedSession {
     cursor: Option<SharedCursor>,
     shared: ScriptedSessionShared,
     session_id: usize,
+    cancellation: cm_core::SessionCancelHandle,
 }
 
 #[derive(Clone)]
@@ -62,6 +63,7 @@ impl ScriptedSession {
             cursor: None,
             session_id,
             shared,
+            cancellation: cm_core::SessionCancelHandle::new(|| {}),
         }
     }
 
@@ -85,11 +87,16 @@ impl ScriptedSession {
             cursor: Some(cursor),
             session_id,
             shared,
+            cancellation: cm_core::SessionCancelHandle::new(|| {}),
         }
     }
 }
 
 impl Session for ScriptedSession {
+    fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+        &self.cancellation
+    }
+
     fn rdp_cursor(&self) -> Option<RdpCursor> {
         self.cursor.as_ref().map(|c| c.lock().unwrap().0.clone())
     }

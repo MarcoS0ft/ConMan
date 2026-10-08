@@ -830,6 +830,7 @@ mod tests {
     struct FakeSession {
         status: SessionStatus,
         surface: Surface,
+        cancellation: cm_core::SessionCancelHandle,
     }
 
     impl FakeSession {
@@ -838,11 +839,15 @@ mod tests {
             Self {
                 status,
                 surface: Surface::TerminalGrid(rx),
+                cancellation: cm_core::SessionCancelHandle::new(|| {}),
             }
         }
     }
 
     impl Session for FakeSession {
+        fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+            &self.cancellation
+        }
         fn surface(&self) -> &Surface {
             &self.surface
         }

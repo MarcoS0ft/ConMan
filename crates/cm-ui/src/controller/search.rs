@@ -477,16 +477,21 @@ mod tests {
     /// spinning up a real engine/session thread.
     struct NoopSession {
         surface: cm_session::Surface,
+        cancellation: cm_core::SessionCancelHandle,
     }
     impl NoopSession {
         fn new() -> Self {
             let (_tx, rx) = cm_core::latest::latest_channel();
             Self {
                 surface: cm_session::Surface::TerminalGrid(rx),
+                cancellation: cm_core::SessionCancelHandle::new(|| {}),
             }
         }
     }
     impl Session for NoopSession {
+        fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+            &self.cancellation
+        }
         fn surface(&self) -> &cm_session::Surface {
             &self.surface
         }

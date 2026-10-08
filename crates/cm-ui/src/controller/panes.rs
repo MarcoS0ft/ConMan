@@ -1777,6 +1777,7 @@ mod tests {
     /// the API contract asks broadcast-targeting tests to assert against.
     struct RecordingSession {
         surface: Surface,
+        cancellation: cm_core::SessionCancelHandle,
         sent: Arc<Mutex<Vec<SessionInput>>>,
         resized: Arc<Mutex<Vec<TerminalSize>>>,
     }
@@ -1800,6 +1801,7 @@ mod tests {
             (
                 Self {
                     surface: Surface::TerminalGrid(rx),
+                    cancellation: cm_core::SessionCancelHandle::new(|| {}),
                     sent: sent.clone(),
                     resized: resized.clone(),
                 },
@@ -1816,6 +1818,7 @@ mod tests {
             let (_tx, rx) = cm_core::latest::latest_channel::<cm_session::FrameUpdate>();
             Self {
                 surface: Surface::Framebuffer(rx),
+                cancellation: cm_core::SessionCancelHandle::new(|| {}),
                 sent: Arc::new(Mutex::new(Vec::new())),
                 resized: Arc::new(Mutex::new(Vec::new())),
             }
@@ -1823,6 +1826,9 @@ mod tests {
     }
 
     impl Session for RecordingSession {
+        fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+            &self.cancellation
+        }
         fn surface(&self) -> &Surface {
             &self.surface
         }
