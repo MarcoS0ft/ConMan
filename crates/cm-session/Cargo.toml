@@ -20,7 +20,6 @@ engine-libghostty = [
     "dep:portable-pty",
     "dep:russh",
     "dep:dirs",
-    "dep:tracing",
 ]
 # Future pure-Rust fallback engine (alacritty_terminal) — not implemented yet.
 # Exists so a zig-free build is possible once the fallback lands.
@@ -35,7 +34,7 @@ libghostty-vt = { version = "=0.2.0", optional = true }
 portable-pty = { version = "0.9.0", optional = true }
 # Structured logging facade. The composition root (`conman`) installs
 # the actual subscriber; libraries only ever call the `tracing::*` macros.
-tracing = { version = "0.1", optional = true }
+tracing = "0.1"
 # SSH transport. russh 0.61 re-exports keys/agent/known_hosts via `russh::keys`.
 # Use the `ring` crypto backend (not the default `aws-lc-rs`, which needs NASM + a C
 # build that fails on MSVC); keep `rsa` (RSA keys) and `flate2` (compression).
