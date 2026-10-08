@@ -971,9 +971,109 @@ fn wire_command(
         }),
         // Input bytes and rendered surfaces still require the browser terminal
         // codec and transfer consumer; WIRE DTO presence alone is insufficient.
-        AppCommand::SessionInput { .. } => Err(AppError::CapabilityUnavailable {
-            capability: Capability::GatewayTerminal,
-        }),
+        AppCommand::SessionInput {
+            session_id: local,
+            session_generation: generation,
+            input,
+        } => {
+            map_session(local, generation)?;
+            let input = match input {
+                cm_core::SessionInput::Key(event) => {
+                    use cm_core::Key as K;
+                    let key = match event.key {
+                        K::Char(value) => cm_web_protocol::KeyDto::Char { value },
+                        K::Enter => cm_web_protocol::KeyDto::Enter {},
+                        K::Tab => cm_web_protocol::KeyDto::Tab {},
+                        K::Backspace => cm_web_protocol::KeyDto::Backspace {},
+                        K::Escape => cm_web_protocol::KeyDto::Escape {},
+                        K::Up => cm_web_protocol::KeyDto::Up {},
+                        K::Down => cm_web_protocol::KeyDto::Down {},
+                        K::Left => cm_web_protocol::KeyDto::Left {},
+                        K::Right => cm_web_protocol::KeyDto::Right {},
+                        K::Home => cm_web_protocol::KeyDto::Home {},
+                        K::End => cm_web_protocol::KeyDto::End {},
+                        K::PageUp => cm_web_protocol::KeyDto::PageUp {},
+                        K::PageDown => cm_web_protocol::KeyDto::PageDown {},
+                        K::Insert => cm_web_protocol::KeyDto::Insert {},
+                        K::Delete => cm_web_protocol::KeyDto::Delete {},
+                        K::F(value) if (1..=24).contains(&value) => {
+                            cm_web_protocol::KeyDto::F { value }
+                        }
+                        K::F(_) => {
+                            return Err(AppError::Validation {
+                                field: AppField::Input,
+                            });
+                        }
+                    };
+                    cm_web_protocol::SessionInputDto::Key {
+                        event: cm_web_protocol::KeyEventDto {
+                            key,
+                            mods: cm_web_protocol::KeyModifiersDto {
+                                ctrl: event.mods.ctrl,
+                                alt: event.mods.alt,
+                                shift: event.mods.shift,
+                                sup: event.mods.sup,
+                            },
+                        },
+                    }
+                }
+                cm_core::SessionInput::Mouse(event) => {
+                    use cm_core::{MouseAction as A, MouseButton as B};
+                    let button = match event.button {
+                        B::Left => cm_web_protocol::MouseButtonDto::Left,
+                        B::Middle => cm_web_protocol::MouseButtonDto::Middle,
+                        B::Right => cm_web_protocol::MouseButtonDto::Right,
+                        B::ScrollUp => cm_web_protocol::MouseButtonDto::ScrollUp,
+                        B::ScrollDown => cm_web_protocol::MouseButtonDto::ScrollDown,
+                    };
+                    let action = match event.action {
+                        A::Press => cm_web_protocol::MouseActionDto::Press,
+                        A::Release => cm_web_protocol::MouseActionDto::Release,
+                        A::Move => cm_web_protocol::MouseActionDto::Move,
+                    };
+                    cm_web_protocol::SessionInputDto::Mouse {
+                        event: cm_web_protocol::MouseEventDto {
+                            button,
+                            action,
+                            row: event.row,
+                            col: event.col,
+                            mods: cm_web_protocol::KeyModifiersDto {
+                                ctrl: event.mods.ctrl,
+                                alt: event.mods.alt,
+                                shift: event.mods.shift,
+                                sup: event.mods.sup,
+                            },
+                        },
+                    }
+                }
+                cm_core::SessionInput::Scroll(offset) => {
+                    cm_web_protocol::SessionInputDto::Scroll { offset }
+                }
+                cm_core::SessionInput::Paste(_) => {
+                    return Err(AppError::CapabilityUnavailable {
+                        capability: Capability::GatewayTerminal,
+                    });
+                }
+                cm_core::SessionInput::Rdp(_) => {
+                    return Err(AppError::CapabilityUnavailable {
+                        capability: Capability::Rdp,
+                    });
+                }
+                cm_core::SessionInput::RdpClipboard(_) => {
+                    return Err(AppError::CapabilityUnavailable {
+                        capability: Capability::TextClipboard,
+                    });
+                }
+            };
+            Ok(MappedCommand {
+                command: CommandDto::SessionInput { input },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+            })
+        }
     }
 }
 
@@ -1339,20 +1439,21 @@ mod tests {
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
     use cm_core::application::{
-        AppCommand, AppError, AppEvent, AppNotification, ApplicationMailbox, RequestId,
+        AppCommand, AppError, AppEvent, AppNotification, AppResult, ApplicationMailbox, RequestId,
         WorkspaceRevision,
     };
     use cm_web_protocol::{
         CanonicalUuid, ChallengeDto as WireChallenge, ChallengeKindDto as WireChallengeKind,
         ChallengeResponseDto, CommandDto, CredentialRefDto, DecimalI64, DecimalU64,
         ErrorDetailsDto, ErrorDto, NotificationDto, NotificationEnvelope, RequiredNullable,
-        RetryHint, SecretOwnerDto, SecretPurposeDto, TransferEndpoint, TransferRegistry,
+        ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto, TransferEndpoint, TransferRegistry,
         TransferSocketContext, WireErrorCode,
     };
 
     use super::{
-        BrowserApplication, BrowserTransport, MAX_PENDING, PendingWorkspace, WireAdapterError,
-        map_error, secret_ref_id, wire_command, workspace_transfer_matches,
+        BrowserApplication, BrowserTransport, MAX_PENDING, PendingKind, PendingRequest,
+        PendingWorkspace, WireAdapterError, map_error, secret_ref_id, wire_command,
+        workspace_transfer_matches,
     };
 
     fn idempotency_id() -> CanonicalUuid {
@@ -1550,6 +1651,222 @@ mod tests {
     }
 
     #[test]
+    fn session_input_maps_keys_mouse_transitions_and_scroll_without_client_sequence() {
+        use cm_core::{
+            Key, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent, SessionInput,
+        };
+        use cm_web_protocol::{
+            KeyDto, KeyEventDto, KeyModifiersDto, MouseActionDto, MouseButtonDto, MouseEventDto,
+            SessionInputDto,
+        };
+
+        let wire = idempotency_id();
+        let local = cm_core::SessionId(7);
+        let sessions = HashMap::from([(wire.clone(), (local, 4))]);
+        let mods = KeyModifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            sup: true,
+        };
+        let modifiers = KeyModifiersDto {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            sup: true,
+        };
+        let map = |input| {
+            wire_command(
+                AppCommand::SessionInput {
+                    session_id: local,
+                    session_generation: 4,
+                    input,
+                },
+                &HashMap::new(),
+                &sessions,
+                &HashMap::new(),
+            )
+            .unwrap()
+        };
+
+        let character = map(SessionInput::Key(KeyEvent {
+            key: Key::Char('λ'),
+            mods,
+        }));
+        assert_eq!(
+            character.command,
+            CommandDto::SessionInput {
+                input: SessionInputDto::Key {
+                    event: KeyEventDto {
+                        key: KeyDto::Char { value: 'λ' },
+                        mods: modifiers,
+                    },
+                },
+            }
+        );
+        assert_eq!(character.session_id, Some(wire.clone()));
+        assert_eq!(character.session_generation, Some(4));
+        assert_eq!(character.outcome_for, None);
+        let command_json = serde_json::to_value(&character.command).unwrap();
+        assert!(command_json.get("sequence").is_none());
+        assert!(command_json["input"].get("sequence").is_none());
+
+        let function_key = map(SessionInput::Key(KeyEvent {
+            key: Key::F(24),
+            mods: KeyModifiers::default(),
+        }));
+        assert_eq!(
+            function_key.command,
+            CommandDto::SessionInput {
+                input: SessionInputDto::Key {
+                    event: KeyEventDto {
+                        key: KeyDto::F { value: 24 },
+                        mods: KeyModifiersDto {
+                            ctrl: false,
+                            alt: false,
+                            shift: false,
+                            sup: false,
+                        },
+                    },
+                },
+            }
+        );
+        let non_text = map(SessionInput::Key(KeyEvent {
+            key: Key::PageDown,
+            mods: KeyModifiers::default(),
+        }));
+        assert!(matches!(
+            non_text.command,
+            CommandDto::SessionInput {
+                input: SessionInputDto::Key {
+                    event: KeyEventDto {
+                        key: KeyDto::PageDown {},
+                        ..
+                    }
+                }
+            }
+        ));
+
+        for (button, action, wire_button, wire_action) in [
+            (
+                MouseButton::Left,
+                MouseAction::Press,
+                MouseButtonDto::Left,
+                MouseActionDto::Press,
+            ),
+            (
+                MouseButton::Middle,
+                MouseAction::Release,
+                MouseButtonDto::Middle,
+                MouseActionDto::Release,
+            ),
+            (
+                MouseButton::ScrollDown,
+                MouseAction::Move,
+                MouseButtonDto::ScrollDown,
+                MouseActionDto::Move,
+            ),
+        ] {
+            let mapped = map(SessionInput::Mouse(MouseEvent {
+                button,
+                action,
+                row: 17,
+                col: 23,
+                mods,
+            }));
+            assert_eq!(
+                mapped.command,
+                CommandDto::SessionInput {
+                    input: SessionInputDto::Mouse {
+                        event: MouseEventDto {
+                            button: wire_button,
+                            action: wire_action,
+                            row: 17,
+                            col: 23,
+                            mods: modifiers,
+                        },
+                    },
+                }
+            );
+        }
+
+        assert_eq!(
+            map(SessionInput::Scroll(321)).command,
+            CommandDto::SessionInput {
+                input: SessionInputDto::Scroll { offset: 321 },
+            }
+        );
+    }
+
+    #[test]
+    fn session_input_rejects_unknown_and_stale_sessions_and_unavailable_consumers() {
+        use cm_core::{Key, KeyEvent, KeyModifiers, SessionInput};
+
+        let wire = idempotency_id();
+        let local = cm_core::SessionId(7);
+        let sessions = HashMap::from([(wire, (local, 4))]);
+        let input = SessionInput::Key(KeyEvent {
+            key: Key::Enter,
+            mods: KeyModifiers::default(),
+        });
+        let map = |session_id, session_generation, input| {
+            wire_command(
+                AppCommand::SessionInput {
+                    session_id,
+                    session_generation,
+                    input,
+                },
+                &HashMap::new(),
+                &sessions,
+                &HashMap::new(),
+            )
+        };
+        assert!(matches!(
+            map(cm_core::SessionId(8), 4, input.clone()),
+            Err(AppError::StaleSession)
+        ));
+        assert!(matches!(
+            map(local, 3, input.clone()),
+            Err(AppError::StaleSession)
+        ));
+        assert!(matches!(
+            map(local, 4, SessionInput::Paste(b"paste".to_vec())),
+            Err(AppError::CapabilityUnavailable {
+                capability: cm_core::application::Capability::GatewayTerminal,
+            })
+        ));
+        assert!(matches!(
+            map(local, 4, SessionInput::Rdp(Vec::new())),
+            Err(AppError::CapabilityUnavailable {
+                capability: cm_core::application::Capability::Rdp,
+            })
+        ));
+        assert!(matches!(
+            map(
+                local,
+                4,
+                SessionInput::RdpClipboard(cm_core::RdpClipboardCommand::SetActive(true))
+            ),
+            Err(AppError::CapabilityUnavailable {
+                capability: cm_core::application::Capability::TextClipboard,
+            })
+        ));
+        assert!(matches!(
+            map(
+                local,
+                4,
+                SessionInput::Key(KeyEvent {
+                    key: Key::F(25),
+                    mods: KeyModifiers::default(),
+                })
+            ),
+            Err(AppError::Validation {
+                field: cm_core::application::AppField::Input,
+            })
+        ));
+    }
+
+    #[test]
     fn challenge_response_uses_bound_session_and_wire_challenge_identity() {
         let wire_session = idempotency_id();
         let wire_challenge: CanonicalUuid =
@@ -1674,6 +1991,33 @@ mod tests {
             Rc::new(RefCell::new(transfers)),
             socket,
         )
+    }
+
+    #[test]
+    fn session_input_result_preserves_the_native_admission_sequence() {
+        let wire_session = idempotency_id();
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let app = test_application(wire_session.clone(), epoch);
+        let pending = PendingRequest {
+            local_id: request_id(),
+            kind: PendingKind::Simple,
+            outcome_for: None,
+            session_id: Some(wire_session),
+            session_generation: Some(4),
+            challenge_id: None,
+        };
+        assert_eq!(
+            app.map_result(
+                idempotency_id(),
+                pending,
+                ResultDto::SessionInputAccepted {
+                    sequence: DecimalU64(42),
+                },
+            )
+            .unwrap(),
+            Ok(AppResult::SessionInputAccepted { sequence: 42 })
+        );
     }
 
     #[test]

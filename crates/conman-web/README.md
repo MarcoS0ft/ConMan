@@ -12,10 +12,11 @@ session status/failure notifications, and active challenge issue/cancel are
 mapped. Challenge bindings are active-only, capped at one per session
 generation and eight total; completion, cancellation, lease change, and
 session retirement clear them. Detach/attach are DTO conversions only, not an
-enabled product capability. Secret-bearing challenge responses, terminal
-input, clipboard payloads, and terminal surfaces remain unavailable until
-their respective transfer/consumer paths are composed. Mapping code does not
-advertise capabilities.
+enabled product capability. Terminal key, mouse, and viewport-scroll events
+map to the frozen input DTO and carry no client sequence; the native admission
+sequence is returned unchanged. Paste, RDP input, clipboard payloads, and
+terminal surfaces remain unavailable until their respective transfer/consumer
+paths are composed. Mapping code does not advertise capabilities.
 
 The static files are `assets/index.html`, `assets/bootstrap.js`, and
 `assets/bootstrap.css`. The canvas uses viewport-owned CSS dimensions with
