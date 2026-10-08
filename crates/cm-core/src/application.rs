@@ -11,7 +11,7 @@ use std::{
     marker::PhantomData,
     num::NonZeroU64,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use crate::{
@@ -26,6 +26,7 @@ pub const EVENT_CAPACITY: usize = 256;
 pub const COMPLETION_RESERVATIONS: usize = 64;
 pub const INGRESS_BYTES: usize = 32 * 1024 * 1024;
 pub const NOTIFICATION_BYTES: usize = 128 * 1024 * 1024;
+pub const NOTIFICATION_DELIVERY_RECORDS: usize = 64;
 const ERROR_RESERVATION: usize = 4 * 1024;
 const EVENT_RING_BYTES: usize = EVENT_CAPACITY * size_of::<QueuedEvent>();
 const COMMAND_RING_BYTES: usize = MAX_ACCEPTED_REQUESTS * size_of::<(RequestId, AppCommand)>();
@@ -559,6 +560,193 @@ pub enum NotificationError {
     CriticalOverflow(CriticalOverflow),
 }
 
+/// Shared actual-capacity budget for notifications retained outside the
+/// native producer. Clones name the same budget; credits remain charged while
+/// a delivery is queued or held by a downstream consumer.
+#[derive(Debug, Clone)]
+pub struct NotificationBudget {
+    state: Arc<Mutex<NotificationBudgetState>>,
+}
+
+#[derive(Debug)]
+struct NotificationBudgetState {
+    bytes: usize,
+    records: usize,
+    record_limit: usize,
+    allocations: HashMap<usize, (usize, usize)>,
+}
+
+impl Default for NotificationBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotificationBudget {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_record_limit(NOTIFICATION_DELIVERY_RECORDS)
+    }
+
+    fn for_mailbox() -> Self {
+        Self::with_record_limit(EVENT_CAPACITY)
+    }
+
+    fn with_record_limit(record_limit: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(NotificationBudgetState {
+                bytes: NOTIFICATION_FIXED_BYTES,
+                records: 0,
+                record_limit,
+                allocations: HashMap::with_capacity(512),
+            })),
+        }
+    }
+
+    /// Reserve one bounded delivery record and the actual capacities owned by
+    /// its payload. Shared Arc payloads are charged once by pointer identity.
+    pub fn prepare(
+        &self,
+        notification: AppNotification,
+    ) -> Result<NotificationDelivery, NotificationError> {
+        let (owned, allocation) = notification_cost(&notification).map_err(|_| {
+            critical_overflow_for(&notification).map_or(
+                NotificationError::ResourceLimit,
+                NotificationError::CriticalOverflow,
+            )
+        })?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NotificationError::ResourceLimit)?;
+        if state.records >= state.record_limit {
+            return Err(critical_overflow_for(&notification).map_or(
+                NotificationError::ResourceLimit,
+                NotificationError::CriticalOverflow,
+            ));
+        }
+        let allocation_is_new =
+            allocation.is_some_and(|(ptr, _)| !state.allocations.contains_key(&ptr));
+        let charge = owned
+            .checked_add(if allocation_is_new {
+                allocation.map_or(0, |(_, bytes)| bytes)
+            } else {
+                0
+            })
+            .ok_or(NotificationError::ResourceLimit)?;
+        let Some(bytes) = state
+            .bytes
+            .checked_add(charge)
+            .filter(|n| *n <= NOTIFICATION_BYTES)
+        else {
+            return Err(critical_overflow_for(&notification).map_or(
+                NotificationError::ResourceLimit,
+                NotificationError::CriticalOverflow,
+            ));
+        };
+        state.bytes = bytes;
+        state.records += 1;
+        if let Some((ptr, bytes)) = allocation {
+            state
+                .allocations
+                .entry(ptr)
+                .and_modify(|entry| entry.0 += 1)
+                .or_insert((1, bytes));
+        }
+        drop(state);
+        Ok(NotificationDelivery {
+            critical_overflow: critical_overflow_for(&notification),
+            notification,
+            _credit: NotificationCredit {
+                state: Arc::clone(&self.state),
+                owned,
+                allocation,
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn retained_records(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(NOTIFICATION_DELIVERY_RECORDS, |state| state.records)
+    }
+
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(NOTIFICATION_BYTES, |state| state.bytes)
+    }
+}
+
+#[derive(Debug)]
+struct NotificationCredit {
+    state: Arc<Mutex<NotificationBudgetState>>,
+    owned: usize,
+    allocation: Option<(usize, usize)>,
+}
+
+impl Drop for NotificationCredit {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.bytes = state.bytes.saturating_sub(self.owned);
+        state.records = state.records.saturating_sub(1);
+        if let Some((ptr, _)) = self.allocation {
+            let released = if let Some((refs, bytes)) = state.allocations.get_mut(&ptr) {
+                *refs = refs.saturating_sub(1);
+                (*refs == 0).then_some(*bytes)
+            } else {
+                None
+            };
+            if let Some(bytes) = released {
+                state.bytes = state.bytes.saturating_sub(bytes);
+                state.allocations.remove(&ptr);
+            }
+        }
+    }
+}
+
+/// Opaque, non-cloneable notification plus the shared budget credit that
+/// follows it across queues and detached consumers.
+#[derive(Debug)]
+pub struct NotificationDelivery {
+    critical_overflow: Option<CriticalOverflow>,
+    notification: AppNotification,
+    _credit: NotificationCredit,
+}
+
+/// One event from the credited gateway application lane.
+#[derive(Debug)]
+pub enum ApplicationDeliveryEvent {
+    Completed {
+        request_id: RequestId,
+        result: Result<AppResult, AppError>,
+    },
+    Notification(NotificationDelivery),
+}
+
+impl NotificationDelivery {
+    #[must_use]
+    pub fn notification(&self) -> &AppNotification {
+        &self.notification
+    }
+
+    #[must_use]
+    pub const fn critical_overflow(&self) -> Option<CriticalOverflow> {
+        self.critical_overflow
+    }
+}
+
+/// Credited gateway-facing notification lane. Implementations must return a
+/// delivery whose shared budget credit remains held until the caller drops it.
+pub trait ApplicationDeliverySource {
+    fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError>;
+    fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultClass {
     Standard,
@@ -702,6 +890,7 @@ pub struct ApplicationMailbox {
     shared_allocations: HashMap<usize, (usize, usize)>,
     markers: HashMap<SessionId, MarkerSlot>,
     global_failure: Option<ApplicationFailureKind>,
+    notification_budget: NotificationBudget,
     _main_thread: PhantomData<Rc<()>>,
 }
 #[derive(Debug, Clone, Copy)]
@@ -716,6 +905,7 @@ struct QueuedEvent {
     event: AppEvent,
     unique_bytes: usize,
     arc: Option<(usize, usize)>,
+    _credit: Option<NotificationCredit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,11 +929,22 @@ impl Default for ApplicationMailbox {
             shared_allocations: HashMap::with_capacity(EVENT_CAPACITY),
             markers: HashMap::with_capacity(8),
             global_failure: None,
+            notification_budget: NotificationBudget::for_mailbox(),
             _main_thread: PhantomData,
         }
     }
 }
 impl ApplicationMailbox {
+    /// Create a C1 mailbox sharing notification credits with producer and
+    /// detached delivery stages.
+    #[must_use]
+    pub fn with_notification_budget(notification_budget: NotificationBudget) -> Self {
+        Self {
+            notification_budget,
+            ..Self::default()
+        }
+    }
+
     /// Atomically account and accept an owned command before assigning its ID.
     pub fn accept(&mut self, command: AppCommand) -> Result<RequestId, SubmitError> {
         if self.accepted.len() >= MAX_ACCEPTED_REQUESTS {
@@ -863,6 +1064,7 @@ impl ApplicationMailbox {
             },
             unique_bytes: 0,
             arc: None,
+            _credit: None,
         });
         Ok(())
     }
@@ -870,6 +1072,30 @@ impl ApplicationMailbox {
         &mut self,
         event: AppNotification,
     ) -> Result<(), NotificationError> {
+        let critical = critical_overflow_for(&event);
+        let global_reason = match &event {
+            AppNotification::ApplicationFailure { reason } => Some(*reason),
+            AppNotification::ControlChanged { .. } => {
+                Some(ApplicationFailureKind::NotificationOverflow)
+            }
+            _ => None,
+        };
+        match self.notification_budget.prepare(event) {
+            Ok(delivery) => self.enqueue_delivery(delivery),
+            Err(_) => Err(self.reject_notification_overflow(critical, global_reason)),
+        }
+    }
+
+    /// Enqueue a notification that already owns a shared-budget receipt.
+    pub fn enqueue_delivery(
+        &mut self,
+        delivery: NotificationDelivery,
+    ) -> Result<(), NotificationError> {
+        let NotificationDelivery {
+            notification: event,
+            _credit: credit,
+            ..
+        } = delivery;
         let key = notification_key(&event);
         let replace = key.and_then(|key| {
             self.events.iter().position(|queued| match &queued.event {
@@ -897,7 +1123,7 @@ impl ApplicationMailbox {
         if let Some((_, queued)) = &previous {
             self.release_queued(queued);
         }
-        let prepared = self.account_notification(event);
+        let prepared = self.account_notification(event, credit);
         match prepared {
             Ok(queued) => {
                 if let Some((index, _)) = previous {
@@ -937,7 +1163,11 @@ impl ApplicationMailbox {
             NotificationError::ResourceLimit
         }
     }
-    fn account_notification(&mut self, event: AppNotification) -> Result<QueuedEvent, SubmitError> {
+    fn account_notification(
+        &mut self,
+        event: AppNotification,
+        credit: NotificationCredit,
+    ) -> Result<QueuedEvent, SubmitError> {
         let (owned, arc) = notification_cost(&event)?;
         let arc_bytes = arc.map_or(0, |(_, bytes)| bytes);
         let new_arc = arc.is_some_and(|(ptr, _)| !self.shared_allocations.contains_key(&ptr));
@@ -963,6 +1193,7 @@ impl ApplicationMailbox {
             event: AppEvent::Notification(event),
             unique_bytes: owned,
             arc,
+            _credit: Some(credit),
         })
     }
     fn release_queued(&mut self, queued: &QueuedEvent) {
@@ -1029,13 +1260,81 @@ impl ApplicationMailbox {
             ));
         }
         let queued = self.events.pop_front()?;
-        if matches!(queued.event, AppEvent::Notification(_)) {
+        if matches!(&queued.event, AppEvent::Notification(_)) {
             self.release_queued(&queued);
         }
         if let AppEvent::Completed { request_id, .. } = &queued.event {
             self.accepted.remove(request_id);
         }
         Some(queued.event)
+    }
+
+    /// Drain the same C1 queue while preserving notification credit for a
+    /// gateway consumer. The consumer must hold the returned receipt until it
+    /// releases its retained reference.
+    pub fn try_recv_delivery(&mut self) -> Option<ApplicationDeliveryEvent> {
+        let marker_id = self
+            .markers
+            .iter()
+            .filter(|(_, slot)| slot.marker.is_some())
+            .map(|(id, _)| *id)
+            .min_by_key(|id| id.0);
+        if let Some(id) = marker_id {
+            let slot = self.markers.get(&id)?;
+            let marker = slot.marker?;
+            let notification = match marker.action {
+                OverflowAction::CancelChallenge => AppNotification::SessionFailed {
+                    session_id: id,
+                    session_generation: marker.generation,
+                    reason: SessionFailureKind::Cancelled,
+                },
+                OverflowAction::CancelSession => AppNotification::SessionFailed {
+                    session_id: id,
+                    session_generation: marker.generation,
+                    reason: SessionFailureKind::ResourceLimit,
+                },
+                OverflowAction::ResyncSurface => AppNotification::SurfaceResyncRequired {
+                    session_id: id,
+                    session_generation: marker.generation,
+                },
+            };
+            let delivery = self.notification_budget.prepare(notification).ok()?;
+            let _ = self.try_recv();
+            return Some(ApplicationDeliveryEvent::Notification(delivery));
+        }
+        if let Some(reason) = self.global_failure {
+            let delivery = self
+                .notification_budget
+                .prepare(AppNotification::ApplicationFailure { reason })
+                .ok()?;
+            let _ = self.try_recv();
+            return Some(ApplicationDeliveryEvent::Notification(delivery));
+        }
+        let queued = self.events.pop_front()?;
+        if matches!(queued.event, AppEvent::Notification(_)) {
+            self.release_queued(&queued);
+        }
+        let QueuedEvent {
+            event,
+            _credit: mut credit,
+            ..
+        } = queued;
+        match event {
+            AppEvent::Completed { request_id, result } => {
+                self.accepted.remove(&request_id);
+                Some(ApplicationDeliveryEvent::Completed { request_id, result })
+            }
+            AppEvent::Notification(notification) => {
+                let credit = credit.take()?;
+                Some(ApplicationDeliveryEvent::Notification(
+                    NotificationDelivery {
+                        critical_overflow: critical_overflow_for(&notification),
+                        notification,
+                        _credit: credit,
+                    },
+                ))
+            }
+        }
     }
     pub fn latch_overflow(&mut self, overflow: CriticalOverflow) -> Result<(), CriticalOverflow> {
         let Some(slot) = self.markers.get_mut(&overflow.session_id) else {
@@ -1496,6 +1795,20 @@ fn critical_overflow_for(event: &AppNotification) -> Option<CriticalOverflow> {
             *session_generation,
             OverflowAction::CancelSession,
         ),
+        AppNotification::TerminalSurface {
+            session_id,
+            session_generation,
+            ..
+        }
+        | AppNotification::RdpFrame {
+            session_id,
+            session_generation,
+            ..
+        } => (
+            *session_id,
+            *session_generation,
+            OverflowAction::ResyncSurface,
+        ),
         AppNotification::SurfaceResyncRequired {
             session_id,
             session_generation,
@@ -1506,8 +1819,6 @@ fn critical_overflow_for(event: &AppNotification) -> Option<CriticalOverflow> {
         ),
         AppNotification::ApplicationFailure { .. }
         | AppNotification::ControlChanged { .. }
-        | AppNotification::TerminalSurface { .. }
-        | AppNotification::RdpFrame { .. }
         | AppNotification::RemoteClipboardOfferedText { .. } => return None,
     };
     Some(CriticalOverflow {
@@ -1632,6 +1943,84 @@ fn notification_cost(
 mod tests {
     use super::*;
     use crate::{Cell, CellAttrs, Color, CredentialRef, CursorShape, CursorState, TerminalSize};
+
+    #[test]
+    fn notification_budget_counts_detached_receipts_across_clones_and_releases_on_drop() {
+        let budget = NotificationBudget::new();
+        let alias = budget.clone();
+        let baseline = budget.retained_bytes();
+        let delivery = budget
+            .prepare(AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::ServiceStopping,
+            })
+            .unwrap();
+        assert_eq!(budget.retained_records(), 1);
+        assert_eq!(alias.retained_records(), 1);
+        assert!(budget.retained_bytes() > baseline);
+        drop(delivery);
+        assert_eq!(alias.retained_records(), 0);
+        assert_eq!(budget.retained_bytes(), baseline);
+    }
+
+    #[test]
+    fn notification_budget_rejects_the_sixty_fifth_retained_receipt() {
+        let budget = NotificationBudget::new();
+        let deliveries = (0..NOTIFICATION_DELIVERY_RECORDS)
+            .map(|_| {
+                budget
+                    .prepare(AppNotification::ApplicationFailure {
+                        reason: ApplicationFailureKind::ServiceStopping,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(budget.retained_records(), NOTIFICATION_DELIVERY_RECORDS);
+        assert_eq!(
+            budget
+                .prepare(AppNotification::ApplicationFailure {
+                    reason: ApplicationFailureKind::ServiceStopping,
+                })
+                .unwrap_err(),
+            NotificationError::ResourceLimit,
+        );
+        assert_eq!(
+            budget
+                .prepare(AppNotification::TerminalSurface {
+                    session_id: SessionId(9),
+                    session_generation: 3,
+                    surface: Arc::new(empty_grid()),
+                })
+                .unwrap_err(),
+            NotificationError::CriticalOverflow(CriticalOverflow {
+                session_id: SessionId(9),
+                generation: 3,
+                action: OverflowAction::ResyncSurface,
+            }),
+        );
+        drop(deliveries);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn notification_credit_stays_charged_through_mailbox_and_detached_receipt() {
+        let budget = NotificationBudget::new();
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        let delivery = budget
+            .prepare(AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::ServiceStopping,
+            })
+            .unwrap();
+        mailbox.enqueue_delivery(delivery).unwrap();
+        assert_eq!(budget.retained_records(), 1);
+        let detached = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(
+            detached,
+            ApplicationDeliveryEvent::Notification(_)
+        ));
+        assert_eq!(budget.retained_records(), 1);
+        drop(detached);
+        assert_eq!(budget.retained_records(), 0);
+    }
 
     fn empty_grid() -> GridSnapshot {
         GridSnapshot {
