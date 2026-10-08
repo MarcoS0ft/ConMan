@@ -33,8 +33,8 @@ const MAX_RESPONSE_SECRETS_BYTES: usize = MAX_KEYBOARD_PROMPTS * MAX_CHALLENGE_S
 // 32 x 64 KiB secret maximum.
 const MAX_RESPONSE_COMMAND_BYTES: usize = MAX_RESPONSE_SECRETS_BYTES + 4096;
 
-/// Monotonic process clock used by challenge deadlines and the frozen Core DTO
-/// timestamp. The owner and routers must share the same process clock origin.
+/// Monotonic process clock used by challenge deadlines. The owner and routers
+/// must share the same process clock origin.
 pub trait ChallengeClock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
@@ -223,12 +223,28 @@ impl SessionChallengeRouter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let closed = state.closed;
-        let active = state.active.as_mut()?;
-        if active.id != id || active.expires_at_ms <= self.inner.clock.now_ms() || closed {
+        if state.closed {
             return None;
         }
-        active.dto.take()
+        let active = state.active.as_ref()?;
+        if active.id != id {
+            return None;
+        }
+        let now = self.inner.clock.now_ms();
+        if active.expires_at_ms <= now {
+            let active = state.active.take().expect("active challenge was checked");
+            record(&mut state, active.id, ChallengeOutcome::Expired);
+            let _ = active.reply.try_send(default_reply(active.expected));
+            return None;
+        }
+        let remaining_ms = active
+            .expires_at_ms
+            .saturating_sub(now)
+            .min(SESSION_CHALLENGE_TTL_MS) as u32;
+        let active = state.active.as_mut().expect("active challenge was checked");
+        let mut dto = active.dto.take()?;
+        dto.remaining_ms = remaining_ms;
+        Some(dto)
     }
 
     /// Consume one existing C1 response for this exact session generation.
@@ -419,7 +435,9 @@ impl SessionChallengeRouter {
                 challenge_id: id,
                 session_id: inner.session_id,
                 session_generation: inner.session_generation,
-                expires_at_ms,
+                // This placeholder is private until try_take_pending, which
+                // replaces it with the remaining duration at publication.
+                remaining_ms: SESSION_CHALLENGE_TTL_MS as u32,
                 kind,
             };
             state.active = Some(ActiveChallenge {
@@ -724,6 +742,28 @@ mod tests {
         }
     }
 
+    fn wait_for_active_id(router: &SessionChallengeRouter) -> ChallengeId {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(id) = router
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active
+                .as_ref()
+                .map(|active| active.id)
+            {
+                return id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "driver did not issue a challenge"
+            );
+            thread::yield_now();
+        }
+    }
+
     fn host_info() -> HostKeyInfo {
         HostKeyInfo {
             host: "example.invalid".into(),
@@ -755,7 +795,7 @@ mod tests {
         let challenge = wait_for_challenge(&router);
         assert_eq!(challenge.session_id, SessionId(9));
         assert_eq!(challenge.session_generation, 3);
-        assert_eq!(challenge.expires_at_ms, SESSION_CHALLENGE_TTL_MS);
+        assert_eq!(challenge.remaining_ms, SESSION_CHALLENGE_TTL_MS as u32);
         assert!(matches!(challenge.kind, ChallengeKind::SshHost { .. }));
         assert_eq!(
             respond(&router, &challenge, ChallengeResponse::AcceptSshHostKey),
@@ -933,6 +973,68 @@ mod tests {
             respond(&router, &challenge, ChallengeResponse::AcceptSshHostKey),
             Err(ChallengeRouterError::ChallengeAlreadyAnswered)
         );
+    }
+
+    #[test]
+    fn delayed_publication_uses_remaining_ttl_and_expiry_cancels_only_its_waiter() {
+        let (router, clock) = router();
+
+        let verifier = router.host_key_verifier();
+        let (first_tx, first_rx) = mpsc::channel();
+        let first_driver = thread::spawn(move || {
+            first_tx.send(verifier.decide(&host_info())).unwrap();
+        });
+        let first_id = wait_for_active_id(&router);
+        clock.0.store(45_000, Ordering::SeqCst);
+        let delayed = router.try_take_pending().expect("publish live challenge");
+        assert_eq!(delayed.challenge_id, first_id);
+        assert_eq!(
+            delayed.remaining_ms,
+            (SESSION_CHALLENGE_TTL_MS - 45_000) as u32
+        );
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+        respond(&router, &delayed, ChallengeResponse::AcceptSshHostKey).unwrap();
+        assert_eq!(
+            first_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            HostKeyDecision::Accept
+        );
+        first_driver.join().unwrap();
+
+        let verifier = router.host_key_verifier();
+        let (expired_tx, expired_rx) = mpsc::channel();
+        let expired_driver = thread::spawn(move || {
+            expired_tx.send(verifier.decide(&host_info())).unwrap();
+        });
+        let expired_id = wait_for_active_id(&router);
+        clock
+            .0
+            .store(45_000 + SESSION_CHALLENGE_TTL_MS, Ordering::SeqCst);
+        assert!(router.try_take_pending().is_none());
+        assert_eq!(
+            expired_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            HostKeyDecision::Reject
+        );
+        expired_driver.join().unwrap();
+        assert!(!router.cancel(expired_id));
+
+        let verifier = router.host_key_verifier();
+        let (next_tx, next_rx) = mpsc::channel();
+        let next_driver = thread::spawn(move || {
+            next_tx.send(verifier.decide(&host_info())).unwrap();
+        });
+        let next_id = wait_for_active_id(&router);
+        assert_ne!(next_id, expired_id);
+        assert!(
+            !router.cancel(expired_id),
+            "stale expiry must not cancel the next waiter"
+        );
+        assert!(matches!(next_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(router.cancel(next_id));
+        assert_eq!(
+            next_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            HostKeyDecision::Reject
+        );
+        next_driver.join().unwrap();
     }
 
     #[test]
