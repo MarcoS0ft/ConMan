@@ -57,6 +57,59 @@ pub struct TerminalSnapshot {
     pub cells: Vec<TerminalCell>,
 }
 
+/// Borrowed cell fields for encoding native snapshots without first cloning
+/// every grapheme into an owned wire DTO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCellRef<'a> {
+    pub foreground: TerminalColor,
+    pub background: TerminalColor,
+    pub attributes: u16,
+    pub width: u8,
+    pub grapheme: &'a str,
+}
+
+impl<'a> From<&'a TerminalCell> for TerminalCellRef<'a> {
+    fn from(cell: &'a TerminalCell) -> Self {
+        Self {
+            foreground: cell.foreground,
+            background: cell.background,
+            attributes: cell.attributes,
+            width: cell.width,
+            grapheme: &cell.grapheme,
+        }
+    }
+}
+
+/// Header values shared by the owned DTO and native borrowed encoders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSnapshotHeader {
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub cursor_shape: CursorShape,
+    pub cursor_visible: bool,
+    pub mouse_tracking: bool,
+    pub scrollback_len: u32,
+    pub scroll_offset: u32,
+}
+
+impl From<&TerminalSnapshot> for TerminalSnapshotHeader {
+    fn from(snapshot: &TerminalSnapshot) -> Self {
+        Self {
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+            cursor_row: snapshot.cursor_row,
+            cursor_col: snapshot.cursor_col,
+            cursor_shape: snapshot.cursor_shape,
+            cursor_visible: snapshot.cursor_visible,
+            mouse_tracking: snapshot.mouse_tracking,
+            scrollback_len: snapshot.scrollback_len,
+            scroll_offset: snapshot.scroll_offset,
+        }
+    }
+}
+
 /// Actual heap capacities retained by a decoded snapshot. This is a bounded
 /// structural accounting value, not a process RSS or allocator-overhead claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,9 +220,27 @@ pub fn decode_terminal_snapshot(
 pub fn encode_terminal_snapshot(
     snapshot: &TerminalSnapshot,
 ) -> Result<Vec<u8>, TerminalSnapshotError> {
-    validate_snapshot(snapshot)?;
+    encode_terminal_snapshot_borrowed(
+        TerminalSnapshotHeader::from(snapshot),
+        snapshot.cells.len(),
+        |index| snapshot.cells.get(index).map(TerminalCellRef::from),
+    )
+}
+
+/// Encode a full snapshot by borrowing each cell from its owner. The caller
+/// supplies the exact cell count and an indexed view so no intermediate cell
+/// vector or grapheme copies are required. Header, cell and output limits are
+/// the same as [`encode_terminal_snapshot`].
+pub fn encode_terminal_snapshot_borrowed<'a>(
+    header: TerminalSnapshotHeader,
+    cell_count: usize,
+    mut cell_at: impl FnMut(usize) -> Option<TerminalCellRef<'a>>,
+) -> Result<Vec<u8>, TerminalSnapshotError> {
+    validate_header_fields(header, cell_count)?;
     let mut total = TERMINAL_SNAPSHOT_HEADER_BYTES;
-    for cell in &snapshot.cells {
+    for index in 0..cell_count {
+        let cell = cell_at(index).ok_or(TerminalSnapshotError::InvalidCellCount)?;
+        validate_borrowed_cell(cell)?;
         total = total
             .checked_add(14)
             .and_then(|n| n.checked_add(cell.grapheme.len()))
@@ -178,24 +249,42 @@ pub fn encode_terminal_snapshot(
     if total > MAX_TERMINAL_SNAPSHOT_BYTES {
         return Err(TerminalSnapshotError::MessageTooLarge);
     }
-    let mut output = Vec::with_capacity(total);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(total)
+        .map_err(|_| TerminalSnapshotError::DecodedCapacityExceeded)?;
+    if output.capacity() > MAX_TERMINAL_SNAPSHOT_BYTES {
+        return Err(TerminalSnapshotError::MessageTooLarge);
+    }
     output.extend_from_slice(MAGIC);
     put_u16(&mut output, VERSION);
-    put_u16(&mut output, snapshot.rows);
-    put_u16(&mut output, snapshot.cols);
-    put_u16(&mut output, snapshot.cursor_row);
-    put_u16(&mut output, snapshot.cursor_col);
-    output.push(match snapshot.cursor_shape {
+    put_u16(&mut output, header.rows);
+    put_u16(&mut output, header.cols);
+    put_u16(&mut output, header.cursor_row);
+    put_u16(&mut output, header.cursor_col);
+    output.push(match header.cursor_shape {
         CursorShape::Block => 0,
         CursorShape::Underline => 1,
         CursorShape::Bar => 2,
     });
-    output.push(u8::from(snapshot.cursor_visible) | (u8::from(snapshot.mouse_tracking) << 1));
-    put_u32(&mut output, snapshot.scrollback_len);
-    put_u32(&mut output, snapshot.scroll_offset);
-    put_u32(&mut output, snapshot.cells.len() as u32);
+    output.push(u8::from(header.cursor_visible) | (u8::from(header.mouse_tracking) << 1));
+    put_u32(&mut output, header.scrollback_len);
+    put_u32(&mut output, header.scroll_offset);
+    put_u32(&mut output, cell_count as u32);
     put_u32(&mut output, 0);
-    for cell in &snapshot.cells {
+    for index in 0..cell_count {
+        let cell = cell_at(index).ok_or(TerminalSnapshotError::InvalidCellCount)?;
+        validate_borrowed_cell(cell)?;
+        let cell_bytes = 14usize
+            .checked_add(cell.grapheme.len())
+            .ok_or(TerminalSnapshotError::LengthOverflow)?;
+        if output
+            .len()
+            .checked_add(cell_bytes)
+            .is_none_or(|length| length > MAX_TERMINAL_SNAPSHOT_BYTES)
+        {
+            return Err(TerminalSnapshotError::MessageTooLarge);
+        }
         put_color(&mut output, cell.foreground);
         put_color(&mut output, cell.background);
         put_u16(&mut output, cell.attributes);
@@ -371,36 +460,40 @@ fn decode_color(bytes: &[u8]) -> Result<TerminalColor, TerminalSnapshotError> {
     }
 }
 
-fn validate_snapshot(snapshot: &TerminalSnapshot) -> Result<(), TerminalSnapshotError> {
-    if snapshot.rows == 0
-        || snapshot.rows > MAX_TERMINAL_ROWS
-        || snapshot.cols == 0
-        || snapshot.cols > MAX_TERMINAL_COLS
+fn validate_header_fields(
+    header: TerminalSnapshotHeader,
+    cell_count: usize,
+) -> Result<(), TerminalSnapshotError> {
+    if header.rows == 0
+        || header.rows > MAX_TERMINAL_ROWS
+        || header.cols == 0
+        || header.cols > MAX_TERMINAL_COLS
     {
         return Err(TerminalSnapshotError::InvalidDimensions);
     }
-    if snapshot.cursor_row >= snapshot.rows || snapshot.cursor_col >= snapshot.cols {
+    if header.cursor_row >= header.rows || header.cursor_col >= header.cols {
         return Err(TerminalSnapshotError::InvalidCursor);
     }
-    if snapshot.scroll_offset > snapshot.scrollback_len {
+    if header.scroll_offset > header.scrollback_len {
         return Err(TerminalSnapshotError::InvalidScrollback);
     }
-    let expected = usize::from(snapshot.rows) * usize::from(snapshot.cols);
-    if snapshot.cells.len() != expected {
+    let expected = usize::from(header.rows) * usize::from(header.cols);
+    if cell_count != expected {
         return Err(TerminalSnapshotError::InvalidCellCount);
     }
-    for cell in &snapshot.cells {
-        if cell.attributes & !ATTR_MASK != 0 {
-            return Err(TerminalSnapshotError::InvalidAttributes);
-        }
-        if !matches!(cell.width, 1 | 2) {
-            return Err(TerminalSnapshotError::InvalidWidth);
-        }
-        if cell.grapheme.len() > MAX_TERMINAL_GRAPHEME_BYTES
-            || cell.grapheme.len() > u16::MAX as usize
-        {
-            return Err(TerminalSnapshotError::GraphemeTooLarge);
-        }
+    Ok(())
+}
+
+fn validate_borrowed_cell(cell: TerminalCellRef<'_>) -> Result<(), TerminalSnapshotError> {
+    if cell.attributes & !ATTR_MASK != 0 {
+        return Err(TerminalSnapshotError::InvalidAttributes);
+    }
+    if !matches!(cell.width, 1 | 2) {
+        return Err(TerminalSnapshotError::InvalidWidth);
+    }
+    if cell.grapheme.len() > MAX_TERMINAL_GRAPHEME_BYTES || cell.grapheme.len() > u16::MAX as usize
+    {
+        return Err(TerminalSnapshotError::GraphemeTooLarge);
     }
     Ok(())
 }
@@ -541,6 +634,72 @@ mod tests {
         );
         assert!(capacities.total_owned_bytes <= MAX_TERMINAL_DECODED_OWNED_BYTES);
         assert_eq!(encode_terminal_snapshot(&actual).unwrap(), wire);
+    }
+
+    #[test]
+    fn borrowed_encoder_matches_owned_bytes_without_grapheme_copies() {
+        let expected = sample();
+        let header = TerminalSnapshotHeader::from(&expected);
+        let borrowed = encode_terminal_snapshot_borrowed(header, expected.cells.len(), |index| {
+            expected.cells.get(index).map(TerminalCellRef::from)
+        })
+        .unwrap();
+        assert_eq!(borrowed, encode_terminal_snapshot(&expected).unwrap());
+        let (decoded, _) = decode_terminal_snapshot(&borrowed).unwrap();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn borrowed_encoder_checks_count_and_cell_bounds_before_output() {
+        let expected = sample();
+        assert_eq!(
+            encode_terminal_snapshot_borrowed(
+                TerminalSnapshotHeader::from(&expected),
+                expected.cells.len() - 1,
+                |_| Some(TerminalCellRef::from(&expected.cells[0])),
+            ),
+            Err(TerminalSnapshotError::InvalidCellCount)
+        );
+
+        assert_eq!(
+            encode_terminal_snapshot_borrowed(
+                TerminalSnapshotHeader::from(&expected),
+                expected.cells.len(),
+                |index| {
+                    let mut cell = TerminalCellRef::from(&expected.cells[index]);
+                    if index == 2 {
+                        cell.attributes = 0x100;
+                    }
+                    Some(cell)
+                },
+            ),
+            Err(TerminalSnapshotError::InvalidAttributes)
+        );
+
+        let header = TerminalSnapshotHeader {
+            rows: 256,
+            cols: 512,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_shape: CursorShape::Block,
+            cursor_visible: false,
+            mouse_tracking: false,
+            scrollback_len: 0,
+            scroll_offset: 0,
+        };
+        let large = "x".repeat(MAX_TERMINAL_GRAPHEME_BYTES);
+        assert_eq!(
+            encode_terminal_snapshot_borrowed(header, 256 * 512, |_| {
+                Some(TerminalCellRef {
+                    foreground: TerminalColor::Default,
+                    background: TerminalColor::Default,
+                    attributes: 0,
+                    width: 1,
+                    grapheme: &large,
+                })
+            }),
+            Err(TerminalSnapshotError::MessageTooLarge)
+        );
     }
 
     #[test]
