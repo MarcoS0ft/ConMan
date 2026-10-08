@@ -507,6 +507,15 @@ impl BridgeSender {
         self.try_admit_inner(key, command, None, None)
     }
 
+    pub(crate) fn try_admit_guarded(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        dispatch_guard: DispatchGuard,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        self.try_admit_inner(key, command, None, Some(dispatch_guard))
+    }
+
     pub(crate) fn resolve_idempotency(
         &self,
         auth_session: Uuid,
@@ -1149,7 +1158,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     /// channel reports activity. This turn does not pump the native service or
     /// collect C1 completions; those remain tick-driven. The bounded channels
     /// retain every event while Notify coalesces arbitrarily many wakeups.
-    fn process_wake_turn(&mut self) -> usize {
+    pub(crate) fn process_wake_turn(&mut self) -> usize {
         let mut processed = 0;
         while processed < WAKE_TURN_BUDGET {
             if let Ok(request) = self.ingress.try_recv() {
@@ -2296,6 +2305,48 @@ mod tests {
         );
         let mut backend = ImmediateBackend;
         completion_app.complete_one(&mut backend).unwrap();
+        owner.pump_after(PumpReport::default());
+        let response = accepted.response.try_recv().unwrap();
+        let (_, _, receipt) = response.into_completion().unwrap();
+        receipt.written();
+        owner.process_wake_turn();
+    }
+
+    #[test]
+    fn guarded_external_command_checks_authority_at_owner_dispatch() {
+        let app = LocalApplication::new();
+        let inspect = app.clone();
+        let (sender, mut owner) = bridge_channel(331, app).unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let active_at_dispatch = Arc::clone(&active);
+        let guard = DispatchGuard::new(move || {
+            active_at_dispatch
+                .load(Ordering::Acquire)
+                .then_some(())
+                .ok_or(DispatchFailure::Unauthorized)
+        });
+
+        let mut revoked = sender
+            .try_admit_guarded(key(331, 1), AppCommand::RequestControl, guard.clone())
+            .unwrap();
+        active.store(false, Ordering::Release);
+        owner.process_wake_turn();
+        assert_eq!(inspect.mailbox.borrow().accepted_count(), 0);
+        assert!(matches!(
+            revoked.response.try_recv(),
+            Ok(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::Unauthorized
+            )))
+        ));
+
+        active.store(true, Ordering::Release);
+        let mut accepted = sender
+            .try_admit_guarded(key(331, 2), AppCommand::RequestControl, guard)
+            .unwrap();
+        owner.process_wake_turn();
+        assert_eq!(inspect.mailbox.borrow().accepted_count(), 1);
+        let mut backend = ImmediateBackend;
+        inspect.complete_one(&mut backend).unwrap();
         owner.pump_after(PumpReport::default());
         let response = accepted.response.try_recv().unwrap();
         let (_, _, receipt) = response.into_completion().unwrap();

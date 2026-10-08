@@ -639,6 +639,7 @@ async fn websocket_session(
         return;
     };
     let auth_session_id = authenticated.auth_session_id();
+    let authenticated_socket = authenticated.dispatch_token();
     let Ok(authority) = state.lease.open_socket(auth_session_id) else {
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -842,7 +843,7 @@ async fn websocket_session(
                         if authenticated.touch().is_err() {
                             break;
                         }
-                        if !handle_command_text(&mut socket, &state, &authority, transfer_socket, text.as_bytes()).await {
+                        if !handle_command_text(&mut socket, &state, &authority, &authenticated_socket, transfer_socket, text.as_bytes()).await {
                             break;
                         }
                     }
@@ -902,6 +903,7 @@ async fn handle_command_text(
     socket: &mut WebSocket,
     state: &HttpState,
     authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
     transfer_socket: cm_web_protocol::TransferSocketId,
     input: &[u8],
 ) -> bool {
@@ -1050,18 +1052,18 @@ async fn handle_command_text(
         }
         _ => None,
     };
+    let owner_required = cm_web_protocol::command_requires_owner(&envelope.command);
+    let dispatch_guard = external_dispatch_guard(
+        state.auth.clone(),
+        Arc::clone(&state.lease),
+        authority.auth_session_id,
+        authority.socket_instance,
+        authority.lease_generation,
+        Arc::clone(authenticated_socket),
+        owner_required,
+    );
     let admission = if let Some((id, descriptor)) = idempotency {
-        let auth = state.auth.clone();
-        let lease = Arc::clone(&state.lease);
-        let auth_session_id = authority.auth_session_id;
-        let socket_instance = authority.socket_instance;
-        let expected_generation = authority.lease_generation;
-        let dispatch_guard = DispatchGuard::new(move || {
-            if !auth.is_session_active(auth_session_id) {
-                return Err(DispatchFailure::Unauthorized);
-            }
-            lease.validate_dispatch(auth_session_id, socket_instance, expected_generation)
-        });
+        let query_guard = dispatch_guard.clone();
         match state.bridge.try_admit_mutation(
             key,
             command,
@@ -1077,17 +1079,18 @@ async fn handle_command_text(
             Ok(crate::application_bridge::IdempotentSubmission::Existing(original_request_id)) => {
                 // The bridge key identifies this transport request. The C1
                 // command itself queries the prior accepted mutation.
-                state.bridge.try_admit(
+                state.bridge.try_admit_guarded(
                     key,
                     AppCommand::QueryOutcome {
                         original_request_id,
                     },
+                    query_guard,
                 )
             }
             Err(error) => Err(error),
         }
     } else {
-        state.bridge.try_admit(key, command)
+        state.bridge.try_admit_guarded(key, command, dispatch_guard)
     };
     let mut submission = match admission {
         Ok(value) => value,
@@ -1330,6 +1333,26 @@ fn wire_error(code: cm_web_protocol::WireErrorCode, message: &'static str) -> Er
         retry: code.retry_hint(),
         details: RequiredNullable(None),
     }
+}
+
+fn external_dispatch_guard(
+    auth: AuthManager,
+    lease: Arc<GatewayLease>,
+    auth_session_id: AuthSessionId,
+    socket_instance: u64,
+    expected_generation: u64,
+    socket_live: Arc<std::sync::atomic::AtomicBool>,
+    owner_required: bool,
+) -> DispatchGuard {
+    DispatchGuard::new(move || {
+        if !auth.is_session_active(auth_session_id) || !socket_live.load(Ordering::Acquire) {
+            return Err(DispatchFailure::Unauthorized);
+        }
+        if owner_required {
+            lease.validate_dispatch(auth_session_id, socket_instance, expected_generation)?;
+        }
+        Ok(())
+    })
 }
 
 async fn send_wire_reply(
@@ -1782,6 +1805,90 @@ mod authority_tests {
         );
         let _ = shutdown_tx.send(true);
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_loss_before_owner_dispatch_blocks_external_c1_submission() {
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
+        let session_id = auth
+            .authenticate_http_session(&login.cookie, None, false)
+            .unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        let authority = lease.open_socket(session_id).unwrap();
+        let generation = authority.lease_generation;
+        let socket_instance = authority.socket_instance;
+        let guard = external_dispatch_guard(
+            auth.clone(),
+            Arc::clone(&lease),
+            session_id,
+            socket_instance,
+            generation,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            true,
+        );
+
+        let application = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
+        let observed = Rc::clone(&application.0);
+        let (bridge, mut owner) =
+            crate::application_bridge::bridge_channel(93, application).unwrap();
+        let mut submission = bridge
+            .try_admit_guarded(
+                crate::application_bridge::RequestOwnerKey::wire(
+                    93,
+                    socket_instance,
+                    session_id,
+                    generation,
+                    Uuid::from_u128(1),
+                ),
+                AppCommand::RequestControl,
+                guard,
+            )
+            .unwrap();
+        drop(authority);
+        owner.process_wake_turn();
+
+        assert_eq!(observed.borrow().accepted_count(), 0);
+        assert!(matches!(
+            submission.response.try_recv(),
+            Ok(crate::application_bridge::BridgeResponse::Rejected(
+                crate::application_bridge::Rejection::Dispatch(DispatchFailure::StaleSession)
+            ))
+        ));
+
+        let mut revoked = bridge
+            .try_admit_guarded(
+                crate::application_bridge::RequestOwnerKey::wire(
+                    93,
+                    socket_instance,
+                    session_id,
+                    generation,
+                    Uuid::from_u128(2),
+                ),
+                AppCommand::RequestControl,
+                external_dispatch_guard(
+                    auth.clone(),
+                    Arc::clone(&lease),
+                    session_id,
+                    socket_instance,
+                    generation,
+                    Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    true,
+                ),
+            )
+            .unwrap();
+        auth.revoke_all(crate::auth::RevocationReason::Logout);
+        owner.process_wake_turn();
+        assert_eq!(observed.borrow().accepted_count(), 0);
+        assert!(matches!(
+            revoked.response.try_recv(),
+            Ok(crate::application_bridge::BridgeResponse::Rejected(
+                crate::application_bridge::Rejection::Dispatch(DispatchFailure::Unauthorized)
+            ))
+        ));
     }
 
     fn identity(value: u128) -> AuthSessionId {

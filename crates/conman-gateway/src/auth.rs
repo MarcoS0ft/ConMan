@@ -3,7 +3,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -602,6 +602,7 @@ impl PendingWebSocket {
             cookie: self.cookie.clone(),
             session_id,
             revocation,
+            dispatch_live: Arc::new(AtomicBool::new(true)),
             slot_reserved: true,
         })
     }
@@ -628,6 +629,7 @@ pub struct AuthenticatedWebSocket {
     cookie: OpaqueToken,
     session_id: AuthSessionId,
     revocation: watch::Receiver<Option<RevocationReason>>,
+    dispatch_live: Arc<AtomicBool>,
     slot_reserved: bool,
 }
 
@@ -640,6 +642,10 @@ impl fmt::Debug for AuthenticatedWebSocket {
 impl AuthenticatedWebSocket {
     pub(crate) fn auth_session_id(&self) -> AuthSessionId {
         self.session_id
+    }
+
+    pub(crate) fn dispatch_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dispatch_live)
     }
     pub fn session_revoked(&self) -> Option<RevocationReason> {
         *self.revocation.borrow()
@@ -717,6 +723,7 @@ impl AuthSessionId {
 
 impl Drop for AuthenticatedWebSocket {
     fn drop(&mut self) {
+        self.dispatch_live.store(false, Ordering::Release);
         if self.slot_reserved {
             decrement_websocket_slots(&self.inner);
             self.slot_reserved = false;
