@@ -119,6 +119,7 @@ pub(crate) struct UiState {
     pub desired_preferences: Option<GatewayPreferences>,
     pub next_order_plan_generation: u64,
     pub ordering_plan: Option<WorkspaceReorderPlan>,
+    pub sessions: super::sessions::SessionUiState,
 }
 
 pub(crate) type SharedUiState = Rc<RefCell<UiState>>;
@@ -152,6 +153,7 @@ impl UiState {
             desired_preferences: None,
             next_order_plan_generation: 0,
             ordering_plan: None,
+            sessions: super::sessions::SessionUiState::default(),
         }
     }
 }

@@ -43,6 +43,9 @@ pub(super) fn handle_completion(
     result: Result<AppResult, AppError>,
     preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
+    if super::sessions::handle_completion(ui, shared, request_id, &result) {
+        return;
+    }
     let action = shared.borrow_mut().pending.remove(&request_id);
     let Some(action) = action else { return };
     // Keep the query wrapper until its result is classified. It carries the
@@ -786,6 +789,9 @@ fn handle_notification(
     shared: &super::SharedUiState,
     notification: AppNotification,
 ) {
+    if super::sessions::handle_notification(ui, shared, &notification) {
+        return;
+    }
     match notification {
         AppNotification::ControlChanged { control } => {
             let writable = {

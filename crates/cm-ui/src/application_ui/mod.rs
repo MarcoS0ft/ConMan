@@ -13,6 +13,7 @@ use crate::{AppWindow, BuildIdentity, ToastEntry};
 
 mod events;
 mod preferences;
+mod sessions;
 mod state;
 mod workspace;
 
@@ -105,6 +106,7 @@ pub fn attach_application_ui(
     window.set_workspace_writable(false);
     window.set_workspace_load_error(SharedString::default());
     window.set_workspace_refresh_required(false);
+    sessions::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
     preferences::wire_preferences(window, &state);
@@ -244,6 +246,9 @@ impl ApplicationUiController {
             &self._ui,
             self.preferences_observer.as_deref(),
         );
+        if let Some(ui) = self._ui.upgrade() {
+            sessions::expire_challenge(&ui, &self.state);
+        }
     }
 
     /// Current revision, useful to diagnostics and focused controller tests.
