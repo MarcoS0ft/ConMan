@@ -628,20 +628,13 @@ async fn websocket_session(
     let request = match parse_ws_authenticate(text.as_bytes(), state.package.build_id()) {
         Ok(value) => value,
         Err(_) => {
-            let _ = socket
-                .send(Message::Text(
-                    serde_json::to_string(&AuthFailureDto {
-                        code: AuthFailureCodeDto::AuthFailed,
-                    })
-                    .unwrap_or_else(|_| "{}".into())
-                    .into(),
-                ))
-                .await;
+            let _ = send_auth_failure(&mut socket).await;
             return;
         }
     };
     let ticket = request.ticket.into_zeroizing();
     let Ok(mut authenticated) = pending.authenticate(&ticket) else {
+        let _ = send_auth_failure(&mut socket).await;
         return;
     };
     let auth_session_id = authenticated.auth_session_id();
@@ -830,17 +823,31 @@ async fn websocket_session(
 }
 
 async fn send_auth_failure(socket: &mut WebSocket) -> Result<(), ()> {
-    let text = encode_json_bounded(
+    socket
+        .send(Message::Text(auth_failure_text()?.into()))
+        .await
+        .map_err(|_| ())?;
+    socket
+        .send(authentication_policy_close())
+        .await
+        .map_err(|_| ())
+}
+
+fn auth_failure_text() -> Result<String, ()> {
+    encode_json_bounded(
         &AuthFailureDto {
             code: AuthFailureCodeDto::AuthFailed,
         },
         cm_web_protocol::MAX_CONTROL_JSON_BYTES,
     )
-    .ok_or(())?;
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|_| ())
+    .ok_or(())
+}
+
+fn authentication_policy_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: 1008,
+        reason: "authentication failed".into(),
+    }))
 }
 
 async fn handle_command_text(
@@ -1631,6 +1638,20 @@ mod authority_tests {
 
     fn identity(value: u128) -> AuthSessionId {
         AuthSessionId::from_uuid(Uuid::from_u128(value))
+    }
+
+    #[test]
+    fn websocket_authentication_rejection_is_generic_and_uses_policy_close() {
+        let text = auth_failure_text().expect("bounded auth failure");
+        let dto: AuthFailureDto = serde_json::from_str(&text).expect("auth failure DTO");
+        assert_eq!(dto.code, AuthFailureCodeDto::AuthFailed);
+        match authentication_policy_close() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1008);
+                assert_eq!(frame.reason, "authentication failed");
+            }
+            other => panic!("unexpected authentication close frame: {other:?}"),
+        }
     }
 
     #[test]
