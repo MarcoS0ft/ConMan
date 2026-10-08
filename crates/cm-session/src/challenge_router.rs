@@ -487,7 +487,7 @@ impl SessionChallengeRouter {
     ) -> Option<DriverReply> {
         let remaining = expires_at_ms.saturating_sub(inner.clock.now_ms());
         if remaining == 0 {
-            return None;
+            return SessionChallengeRouter::expire_waiter(inner, id, reply_rx);
         }
         match reply_rx.recv_timeout(Duration::from_millis(remaining)) {
             Ok(reply) => Some(reply),
@@ -686,6 +686,18 @@ mod tests {
                 0
             } else {
                 SESSION_CHALLENGE_TTL_MS
+            }
+        }
+    }
+
+    struct CrossesDuringFollowupClock(AtomicU64);
+
+    impl ChallengeClock for CrossesDuringFollowupClock {
+        fn now_ms(&self) -> u64 {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => 0,
+                1 | 2 => SESSION_CHALLENGE_TTL_MS - 1,
+                _ => SESSION_CHALLENGE_TTL_MS,
             }
         }
     }
@@ -1018,6 +1030,66 @@ mod tests {
             completed_before_close,
             "driver waited after its absolute challenge deadline"
         );
+    }
+
+    #[test]
+    fn deadline_crossing_in_followup_wait_clears_active_and_allows_next_challenge() {
+        let router = SessionChallengeRouter::new(
+            SessionId(9),
+            3,
+            Arc::new(ChallengeIdAllocator::default()),
+            Arc::new(CrossesDuringFollowupClock(AtomicU64::new(0))),
+        );
+        let verifier = router.host_key_verifier();
+        let first = thread::spawn(move || verifier.decide(&host_info()));
+        assert_eq!(first.join().unwrap(), HostKeyDecision::Reject);
+
+        // The expired request may still be queued if the owner did not poll
+        // during the deadline race. Drain that inert DTO before issuing the
+        // next challenge through the one-slot request channel.
+        assert!(router.try_take_pending().is_none());
+
+        let verifier = router.host_key_verifier();
+        let second = thread::spawn(move || verifier.decide(&host_info()));
+        let challenge = wait_for_challenge(&router);
+        assert_eq!(challenge.challenge_id, ChallengeId(2));
+        respond(&router, &challenge, ChallengeResponse::AcceptSshHostKey).unwrap();
+        assert_eq!(second.join().unwrap(), HostKeyDecision::Accept);
+    }
+
+    #[test]
+    fn expiry_cleanup_preserves_a_response_already_queued_before_deadline() {
+        let (router, _) = router();
+        let id = ChallengeId(42);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let mut state = router
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.issued_count = 1;
+            state.active = Some(ActiveChallenge {
+                id,
+                expires_at_ms: SESSION_CHALLENGE_TTL_MS,
+                expected: ExpectedResponse::HostKey,
+                dto: None,
+                reply: reply_tx,
+            });
+        }
+        router
+            .respond(AppCommand::RespondChallenge {
+                session_id: router.session_id(),
+                session_generation: router.session_generation(),
+                challenge_id: id,
+                response: ChallengeResponse::AcceptSshHostKey,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            SessionChallengeRouter::expire_waiter(&router.inner, id, &reply_rx),
+            Some(DriverReply::HostKey(HostKeyDecision::Accept))
+        ));
     }
 
     #[test]
