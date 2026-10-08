@@ -138,3 +138,33 @@ export function secureSocketUrl(pageUrl) {
 export function authenticateMessage(ticket, manifest) {
   return JSON.stringify({ ticket, build_id: manifest.build_id, schema: manifest.schema });
 }
+
+// The mounted Slint canvas and its controller belong to one authenticated
+// socket. Once that socket closes, keep the page on the visible shell and
+// require a reload before a new authentication lifecycle can be created.
+export function handleAuthenticatedDisconnect({
+  wasmApplication,
+  windowObject,
+  documentElement,
+  startup,
+  status,
+  detail,
+  reloadButton,
+  loginForm,
+  canvas,
+}) {
+  try {
+    wasmApplication.socket_closed();
+  } catch {
+    // The transport is already terminal; the page still fails closed.
+  }
+  windowObject.__conmanWireSocket = undefined;
+  documentElement.dataset.browserState = "disconnected";
+  startup.hidden = false;
+  status.textContent = "Gateway connection closed.";
+  detail.textContent = "Reload the application to sign in again. Accepted changes are never replayed.";
+  reloadButton.hidden = false;
+  loginForm.hidden = true;
+  canvas.inert = true;
+  canvas.setAttribute("aria-hidden", "true");
+}

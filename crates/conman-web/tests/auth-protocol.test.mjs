@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   authenticateMessage,
+  handleAuthenticatedDisconnect,
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
@@ -76,4 +77,36 @@ test("secure socket URL stays same-origin and ticket is carried only in the firs
   assert.deepEqual(message, { ticket, build_id: manifest.build_id, schema: manifest.schema });
   assert.equal(socket.search, "");
   assert.equal(socket.href.includes(ticket), false);
+});
+
+test("authenticated disconnect shows the shell, disables the canvas, and requires reload", () => {
+  const attributes = new Map();
+  let socketClosedCalls = 0;
+  const ui = {
+    wasmApplication: { socket_closed() { socketClosedCalls += 1; } },
+    windowObject: { __conmanWireSocket: {} },
+    documentElement: { dataset: {} },
+    startup: { hidden: true },
+    status: { textContent: "" },
+    detail: { textContent: "" },
+    reloadButton: { hidden: true },
+    loginForm: { hidden: true },
+    canvas: {
+      inert: false,
+      setAttribute(name, value) { attributes.set(name, value); },
+    },
+  };
+
+  handleAuthenticatedDisconnect(ui);
+
+  assert.equal(socketClosedCalls, 1);
+  assert.equal(ui.windowObject.__conmanWireSocket, undefined);
+  assert.equal(ui.documentElement.dataset.browserState, "disconnected");
+  assert.equal(ui.startup.hidden, false);
+  assert.equal(ui.status.textContent, "Gateway connection closed.");
+  assert.match(ui.detail.textContent, /Reload the application/);
+  assert.equal(ui.reloadButton.hidden, false);
+  assert.equal(ui.loginForm.hidden, true);
+  assert.equal(ui.canvas.inert, true);
+  assert.equal(attributes.get("aria-hidden"), "true");
 });

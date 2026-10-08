@@ -1,5 +1,6 @@
 import {
   authenticateMessage,
+  handleAuthenticatedDisconnect,
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
@@ -235,14 +236,17 @@ async function authenticate(manifest) {
         clearTimeout(connectTimer);
         clearTimeout(firstMessageTimer);
         if (authenticated) {
-          wasmApplication.socket_closed();
-          window.__conmanWireSocket = undefined;
-          document.documentElement.dataset.browserState = "disconnected";
-          statusNode.textContent = "Gateway connection closed.";
-          detailNode.textContent = "Sign in again to reconnect. Accepted changes are never replayed.";
-          loginForm.hidden = false;
-          loginButton.disabled = false;
-          passwordNode.focus();
+          handleAuthenticatedDisconnect({
+            wasmApplication,
+            windowObject: window,
+            documentElement: document.documentElement,
+            startup: document.querySelector("#browser-startup"),
+            status: statusNode,
+            detail: detailNode,
+            reloadButton,
+            loginForm,
+            canvas: document.querySelector("#canvas"),
+          });
         } else {
           reject(new Error("Gateway authentication failed. Check the gateway and try again."));
         }
