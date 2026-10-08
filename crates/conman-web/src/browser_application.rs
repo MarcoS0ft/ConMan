@@ -48,9 +48,10 @@ struct PendingRequest {
     outcome_for: Option<RequestId>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingWorkspace {
     local_id: RequestId,
+    wire_id: CanonicalUuid,
     expected_revision: WorkspaceRevision,
 }
 
@@ -141,12 +142,16 @@ impl BrowserApplication {
             .workspace_transfers
             .remove(transfer.transfer_id())
             .ok_or(WireAdapterError::UnknownTransfer)?;
-        if transfer.request_id().is_none() {
+        if transfer.request_id() != Some(&pending.wire_id) {
             return Err(WireAdapterError::InvalidTransfer);
         }
         let snapshot: cm_web_protocol::WorkspaceSnapshotPayload =
             parse_strict(transfer.as_bytes()).map_err(|_| WireAdapterError::InvalidTransfer)?;
-        if snapshot.workspace.revision.0 != pending.expected_revision.0 {
+        if !workspace_transfer_matches(
+            &pending,
+            transfer.request_id(),
+            WorkspaceRevision(snapshot.workspace.revision.0),
+        ) {
             return Err(WireAdapterError::InvalidTransfer);
         }
         let workspace = application_mapping::wire_workspace_to_c1(snapshot.workspace)
@@ -219,6 +224,7 @@ impl BrowserApplication {
                 transfer_id,
                 PendingWorkspace {
                     local_id: pending.local_id,
+                    wire_id: reply.request_id.clone(),
                     expected_revision: WorkspaceRevision(revision.0),
                 },
             );
@@ -907,6 +913,14 @@ fn secret_ref_id(reference: CredentialRefDto) -> cm_core::SecretRefId {
     }
 }
 
+fn workspace_transfer_matches(
+    pending: &PendingWorkspace,
+    request_id: Option<&CanonicalUuid>,
+    revision: WorkspaceRevision,
+) -> bool {
+    request_id == Some(&pending.wire_id) && revision == pending.expected_revision
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -919,7 +933,10 @@ mod tests {
         ErrorDto, RequiredNullable, RetryHint, SecretOwnerDto, SecretPurposeDto, WireErrorCode,
     };
 
-    use super::{MAX_PENDING, WireAdapterError, map_error, secret_ref_id, wire_command};
+    use super::{
+        MAX_PENDING, PendingWorkspace, WireAdapterError, map_error, secret_ref_id, wire_command,
+        workspace_transfer_matches,
+    };
 
     fn idempotency_id() -> CanonicalUuid {
         serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap()
@@ -1028,6 +1045,37 @@ mod tests {
                 id: cm_core::ConnectionId::new(7),
                 purpose: cm_core::CredentialPurpose::SshKey,
             }]
+        ));
+    }
+
+    #[test]
+    fn workspace_transfer_requires_the_exact_request_and_revision() {
+        let expected = idempotency_id();
+        let wrong = serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        let pending = PendingWorkspace {
+            local_id: request_id(),
+            wire_id: expected.clone(),
+            expected_revision: WorkspaceRevision(42),
+        };
+        assert!(workspace_transfer_matches(
+            &pending,
+            Some(&expected),
+            WorkspaceRevision(42)
+        ));
+        assert!(!workspace_transfer_matches(
+            &pending,
+            Some(&wrong),
+            WorkspaceRevision(42)
+        ));
+        assert!(!workspace_transfer_matches(
+            &pending,
+            Some(&expected),
+            WorkspaceRevision(43)
+        ));
+        assert!(!workspace_transfer_matches(
+            &pending,
+            None,
+            WorkspaceRevision(42)
         ));
     }
 }
