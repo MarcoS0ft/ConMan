@@ -202,15 +202,13 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         if let Some(app) = terminal_app.as_ref()
             && matches!(header.record_type, BinaryRecordType::Data { .. })
             && header.chunk_index == 0
-        {
-            if app
+            && app
                 .reserve_terminal_payload(&header.transfer_id, header.total_bytes as usize)
                 .is_err()
-            {
-                app.close_terminal_transfers();
-                transport.close();
-                return Err(js_error("The terminal stream budget is exhausted."));
-            }
+        {
+            app.close_terminal_transfers();
+            transport.close();
+            return Err(js_error("The terminal stream budget is exhausted."));
         }
         let progress_result = runtime.transfers.borrow_mut().receive_binary(
             runtime.socket,
