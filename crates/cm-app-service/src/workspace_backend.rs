@@ -156,6 +156,10 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
     }
 
     fn handle_notification_overflow(&mut self, _overflow: cm_core::application::CriticalOverflow) {}
+
+    fn fail_closed_notification_overflow(&mut self) {
+        // G2c-A has no live session or challenge provider to cancel.
+    }
 }
 
 impl WorkspaceCommandBackend {

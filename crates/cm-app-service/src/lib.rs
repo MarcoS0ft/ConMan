@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
     ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationFailureKind,
-    ApplicationMailbox, CriticalOverflow, NotificationBudget, NotificationDelivery,
+    ApplicationMailbox, CriticalOverflowSignals, NotificationBudget, NotificationDelivery,
     NotificationError, RequestId, ResultClass, SubmitError,
 };
 use cm_platform::WorkspaceGuard;
@@ -48,6 +49,10 @@ pub trait NativeCommandBackend: Send + 'static {
     /// Apply the frozen overflow action to the exact owner generation. This
     /// callback must be nonblocking and idempotent.
     fn handle_notification_overflow(&mut self, overflow: cm_core::application::CriticalOverflow);
+
+    /// Fail closed if exact overflow events could not be retained. Backends
+    /// must cancel or fail every active session/challenge owner.
+    fn fail_closed_notification_overflow(&mut self);
 }
 
 /// Error reported while constructing a backend with workspace ownership held.
@@ -224,8 +229,7 @@ pub struct NativeApplicationService {
     dispatch_tx: Option<SyncSender<WorkItem>>,
     completion_rx: Receiver<Completion>,
     notification_rx: Receiver<NotificationDelivery>,
-    overflow_tx: SyncSender<CriticalOverflow>,
-    overflow_notice_rx: Receiver<CriticalOverflow>,
+    overflow_signals: Arc<CriticalOverflowSignals>,
     worker: Option<JoinHandle<()>>,
     stopping: bool,
     failure_handled: bool,
@@ -257,9 +261,9 @@ impl NativeApplicationService {
         let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (completion_tx, completion_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (notification_tx, notification_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let (overflow_tx, overflow_rx) = mpsc::sync_channel(8);
-        let (overflow_notice_tx, overflow_notice_rx) = mpsc::sync_channel(8);
+        let overflow_signals = Arc::new(CriticalOverflowSignals::new());
         let worker_budget = notification_budget.clone();
+        let worker_overflow_signals = Arc::clone(&overflow_signals);
         let worker = thread::Builder::new()
             .name("conman-app-service".to_owned())
             .spawn(move || {
@@ -269,8 +273,7 @@ impl NativeApplicationService {
                     completion_tx,
                     notification_tx,
                     worker_budget,
-                    overflow_rx,
-                    overflow_notice_tx,
+                    worker_overflow_signals,
                 )
             })
             .map_err(ServiceStartError::Worker)?;
@@ -280,8 +283,7 @@ impl NativeApplicationService {
             dispatch_tx: Some(dispatch_tx),
             completion_rx,
             notification_rx,
-            overflow_tx,
-            overflow_notice_rx,
+            overflow_signals,
             worker: Some(worker),
             stopping: false,
             failure_handled: false,
@@ -418,7 +420,7 @@ impl NativeApplicationService {
                     if let Err(NotificationError::CriticalOverflow(overflow)) =
                         self.shared.borrow_mut().mailbox.enqueue_delivery(delivery)
                     {
-                        let _ = self.overflow_tx.try_send(overflow);
+                        self.overflow_signals.signal_worker(overflow);
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
@@ -430,8 +432,26 @@ impl NativeApplicationService {
     fn drain_overflow_notices(&mut self, budget: &mut usize, quota: usize) -> usize {
         let mut used = 0;
         while *budget > 0 && used < quota {
-            match self.overflow_notice_rx.try_recv() {
-                Ok(overflow) => {
+            let Some(batch) = self.overflow_signals.take_owner() else {
+                break;
+            };
+            if batch.fail_closed {
+                let mut shared = self.shared.borrow_mut();
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::ApplicationFailure {
+                        reason: ApplicationFailureKind::NotificationOverflow,
+                    });
+                *budget -= 1;
+                used += 1;
+            }
+            let mut over_budget = false;
+            for overflow in batch.events.into_iter().flatten() {
+                if *budget == 0 || used >= quota {
+                    over_budget = true;
+                    break;
+                }
+                {
                     *budget -= 1;
                     used += 1;
                     let mut shared = self.shared.borrow_mut();
@@ -443,7 +463,17 @@ impl NativeApplicationService {
                         );
                     }
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+            if over_budget {
+                let _ = self.shared.borrow_mut().mailbox.enqueue_notification(
+                    AppNotification::ApplicationFailure {
+                        reason: ApplicationFailureKind::NotificationOverflow,
+                    },
+                );
+                break;
+            }
+            if batch.events.iter().all(Option::is_none) {
+                break;
             }
         }
         used
@@ -626,8 +656,7 @@ fn worker_main<B: NativeCommandBackend>(
     completion_tx: SyncSender<Completion>,
     notification_tx: SyncSender<NotificationDelivery>,
     notification_budget: NotificationBudget,
-    overflow_rx: Receiver<CriticalOverflow>,
-    overflow_notice_tx: SyncSender<CriticalOverflow>,
+    overflow_signals: Arc<CriticalOverflowSignals>,
 ) {
     loop {
         match dispatch_rx.recv_timeout(std::time::Duration::from_millis(16)) {
@@ -655,8 +684,13 @@ fn worker_main<B: NativeCommandBackend>(
             .backend
             .as_mut()
             .expect("backend lives through worker loop");
-        while let Ok(overflow) = overflow_rx.try_recv() {
-            backend.handle_notification_overflow(overflow);
+        if let Some(batch) = overflow_signals.take_worker() {
+            if batch.fail_closed {
+                backend.fail_closed_notification_overflow();
+            }
+            for overflow in batch.events.into_iter().flatten() {
+                backend.handle_notification_overflow(overflow);
+            }
         }
         if let Some(notification) = backend.try_recv_notification() {
             match notification_budget.prepare(notification) {
@@ -665,13 +699,13 @@ fn worker_main<B: NativeCommandBackend>(
                     Err(TrySendError::Full(delivery) | TrySendError::Disconnected(delivery)) => {
                         if let Some(overflow) = delivery.critical_overflow() {
                             backend.handle_notification_overflow(overflow);
-                            let _ = overflow_notice_tx.try_send(overflow);
+                            overflow_signals.signal_owner(overflow);
                         }
                     }
                 },
                 Err(cm_core::application::NotificationError::CriticalOverflow(overflow)) => {
                     backend.handle_notification_overflow(overflow);
-                    let _ = overflow_notice_tx.try_send(overflow);
+                    overflow_signals.signal_owner(overflow);
                 }
                 Err(cm_core::application::NotificationError::ResourceLimit) => {}
             }
@@ -684,7 +718,7 @@ fn worker_main<B: NativeCommandBackend>(
 mod tests {
     use super::*;
     use cm_core::application::{
-        Capability, ImportFormat, SearchCursor, SearchDirection, SessionId,
+        Capability, CriticalOverflow, ImportFormat, SearchCursor, SearchDirection, SessionId,
     };
     use cm_platform::WorkspaceLockError;
     use std::path::{Path, PathBuf};
@@ -739,10 +773,47 @@ mod tests {
             _overflow: cm_core::application::CriticalOverflow,
         ) {
         }
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     struct NotificationBackend {
         pending: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum OverflowCall {
+        Exact(CriticalOverflow),
+        FailClosed,
+    }
+
+    struct BlockedOverflowBackend {
+        started: SyncSender<()>,
+        release: Receiver<()>,
+        calls: SyncSender<OverflowCall>,
+    }
+
+    impl NativeCommandBackend for BlockedOverflowBackend {
+        fn execute(
+            &mut self,
+            _request_id: RequestId,
+            _command: AppCommand,
+        ) -> Result<AppResult, AppError> {
+            self.started.send(()).unwrap();
+            self.release.recv().unwrap();
+            Ok(AppResult::SessionClosed)
+        }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+            let _ = self.calls.try_send(OverflowCall::Exact(overflow));
+        }
+
+        fn fail_closed_notification_overflow(&mut self) {
+            let _ = self.calls.try_send(OverflowCall::FailClosed);
+        }
     }
 
     impl NativeCommandBackend for NotificationBackend {
@@ -765,6 +836,7 @@ mod tests {
         }
 
         fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     #[test]
@@ -805,6 +877,63 @@ mod tests {
         assert!(completed && notified);
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_latch_retains_overflow_while_backend_is_busy_and_fails_closed_at_capacity() {
+        let workspace = TempDir::new();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (calls_tx, calls_rx) = mpsc::sync_channel(16);
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            move || {
+                Ok(BlockedOverflowBackend {
+                    started: started_tx,
+                    release: release_rx,
+                    calls: calls_tx,
+                })
+            },
+        )
+        .unwrap();
+        service.application().submit(request_control()).unwrap();
+        service.pump();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        for id in 0..=cm_core::application::CRITICAL_OVERFLOW_SLOTS {
+            service.overflow_signals.signal_worker(CriticalOverflow {
+                session_id: SessionId(id as u64),
+                generation: 1,
+                action: cm_core::application::OverflowAction::CancelSession,
+            });
+        }
+        release_tx.send(()).unwrap();
+
+        let mut exact = Vec::new();
+        let mut fail_closed = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while exact.len() < cm_core::application::CRITICAL_OVERFLOW_SLOTS || !fail_closed {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not drain overflow latch"
+            );
+            match calls_rx.recv_timeout(Duration::from_millis(50)).unwrap() {
+                OverflowCall::Exact(overflow) => exact.push(overflow),
+                OverflowCall::FailClosed => fail_closed = true,
+            }
+        }
+        exact.sort_by_key(|overflow| overflow.session_id.0);
+        assert_eq!(exact.len(), cm_core::application::CRITICAL_OVERFLOW_SLOTS);
+        assert_eq!(exact[0].session_id, SessionId(0));
+        assert_eq!(exact[7].session_id, SessionId(7));
+        assert!(fail_closed);
+        service.begin_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service.poll_shutdown() == ShutdownProgress::Running {
+            assert!(Instant::now() < deadline, "worker did not stop");
+            thread::sleep(Duration::from_millis(1));
+        }
         service.finish_shutdown().unwrap();
     }
 
@@ -953,6 +1082,7 @@ mod tests {
             _overflow: cm_core::application::CriticalOverflow,
         ) {
         }
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     impl Drop for DropOrderBackend {
@@ -1156,6 +1286,7 @@ mod tests {
             _overflow: cm_core::application::CriticalOverflow,
         ) {
         }
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     #[test]
@@ -1233,6 +1364,7 @@ mod tests {
             _overflow: cm_core::application::CriticalOverflow,
         ) {
         }
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     #[test]
@@ -1326,6 +1458,7 @@ mod tests {
             _overflow: cm_core::application::CriticalOverflow,
         ) {
         }
+        fn fail_closed_notification_overflow(&mut self) {}
     }
 
     impl Drop for BlockingBackend {

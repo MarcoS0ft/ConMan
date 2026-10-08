@@ -7,11 +7,14 @@ pub use snapshot::{
     WorkspaceResultOverhead, WorkspaceSnapshotBuilder,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     marker::PhantomData,
     num::NonZeroU64,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
@@ -574,6 +577,13 @@ struct NotificationBudgetState {
     records: usize,
     record_limit: usize,
     allocations: HashMap<usize, (usize, usize)>,
+    reserved_deliveries: HashSet<ReservedDeliveryKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ReservedDeliveryKey {
+    Session(SessionId),
+    Global,
 }
 
 impl Default for NotificationBudget {
@@ -599,6 +609,7 @@ impl NotificationBudget {
                 records: 0,
                 record_limit,
                 allocations: HashMap::with_capacity(512),
+                reserved_deliveries: HashSet::with_capacity(9),
             })),
         }
     }
@@ -662,12 +673,25 @@ impl NotificationBudget {
                 owned,
                 allocation,
                 record_charged: true,
+                reserved_key: None,
             },
         })
     }
 
-    fn reserved_delivery(&self, notification: AppNotification) -> NotificationDelivery {
-        NotificationDelivery {
+    fn reserved_delivery(
+        &self,
+        key: ReservedDeliveryKey,
+        notification: AppNotification,
+    ) -> Result<NotificationDelivery, NotificationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NotificationError::ResourceLimit)?;
+        if !state.reserved_deliveries.insert(key) {
+            return Err(NotificationError::ResourceLimit);
+        }
+        drop(state);
+        Ok(NotificationDelivery {
             critical_overflow: critical_overflow_for(&notification),
             notification,
             _credit: NotificationCredit {
@@ -675,8 +699,9 @@ impl NotificationBudget {
                 owned: 0,
                 allocation: None,
                 record_charged: false,
+                reserved_key: Some(key),
             },
-        }
+        })
     }
 
     #[must_use]
@@ -700,6 +725,7 @@ struct NotificationCredit {
     owned: usize,
     allocation: Option<(usize, usize)>,
     record_charged: bool,
+    reserved_key: Option<ReservedDeliveryKey>,
 }
 
 impl Drop for NotificationCredit {
@@ -710,6 +736,9 @@ impl Drop for NotificationCredit {
         state.bytes = state.bytes.saturating_sub(self.owned);
         if self.record_charged {
             state.records = state.records.saturating_sub(1);
+        }
+        if let Some(key) = self.reserved_key {
+            state.reserved_deliveries.remove(&key);
         }
         if let Some((ptr, _)) = self.allocation {
             let released = if let Some((refs, bytes)) = state.allocations.get_mut(&ptr) {
@@ -881,6 +910,122 @@ pub struct CriticalOverflow {
     pub session_id: SessionId,
     pub generation: u64,
     pub action: OverflowAction,
+}
+
+pub const CRITICAL_OVERFLOW_SLOTS: usize = 8;
+
+/// Durable bounded signals between the worker and owner threads.
+///
+/// Each direction has eight exact session slots. Contention, poisoning, or a
+/// ninth distinct event sets a sticky fail-closed bit rather than dropping the
+/// fact that notification delivery failed.
+#[derive(Debug, Default)]
+pub struct CriticalOverflowSignals {
+    worker: OverflowSignalLane,
+    owner: OverflowSignalLane,
+}
+
+impl CriticalOverflowSignals {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record work for the worker's provider-cancellation callback.
+    pub fn signal_worker(&self, overflow: CriticalOverflow) {
+        self.worker.record(overflow);
+    }
+
+    /// Record a worker-side failure for the owner to expose as a C1 marker.
+    pub fn signal_owner(&self, overflow: CriticalOverflow) {
+        self.owner.record(overflow);
+    }
+
+    /// Take a bounded batch for worker cancellation. A fail-closed result
+    /// means the backend must cancel/fail every active provider.
+    pub fn take_worker(&self) -> Option<OverflowSignalBatch> {
+        self.worker.take()
+    }
+
+    /// Take a bounded batch for C1 marker delivery. A fail-closed result
+    /// means the owner must latch the global NotificationOverflow marker.
+    pub fn take_owner(&self) -> Option<OverflowSignalBatch> {
+        self.owner.take()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverflowSignalBatch {
+    pub events: [Option<CriticalOverflow>; CRITICAL_OVERFLOW_SLOTS],
+    pub fail_closed: bool,
+}
+
+#[derive(Debug)]
+struct OverflowSignalLane {
+    events: Mutex<[Option<CriticalOverflow>; CRITICAL_OVERFLOW_SLOTS]>,
+    fail_closed: AtomicBool,
+}
+
+impl Default for OverflowSignalLane {
+    fn default() -> Self {
+        Self {
+            events: Mutex::new([None; CRITICAL_OVERFLOW_SLOTS]),
+            fail_closed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl OverflowSignalLane {
+    fn record(&self, overflow: CriticalOverflow) {
+        let mut events = match self.events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
+                self.fail_closed.store(true, Ordering::Release);
+                return;
+            }
+        };
+        if let Some(current) = events
+            .iter_mut()
+            .flatten()
+            .find(|current| current.session_id == overflow.session_id)
+        {
+            if overflow.generation > current.generation {
+                *current = overflow;
+            } else if overflow.generation == current.generation && overflow.action > current.action
+            {
+                current.action = overflow.action;
+            }
+            return;
+        }
+        if let Some(slot) = events.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(overflow);
+        } else {
+            self.fail_closed.store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self) -> Option<OverflowSignalBatch> {
+        let mut events = match self.events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => {
+                return self.fail_closed.swap(false, Ordering::AcqRel).then_some(
+                    OverflowSignalBatch {
+                        events: [None; CRITICAL_OVERFLOW_SLOTS],
+                        fail_closed: true,
+                    },
+                );
+            }
+        };
+        let pending = events.iter().any(Option::is_some);
+        let fail_closed = self.fail_closed.swap(false, Ordering::AcqRel);
+        if !pending && !fail_closed {
+            return None;
+        }
+        Some(OverflowSignalBatch {
+            events: std::mem::replace(&mut *events, [None; CRITICAL_OVERFLOW_SLOTS]),
+            fail_closed,
+        })
+    }
 }
 
 /// Non-secret identity used by bounded reconciliation reports.
@@ -1315,14 +1460,21 @@ impl ApplicationMailbox {
                     session_generation: marker.generation,
                 },
             };
-            let delivery = self.notification_budget.reserved_delivery(notification);
+            let delivery = self
+                .notification_budget
+                .reserved_delivery(ReservedDeliveryKey::Session(id), notification)
+                .ok()?;
             let _ = self.try_recv();
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
         if let Some(reason) = self.global_failure {
             let delivery = self
                 .notification_budget
-                .reserved_delivery(AppNotification::ApplicationFailure { reason });
+                .reserved_delivery(
+                    ReservedDeliveryKey::Global,
+                    AppNotification::ApplicationFailure { reason },
+                )
+                .ok()?;
             let _ = self.try_recv();
             return Some(ApplicationDeliveryEvent::Notification(delivery));
         }
@@ -2064,6 +2216,124 @@ mod tests {
             Some(ApplicationDeliveryEvent::Notification(_))
         ));
         assert_eq!(budget.retained_records(), NOTIFICATION_DELIVERY_RECORDS);
+    }
+
+    #[test]
+    fn session_marker_receipt_keeps_its_fixed_slot_until_final_drop() {
+        let budget = NotificationBudget::new();
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        let id = SessionId(12);
+        mailbox.register_session_marker(id).unwrap();
+        let overflow = CriticalOverflow {
+            session_id: id,
+            generation: 4,
+            action: OverflowAction::CancelSession,
+        };
+        mailbox.latch_overflow(overflow).unwrap();
+        let receipt = mailbox.try_recv_delivery().unwrap();
+        mailbox
+            .latch_overflow(CriticalOverflow {
+                generation: 5,
+                action: OverflowAction::CancelSession,
+                ..overflow
+            })
+            .unwrap();
+        assert!(mailbox.try_recv_delivery().is_none());
+        assert_eq!(budget.state.lock().unwrap().reserved_deliveries.len(), 1);
+        drop(receipt);
+        let next = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(next, ApplicationDeliveryEvent::Notification(_)));
+        drop(next);
+        assert!(budget.state.lock().unwrap().reserved_deliveries.is_empty());
+    }
+
+    #[test]
+    fn global_failure_receipt_keeps_its_fixed_slot_until_final_drop() {
+        let budget = NotificationBudget::new();
+        let mut mailbox = ApplicationMailbox::with_notification_budget(budget.clone());
+        mailbox
+            .reject_notification_overflow(None, Some(ApplicationFailureKind::NotificationOverflow));
+        let receipt = mailbox.try_recv_delivery().unwrap();
+        mailbox.reject_notification_overflow(None, Some(ApplicationFailureKind::ServiceStopping));
+        assert!(mailbox.try_recv_delivery().is_none());
+        assert_eq!(budget.state.lock().unwrap().reserved_deliveries.len(), 1);
+        drop(receipt);
+        let next = mailbox.try_recv_delivery().unwrap();
+        assert!(matches!(next, ApplicationDeliveryEvent::Notification(_)));
+        drop(next);
+        assert!(budget.state.lock().unwrap().reserved_deliveries.is_empty());
+    }
+
+    #[test]
+    fn overflow_signals_coalesce_by_session_generation_and_escalate_action() {
+        let signals = CriticalOverflowSignals::new();
+        let session = SessionId(7);
+        signals.signal_worker(CriticalOverflow {
+            session_id: session,
+            generation: 3,
+            action: OverflowAction::ResyncSurface,
+        });
+        signals.signal_worker(CriticalOverflow {
+            session_id: session,
+            generation: 3,
+            action: OverflowAction::CancelSession,
+        });
+        signals.signal_worker(CriticalOverflow {
+            session_id: session,
+            generation: 2,
+            action: OverflowAction::CancelChallenge,
+        });
+        signals.signal_worker(CriticalOverflow {
+            session_id: session,
+            generation: 4,
+            action: OverflowAction::CancelChallenge,
+        });
+
+        let batch = signals.take_worker().unwrap();
+        assert!(!batch.fail_closed);
+        assert_eq!(
+            batch.events.into_iter().flatten().collect::<Vec<_>>(),
+            [CriticalOverflow {
+                session_id: session,
+                generation: 4,
+                action: OverflowAction::CancelChallenge,
+            }]
+        );
+        assert!(signals.take_worker().is_none());
+    }
+
+    #[test]
+    fn overflow_signals_fail_closed_when_the_fixed_lane_is_full() {
+        let signals = CriticalOverflowSignals::new();
+        for id in 0..=CRITICAL_OVERFLOW_SLOTS {
+            signals.signal_owner(CriticalOverflow {
+                session_id: SessionId(id as u64),
+                generation: 1,
+                action: OverflowAction::CancelSession,
+            });
+        }
+
+        let batch = signals.take_owner().unwrap();
+        assert!(batch.fail_closed);
+        assert_eq!(
+            batch.events.iter().flatten().count(),
+            CRITICAL_OVERFLOW_SLOTS
+        );
+        assert!(signals.take_owner().is_none());
+    }
+
+    #[test]
+    fn overflow_signal_contention_sets_sticky_fail_closed_state() {
+        let signals = CriticalOverflowSignals::new();
+        let _lock = signals.worker.events.lock().unwrap();
+        signals.signal_worker(CriticalOverflow {
+            session_id: SessionId(4),
+            generation: 1,
+            action: OverflowAction::CancelChallenge,
+        });
+        let batch = signals.take_worker().unwrap();
+        assert!(batch.fail_closed);
+        assert!(batch.events.iter().all(Option::is_none));
     }
 
     fn empty_grid() -> GridSnapshot {
