@@ -969,6 +969,7 @@ fn map_app_field(value: AppField) -> AppFieldDto {
         AppField::Settings => AppFieldDto::Settings,
         AppField::Preference => AppFieldDto::Preference,
         AppField::Import => AppFieldDto::Import,
+        AppField::Input => AppFieldDto::Input,
     }
 }
 
@@ -1481,6 +1482,23 @@ mod tests {
             error.details.0,
             Some(ErrorDetailsDto::Validation {
                 field: AppFieldDto::Settings
+            })
+        );
+        error.validate().unwrap();
+    }
+
+    #[test]
+    fn input_validation_error_preserves_the_wire_field() {
+        let error = map_error(
+            AppError::Validation {
+                field: AppField::Input,
+            },
+            uuid(778),
+        );
+        assert_eq!(
+            error.details.0,
+            Some(ErrorDetailsDto::Validation {
+                field: AppFieldDto::Input
             })
         );
         error.validate().unwrap();
