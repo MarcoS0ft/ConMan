@@ -94,6 +94,7 @@ pub(crate) struct WorkspaceReorderPlan {
 
 pub(crate) struct UiState {
     pub application: Rc<dyn Application>,
+    pub terminal_presentation_observer: Rc<dyn super::TerminalPresentationObserver>,
     pub toast_model: Rc<VecModel<ToastEntry>>,
     pub toast_next_id: i32,
     pub bootstrap: Option<BootstrapDto>,
@@ -128,9 +129,11 @@ impl UiState {
     pub(super) fn new(
         application: Rc<dyn Application>,
         toast_model: Rc<VecModel<ToastEntry>>,
+        terminal_presentation_observer: Rc<dyn super::TerminalPresentationObserver>,
     ) -> Self {
         Self {
             application,
+            terminal_presentation_observer,
             toast_model,
             toast_next_id: 1,
             bootstrap: None,
@@ -155,6 +158,20 @@ impl UiState {
             ordering_plan: None,
             sessions: super::sessions::SessionUiState::default(),
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct NoopTerminalPresentationObserver;
+
+#[cfg(test)]
+impl super::TerminalPresentationObserver for NoopTerminalPresentationObserver {
+    fn presented(
+        &self,
+        _session_id: cm_core::application::SessionId,
+        _generation: u64,
+        _snapshot: &std::sync::Arc<cm_core::terminal::GridSnapshot>,
+    ) {
     }
 }
 

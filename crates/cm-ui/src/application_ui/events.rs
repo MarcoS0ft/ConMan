@@ -922,7 +922,11 @@ mod tests {
         let ui = crate::AppWindow::new().expect("AppWindow::new");
         let app = Rc::new(TestApplication::default());
         let toast = Rc::new(VecModel::from(Vec::<ToastEntry>::new()));
-        let shared = Rc::new(RefCell::new(UiState::new(app.clone(), toast)));
+        let shared = Rc::new(RefCell::new(UiState::new(
+            app.clone(),
+            toast,
+            Rc::new(super::super::state::NoopTerminalPresentationObserver),
+        )));
         shared.borrow_mut().revision = Some(WorkspaceRevision(1));
         shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
         ui.set_workspace_writable(true);

@@ -622,6 +622,11 @@ pub(super) fn handle_notification(
                 image
             };
             ui.set_frame(image);
+            shared.borrow().terminal_presentation_observer.presented(
+                key.id,
+                key.generation,
+                surface,
+            );
             true
         }
         AppNotification::SurfaceResyncRequired {
@@ -1011,6 +1016,32 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingPresentationObserver {
+        window: RefCell<Option<slint::Weak<AppWindow>>>,
+        presented: RefCell<Vec<(SessionId, u64, Arc<GridSnapshot>, Option<(u32, u32)>)>>,
+    }
+
+    impl super::super::TerminalPresentationObserver for RecordingPresentationObserver {
+        fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>) {
+            let frame_size = self
+                .window
+                .borrow()
+                .as_ref()
+                .and_then(slint::Weak::upgrade)
+                .map(|ui| {
+                    let size = ui.get_frame().size();
+                    (size.width, size.height)
+                });
+            self.presented.borrow_mut().push((
+                session_id,
+                generation,
+                snapshot.clone(),
+                frame_size,
+            ));
+        }
+    }
+
     fn snapshot(text: &str) -> Arc<GridSnapshot> {
         Arc::new(GridSnapshot {
             size: TerminalSize { cols: 2, rows: 1 },
@@ -1037,6 +1068,151 @@ mod tests {
     }
 
     #[test]
+    fn presentation_observer_sees_only_current_healthy_published_surfaces() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let observer = Rc::new(RecordingPresentationObserver::default());
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            observer.clone(),
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+
+        let key = SessionKey {
+            id: SessionId(501),
+            generation: 9,
+        };
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            // A complete surface may arrive while the lifecycle event is
+            // still Connecting; it is presentable and must release its ACK.
+            status: "connecting".into(),
+            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+            latest: None,
+            size: INITIAL_SIZE,
+            target_pixels: (0, 0),
+            requested_viewport: 0,
+            surface_valid: false,
+        });
+
+        let first = snapshot("A");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: first.clone(),
+            },
+        );
+        {
+            let presented = observer.presented.borrow();
+            assert_eq!(presented.len(), 1);
+            assert_eq!(presented[0].0, key.id);
+            assert_eq!(presented[0].1, key.generation);
+            assert!(Arc::ptr_eq(&presented[0].2, &first));
+            let expected = shared
+                .borrow()
+                .sessions
+                .current
+                .as_ref()
+                .unwrap()
+                .renderer
+                .pixel_size(first.size);
+            assert_eq!(presented[0].3, Some((expected.0, expected.1)));
+        }
+
+        // A local resize redraw publishes a different frame but is not a new
+        // TerminalSurface delivery and must not acknowledge the snapshot.
+        ui.invoke_surface_resized(640.0, 480.0);
+        assert_eq!(observer.presented.borrow().len(), 1);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::ResizeSession { .. }
+        ));
+
+        // Resync invalidates the image; no presentation callback accompanies
+        // that invalidation or its viewport request.
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SurfaceResyncRequired {
+                session_id: key.id,
+                session_generation: key.generation,
+            },
+        );
+        assert_eq!(observer.presented.borrow().len(), 1);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SetViewport { .. }
+        ));
+
+        let recovered = snapshot("R");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: recovered.clone(),
+            },
+        );
+        {
+            let presented = observer.presented.borrow();
+            assert_eq!(presented.len(), 2);
+            assert!(Arc::ptr_eq(&presented[1].2, &recovered));
+        }
+
+        let stale = snapshot("B");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation + 1,
+                surface: stale,
+            },
+        );
+        assert_eq!(observer.presented.borrow().len(), 2);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionFailed {
+                session_id: key.id,
+                session_generation: key.generation + 1,
+                reason: cm_core::application::SessionFailureKind::ResourceLimit,
+            },
+        );
+        assert_eq!(observer.presented.borrow().len(), 2);
+        assert_eq!(current_key(&shared), Some(key));
+
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionFailed {
+                session_id: key.id,
+                session_generation: key.generation,
+                reason: cm_core::application::SessionFailureKind::ResourceLimit,
+            },
+        );
+        let after_failure = snapshot("C");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: after_failure,
+            },
+        );
+        assert_eq!(observer.presented.borrow().len(), 2);
+    }
+
+    #[test]
     fn session_failure_disables_matching_generation_inputs_and_challenge_only() {
         i_slint_backend_testing::init_no_event_loop();
         let app = Rc::new(TestApplication::default());
@@ -1044,6 +1220,7 @@ mod tests {
         let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
             app.clone(),
             toast,
+            Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);
@@ -1164,6 +1341,7 @@ mod tests {
         let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
             app.clone(),
             toast,
+            Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);

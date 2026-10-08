@@ -2,11 +2,13 @@
 //!
 //! This module contains only UI-owned state and port commands. It does not
 //! name repositories, machine configuration, sessions, or platform adapters.
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use cm_core::application::{
-    AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SubmitError,
+    AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SessionId,
+    SubmitError,
 };
+use cm_core::terminal::GridSnapshot;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
@@ -22,10 +24,18 @@ use state::{EditorCorrelation, SharedUiState, UiState};
 const MAX_ACCEPTED: usize = 64;
 type PreferencesObserver = Rc<dyn Fn(&GatewayPreferences)>;
 
+/// Receives a terminal snapshot after the complete local image is published
+/// to the Slint window. This acknowledges UI publication only; it says
+/// nothing about GPU scanout or physical display.
+pub trait TerminalPresentationObserver {
+    fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>);
+}
+
 /// Platform-neutral inputs for common workspace and preference UI.
 #[derive(Clone)]
 pub struct CommonApplicationUiConfig {
     pub application: Rc<dyn Application>,
+    pub terminal_presentation_observer: Rc<dyn TerminalPresentationObserver>,
     pub build_identity: BuildIdentity,
 }
 
@@ -98,6 +108,7 @@ pub fn attach_application_ui(
     let state = Rc::new(RefCell::new(UiState::new(
         config.application.clone(),
         toast_model.clone(),
+        config.terminal_presentation_observer.clone(),
     )));
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
@@ -304,6 +315,7 @@ mod tests {
             &window,
             CommonApplicationUiConfig {
                 application: app.clone(),
+                terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
                 build_identity: BuildIdentity::default(),
             },
         )
