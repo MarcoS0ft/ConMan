@@ -1419,7 +1419,10 @@ dependencies = [
 name = "conman-web"
 version = "0.2.0"
 dependencies = [
+ "cm-core",
  "cm-ui",
+ "cm-web-protocol",
+ "serde_json",
  "slint",
  "wasm-bindgen",
 ]

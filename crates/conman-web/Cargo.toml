@@ -9,7 +9,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cm-core = { path = "../cm-core" }
+cm-web-protocol = { path = "../cm-web-protocol" }
 cm-ui = { path = "../cm-ui" }
+serde_json = "1"
 slint = { version = "=1.17.0", default-features = false, features = [
     "std",
     "compat-1-2",

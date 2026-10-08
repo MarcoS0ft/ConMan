@@ -1,0 +1,401 @@
+#![allow(unreachable_pub)] // wasm-bindgen exports require public Rust entry points.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::Duration,
+};
+
+use crate::browser_application::BrowserTransport;
+use cm_core::application::Application;
+use cm_ui::{AppWindow, BuildIdentity, CommonApplicationUiConfig, attach_application_ui};
+use cm_web_protocol::{
+    AuthenticatedDto, BinaryRecordHeader, CanonicalUuid, NotificationDto, TransferConsumer,
+    TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit, TransferProgress,
+    TransferRegistry, TransferSocketContext, TransferSocketId, parse_authenticated,
+    parse_binary_record, parse_notification, parse_strict,
+};
+use slint::{ComponentHandle, Timer, TimerMode};
+use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+
+use crate::{application_mapping, browser_application::BrowserApplication};
+
+const BUILD_ID: &str = env!("CONMAN_BROWSER_BUILD_ID");
+
+#[wasm_bindgen(inline_js = r#"
+export function socket_ready() {
+  return globalThis.__conmanWireSocket?.readyState === WebSocket.OPEN;
+}
+export function socket_send_text(bytes) {
+  const socket = globalThis.__conmanWireSocket;
+  if (!socket_ready() || bytes.byteLength > 1048576) return false;
+  try { socket.send(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); return true; }
+  catch { return false; }
+}
+export function socket_send_binary(bytes) {
+  const socket = globalThis.__conmanWireSocket;
+  if (!socket_ready() || bytes.byteLength > 1048576) return false;
+  try { socket.send(bytes); return true; } catch { return false; }
+}
+export function random_uuid() { return crypto.randomUUID(); }
+export function monotonic_millis() { return performance.now(); }
+export function close_socket() {
+  const socket = globalThis.__conmanWireSocket;
+  try { socket?.close(1008); } catch { }
+  delete globalThis.__conmanWireSocket;
+}
+"#)]
+extern "C" {
+    fn socket_ready() -> bool;
+    fn socket_send_text(bytes: &[u8]) -> bool;
+    fn socket_send_binary(bytes: &[u8]) -> bool;
+    fn random_uuid() -> String;
+    fn monotonic_millis() -> f64;
+}
+
+struct JsTransport;
+
+impl super::browser_application::BrowserTransport for JsTransport {
+    fn ready(&self) -> bool {
+        socket_ready()
+    }
+    fn send_text(&self, bytes: &[u8]) -> bool {
+        socket_send_text(bytes)
+    }
+    fn send_binary(&self, bytes: &[u8]) -> bool {
+        socket_send_binary(bytes)
+    }
+    fn random_uuid(&self) -> Option<CanonicalUuid> {
+        serde_json::from_str(&serde_json::to_string(&random_uuid()).ok()?).ok()
+    }
+    fn now_ms(&self) -> u64 {
+        let value = monotonic_millis();
+        if !value.is_finite() || value <= 0.0 {
+            0
+        } else {
+            value.min(u64::MAX as f64) as u64
+        }
+    }
+}
+
+struct BrowserRuntime {
+    authenticated: AuthenticatedDto,
+    current_epoch: CanonicalUuid,
+    current_lease: u64,
+    transfers: Rc<RefCell<TransferRegistry>>,
+    socket: TransferSocketId,
+    application: Option<Rc<BrowserApplication>>,
+    window: Option<Rc<AppWindow>>,
+    controller: Option<cm_ui::ApplicationUiController>,
+    timer: Option<Timer>,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<BrowserRuntime>> = const { RefCell::new(None) };
+    static EVENT_LOOP_STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn js_error(message: &str) -> JsValue {
+    JsValue::from_str(message)
+}
+
+#[wasm_bindgen]
+pub fn prepare(manifest_build_id: &str, manifest_schema: u32) -> Result<(), JsValue> {
+    crate::validate_manifest_identity(BUILD_ID, manifest_build_id, manifest_schema)
+        .map_err(|error| js_error(error.message()))
+}
+
+/// Called only after the WIRE1 authenticated response has passed its schema
+/// and build checks. It grants exactly the bootstrap snapshot permit.
+#[wasm_bindgen]
+pub fn accept_authenticated(message: &str) -> Result<(), JsValue> {
+    if message.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
+        return Err(js_error("The authenticated gateway response is too large."));
+    }
+    let authenticated = parse_authenticated(message.as_bytes())
+        .map_err(|_| js_error("The authenticated gateway response is invalid."))?;
+    if authenticated.bootstrap.build_id.as_str() != BUILD_ID {
+        return Err(js_error(
+            "Browser and gateway builds differ; reload the application.",
+        ));
+    }
+    let epoch = authenticated.bootstrap.gateway_epoch.clone();
+    let lease = authenticated.bootstrap.lease_generation.0;
+    let transfers = Rc::new(RefCell::new(TransferRegistry::default()));
+    let socket = transfers
+        .borrow_mut()
+        .open_connection(TransferSocketContext {
+            endpoint: TransferEndpoint::Browser,
+            gateway_epoch: epoch.clone(),
+            lease_generation: lease,
+        })
+        .map_err(|_| js_error("The authenticated gateway connection could not be initialized."))?;
+    let permit = TransferPermit {
+        transfer_id: authenticated.bootstrap.workspace_transfer_id.clone(),
+        kind: TransferKindDto::WorkspaceSnapshot,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::WorkspaceSnapshot,
+        request_id: None,
+        lease_generation: lease,
+        session: None,
+    };
+    transfers
+        .borrow_mut()
+        .register_permit(socket, permit, JsTransport.now_ms())
+        .map_err(|_| js_error("The authenticated workspace transfer was rejected."))?;
+    RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err(js_error("The browser application is already attached."));
+        }
+        *slot = Some(BrowserRuntime {
+            authenticated,
+            current_epoch: epoch,
+            current_lease: lease,
+            transfers,
+            socket,
+            application: None,
+            window: None,
+            controller: None,
+            timer: None,
+        });
+        Ok(())
+    })
+}
+
+/// Receive one WIRE2 binary record. The registry owns bounded payload storage
+/// and only hands it to the C1 adapter after the ACK has been sent.
+#[wasm_bindgen]
+pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
+    if input.len() > cm_web_protocol::MAX_BINARY_MESSAGE_BYTES {
+        return Err(js_error(
+            "The gateway transfer record exceeds its size limit.",
+        ));
+    }
+    let mut bytes = input.to_vec();
+    let transport = Rc::new(JsTransport);
+    RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| js_error("The authenticated browser transport is unavailable."))?;
+        let now = transport.now_ms();
+        let direction = TransferDirection::GatewayToBrowser;
+        let header: BinaryRecordHeader = parse_binary_record(&bytes, direction)
+            .map_err(|_| js_error("The gateway transfer record is invalid."))?
+            .header
+            .clone();
+        let progress = runtime
+            .transfers
+            .borrow_mut()
+            .receive_binary(runtime.socket, direction, &mut bytes, now)
+            .map_err(|_| js_error("The gateway transfer could not be accepted."))?;
+        if progress == TransferProgress::AckRequired {
+            let mut registry = runtime.transfers.borrow_mut();
+            let ack = registry
+                .prepare_ack(runtime.socket, header.transfer_id.clone())
+                .map_err(|_| {
+                    js_error("The gateway transfer acknowledgement could not be prepared.")
+                })?;
+            if !transport.send_binary(registry.outbound_record_bytes(&ack)) {
+                return Err(js_error(
+                    "The gateway transfer acknowledgement could not be sent.",
+                ));
+            }
+            registry
+                .outbound_record_sent(ack, now)
+                .map_err(|_| js_error("The gateway transfer acknowledgement failed."))?;
+            let completed = registry
+                .acknowledge_received(runtime.socket, header.transfer_id.clone(), now)
+                .map_err(|_| js_error("The gateway transfer handoff failed."))?;
+            let validated = registry
+                .validate_completed(completed, None)
+                .map_err(|_| js_error("The gateway transfer authority changed."))?;
+            if runtime.application.is_none() {
+                if validated.transfer_id() != &runtime.authenticated.bootstrap.workspace_transfer_id
+                    || validated.kind() != TransferKindDto::WorkspaceSnapshot
+                    || validated.consumer() != TransferConsumer::WorkspaceSnapshot
+                    || validated.request_id().is_some()
+                {
+                    return Err(js_error(
+                        "The initial workspace transfer did not match its permit.",
+                    ));
+                }
+                let snapshot: cm_web_protocol::WorkspaceSnapshotPayload =
+                    parse_strict(validated.as_bytes())
+                        .map_err(|_| js_error("The gateway workspace snapshot is invalid."))?;
+                let mut session_ids = Vec::new();
+                let bootstrap = application_mapping::bootstrap(
+                    &runtime.authenticated.bootstrap,
+                    snapshot,
+                    &mut session_ids,
+                )
+                .map_err(|_| js_error("The gateway workspace snapshot is invalid."))?;
+                let session_ids = runtime
+                    .authenticated
+                    .bootstrap
+                    .sessions
+                    .iter()
+                    .zip(session_ids)
+                    .map(|(wire, (id, session))| (id, (session, wire.generation.0)))
+                    .collect::<HashMap<_, _>>();
+                let app = BrowserApplication::new(
+                    bootstrap,
+                    session_ids,
+                    runtime.authenticated.bootstrap.gateway_epoch.clone(),
+                    runtime.authenticated.bootstrap.lease_generation.0,
+                    transport,
+                    runtime.transfers.clone(),
+                    runtime.socket,
+                );
+                let window =
+                    Rc::new(AppWindow::new().map_err(|_| {
+                        js_error("The browser workspace window could not be created.")
+                    })?);
+                window
+                    .show()
+                    .map_err(|_| js_error("The browser workspace window could not be shown."))?;
+                let controller = attach_application_ui(
+                    &window,
+                    CommonApplicationUiConfig {
+                        application: app.clone() as Rc<dyn Application>,
+                        build_identity: BuildIdentity {
+                            version: env!("CARGO_PKG_VERSION").to_owned(),
+                            details: format!("Browser build {}", &BUILD_ID[..12]),
+                        },
+                    },
+                )
+                .map_err(|_| js_error("The common workspace controller could not be attached."))?;
+                let timer = Timer::default();
+                timer.start(TimerMode::Repeated, Duration::from_millis(16), || {
+                    RUNTIME.with(|slot| {
+                        if let Some(runtime) = slot.borrow_mut().as_mut() {
+                            if let Some(controller) = runtime.controller.as_mut() {
+                                controller.poll();
+                            }
+                            let expired =
+                                runtime.transfers.borrow_mut().expire(JsTransport.now_ms());
+                            if !expired.is_empty() {
+                                web_sys_close_socket();
+                            }
+                        }
+                    });
+                });
+                runtime.application = Some(app);
+                runtime.window = Some(window);
+                runtime.controller = Some(controller);
+                runtime.timer = Some(timer);
+                return Ok(true);
+            }
+            runtime
+                .application
+                .as_ref()
+                .expect("application is mounted")
+                .complete_workspace_transfer(validated)
+                .map_err(|_| js_error("The refreshed workspace snapshot is invalid."))?;
+        }
+        Ok(runtime.application.is_some())
+    })
+}
+
+/// Start Slint after the JS message callback reveals the canvas. Winit uses a
+/// deliberate exception to hand control to its browser event pump.
+#[wasm_bindgen]
+pub fn start_event_loop() -> Result<(), JsValue> {
+    let should_start = EVENT_LOOP_STARTED.with(|started| {
+        if started.get() {
+            false
+        } else {
+            started.set(true);
+            true
+        }
+    });
+    if should_start {
+        slint::run_event_loop()
+            .map_err(|_| js_error("The browser workspace event loop could not start."))?;
+    }
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn receive_text(input: &str) -> Result<(), JsValue> {
+    if input.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
+        return Err(js_error(
+            "The gateway control message exceeds its size limit.",
+        ));
+    }
+    let notification = parse_notification(input.as_bytes()).ok();
+    RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| js_error("The authenticated browser transport is unavailable."))?;
+        if let Some(envelope) = notification {
+            if envelope.gateway_epoch != runtime.current_epoch
+                || envelope.lease_generation.0 < runtime.current_lease
+            {
+                web_sys_close_socket();
+                return Err(js_error(
+                    "Gateway authority changed; reconnect to continue.",
+                ));
+            }
+            match &envelope.notification {
+                NotificationDto::ApplicationFailure { .. } => {
+                    web_sys_close_socket();
+                    return Err(js_error("The gateway application became unavailable."));
+                }
+                NotificationDto::ControlChanged { .. } if runtime.application.is_none() => {
+                    web_sys_close_socket();
+                    return Err(js_error(
+                        "Gateway control changed during startup; reconnect to continue.",
+                    ));
+                }
+                _ => {}
+            }
+            let context = TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: envelope.gateway_epoch.clone(),
+                lease_generation: envelope.lease_generation.0,
+            };
+            runtime
+                .transfers
+                .borrow_mut()
+                .update_context(runtime.socket, context, JsTransport.now_ms())
+                .map_err(|_| js_error("Gateway authority changed; reconnect to continue."))?;
+            runtime.current_epoch = envelope.gateway_epoch.clone();
+            runtime.current_lease = envelope.lease_generation.0;
+            if let Some(app) = runtime.application.as_ref() {
+                app.receive_text(input.as_bytes())
+                    .map_err(|_| js_error("The gateway control message is invalid."))?;
+            }
+            return Ok(());
+        }
+        let app = runtime
+            .application
+            .as_ref()
+            .ok_or_else(|| js_error("The authenticated workspace is not ready."))?;
+        app.receive_text(input.as_bytes())
+            .map_err(|_| js_error("The gateway control message is invalid."))
+    })
+}
+
+#[wasm_bindgen]
+pub fn socket_closed() {
+    RUNTIME.with(|slot| {
+        if let Some(runtime) = slot.borrow_mut().take() {
+            let _ = runtime
+                .transfers
+                .borrow_mut()
+                .close_connection(runtime.socket, JsTransport.now_ms());
+        }
+    });
+}
+
+#[wasm_bindgen(
+    inline_js = "export function close_socket() { const s=globalThis.__conmanWireSocket; try{s?.close(1008)}catch{} delete globalThis.__conmanWireSocket; }"
+)]
+extern "C" {
+    #[wasm_bindgen(js_name = close_socket)]
+    fn web_sys_close_socket();
+}

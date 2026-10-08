@@ -1,0 +1,437 @@
+//! Exact conversions between the frozen wire DTOs and the neutral C1 model.
+//!
+//! Conversions are explicit where the wire contract intentionally differs
+//! from the native model (notably integer IDs and Local settings).
+
+use cm_core::application::{ApplicationControl, BundledFont};
+use cm_core::{
+    AccentColor, ApplicationSessionStatus, BootstrapDto, Capability, Connection, ConnectionId,
+    ConnectionKind, ConnectionSettings, Credential, CredentialFolder, CredentialFolderId,
+    CredentialId, CredentialKind, CredentialPurpose, CredentialRef, CredentialSource, Density,
+    EffectiveLimits, ExitStatus, GatewayPreferences, Group, GroupId, LocalSettings, RdpSettings,
+    SessionDto, SessionFailureKind, SessionId, SshAuthMethod, SshSettings, TelnetSettings,
+    TerminalTheme, ThemeMode, WorkspaceDto, WorkspaceRevision,
+};
+use cm_web_protocol::{
+    AccentColorDto, BootstrapResultDto, BundledFontDto, CapabilityDto, ConnectionDto,
+    ConnectionKindDto, ConnectionSettingsDto, ControlStateDto, CredentialDto, CredentialFolderDto,
+    CredentialKindDto, CredentialRefDto, CredentialSourceDto, DensityDto, EffectiveLimitsDto,
+    GatewayPreferencesDto, GroupDto, SessionDto as WireSession, SessionFailureKindDto,
+    SessionKindDto, SessionStatusDto, SshAuthMethodDto, TerminalThemeDto, ThemeModeDto,
+    WorkspaceDto as WireWorkspace, WorkspaceSnapshotPayload,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MappingError {
+    UnsupportedGatewayTerminalSession,
+    InvalidConnection,
+}
+
+pub(crate) fn bootstrap(
+    source: &BootstrapResultDto,
+    snapshot: WorkspaceSnapshotPayload,
+    session_ids: &mut Vec<(cm_web_protocol::CanonicalUuid, SessionId)>,
+) -> Result<BootstrapDto, MappingError> {
+    if snapshot.workspace.revision != source.workspace_revision {
+        return Err(MappingError::InvalidConnection);
+    }
+    let workspace = workspace(snapshot.workspace)?;
+    let mut sessions = Vec::with_capacity(source.sessions.len());
+    for (index, session) in source.sessions.iter().enumerate() {
+        let id = SessionId(u64::try_from(index + 1).map_err(|_| MappingError::InvalidConnection)?);
+        session_ids.push((session.id.clone(), id));
+        sessions.push(session_dto(session, id)?);
+    }
+    Ok(BootstrapDto {
+        workspace_revision: WorkspaceRevision(source.workspace_revision.0),
+        control: control(source.control_state),
+        capabilities: source
+            .capabilities
+            .iter()
+            .copied()
+            .map(capability)
+            .collect(),
+        workspace,
+        preferences: preferences(&source.preferences),
+        sessions,
+        limits: limits(&source.limits),
+    })
+}
+
+pub(crate) fn workspace(source: WireWorkspace) -> Result<WorkspaceDto, MappingError> {
+    Ok(WorkspaceDto {
+        revision: WorkspaceRevision(source.revision.0),
+        connections: source
+            .connections
+            .into_iter()
+            .map(connection)
+            .collect::<Result<_, _>>()?,
+        groups: source.groups.into_iter().map(group).collect(),
+        credentials: source.credentials.into_iter().map(credential).collect(),
+        credential_folders: source.credential_folders.into_iter().map(folder).collect(),
+    })
+}
+
+pub(crate) fn preferences(source: &GatewayPreferencesDto) -> GatewayPreferences {
+    GatewayPreferences {
+        theme: match source.theme {
+            ThemeModeDto::System => ThemeMode::System,
+            ThemeModeDto::Dark => ThemeMode::Dark,
+            ThemeModeDto::Light => ThemeMode::Light,
+        },
+        accent_color: match source.accent_color {
+            AccentColorDto::Blue => AccentColor::Blue,
+            AccentColorDto::Teal => AccentColor::Teal,
+            AccentColorDto::Green => AccentColor::Green,
+            AccentColorDto::Purple => AccentColor::Purple,
+            AccentColorDto::System => AccentColor::System,
+        },
+        density: match source.density {
+            DensityDto::Compact => Density::Compact,
+            DensityDto::Cosy => Density::Cosy,
+        },
+        terminal_theme: match source.terminal_theme {
+            TerminalThemeDto::Dark => TerminalTheme::Dark,
+            TerminalThemeDto::Light => TerminalTheme::Light,
+        },
+        bundled_font: match source.bundled_font {
+            BundledFontDto::JetBrainsMonoNerdFontMono => BundledFont::JetBrainsMonoNerdFontMono,
+        },
+        font_size: source.font_size,
+        scrollback_limit: source.scrollback_limit,
+        always_show_scrollbar: source.always_show_scrollbar,
+        plain_copy_paste_shortcuts: source.plain_copy_paste_shortcuts,
+        copy_on_select: source.copy_on_select,
+        confirm_close_active_tab: source.confirm_close_active_tab,
+    }
+}
+
+pub(crate) fn preferences_dto(source: GatewayPreferences) -> GatewayPreferencesDto {
+    GatewayPreferencesDto {
+        theme: match source.theme {
+            ThemeMode::System => ThemeModeDto::System,
+            ThemeMode::Dark => ThemeModeDto::Dark,
+            ThemeMode::Light => ThemeModeDto::Light,
+        },
+        accent_color: match source.accent_color {
+            AccentColor::Blue => AccentColorDto::Blue,
+            AccentColor::Teal => AccentColorDto::Teal,
+            AccentColor::Green => AccentColorDto::Green,
+            AccentColor::Purple => AccentColorDto::Purple,
+            AccentColor::System => AccentColorDto::System,
+        },
+        density: match source.density {
+            Density::Compact => DensityDto::Compact,
+            Density::Cosy => DensityDto::Cosy,
+        },
+        terminal_theme: match source.terminal_theme {
+            TerminalTheme::Dark => TerminalThemeDto::Dark,
+            TerminalTheme::Light => TerminalThemeDto::Light,
+        },
+        bundled_font: match source.bundled_font {
+            BundledFont::JetBrainsMonoNerdFontMono => BundledFontDto::JetBrainsMonoNerdFontMono,
+        },
+        font_size: source.font_size,
+        scrollback_limit: source.scrollback_limit,
+        always_show_scrollbar: source.always_show_scrollbar,
+        plain_copy_paste_shortcuts: source.plain_copy_paste_shortcuts,
+        copy_on_select: source.copy_on_select,
+        confirm_close_active_tab: source.confirm_close_active_tab,
+    }
+}
+
+pub(crate) fn control(source: ControlStateDto) -> ApplicationControl {
+    match source {
+        ControlStateDto::Available => ApplicationControl::Available,
+        ControlStateDto::ControlledByThisBrowser => ApplicationControl::ControlledByThisApplication,
+        ControlStateDto::ReadOnlyOtherBrowser => ApplicationControl::ReadOnlyOtherApplication,
+    }
+}
+
+fn limits(source: &EffectiveLimitsDto) -> EffectiveLimits {
+    EffectiveLimits {
+        max_sessions: source.max_sessions,
+        max_rdp_sessions: source.max_rdp_sessions,
+        max_rdp_width: source.max_rdp_width,
+        max_rdp_height: source.max_rdp_height,
+        max_rdp_aggregate_pixels: source.max_rdp_aggregate_pixels.0,
+        max_terminal_cols: source.max_terminal_cols,
+        max_terminal_rows: source.max_terminal_rows,
+        max_terminal_history_bytes: source.max_terminal_history_bytes.0,
+        max_import_bytes: source.max_import_bytes.0,
+        max_clipboard_bytes: source.max_clipboard_bytes,
+        max_secret_bytes: source.max_secret_bytes,
+    }
+}
+
+pub(crate) fn capability(source: CapabilityDto) -> Capability {
+    match source {
+        CapabilityDto::Ssh => Capability::Ssh,
+        CapabilityDto::Telnet => Capability::Telnet,
+        CapabilityDto::Rdp => Capability::Rdp,
+        CapabilityDto::GatewayTerminal => Capability::GatewayTerminal,
+        CapabilityDto::SavedCredentials => Capability::SavedCredentials,
+        CapabilityDto::Import => Capability::Import,
+        CapabilityDto::Export => Capability::Export,
+        CapabilityDto::TextClipboard => Capability::TextClipboard,
+        CapabilityDto::Search => Capability::Search,
+        CapabilityDto::ControlTransfer => Capability::ControlTransfer,
+        CapabilityDto::SecretStore => Capability::SecretStore,
+    }
+}
+
+fn session_dto(source: &WireSession, id: SessionId) -> Result<SessionDto, MappingError> {
+    let kind = match source.kind {
+        SessionKindDto::Rdp => ConnectionKind::Rdp,
+        SessionKindDto::Ssh => ConnectionKind::Ssh,
+        SessionKindDto::Telnet => ConnectionKind::Telnet,
+        SessionKindDto::GatewayTerminal => {
+            return Err(MappingError::UnsupportedGatewayTerminalSession);
+        }
+    };
+    let status = match &source.status {
+        SessionStatusDto::Connecting {} => ApplicationSessionStatus::Connecting,
+        SessionStatusDto::Connected {} => ApplicationSessionStatus::Connected,
+        SessionStatusDto::Disconnected {} => ApplicationSessionStatus::Disconnected,
+        SessionStatusDto::Exited { success, code } => {
+            ApplicationSessionStatus::Exited(ExitStatus {
+                success: *success,
+                code: *code,
+            })
+        }
+        SessionStatusDto::Failed { reason } => {
+            ApplicationSessionStatus::Failed(session_failure(*reason))
+        }
+    };
+    Ok(SessionDto {
+        id,
+        generation: source.generation.0,
+        kind,
+        status,
+    })
+}
+
+fn session_failure(source: SessionFailureKindDto) -> SessionFailureKind {
+    match source {
+        SessionFailureKindDto::Setup => SessionFailureKind::Setup,
+        SessionFailureKindDto::Authentication => SessionFailureKind::Authentication,
+        SessionFailureKindDto::TrustRejected => SessionFailureKind::TrustRejected,
+        SessionFailureKindDto::DestinationDenied => SessionFailureKind::DestinationDenied,
+        SessionFailureKindDto::Timeout => SessionFailureKind::Timeout,
+        SessionFailureKindDto::Disconnected => SessionFailureKind::Disconnected,
+        SessionFailureKindDto::ResourceLimit => SessionFailureKind::ResourceLimit,
+        SessionFailureKindDto::Cancelled => SessionFailureKind::Cancelled,
+    }
+}
+
+fn group(source: GroupDto) -> Group {
+    Group {
+        id: GroupId::new(source.id.0),
+        parent_id: source.parent_id.0.map(|id| GroupId::new(id.0)),
+        name: source.name,
+        sort: source.sort.0,
+        default_credential: source
+            .default_credential
+            .0
+            .map(|id| CredentialId::new(id.0)),
+    }
+}
+
+fn credential(source: CredentialDto) -> Credential {
+    Credential {
+        id: CredentialId::new(source.id.0),
+        name: source.name,
+        kind: match source.kind {
+            CredentialKindDto::Password => CredentialKind::Password,
+            CredentialKindDto::SshKey => CredentialKind::SshKey,
+            CredentialKindDto::SshKeyWithPassphrase => CredentialKind::SshKeyWithPassphrase,
+        },
+        folder_id: source.folder_id.0.map(|id| CredentialFolderId::new(id.0)),
+        username: source.username.0,
+    }
+}
+
+fn folder(source: CredentialFolderDto) -> CredentialFolder {
+    CredentialFolder {
+        id: CredentialFolderId::new(source.id.0),
+        parent_id: source.parent_id.0.map(|id| CredentialFolderId::new(id.0)),
+        name: source.name,
+        sort: source.sort.0,
+    }
+}
+
+pub(crate) fn connection(source: ConnectionDto) -> Result<Connection, MappingError> {
+    let kind = match source.kind {
+        ConnectionKindDto::Rdp => ConnectionKind::Rdp,
+        ConnectionKindDto::Ssh => ConnectionKind::Ssh,
+        ConnectionKindDto::Telnet => ConnectionKind::Telnet,
+        ConnectionKindDto::Local => ConnectionKind::LocalTerminal,
+    };
+    let settings = match source.settings {
+        ConnectionSettingsDto::Rdp(value) => ConnectionSettings::Rdp(RdpSettings {
+            host: value.host,
+            port: value.port,
+            domain: value.domain.0,
+            username: value.username.0,
+            width: value.width,
+            height: value.height,
+            color_depth: value.color_depth,
+        }),
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings {
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            auth_method: ssh_auth(value.auth_method),
+        }),
+        ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
+            host: value.host,
+            port: value.port,
+        }),
+        // Program, arguments, working directory and environment are
+        // host-private. WIRE deliberately carries no values for them.
+        ConnectionSettingsDto::Local(_) => ConnectionSettings::Local(LocalSettings::default()),
+    };
+    let credential_source = source.credential_source.0.map(|value| match value {
+        CredentialSourceDto::Object(id) => CredentialSource::Object(CredentialId::new(id.0)),
+        CredentialSourceDto::Inline(value) => CredentialSource::Inline {
+            username: value.username,
+            domain: value.domain.0,
+            has_secret: value.has_secret,
+        },
+        CredentialSourceDto::Prompt => CredentialSource::Prompt,
+    });
+    Connection::new(
+        ConnectionId::new(source.id.0),
+        source.group_id.0.map(|id| GroupId::new(id.0)),
+        source.name,
+        kind,
+        settings,
+        credential_source,
+        source.sort.0,
+        source.created_at.0,
+        source.updated_at.0,
+    )
+    .map_err(|_| MappingError::InvalidConnection)
+}
+
+fn ssh_auth(source: SshAuthMethodDto) -> SshAuthMethod {
+    match source {
+        SshAuthMethodDto::Password {} => SshAuthMethod::Password,
+        SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
+        SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
+            key_ref: credential_ref(key_ref),
+        },
+    }
+}
+
+fn credential_ref(source: CredentialRefDto) -> CredentialRef {
+    let id = source.entity_id.0;
+    let purpose = match source.purpose {
+        cm_web_protocol::SecretPurposeDto::Password => CredentialPurpose::Password,
+        cm_web_protocol::SecretPurposeDto::SshKey => CredentialPurpose::SshKey,
+        cm_web_protocol::SecretPurposeDto::SshPassphrase => CredentialPurpose::SshPassphrase,
+    };
+    match source.owner {
+        cm_web_protocol::SecretOwnerDto::Connection => {
+            CredentialRef::for_connection(ConnectionId::new(id), purpose)
+        }
+        cm_web_protocol::SecretOwnerDto::Credential => {
+            CredentialRef::new(CredentialId::new(id), purpose)
+        }
+    }
+}
+
+pub(crate) fn to_connection_dto(source: Connection) -> Result<ConnectionDto, MappingError> {
+    use cm_web_protocol::{
+        ConnectionKindDto as Kind, ConnectionSettingsDto as Settings, CredentialSourceDto,
+        InlineCredentialDto, LocalSettingsDto, RdpSettingsDto as Rdp, SshAuthMethodDto as Auth,
+        SshSettingsDto as Ssh, TelnetSettingsDto as Telnet,
+    };
+    let kind = match source.kind {
+        ConnectionKind::Rdp => Kind::Rdp,
+        ConnectionKind::Ssh => Kind::Ssh,
+        ConnectionKind::Telnet => Kind::Telnet,
+        ConnectionKind::LocalTerminal => Kind::Local,
+    };
+    let settings = match source.settings {
+        ConnectionSettings::Rdp(value) => Settings::Rdp(Rdp {
+            host: value.host,
+            port: value.port,
+            domain: cm_web_protocol::RequiredNullable(value.domain),
+            username: cm_web_protocol::RequiredNullable(value.username),
+            width: value.width,
+            height: value.height,
+            color_depth: value.color_depth,
+        }),
+        ConnectionSettings::Ssh(value) => Settings::Ssh(Ssh {
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            auth_method: match value.auth_method {
+                SshAuthMethod::Password => Auth::Password {},
+                SshAuthMethod::Agent => Auth::Agent {},
+                SshAuthMethod::PublicKey { key_ref } => {
+                    let account = key_ref.account();
+                    let (owner, id) = if let Some(rest) = account.strip_prefix("cred:") {
+                        (cm_web_protocol::SecretOwnerDto::Credential, rest)
+                    } else if let Some(rest) = account.strip_prefix("conn:") {
+                        (cm_web_protocol::SecretOwnerDto::Connection, rest)
+                    } else {
+                        return Err(MappingError::InvalidConnection);
+                    };
+                    let (id, suffix) = id.split_once(':').ok_or(MappingError::InvalidConnection)?;
+                    let id = id.parse().map_err(|_| MappingError::InvalidConnection)?;
+                    if suffix != "ssh-key" {
+                        return Err(MappingError::InvalidConnection);
+                    }
+                    Auth::PublicKey {
+                        key_ref: CredentialRefDto {
+                            owner,
+                            entity_id: cm_web_protocol::DecimalI64(id),
+                            purpose: cm_web_protocol::SecretPurposeDto::SshKey,
+                        },
+                    }
+                }
+            },
+        }),
+        ConnectionSettings::Telnet(value) => Settings::Telnet(Telnet {
+            host: value.host,
+            port: value.port,
+        }),
+        ConnectionSettings::Local(_) => Settings::Local(LocalSettingsDto {}),
+    };
+    let credential_source = source.credential_source.map(|value| match value {
+        CredentialSource::Object(id) => {
+            CredentialSourceDto::Object(cm_web_protocol::DecimalI64(id.get()))
+        }
+        CredentialSource::Inline {
+            username,
+            domain,
+            has_secret,
+        } => CredentialSourceDto::Inline(InlineCredentialDto {
+            username,
+            domain: cm_web_protocol::RequiredNullable(domain),
+            has_secret,
+        }),
+        CredentialSource::Prompt => CredentialSourceDto::Prompt,
+    });
+    Ok(ConnectionDto {
+        id: cm_web_protocol::DecimalI64(source.id.get()),
+        group_id: cm_web_protocol::RequiredNullable(
+            source
+                .group_id
+                .map(|id| cm_web_protocol::DecimalI64(id.get())),
+        ),
+        name: source.name,
+        kind,
+        settings,
+        credential_source: cm_web_protocol::RequiredNullable(credential_source),
+        sort: cm_web_protocol::DecimalI64(source.sort),
+        created_at: cm_web_protocol::DecimalI64(source.created_at),
+        updated_at: cm_web_protocol::DecimalI64(source.updated_at),
+    })
+}
+
+pub(crate) fn wire_workspace_to_c1(source: WireWorkspace) -> Result<WorkspaceDto, MappingError> {
+    workspace(source)
+}

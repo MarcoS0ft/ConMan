@@ -13,6 +13,7 @@ const loginForm = document.querySelector("#login-form");
 const passwordNode = document.querySelector("#gateway-password");
 const loginButton = document.querySelector("#login-button");
 const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
+let wasmApplication;
 // The package assembler substitutes its content-derived P13.5 identity here
 // before the immutable bundle is served. There is intentionally no dev value.
 const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";
@@ -150,6 +151,8 @@ async function authenticate(manifest) {
     const ticketDto = await readBoundedJson(ticketResponse, 1024);
     validateTicketResponse(ticketDto);
 
+    if (!wasmApplication) throw new Error("The browser application bundle is unavailable.");
+
     statusNode.textContent = "Opening the authenticated gateway connection…";
     const socketUrl = secureSocketUrl(location.href);
     socket = new WebSocket(socketUrl);
@@ -163,31 +166,63 @@ async function authenticate(manifest) {
         const auth = authenticateMessage(ticketDto.ticket, manifest);
         if (new TextEncoder().encode(auth).byteLength > 256) return reject(new Error("The gateway handshake is invalid."));
         firstMessageTimer = setTimeout(() => reject(new Error("The gateway handshake timed out.")), 5000);
-        socket.addEventListener("message", (event) => {
-          clearTimeout(firstMessageTimer);
-          if (typeof event.data !== "string" || new TextEncoder().encode(event.data).byteLength > 1024 * 1024) {
-            reject(new Error("The gateway handshake is invalid."));
-            socket.close(1008);
+        socket.addEventListener("message", async (event) => {
+          if (!authenticated) {
+            clearTimeout(firstMessageTimer);
+            if (typeof event.data !== "string" || new TextEncoder().encode(event.data).byteLength > 1024 * 1024) {
+              reject(new Error("The gateway handshake is invalid."));
+              socket.close(1008);
+              return;
+            }
+            try {
+              const response = JSON.parse(event.data);
+              validateAuthenticated(response, manifest);
+              wasmApplication.accept_authenticated(event.data);
+              authenticated = true;
+              socketAuthenticated = true;
+              window.__conmanWireSocket = socket;
+              csrfToken = undefined;
+              showAuthenticatedWaiting();
+              resolve();
+            } catch {
+              reject(new Error("Gateway authentication failed. Check the gateway and try again."));
+              socket.close(1008);
+            }
             return;
           }
-          let response;
-          try { response = JSON.parse(event.data); } catch {
-            reject(new Error("The gateway handshake is invalid."));
-            socket.close(1008);
-            return;
-          }
+
           try {
-            validateAuthenticated(response, manifest);
-            authenticated = true;
-            socketAuthenticated = true;
-            csrfToken = undefined;
-            showAuthenticatedWaiting();
-            resolve();
-          } catch {
-            reject(new Error("Gateway authentication failed. Check the gateway and try again."));
+            if (typeof event.data === "string") {
+              if (new TextEncoder().encode(event.data).byteLength > 1024 * 1024) throw new Error("message too large");
+              wasmApplication.receive_text(event.data);
+              return;
+            }
+            if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > 1024 * 1024) {
+              throw new Error("invalid binary message");
+            }
+            const mounted = wasmApplication.receive_binary(new Uint8Array(event.data));
+            if (mounted && document.documentElement.dataset.browserState === "authenticated-loading") {
+              document.querySelector("#browser-startup").hidden = true;
+              const canvas = document.querySelector("#canvas");
+              canvas.inert = false;
+              canvas.removeAttribute("aria-hidden");
+              document.documentElement.dataset.browserState = "workspace-ready";
+              queueMicrotask(() => {
+                try {
+                  wasmApplication.start_event_loop();
+                } catch (error) {
+                  if (!isWinitControlFlow(error)) {
+                    showFailure("The browser workspace event loop could not start.");
+                  }
+                }
+              });
+            }
+          } catch (error) {
+            if (isWinitControlFlow(error)) return;
             socket.close(1008);
+            showFailure("The authenticated gateway session ended because its data could not be validated.");
           }
-        }, { once: true });
+        });
         socket.send(auth);
       };
       socket.addEventListener("open", onOpen, { once: true });
@@ -200,6 +235,8 @@ async function authenticate(manifest) {
         clearTimeout(connectTimer);
         clearTimeout(firstMessageTimer);
         if (authenticated) {
+          wasmApplication.socket_closed();
+          window.__conmanWireSocket = undefined;
           document.documentElement.dataset.browserState = "disconnected";
           statusNode.textContent = "Gateway connection closed.";
           detailNode.textContent = "Sign in again to reconnect. Accepted changes are never replayed.";
@@ -251,8 +288,10 @@ function hasValidAssetHashes(assetHashes) {
 function observeCanvas(canvas) {
   if (canvas.dataset.contextLossObserved === "true") return;
   canvas.dataset.contextLossObserved = "true";
-  canvas.inert = true;
-  canvas.setAttribute("aria-hidden", "true");
+  if (document.documentElement.dataset.browserState !== "workspace-ready") {
+    canvas.inert = true;
+    canvas.setAttribute("aria-hidden", "true");
+  }
   canvas.addEventListener("webglcontextlost", () => {
     document.documentElement.dataset.browserState = "context-lost";
     statusNode.textContent = "Graphics support was lost.";
@@ -347,19 +386,6 @@ async function start() {
     void authenticate(window.__conmanManifest);
   });
 
-  // This W1 shell has no authenticated application service. Prevent any
-  // keyboard event from reaching the Slint canvas until a later authorized
-  // application attachment explicitly owns input.
-  document.addEventListener(
-    "keydown",
-    (event) => {
-      if (!(event.target instanceof Element) || !event.target.closest("canvas")) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    },
-    true,
-  );
-
   const canvasObserver = new MutationObserver(() => {
     document.querySelectorAll("canvas").forEach(makeCanvasInert);
   });
@@ -369,6 +395,10 @@ async function start() {
     const manifest = await readManifest();
     window.__conmanManifest = manifest;
     requireWebGl2();
+    const wasm = await import("/assets/pkg/conman_web.js");
+    await wasm.default();
+    wasm.prepare(manifest.build_id, manifest.schema);
+    wasmApplication = wasm;
     showLogin();
   } catch (error) {
     if (isWinitControlFlow(error)) {
