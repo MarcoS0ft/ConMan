@@ -698,6 +698,17 @@ impl NotificationBudget {
                 NotificationError::CriticalOverflow,
             )
         })?;
+        if let Some(credit) = &source_credit {
+            let Some(budget) = &self.stream_staging_budget else {
+                return Err(NotificationError::ResourceLimit);
+            };
+            let Some((_, allocation_bytes)) = allocation else {
+                return Err(NotificationError::ResourceLimit);
+            };
+            if !credit.belongs_to(budget) || credit.bytes() < allocation_bytes {
+                return Err(NotificationError::ResourceLimit);
+            }
+        }
         let mut state = self
             .state
             .lock()
@@ -710,14 +721,6 @@ impl NotificationBudget {
         }
         let allocation_is_new =
             allocation.is_some_and(|(ptr, _)| !state.allocations.contains_key(&ptr));
-        if let Some(credit) = &source_credit {
-            let Some(budget) = &self.stream_staging_budget else {
-                return Err(NotificationError::ResourceLimit);
-            };
-            if !credit.belongs_to(budget) || allocation.is_none() {
-                return Err(NotificationError::ResourceLimit);
-            }
-        }
         let charge = owned
             .checked_add(if allocation_is_new {
                 allocation.map_or(0, |(_, bytes)| bytes)
@@ -2327,6 +2330,11 @@ mod tests {
         let wrong_budget = NotificationBudget::with_stream_staging_budget(other_path.clone());
         let snapshot_credit = path.try_reserve(2048).unwrap().commit();
         let surface = StagedArc::new(empty_grid(), snapshot_credit);
+        let backing_bytes = empty_grid_allocation_bytes();
+        assert!(
+            2048 > backing_bytes,
+            "fixture must exercise over-reservation"
+        );
 
         assert_eq!(path.used_bytes(), 2048);
         assert_eq!(
@@ -2349,6 +2357,54 @@ mod tests {
         assert!(!delivery.staging_credit().unwrap().belongs_to(&other_path));
         drop(delivery);
         assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_surface_accepts_exact_backing_capacity_credit() {
+        let backing_bytes = empty_grid_allocation_bytes();
+        let path = StreamStagingBudget::with_limit(backing_bytes + 4096);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let credit = path.try_reserve(backing_bytes).unwrap().commit();
+        let delivery = budget
+            .prepare_staged_surface(SessionId(9), 4, StagedArc::new(empty_grid(), credit))
+            .unwrap();
+
+        assert_eq!(delivery.staging_credit().unwrap().bytes(), backing_bytes);
+        drop(delivery);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_surface_rejects_credit_smaller_than_nested_backing_capacity() {
+        let backing_bytes = empty_grid_allocation_bytes();
+        assert!(backing_bytes > 1);
+        let path = StreamStagingBudget::with_limit(backing_bytes + 4096);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let baseline = budget.retained_bytes();
+        let credit = path.try_reserve(backing_bytes - 1).unwrap().commit();
+
+        assert_eq!(
+            budget
+                .prepare_staged_surface(SessionId(10), 5, StagedArc::new(empty_grid(), credit))
+                .unwrap_err(),
+            NotificationError::ResourceLimit,
+        );
+        assert_eq!(budget.retained_records(), 0);
+        assert_eq!(budget.retained_bytes(), baseline);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    fn empty_grid_allocation_bytes() -> usize {
+        let notification = AppNotification::TerminalSurface {
+            session_id: SessionId(1),
+            session_generation: 1,
+            surface: Arc::new(empty_grid()),
+        };
+        notification_cost(&notification)
+            .unwrap()
+            .1
+            .expect("terminal surface has shared backing")
+            .1
     }
 
     #[test]
