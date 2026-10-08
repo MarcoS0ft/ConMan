@@ -104,8 +104,14 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
     fn execute(
         &mut self,
         request_id: RequestId,
+        session: Option<crate::NativeSessionAllocation>,
         command: AppCommand,
     ) -> Result<AppResult, AppError> {
+        if matches!(&command, AppCommand::OpenSession { .. }) != session.is_some() {
+            return Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            });
+        }
         match command {
             AppCommand::Bootstrap => self.bootstrap().map(AppResult::Bootstrap),
             AppCommand::ListWorkspace => self
@@ -152,6 +158,10 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
     }
 
     fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        None
+    }
+
+    fn try_recv_retired_session(&mut self) -> Option<crate::NativeSessionAllocation> {
         None
     }
 
@@ -971,6 +981,7 @@ mod tests {
     ) -> Result<AppResult, AppError> {
         backend.execute(
             request_id,
+            None,
             AppCommand::Mutate {
                 meta: MutationMeta {
                     expected_revision: WorkspaceRevision(expected_revision),
@@ -1038,6 +1049,7 @@ mod tests {
         match backend
             .execute(
                 request_id,
+                None,
                 AppCommand::QueryOutcome {
                     original_request_id: request_id,
                 },
@@ -1062,7 +1074,9 @@ mod tests {
     fn bootstrap_and_list_use_the_real_bounded_snapshot_and_zero_capabilities() {
         let (mut backend, path, _) = backend();
         let ids = request_ids(2);
-        let bootstrap = backend.execute(ids[0], AppCommand::Bootstrap).unwrap();
+        let bootstrap = backend
+            .execute(ids[0], None, AppCommand::Bootstrap)
+            .unwrap();
         let AppResult::Bootstrap(bootstrap) = bootstrap else {
             panic!("expected bootstrap")
         };
@@ -1080,7 +1094,9 @@ mod tests {
             BundledFont::JetBrainsMonoNerdFontMono
         );
 
-        let workspace = backend.execute(ids[1], AppCommand::ListWorkspace).unwrap();
+        let workspace = backend
+            .execute(ids[1], None, AppCommand::ListWorkspace)
+            .unwrap();
         let AppResult::Workspace(workspace) = workspace else {
             panic!("expected workspace")
         };
@@ -2053,12 +2069,13 @@ mod tests {
         let (mut backend, path, _) = backend();
         let ids = request_ids(8);
         assert_eq!(
-            backend.execute(ids[0], AppCommand::RequestControl),
+            backend.execute(ids[0], None, AppCommand::RequestControl),
             Err(unavailable(Capability::ControlTransfer))
         );
         assert_eq!(
             backend.execute(
                 ids[1],
+                None,
                 AppCommand::ImportPreview {
                     format: cm_core::ImportFormat::ConManJson,
                     filename: "x.json".to_owned(),
@@ -2068,12 +2085,16 @@ mod tests {
             Err(unavailable(Capability::Import))
         );
         assert_eq!(
-            backend.execute(ids[2], AppCommand::ExportSecretFree),
+            backend.execute(ids[2], None, AppCommand::ExportSecretFree),
             Err(unavailable(Capability::Export))
         );
         assert_eq!(
             backend.execute(
                 ids[3],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(1),
+                    generation: 1,
+                }),
                 AppCommand::OpenSession {
                     target: SessionTarget::GatewayTerminal,
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
@@ -2084,6 +2105,10 @@ mod tests {
         assert_eq!(
             backend.execute(
                 ids[4],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(2),
+                    generation: 1,
+                }),
                 AppCommand::OpenSession {
                     target: SessionTarget::Saved(ConnectionId::new(999)),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
@@ -2094,6 +2119,7 @@ mod tests {
         assert_eq!(
             backend.execute(
                 ids[5],
+                None,
                 AppCommand::RespondChallenge {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
@@ -2106,6 +2132,7 @@ mod tests {
         assert_eq!(
             backend.execute(
                 ids[6],
+                None,
                 AppCommand::SearchTerminal {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
@@ -2123,6 +2150,7 @@ mod tests {
         assert_eq!(
             backend.execute(
                 ids[7],
+                None,
                 AppCommand::ClipboardPasteText {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
@@ -2178,6 +2206,10 @@ mod tests {
             assert_eq!(
                 backend.execute(
                     ids[0],
+                    Some(crate::NativeSessionAllocation {
+                        session_id: cm_core::SessionId(3),
+                        generation: 1,
+                    }),
                     AppCommand::OpenSession {
                         target: SessionTarget::Saved(id),
                         size: cm_core::TerminalSize { cols: 80, rows: 24 },
@@ -2201,6 +2233,7 @@ mod tests {
         assert_eq!(
             backend.execute(
                 ids[0],
+                None,
                 AppCommand::SessionInput {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,

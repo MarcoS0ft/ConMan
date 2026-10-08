@@ -10,9 +10,11 @@ use std::fmt;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
+use cm_core::application::SessionId;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
     ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationFailureKind,
@@ -40,8 +42,13 @@ pub trait NativeCommandBackend: Send + 'static {
     fn execute(
         &mut self,
         request_id: RequestId,
+        session: Option<NativeSessionAllocation>,
         command: AppCommand,
     ) -> Result<AppResult, AppError>;
+
+    /// Return one allocation whose provider/actor teardown has actually
+    /// completed. A logical close result is not a retirement signal.
+    fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation>;
 
     /// Poll one owned session/challenge notification without blocking.
     fn try_recv_notification(&mut self) -> Option<AppNotification>;
@@ -54,6 +61,16 @@ pub trait NativeCommandBackend: Send + 'static {
     /// must cancel or fail every active session/challenge owner.
     fn fail_closed_notification_overflow(&mut self);
 }
+
+/// Owner-issued identity for a session open accepted by this service epoch.
+/// Backends must use this exact key and return it in `SessionOpened`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NativeSessionAllocation {
+    pub session_id: SessionId,
+    pub generation: u64,
+}
+
+const MAX_SERVICE_SESSIONS: usize = 8;
 
 /// Error reported while constructing a backend with workspace ownership held.
 #[derive(Debug)]
@@ -197,6 +214,21 @@ struct Shared {
     mailbox: ApplicationMailbox,
     requests: HashMap<RequestId, DispatchState>,
     closed: bool,
+    sessions: [Option<SessionSlot>; MAX_SERVICE_SESSIONS],
+    next_session_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSlotState {
+    Opening { request_id: RequestId },
+    Active,
+    Retiring,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionSlot {
+    allocation: NativeSessionAllocation,
+    state: SessionSlotState,
 }
 
 impl Shared {
@@ -205,6 +237,8 @@ impl Shared {
             mailbox: ApplicationMailbox::with_notification_budget(notification_budget),
             requests: HashMap::with_capacity(CHANNEL_CAPACITY),
             closed: false,
+            sessions: [None; MAX_SERVICE_SESSIONS],
+            next_session_id: 1,
         }
     }
 }
@@ -213,12 +247,16 @@ impl Shared {
 struct WorkItem {
     request_id: RequestId,
     result_class: ResultClass,
+    session: Option<NativeSessionAllocation>,
+    closing_session: Option<NativeSessionAllocation>,
     command: AppCommand,
 }
 
 #[derive(Debug)]
 struct Completion {
     request_id: RequestId,
+    session: Option<NativeSessionAllocation>,
+    closing_session: Option<NativeSessionAllocation>,
     result: Result<AppResult, AppError>,
 }
 
@@ -229,7 +267,9 @@ pub struct NativeApplicationService {
     dispatch_tx: Option<SyncSender<WorkItem>>,
     completion_rx: Receiver<Completion>,
     notification_rx: Receiver<NotificationDelivery>,
+    retirement_rx: Receiver<NativeSessionAllocation>,
     overflow_signals: Arc<CriticalOverflowSignals>,
+    retirement_failure: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     stopping: bool,
     failure_handled: bool,
@@ -261,19 +301,26 @@ impl NativeApplicationService {
         let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (completion_tx, completion_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (notification_tx, notification_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (retirement_tx, retirement_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
         let overflow_signals = Arc::new(CriticalOverflowSignals::new());
+        let retirement_failure = Arc::new(AtomicBool::new(false));
         let worker_budget = notification_budget.clone();
         let worker_overflow_signals = Arc::clone(&overflow_signals);
+        let worker_retirement_failure = Arc::clone(&retirement_failure);
         let worker = thread::Builder::new()
             .name("conman-app-service".to_owned())
             .spawn(move || {
                 worker_main(
                     resources,
-                    dispatch_rx,
-                    completion_tx,
-                    notification_tx,
-                    worker_budget,
-                    worker_overflow_signals,
+                    WorkerRuntime {
+                        dispatch_rx,
+                        completion_tx,
+                        notification_tx,
+                        retirement_tx,
+                        notification_budget: worker_budget,
+                        overflow_signals: worker_overflow_signals,
+                        retirement_failure: worker_retirement_failure,
+                    },
                 )
             })
             .map_err(ServiceStartError::Worker)?;
@@ -283,7 +330,9 @@ impl NativeApplicationService {
             dispatch_tx: Some(dispatch_tx),
             completion_rx,
             notification_rx,
+            retirement_rx,
             overflow_signals,
+            retirement_failure,
             worker: Some(worker),
             stopping: false,
             failure_handled: false,
@@ -316,6 +365,11 @@ impl NativeApplicationService {
 
         let mut report = PumpReport::default();
         let mut budget = PUMP_BUDGET;
+        if self.retirement_failure.load(Ordering::Acquire) {
+            self.fail_service();
+            report.closed = true;
+            return report;
+        }
         let mut notifications = self.drain_notifications(&mut budget, PUMP_BUDGET / 4);
         notifications += self.drain_overflow_notices(&mut budget, PUMP_BUDGET / 4 - notifications);
         let completion_budget = budget.min(PUMP_BUDGET / 4);
@@ -329,6 +383,11 @@ impl NativeApplicationService {
             }
             return report;
         }
+
+        let retirement_quota = budget.min(MAX_SERVICE_SESSIONS);
+        let mut retirement_remaining = retirement_quota;
+        self.drain_retirements(&mut retirement_remaining);
+        budget -= retirement_quota - retirement_remaining;
 
         if self.dispatch_tx.is_some() {
             let mut command_quota = budget.min(PUMP_BUDGET / 2);
@@ -351,9 +410,31 @@ impl NativeApplicationService {
                     continue;
                 }
 
+                let session = if matches!(&command, AppCommand::OpenSession { .. }) {
+                    match self.allocate_session(request_id) {
+                        Ok(allocation) => Some(allocation),
+                        Err(error) => {
+                            self.enqueue_completion(request_id, Err(error));
+                            report.completed += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let closing_session = match &command {
+                    AppCommand::CloseSession {
+                        session_id,
+                        session_generation,
+                    } => self.find_session(*session_id, *session_generation),
+                    _ => None,
+                };
+
                 let work = WorkItem {
                     request_id,
                     result_class,
+                    session,
+                    closing_session,
                     command,
                 };
                 match self
@@ -371,6 +452,9 @@ impl NativeApplicationService {
                         // Full is unreachable unless the accounting invariant
                         // has been broken. The taken request is still tracked.
                         self.set_dispatch_state(request_id, DispatchState::Queued);
+                        if let Some(allocation) = work.session {
+                            self.release_session(allocation);
+                        }
                         drop(work);
                         let disconnected = self.drain_worker_completions(&mut budget, &mut report);
                         report.closed |= disconnected;
@@ -380,6 +464,9 @@ impl NativeApplicationService {
                     }
                     Err(TrySendError::Disconnected(work)) => {
                         self.set_dispatch_state(request_id, DispatchState::Queued);
+                        if let Some(allocation) = work.session {
+                            self.release_session(allocation);
+                        }
                         drop(work);
                         let disconnected = self.drain_worker_completions(&mut budget, &mut report);
                         report.closed |= disconnected;
@@ -398,6 +485,10 @@ impl NativeApplicationService {
         }
 
         let disconnected = self.drain_worker_completions(&mut budget, &mut report);
+        let retirement_quota = budget.min(MAX_SERVICE_SESSIONS);
+        let mut retirement_remaining = retirement_quota;
+        self.drain_retirements(&mut retirement_remaining);
+        budget -= retirement_quota - retirement_remaining;
         let remaining = PUMP_BUDGET / 4 - notifications;
         let used = self.drain_notifications(&mut budget, remaining);
         let _ = self.drain_overflow_notices(&mut budget, remaining - used);
@@ -545,6 +636,84 @@ impl NativeApplicationService {
         }
     }
 
+    fn allocate_session(
+        &mut self,
+        request_id: RequestId,
+    ) -> Result<NativeSessionAllocation, AppError> {
+        let mut shared = self.shared.borrow_mut();
+        let Some(slot_index) = shared.sessions.iter().position(Option::is_none) else {
+            return Err(AppError::ResourceLimit);
+        };
+        let raw_id = shared.next_session_id;
+        let Some(next_id) = raw_id.checked_add(1) else {
+            return Err(AppError::ResourceLimit);
+        };
+        let allocation = NativeSessionAllocation {
+            session_id: SessionId(raw_id),
+            generation: 1,
+        };
+        // Burn the identifier even if marker registration fails. No ID is
+        // ever reused within this service epoch.
+        shared.next_session_id = next_id;
+        shared
+            .mailbox
+            .register_session_marker(allocation.session_id)
+            .map_err(|_| AppError::ResourceLimit)?;
+        shared.sessions[slot_index] = Some(SessionSlot {
+            allocation,
+            state: SessionSlotState::Opening { request_id },
+        });
+        Ok(allocation)
+    }
+
+    fn release_session(&mut self, allocation: NativeSessionAllocation) -> bool {
+        let mut shared = self.shared.borrow_mut();
+        let Some(index) = shared
+            .sessions
+            .iter()
+            .position(|slot| slot.is_some_and(|slot| slot.allocation == allocation))
+        else {
+            return false;
+        };
+        shared.sessions[index] = None;
+        shared
+            .mailbox
+            .unregister_session_marker(allocation.session_id);
+        true
+    }
+
+    fn find_session(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Option<NativeSessionAllocation> {
+        self.shared
+            .borrow()
+            .sessions
+            .iter()
+            .flatten()
+            .find(|slot| {
+                slot.allocation.session_id == session_id && slot.allocation.generation == generation
+            })
+            .map(|slot| slot.allocation)
+    }
+
+    fn drain_retirements(&mut self, remaining: &mut usize) {
+        while *remaining > 0 {
+            match self.retirement_rx.try_recv() {
+                Ok(allocation) => {
+                    *remaining -= 1;
+                    if !self.release_session(allocation) {
+                        self.retirement_failure.store(true, Ordering::Release);
+                        self.fail_service();
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
     /// Drain at most the remaining per-pump budget. `true` means the worker
     /// sender has disconnected and its buffered completions have been drained.
     fn drain_worker_completions(&mut self, budget: &mut usize, report: &mut PumpReport) -> bool {
@@ -558,7 +727,28 @@ impl NativeApplicationService {
                     // uncertain/stopping. Drop it to preserve exactly-once C1
                     // completion semantics.
                     if !self.failure_handled {
-                        self.enqueue_completion(completion.request_id, completion.result);
+                        let result = self.validate_session_completion(
+                            completion.request_id,
+                            completion.session,
+                            completion.result,
+                        );
+                        if !self.failure_handled
+                            && matches!(result, Ok(AppResult::SessionClosed))
+                            && let Some(allocation) = completion.closing_session
+                        {
+                            let mut shared = self.shared.borrow_mut();
+                            if let Some(slot) = shared
+                                .sessions
+                                .iter_mut()
+                                .flatten()
+                                .find(|slot| slot.allocation == allocation)
+                            {
+                                slot.state = SessionSlotState::Retiring;
+                            }
+                        }
+                        if !self.failure_handled {
+                            self.enqueue_completion(completion.request_id, result);
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => return false,
@@ -566,6 +756,62 @@ impl NativeApplicationService {
             }
         }
         false
+    }
+
+    fn validate_session_completion(
+        &mut self,
+        request_id: RequestId,
+        allocation: Option<NativeSessionAllocation>,
+        result: Result<AppResult, AppError>,
+    ) -> Result<AppResult, AppError> {
+        let Some(allocation) = allocation else {
+            return result;
+        };
+        let mut shared = self.shared.borrow_mut();
+        let Some(index) = shared.sessions.iter().position(|entry| {
+            entry.is_some_and(|slot| {
+                slot.allocation == allocation
+                    && slot.state == SessionSlotState::Opening { request_id }
+            })
+        }) else {
+            drop(shared);
+            self.retirement_failure.store(true, Ordering::Release);
+            self.fail_service();
+            return Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            });
+        };
+        match result {
+            Err(error) => {
+                let session_id = allocation.session_id;
+                shared.sessions.iter_mut().for_each(|entry| {
+                    if entry.is_some_and(|candidate| candidate.allocation == allocation) {
+                        *entry = None;
+                    }
+                });
+                shared.mailbox.unregister_session_marker(session_id);
+                Err(error)
+            }
+            Ok(AppResult::SessionOpened(dto))
+                if dto.id == allocation.session_id && dto.generation == allocation.generation =>
+            {
+                shared.sessions[index].as_mut().expect("matched slot").state =
+                    SessionSlotState::Active;
+                Ok(AppResult::SessionOpened(dto))
+            }
+            Ok(_) => {
+                // The backend violated its commit contract. Keep the slot and
+                // marker reserved until explicit teardown can be observed.
+                shared.sessions[index].as_mut().expect("matched slot").state =
+                    SessionSlotState::Retiring;
+                drop(shared);
+                self.retirement_failure.store(true, Ordering::Release);
+                self.fail_service();
+                Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Setup,
+                })
+            }
+        }
     }
 
     fn set_dispatch_state(&mut self, request_id: RequestId, state: DispatchState) {
@@ -650,14 +896,27 @@ impl<B> Drop for WorkerResources<B> {
     }
 }
 
-fn worker_main<B: NativeCommandBackend>(
-    mut resources: WorkerResources<B>,
+struct WorkerRuntime {
     dispatch_rx: Receiver<WorkItem>,
     completion_tx: SyncSender<Completion>,
     notification_tx: SyncSender<NotificationDelivery>,
+    retirement_tx: SyncSender<NativeSessionAllocation>,
     notification_budget: NotificationBudget,
     overflow_signals: Arc<CriticalOverflowSignals>,
-) {
+    retirement_failure: Arc<AtomicBool>,
+}
+
+fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runtime: WorkerRuntime) {
+    let WorkerRuntime {
+        dispatch_rx,
+        completion_tx,
+        notification_tx,
+        retirement_tx,
+        notification_budget,
+        overflow_signals,
+        retirement_failure,
+    } = runtime;
+    let mut pending_retirement = None;
     loop {
         match dispatch_rx.recv_timeout(std::time::Duration::from_millis(16)) {
             Ok(work) => {
@@ -666,10 +925,12 @@ fn worker_main<B: NativeCommandBackend>(
                     .backend
                     .as_mut()
                     .expect("backend lives through worker loop")
-                    .execute(work.request_id, work.command);
+                    .execute(work.request_id, work.session, work.command);
                 if completion_tx
                     .send(Completion {
                         request_id: work.request_id,
+                        session: work.session,
+                        closing_session: work.closing_session,
                         result,
                     })
                     .is_err()
@@ -684,6 +945,19 @@ fn worker_main<B: NativeCommandBackend>(
             .backend
             .as_mut()
             .expect("backend lives through worker loop");
+        if let Some(retirement) = pending_retirement
+            .take()
+            .or_else(|| backend.try_recv_retired_session())
+        {
+            match retirement_tx.try_send(retirement) {
+                Ok(()) => {}
+                Err(TrySendError::Full(retirement)) => pending_retirement = Some(retirement),
+                Err(TrySendError::Disconnected(_)) => {
+                    retirement_failure.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
         if let Some(batch) = overflow_signals.take_worker() {
             if batch.fail_closed {
                 backend.fail_closed_notification_overflow();
@@ -758,6 +1032,7 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             Err(AppError::CapabilityUnavailable {
@@ -766,6 +1041,10 @@ mod tests {
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
         fn handle_notification_overflow(
@@ -778,6 +1057,357 @@ mod tests {
 
     struct NotificationBackend {
         pending: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum OpenReply {
+        Fail,
+        Commit,
+        WrongSession,
+    }
+
+    struct SessionLifecycleBackend {
+        started: SyncSender<NativeSessionAllocation>,
+        replies: Receiver<OpenReply>,
+        retired: Receiver<NativeSessionAllocation>,
+    }
+
+    impl NativeCommandBackend for SessionLifecycleBackend {
+        fn execute(
+            &mut self,
+            _request_id: RequestId,
+            allocation: Option<NativeSessionAllocation>,
+            command: AppCommand,
+        ) -> Result<AppResult, AppError> {
+            if matches!(&command, AppCommand::CloseSession { .. }) {
+                return Ok(AppResult::SessionClosed);
+            }
+            if !matches!(&command, AppCommand::OpenSession { .. }) {
+                return Err(AppError::NotFound);
+            }
+            let allocation = allocation.expect("service assigns every open");
+            self.started.send(allocation).unwrap();
+            match self.replies.recv().unwrap() {
+                OpenReply::Fail => Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Setup,
+                }),
+                OpenReply::Commit => {
+                    Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                        id: allocation.session_id,
+                        generation: allocation.generation,
+                        kind: cm_core::ConnectionKind::Ssh,
+                        status: cm_core::ApplicationSessionStatus::Connecting,
+                    }))
+                }
+                OpenReply::WrongSession => {
+                    Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                        id: SessionId(allocation.session_id.0.saturating_sub(1)),
+                        generation: allocation.generation,
+                        kind: cm_core::ConnectionKind::Ssh,
+                        status: cm_core::ApplicationSessionStatus::Connecting,
+                    }))
+                }
+            }
+        }
+
+        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            self.retired.try_recv().ok()
+        }
+
+        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+
+        fn fail_closed_notification_overflow(&mut self) {}
+    }
+
+    fn open_session_command() -> AppCommand {
+        AppCommand::OpenSession {
+            target: cm_core::application::SessionTarget::GatewayTerminal,
+            size: cm_core::TerminalSize { cols: 80, rows: 24 },
+        }
+    }
+
+    fn lifecycle_service() -> (
+        TempDir,
+        NativeApplicationService,
+        Receiver<NativeSessionAllocation>,
+        SyncSender<OpenReply>,
+        SyncSender<NativeSessionAllocation>,
+    ) {
+        let workspace = TempDir::new();
+        let path = workspace.canonical();
+        let (started_tx, started_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let (retired_tx, retired_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let service =
+            NativeApplicationService::start(WorkspaceGuard::acquire(&path).unwrap(), move || {
+                Ok(SessionLifecycleBackend {
+                    started: started_tx,
+                    replies: reply_rx,
+                    retired: retired_rx,
+                })
+            })
+            .unwrap();
+        (workspace, service, started_rx, reply_tx, retired_tx)
+    }
+
+    fn wait_for_completion(
+        service: &mut NativeApplicationService,
+        request_id: RequestId,
+    ) -> Result<AppResult, AppError> {
+        let application = service.application();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            service.pump();
+            while let Some(event) = application.try_recv() {
+                if let AppEvent::Completed {
+                    request_id: completed,
+                    result,
+                } = event
+                    && completed == request_id
+                {
+                    return result;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("service did not complete request {request_id:?}")
+    }
+
+    #[test]
+    fn open_allocates_marker_before_dispatch_and_failed_open_releases_slot() {
+        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let application = service.application();
+        let request_id = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(allocation.session_id, SessionId(1));
+        assert_eq!(allocation.generation, 1);
+
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .latch_overflow(CriticalOverflow {
+                session_id: allocation.session_id,
+                generation: allocation.generation,
+                action: cm_core::application::OverflowAction::ResyncSurface,
+            })
+            .expect("the marker is reserved before worker dispatch");
+
+        replies.send(OpenReply::Fail).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, request_id),
+            Err(AppError::SessionFailed { .. })
+        ));
+        assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+
+        // Logical opening failure burned ID 1 but released the bounded slot.
+        let next = application.submit(open_session_command()).unwrap();
+        service.pump();
+        assert_eq!(
+            started
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .session_id,
+            SessionId(2)
+        );
+        replies.send(OpenReply::Fail).unwrap();
+        let _ = wait_for_completion(&mut service, next);
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn eighth_open_is_last_and_only_backend_retirement_releases_committed_slot() {
+        let (_workspace, mut service, started, replies, retired) = lifecycle_service();
+        let application = service.application();
+        let mut allocations = Vec::new();
+        for expected in 1..=MAX_SERVICE_SESSIONS as u64 {
+            let request = application.submit(open_session_command()).unwrap();
+            service.pump();
+            let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(allocation.session_id, SessionId(expected));
+            assert_eq!(allocation.generation, 1);
+            allocations.push(allocation);
+            replies.send(OpenReply::Commit).unwrap();
+            assert!(matches!(
+                wait_for_completion(&mut service, request),
+                Ok(AppResult::SessionOpened(_))
+            ));
+        }
+
+        let ninth = application.submit(open_session_command()).unwrap();
+        service.pump();
+        assert_eq!(
+            wait_for_completion(&mut service, ninth),
+            Err(AppError::ResourceLimit)
+        );
+        assert!(matches!(started.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(service.shared.borrow().sessions.iter().flatten().count(), 8);
+
+        let closing = allocations[3];
+        let close_request = application
+            .submit(AppCommand::CloseSession {
+                session_id: closing.session_id,
+                session_generation: closing.generation,
+            })
+            .unwrap();
+        service.pump();
+        assert_eq!(
+            wait_for_completion(&mut service, close_request),
+            Ok(AppResult::SessionClosed)
+        );
+        assert!(
+            service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .any(|slot| {
+                    slot.allocation == closing && slot.state == SessionSlotState::Retiring
+                })
+        );
+        assert_eq!(service.shared.borrow().sessions.iter().flatten().count(), 8);
+
+        retired.send(closing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service.shared.borrow().sessions.iter().flatten().count() == 8
+            && Instant::now() < deadline
+        {
+            service.pump();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let sessions = service.shared.borrow().sessions;
+        assert_eq!(sessions.iter().flatten().count(), 7);
+        assert!(
+            !sessions
+                .iter()
+                .flatten()
+                .any(|slot| slot.allocation == allocations[3])
+        );
+        assert!(
+            allocations
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != 3)
+                .all(|(_, allocation)| sessions
+                    .iter()
+                    .flatten()
+                    .any(|slot| slot.allocation == *allocation))
+        );
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn stale_retirement_fails_closed_without_releasing_another_generation() {
+        let (_workspace, mut service, started, replies, retired) = lifecycle_service();
+        let application = service.application();
+        let request = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::Commit).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, request),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        retired
+            .send(NativeSessionAllocation {
+                session_id: allocation.session_id,
+                generation: allocation.generation + 1,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !service.failure_handled && Instant::now() < deadline {
+            service.pump();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(service.failure_handled);
+        assert!(
+            service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .any(|slot| { slot.allocation == allocation })
+        );
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn failed_open_releases_marker_capacity_for_all_eight_new_sessions() {
+        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let application = service.application();
+        let failed = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let first = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::Fail).unwrap();
+        assert!(wait_for_completion(&mut service, failed).is_err());
+        assert_eq!(first.session_id, SessionId(1));
+
+        for expected in 2..=(MAX_SERVICE_SESSIONS as u64 + 1) {
+            let request = application.submit(open_session_command()).unwrap();
+            service.pump();
+            let allocation = started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(allocation.session_id, SessionId(expected));
+            replies.send(OpenReply::Commit).unwrap();
+            assert!(matches!(
+                wait_for_completion(&mut service, request),
+                Ok(AppResult::SessionOpened(_))
+            ));
+        }
+        let ninth = application.submit(open_session_command()).unwrap();
+        service.pump();
+        assert_eq!(
+            wait_for_completion(&mut service, ninth),
+            Err(AppError::ResourceLimit)
+        );
+        assert_eq!(service.shared.borrow().sessions.iter().flatten().count(), 8);
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn mismatched_open_completion_fails_closed_without_freeing_another_session() {
+        let (_workspace, mut service, started, replies, _retired) = lifecycle_service();
+        let application = service.application();
+        let first_request = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let first = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::Commit).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, first_request),
+            Ok(AppResult::SessionOpened(_))
+        ));
+
+        let second_request = application.submit(open_session_command()).unwrap();
+        service.pump();
+        let second = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        replies.send(OpenReply::WrongSession).unwrap();
+        let _ = wait_for_completion(&mut service, second_request);
+        assert!(service.failure_handled);
+        assert_eq!(first.session_id, SessionId(1));
+        let slots = service.shared.borrow().sessions;
+        assert!(slots.iter().flatten().any(|slot| slot.allocation == first));
+        assert!(
+            slots.iter().flatten().any(|slot| {
+                slot.allocation == second && slot.state == SessionSlotState::Retiring
+            })
+        );
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -796,6 +1426,7 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             self.started.send(()).unwrap();
@@ -804,6 +1435,10 @@ mod tests {
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
 
@@ -820,6 +1455,7 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
@@ -833,6 +1469,10 @@ mod tests {
             } else {
                 None
             }
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
         }
 
         fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
@@ -1069,12 +1709,17 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
         fn handle_notification_overflow(
@@ -1273,12 +1918,17 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             panic!("intentional worker failure test");
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
         fn handle_notification_overflow(
@@ -1344,6 +1994,7 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             self.calls += 1;
@@ -1357,6 +2008,10 @@ mod tests {
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
         fn handle_notification_overflow(
@@ -1443,6 +2098,7 @@ mod tests {
         fn execute(
             &mut self,
             _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
         ) -> Result<AppResult, AppError> {
             let _ = self.entered_tx.send(());
@@ -1451,6 +2107,10 @@ mod tests {
         }
 
         fn try_recv_notification(&mut self) -> Option<AppNotification> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
             None
         }
         fn handle_notification_overflow(
