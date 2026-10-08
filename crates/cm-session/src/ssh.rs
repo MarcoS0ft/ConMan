@@ -476,6 +476,8 @@ impl SshTerminalSession {
         // tokio driver thread.
         let driver_cfg = cfg.clone();
         let driver_control = control_tx.clone();
+        let driver_owner_control = control_tx.clone();
+        let driver_admission = admission.clone();
         let driver_status = Arc::clone(&status);
         let driver_handle = thread::Builder::new()
             .name("ssh-driver".to_owned())
@@ -490,6 +492,8 @@ impl SshTerminalSession {
                             &driver_status,
                             SessionStatus::Failed(format!("runtime: {e}")),
                         );
+                        driver_admission.close();
+                        let _ = driver_owner_control.send(Msg::Shutdown);
                         return;
                     }
                 };
@@ -504,6 +508,8 @@ impl SshTerminalSession {
                     &driver_status,
                     start,
                 ));
+                driver_admission.close();
+                let _ = driver_owner_control.send(Msg::Shutdown);
             })
             .map_err(SshError::Thread)?;
 

@@ -260,6 +260,19 @@ impl AdmissionConsumer {
     }
 }
 
+impl Drop for AdmissionConsumer {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.closed = true;
+            state.queue.clear();
+            state.overflow = None;
+            state.queued_bytes = 0;
+            state.overflow_bytes = 0;
+            self.0.ready.notify_all();
+        }
+    }
+}
+
 impl Drop for AdmittedCommand {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade()
@@ -463,6 +476,32 @@ mod tests {
             AdmissionResult::Closed
         );
         assert!(rx.recv().is_none());
+    }
+
+    #[test]
+    fn consumer_drop_closes_admission_and_releases_queued_payloads() {
+        let (tx, rx) = channel();
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.resize(4096, 7);
+        assert_eq!(
+            tx.try_admit(
+                SessionCommand::Input(SessionInput::Paste(bytes)),
+                SessionKind::Terminal
+            ),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+
+        drop(rx);
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Closed
+        );
+        let state = tx.0.state.lock().unwrap();
+        assert!(state.closed);
+        assert_eq!(state.queued_bytes, 0);
+        assert_eq!(state.overflow_bytes, 0);
+        assert!(state.queue.is_empty());
+        assert!(state.overflow.is_none());
     }
 
     #[test]

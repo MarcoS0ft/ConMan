@@ -169,9 +169,15 @@ impl LocalTerminalSession {
         let start = std::time::Instant::now();
 
         let reader_tx = control_tx.clone();
+        let reader_admission = admission.clone();
+        let reader_shutdown_tx = control_tx.clone();
         let reader_handle = thread::Builder::new()
             .name("pty-reader".to_owned())
-            .spawn(move || reader_loop(reader, &reader_tx, start))
+            .spawn(move || {
+                reader_loop(reader, &reader_tx, start);
+                reader_admission.close();
+                let _ = reader_shutdown_tx.send(Msg::Shutdown);
+            })
             .map_err(SessionError::Thread)?;
 
         let owner_handle = thread::Builder::new()

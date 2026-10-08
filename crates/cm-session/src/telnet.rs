@@ -223,6 +223,9 @@ impl TelnetTerminalSession {
 
         let driver_cfg = cfg.clone();
         let driver_status = Arc::clone(&status);
+        let driver_admission = admission.clone();
+        let driver_shutdown_tx = shutdown_tx.clone();
+        let driver_shutdown_flag = Arc::clone(&shutdown_flag);
         let driver_handle = thread::Builder::new()
             .name("telnet-driver".to_owned())
             .spawn(move || {
@@ -236,6 +239,9 @@ impl TelnetTerminalSession {
                             &driver_status,
                             SessionStatus::Failed(format!("runtime: {error}")),
                         );
+                        driver_admission.close();
+                        driver_shutdown_flag.store(true, Ordering::Release);
+                        let _ = driver_shutdown_tx.send(true);
                         return;
                     }
                 };
@@ -248,6 +254,9 @@ impl TelnetTerminalSession {
                     &driver_status,
                     start,
                 ));
+                driver_admission.close();
+                driver_shutdown_flag.store(true, Ordering::Release);
+                let _ = driver_shutdown_tx.send(true);
                 shutdown_runtime(runtime);
             })
             .map_err(TelnetError::Thread)?;

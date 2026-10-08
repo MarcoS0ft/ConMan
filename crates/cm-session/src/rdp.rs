@@ -418,6 +418,23 @@ fn map_finalize_error(e: ConnectorError) -> RdpError {
     RdpError::Protocol(e.to_string())
 }
 
+fn finish_rdp_driver_spawn(
+    result: std::io::Result<JoinHandle<()>>,
+    admission: &AdmissionProducer,
+    command_tx: &UnboundedSender<RdpCmd>,
+    admission_pump: JoinHandle<()>,
+) -> Result<(JoinHandle<()>, JoinHandle<()>), RdpError> {
+    match result {
+        Ok(driver) => Ok((driver, admission_pump)),
+        Err(error) => {
+            admission.close();
+            let _ = command_tx.send(RdpCmd::Shutdown);
+            let _ = admission_pump.join();
+            Err(RdpError::Thread(error))
+        }
+    }
+}
+
 // RdpSession
 
 /// A live RDP session driven by IronRDP over a dedicated tokio runtime thread.
@@ -472,6 +489,7 @@ impl RdpSession {
 
         let driver_cfg = cfg.clone();
         let driver_status = Arc::clone(&status);
+        let driver_admission = admission.clone();
         let driver_handle = thread::Builder::new()
             .name("rdp-driver".to_owned())
             .spawn(move || {
@@ -485,6 +503,7 @@ impl RdpSession {
                             &driver_status,
                             SessionStatus::Failed(format!("tokio runtime: {e}")),
                         );
+                        driver_admission.close();
                         return;
                     }
                 };
@@ -503,13 +522,15 @@ impl RdpSession {
                         clipboard_root,
                     },
                 ));
+                driver_admission.close();
                 // Clipboard source paths may live on a wedged network
                 // filesystem. `spawn_blocking` work cannot be cancelled, so
                 // never let runtime teardown turn tab close into an unbounded
                 // driver-thread join.
                 rt.shutdown_timeout(std::time::Duration::from_secs(5));
-            })
-            .map_err(RdpError::Thread)?;
+            });
+        let (driver_handle, admission_pump) =
+            finish_rdp_driver_spawn(driver_handle, &admission, &cmd_tx, admission_pump)?;
 
         Ok(Self {
             surface: Surface::Framebuffer(frame_rx),
@@ -2143,9 +2164,44 @@ fn distinct_rgb_count(rgba: &[u8]) -> usize {
 mod tests {
     use super::*;
     use cm_core::latest::latest_channel;
+    use std::sync::atomic::{AtomicBool, Ordering};
     // Only used to build `RdpAuthInput` values in these tests — the
     // production path never converts a `Secret` outside `connect` itself.
     use cm_core::Secret;
+
+    #[test]
+    fn driver_spawn_failure_closes_admission_and_joins_its_blocked_pump() {
+        let (admission, consumer) = admission::channel();
+        let (command_tx, _command_rx) = unbounded_channel();
+        let pump_tx = command_tx.clone();
+        let pump_finished = Arc::new(AtomicBool::new(false));
+        let thread_finished = Arc::clone(&pump_finished);
+        let pump = thread::spawn(move || {
+            while let Some(command) = consumer.recv() {
+                if pump_tx.send(RdpCmd::Admitted(command)).is_err() {
+                    break;
+                }
+            }
+            thread_finished.store(true, Ordering::Release);
+        });
+
+        let injected_driver_spawn = Err(std::io::Error::other("injected driver spawn failure"));
+        assert!(matches!(
+            finish_rdp_driver_spawn(injected_driver_spawn, &admission, &command_tx, pump),
+            Err(RdpError::Thread(_))
+        ));
+        assert_eq!(
+            admission.try_admit(
+                cm_core::SessionCommand::ResizePixels {
+                    width: 800,
+                    height: 600
+                },
+                cm_core::SessionKind::Rdp
+            ),
+            cm_core::AdmissionResult::Closed
+        );
+        assert!(pump_finished.load(Ordering::Acquire));
+    }
 
     fn recv_latest_timeout<T>(
         receiver: &cm_core::latest::LatestReceiver<T>,
