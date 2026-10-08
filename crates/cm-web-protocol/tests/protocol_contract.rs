@@ -168,6 +168,22 @@ fn frozen_reply_and_notification_goldens_parse_and_serialize_canonically() {
 }
 
 #[test]
+fn challenge_remaining_ttl_is_bounded_and_rejects_absolute_deadlines() {
+    let notification = |ttl| {
+        format!(
+            r#"{{"gateway_epoch":"49d2f963-2bc2-4b47-95f0-7dce77e973f0","lease_generation":"3","notification":{{"type":"challenge_issued","challenge":{{"challenge_id":"00000000-0000-4000-8000-000000000002","session_id":"b4204de7-4dcb-4dd9-8f36-9117e42a18ac","session_generation":"1","remaining_ms":{ttl},"kind":{{"type":"password"}}}}}}}}"#
+        )
+    };
+    assert!(cm_web_protocol::parse_notification(notification(1).as_bytes()).is_ok());
+    assert!(cm_web_protocol::parse_notification(notification(120_000).as_bytes()).is_ok());
+    assert!(cm_web_protocol::parse_notification(notification(0).as_bytes()).is_err());
+    assert!(cm_web_protocol::parse_notification(notification(120_001).as_bytes()).is_err());
+
+    let absolute = br#"{"gateway_epoch":"49d2f963-2bc2-4b47-95f0-7dce77e973f0","lease_generation":"3","notification":{"type":"challenge_issued","challenge":{"challenge_id":"00000000-0000-4000-8000-000000000002","session_id":"b4204de7-4dcb-4dd9-8f36-9117e42a18ac","session_generation":"1","expires_at_ms":"1791492437123","kind":{"type":"password"}}}}"#;
+    assert!(cm_web_protocol::parse_notification(absolute).is_err());
+}
+
+#[test]
 fn settings_validation_field_round_trips_and_unknown_field_stays_invalid() {
     let valid = br#"{"request_id":"00000000-0000-4000-8000-000000000001","gateway_epoch":"49d2f963-2bc2-4b47-95f0-7dce77e973f0","lease_generation":"2","result":null,"error":{"code":"validation_failed","message":"Invalid connection settings.","retry":"never","details":{"type":"validation","field":"settings"}}}"#;
     let reply = cm_web_protocol::parse_reply(valid).expect("settings validation fixture parses");
