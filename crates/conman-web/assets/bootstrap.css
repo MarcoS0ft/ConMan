@@ -56,6 +56,32 @@ body > canvas#canvas {
   cursor: pointer;
 }
 
+#login-form {
+  display: grid;
+  gap: 0.6rem;
+  width: min(100%, 22rem);
+  text-align: left;
+}
+
+#login-form[hidden] {
+  display: none;
+}
+
+#login-form input {
+  min-height: 2.5rem;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid #9ca3af;
+  border-radius: 0.25rem;
+  background: #111827;
+  color: inherit;
+  font: inherit;
+}
+
+#login-form input:focus-visible {
+  outline: 3px solid #60a5fa;
+  outline-offset: 2px;
+}
+
 #browser-startup button:focus-visible {
   outline: 3px solid #60a5fa;
   outline-offset: 2px;

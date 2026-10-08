@@ -1,0 +1,140 @@
+const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/;
+const CAPABILITIES = new Set([
+  "ssh", "telnet", "rdp", "gateway_terminal", "saved_credentials", "import", "export",
+  "text_clipboard", "search", "control_transfer", "secret_store",
+]);
+const SESSION_KINDS = new Set(["rdp", "ssh", "telnet", "gateway_terminal"]);
+const FAILURE_KINDS = new Set([
+  "setup", "authentication", "trust_rejected", "destination_denied", "timeout",
+  "disconnected", "resource_limit", "cancelled",
+]);
+
+function boundedDto(value, keys) {
+  return hasExactKeys(value, keys);
+}
+
+function validPreferences(value) {
+  return (
+    boundedDto(value, [
+      "theme", "accent_color", "density", "terminal_theme", "bundled_font", "font_size",
+      "scrollback_limit", "always_show_scrollbar", "plain_copy_paste_shortcuts", "copy_on_select",
+      "confirm_close_active_tab",
+    ]) &&
+    ["system", "dark", "light"].includes(value.theme) &&
+    ["blue", "teal", "green", "purple", "system"].includes(value.accent_color) &&
+    ["compact", "cosy"].includes(value.density) &&
+    ["dark", "light"].includes(value.terminal_theme) &&
+    value.bundled_font === "jet_brains_mono_nerd_font_mono" &&
+    Number.isInteger(value.font_size) && value.font_size >= 8 && value.font_size <= 72 &&
+    Number.isInteger(value.scrollback_limit) && value.scrollback_limit >= 0 && value.scrollback_limit <= 1_000_000 &&
+    [value.always_show_scrollbar, value.plain_copy_paste_shortcuts, value.copy_on_select, value.confirm_close_active_tab]
+      .every((item) => typeof item === "boolean")
+  );
+}
+
+function validLimits(value) {
+  return (
+    boundedDto(value, [
+      "max_sessions", "max_rdp_sessions", "max_rdp_width", "max_rdp_height", "max_rdp_aggregate_pixels",
+      "max_terminal_cols", "max_terminal_rows", "max_terminal_history_bytes", "max_import_bytes",
+      "max_clipboard_bytes", "max_secret_bytes",
+    ]) &&
+    ["max_sessions", "max_rdp_sessions", "max_rdp_width", "max_rdp_height", "max_terminal_cols",
+      "max_terminal_rows", "max_clipboard_bytes", "max_secret_bytes"].every((key) =>
+      Number.isInteger(value[key]) && value[key] >= 0
+    ) &&
+    ["max_rdp_aggregate_pixels", "max_terminal_history_bytes", "max_import_bytes"].every((key) =>
+      typeof value[key] === "string" && DECIMAL_PATTERN.test(value[key])
+    )
+  );
+}
+
+function validSession(value) {
+  if (
+    !boundedDto(value, ["id", "generation", "kind", "status"]) ||
+    !UUID_PATTERN.test(value.id) || typeof value.generation !== "string" || !DECIMAL_PATTERN.test(value.generation) ||
+    !SESSION_KINDS.has(value.kind) || value.status === null || typeof value.status !== "object"
+  ) return false;
+  const status = value.status;
+  if (status.type === "connecting" || status.type === "connected" || status.type === "disconnected") {
+    return boundedDto(status, ["type"]);
+  }
+  if (status.type === "exited") {
+    return boundedDto(status, ["type", "success", "code"]) &&
+      typeof status.success === "boolean" && Number.isInteger(status.code) && status.code >= 0;
+  }
+  return status.type === "failed" && boundedDto(status, ["type", "reason"]) && FAILURE_KINDS.has(status.reason);
+}
+
+export function hasExactKeys(value, expected) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === expected.length &&
+    expected.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+export function validateLoginResponse(login, manifest) {
+  if (
+    !hasExactKeys(login, ["csrf_token", "build_id", "schema"]) ||
+    login.build_id !== manifest.build_id || login.schema !== manifest.schema ||
+    typeof login.csrf_token !== "string" || !/^[0-9a-f]{64}$/.test(login.csrf_token)
+  ) throw new Error("Gateway authentication failed. Check the gateway and try again.");
+  return login.csrf_token;
+}
+
+export function validateTicketResponse(ticket) {
+  if (
+    !hasExactKeys(ticket, ["ticket", "expires_in_seconds"]) ||
+    typeof ticket.ticket !== "string" || !/^[0-9a-f]{64}$/.test(ticket.ticket) ||
+    !Number.isInteger(ticket.expires_in_seconds) || ticket.expires_in_seconds < 1 || ticket.expires_in_seconds > 30
+  ) throw new Error("Gateway authentication failed. Check the gateway and try again.");
+  return ticket;
+}
+
+export function validateAuthenticated(value, manifest) {
+  if (!hasExactKeys(value, ["bootstrap"])) throw new Error("The gateway handshake is invalid.");
+  const bootstrap = value.bootstrap;
+  const keys = [
+    "build_id", "schema", "gateway_epoch", "lease_generation", "workspace_revision",
+    "capabilities", "workspace_transfer_id", "preferences", "sessions", "limits", "control_state",
+  ];
+  if (
+    !hasExactKeys(bootstrap, keys) ||
+    bootstrap.build_id !== manifest.build_id ||
+    bootstrap.schema !== manifest.schema ||
+    !UUID_PATTERN.test(bootstrap.gateway_epoch) ||
+    !UUID_PATTERN.test(bootstrap.workspace_transfer_id) ||
+    !["available", "controlled_by_this_browser", "read_only_other_browser"].includes(bootstrap.control_state) ||
+    !Array.isArray(bootstrap.capabilities) || bootstrap.capabilities.length > 11 ||
+    !bootstrap.capabilities.every((item) => CAPABILITIES.has(item)) ||
+    new Set(bootstrap.capabilities).size !== bootstrap.capabilities.length ||
+    !validPreferences(bootstrap.preferences) || !Array.isArray(bootstrap.sessions) ||
+    bootstrap.sessions.length > 8 || !bootstrap.sessions.every(validSession) || !validLimits(bootstrap.limits)
+  ) throw new Error("The gateway handshake is invalid.");
+  for (const field of ["lease_generation", "workspace_revision"]) {
+    if (typeof bootstrap[field] !== "string" || !DECIMAL_PATTERN.test(bootstrap[field])) {
+      throw new Error("The gateway handshake is invalid.");
+    }
+  }
+  return bootstrap;
+}
+
+export function secureSocketUrl(pageUrl) {
+  const page = new URL(pageUrl);
+  if (page.protocol !== "https:") throw new Error("The secure gateway connection is unavailable.");
+  const socket = new URL("/api/v1/ws", page);
+  socket.protocol = "wss:";
+  if (socket.host !== page.host || socket.protocol !== "wss:") {
+    throw new Error("The gateway connection is unavailable.");
+  }
+  return socket;
+}
+
+export function authenticateMessage(ticket, manifest) {
+  return JSON.stringify({ ticket, build_id: manifest.build_id, schema: manifest.schema });
+}

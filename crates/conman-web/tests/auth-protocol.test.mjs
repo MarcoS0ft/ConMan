@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  authenticateMessage,
+  secureSocketUrl,
+  validateAuthenticated,
+  validateLoginResponse,
+  validateTicketResponse,
+} from "../assets/auth-protocol.mjs";
+
+const manifest = { build_id: "a".repeat(64), schema: 1 };
+const bootstrap = {
+  build_id: manifest.build_id,
+  schema: 1,
+  gateway_epoch: "019a1234-5678-7abc-8def-0123456789ab",
+  lease_generation: "0",
+  workspace_revision: "42",
+  capabilities: [],
+  workspace_transfer_id: "019a1234-5678-7abc-8def-0123456789ac",
+  preferences: {
+    theme: "dark",
+    accent_color: "blue",
+    density: "compact",
+    terminal_theme: "dark",
+    bundled_font: "jet_brains_mono_nerd_font_mono",
+    font_size: 13,
+    scrollback_limit: 10000,
+    always_show_scrollbar: true,
+    plain_copy_paste_shortcuts: true,
+    copy_on_select: false,
+    confirm_close_active_tab: true,
+  },
+  sessions: [],
+  limits: {
+    max_sessions: 8,
+    max_rdp_sessions: 2,
+    max_rdp_width: 4096,
+    max_rdp_height: 2160,
+    max_rdp_aggregate_pixels: "32000000",
+    max_terminal_cols: 400,
+    max_terminal_rows: 200,
+    max_terminal_history_bytes: "67108864",
+    max_import_bytes: "16777216",
+    max_clipboard_bytes: 1048576,
+    max_secret_bytes: 65536,
+  },
+  control_state: "read_only_other_browser",
+};
+
+test("login and ticket responses require exact WIRE1 fields and matching identity", () => {
+  assert.equal(validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest }, manifest), "b".repeat(64));
+  assert.throws(() => validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest, extra: true }, manifest));
+  assert.throws(() => validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest, schema: 2 }, manifest));
+  assert.deepEqual(validateTicketResponse({ ticket: "c".repeat(64), expires_in_seconds: 30 }), {
+    ticket: "c".repeat(64),
+    expires_in_seconds: 30,
+  });
+  assert.throws(() => validateTicketResponse({ ticket: "c".repeat(64), expires_in_seconds: 31 }));
+});
+
+test("authenticated bootstrap requires matching build, UUID epoch, control state and decimal counters", () => {
+  assert.equal(validateAuthenticated({ bootstrap }, manifest), bootstrap);
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, gateway_epoch: manifest.build_id } }, manifest));
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, control_state: "controller" } }, manifest));
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, workspace_revision: 42 } }, manifest));
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, schema: 2 } }, manifest));
+});
+
+test("secure socket URL stays same-origin and ticket is carried only in the first message", () => {
+  const socket = secureSocketUrl("https://conman.example/path");
+  assert.equal(socket.href, "wss://conman.example/api/v1/ws");
+  assert.throws(() => secureSocketUrl("http://conman.example/"));
+  const ticket = "d".repeat(64);
+  const message = JSON.parse(authenticateMessage(ticket, manifest));
+  assert.deepEqual(message, { ticket, build_id: manifest.build_id, schema: manifest.schema });
+  assert.equal(socket.search, "");
+  assert.equal(socket.href.includes(ticket), false);
+});

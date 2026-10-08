@@ -14,6 +14,11 @@
       <h1 id="startup-title">Connection Manager</h1>
       <p id="startup-status" role="status" aria-live="polite">Checking the browser application…</p>
       <p id="startup-detail"></p>
+      <form id="login-form" hidden autocomplete="on">
+        <label for="gateway-password">Gateway password</label>
+        <input id="gateway-password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+        <button id="login-button" type="submit">Sign in</button>
+      </form>
       <button id="reload-button" type="button" hidden>Reload application</button>
     </main>
   </body>

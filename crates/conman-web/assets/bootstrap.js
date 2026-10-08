@@ -1,6 +1,17 @@
+import {
+  authenticateMessage,
+  secureSocketUrl,
+  validateAuthenticated,
+  validateLoginResponse,
+  validateTicketResponse,
+} from "/assets/auth-protocol.mjs";
+
 const statusNode = document.querySelector("#startup-status");
 const detailNode = document.querySelector("#startup-detail");
 const reloadButton = document.querySelector("#reload-button");
+const loginForm = document.querySelector("#login-form");
+const passwordNode = document.querySelector("#gateway-password");
+const loginButton = document.querySelector("#login-button");
 const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
 // The package assembler substitutes its content-derived P13.5 identity here
 // before the immutable bundle is served. There is intentionally no dev value.
@@ -25,6 +36,21 @@ function showReady() {
     "No authenticated gateway application is attached. Workspace actions remain disabled.";
 }
 
+function showLogin(message = "Sign in to the gateway to load your workspace.") {
+  document.documentElement.dataset.browserState = "login-required";
+  statusNode.textContent = "Sign in to Connection Manager.";
+  detailNode.textContent = message;
+  loginForm.hidden = false;
+  passwordNode.focus();
+}
+
+function showAuthenticatedWaiting() {
+  document.documentElement.dataset.browserState = "authenticated-loading";
+  statusNode.textContent = "Gateway authentication succeeded.";
+  detailNode.textContent = "Waiting for the complete authenticated workspace snapshot.";
+  loginForm.hidden = true;
+}
+
 function isWinitControlFlow(error) {
   return (
     error instanceof Error &&
@@ -36,6 +62,182 @@ function isJsonContentType(value) {
   if (typeof value !== "string") return false;
   const mediaType = value.split(";", 1)[0].trim();
   return mediaType.toLowerCase() === "application/json";
+}
+
+async function readBoundedJson(response, maxBytes) {
+  if (!isJsonContentType(response.headers.get("Content-Type"))) {
+    throw new Error("The gateway response is invalid.");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("The gateway response is invalid.");
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error("The gateway response is invalid.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error("The gateway response is invalid.");
+  }
+}
+
+function requireSameOriginJson(response) {
+  if (!response.ok || response.redirected || new URL(response.url).origin !== location.origin) {
+    throw new Error("Gateway authentication failed. Check the gateway and try again.");
+  }
+}
+
+async function authenticate(manifest) {
+  let password = passwordNode.value;
+  passwordNode.value = "";
+  if (new TextEncoder().encode(password).byteLength > 256) {
+    password = "";
+    showLogin("The password must be 256 UTF-8 bytes or fewer.");
+    return;
+  }
+  loginButton.disabled = true;
+  let csrfToken;
+  let socket;
+  let socketAuthenticated = false;
+  try {
+    statusNode.textContent = "Authenticating with the gateway…";
+    detailNode.textContent = "";
+    const loginBody = JSON.stringify({ build_id: manifest.build_id, schema: manifest.schema, password });
+    password = "";
+    const loginResponse = await fetch("/api/v1/login", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: loginBody,
+    });
+    requireSameOriginJson(loginResponse);
+    const login = await readBoundedJson(loginResponse, 1024);
+    csrfToken = validateLoginResponse(login, manifest);
+
+    const ticketResponse = await fetch("/api/v1/ws-ticket", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrfToken,
+      },
+      body: JSON.stringify({ build_id: manifest.build_id, schema: manifest.schema }),
+    });
+    requireSameOriginJson(ticketResponse);
+    const ticketDto = await readBoundedJson(ticketResponse, 1024);
+    validateTicketResponse(ticketDto);
+
+    statusNode.textContent = "Opening the authenticated gateway connection…";
+    const socketUrl = secureSocketUrl(location.href);
+    socket = new WebSocket(socketUrl);
+    socket.binaryType = "arraybuffer";
+    await new Promise((resolve, reject) => {
+      let authenticated = false;
+      let firstMessageTimer;
+      const connectTimer = setTimeout(() => reject(new Error("The gateway connection timed out.")), 10000);
+      const onOpen = () => {
+        clearTimeout(connectTimer);
+        const auth = authenticateMessage(ticketDto.ticket, manifest);
+        if (new TextEncoder().encode(auth).byteLength > 256) return reject(new Error("The gateway handshake is invalid."));
+        firstMessageTimer = setTimeout(() => reject(new Error("The gateway handshake timed out.")), 5000);
+        socket.addEventListener("message", (event) => {
+          clearTimeout(firstMessageTimer);
+          if (typeof event.data !== "string" || new TextEncoder().encode(event.data).byteLength > 1024 * 1024) {
+            reject(new Error("The gateway handshake is invalid."));
+            socket.close(1008);
+            return;
+          }
+          let response;
+          try { response = JSON.parse(event.data); } catch {
+            reject(new Error("The gateway handshake is invalid."));
+            socket.close(1008);
+            return;
+          }
+          try {
+            validateAuthenticated(response, manifest);
+            authenticated = true;
+            socketAuthenticated = true;
+            csrfToken = undefined;
+            showAuthenticatedWaiting();
+            resolve();
+          } catch {
+            reject(new Error("Gateway authentication failed. Check the gateway and try again."));
+            socket.close(1008);
+          }
+        }, { once: true });
+        socket.send(auth);
+      };
+      socket.addEventListener("open", onOpen, { once: true });
+      socket.addEventListener("error", () => {
+        clearTimeout(connectTimer);
+        clearTimeout(firstMessageTimer);
+        reject(new Error("Gateway authentication failed. Check the gateway and try again."));
+      }, { once: true });
+      socket.addEventListener("close", () => {
+        clearTimeout(connectTimer);
+        clearTimeout(firstMessageTimer);
+        if (authenticated) {
+          document.documentElement.dataset.browserState = "disconnected";
+          statusNode.textContent = "Gateway connection closed.";
+          detailNode.textContent = "Sign in again to reconnect. Accepted changes are never replayed.";
+          loginForm.hidden = false;
+          loginButton.disabled = false;
+          passwordNode.focus();
+        } else {
+          reject(new Error("Gateway authentication failed. Check the gateway and try again."));
+        }
+      }, { once: true });
+    });
+    // The application stays unattached until WIRE2 has delivered and validated
+    // the exact bootstrap snapshot. This status is not a successful workspace.
+    socket.addEventListener("close", () => {
+      csrfToken = undefined;
+    }, { once: true });
+  } catch (error) {
+    socket?.close(1008);
+    if (csrfToken && !socketAuthenticated) {
+      const logoutSignal = AbortSignal.timeout(2000);
+      try {
+        await fetch("/api/v1/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          headers: { "X-CSRF-Token": csrfToken },
+          signal: logoutSignal,
+        });
+      } catch {
+        // Keep the login error generic; auth credentials and route details are never shown.
+      }
+    }
+    csrfToken = undefined;
+    showLogin(error instanceof Error ? error.message : "Gateway authentication failed. Check the gateway and try again.");
+  } finally {
+    loginButton.disabled = false;
+  }
 }
 
 function hasValidAssetHashes(assetHashes) {
@@ -65,9 +267,12 @@ async function readManifest() {
     method: "GET",
     credentials: "same-origin",
     cache: "no-store",
+    redirect: "error",
     headers: { Accept: "application/json" },
   });
-  if (!response.ok) throw new Error("The gateway build manifest is unavailable.");
+  if (
+    !response.ok || response.redirected || new URL(response.url).origin !== location.origin
+  ) throw new Error("The gateway build manifest is unavailable.");
   if (!isJsonContentType(response.headers.get("Content-Type"))) {
     throw new Error("The gateway returned the wrong manifest media type.");
   }
@@ -136,6 +341,11 @@ function makeCanvasInert(canvas) {
 
 async function start() {
   reloadButton.addEventListener("click", () => location.reload());
+  loginForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (loginButton.disabled) return;
+    void authenticate(window.__conmanManifest);
+  });
 
   // This W1 shell has no authenticated application service. Prevent any
   // keyboard event from reaching the Slint canvas until a later authorized
@@ -157,17 +367,9 @@ async function start() {
 
   try {
     const manifest = await readManifest();
+    window.__conmanManifest = manifest;
     requireWebGl2();
-
-    // The gateway verifies every exact path against its private route-to-
-    // digest map before serving it. WIRE1's digest vector is not treated as a
-    // route map by this client.
-    const module = await import("/assets/pkg/conman_web.js");
-    await module.default();
-    module.start(manifest.build_id, manifest.schema);
-
-    document.querySelectorAll("canvas").forEach(makeCanvasInert);
-    showReady();
+    showLogin();
   } catch (error) {
     if (isWinitControlFlow(error)) {
       document.querySelectorAll("canvas").forEach(makeCanvasInert);
