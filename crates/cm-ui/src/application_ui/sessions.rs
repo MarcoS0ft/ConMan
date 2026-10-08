@@ -747,6 +747,7 @@ pub(super) fn handle_completion(
             ui.set_overlay_error(false);
             ui.set_launchpad_open(false);
             ui.set_frame(Image::default());
+            ui.invoke_focus_active_session();
         }
         (SessionAction::Open { .. }, Ok(AppResult::SessionOpened(session))) => {
             submit_session(
@@ -1848,6 +1849,154 @@ mod tests {
                 session_generation,
             } if session_id == key.id && session_generation == key.generation
         ));
+    }
+
+    #[test]
+    fn successful_ssh_open_focuses_surface_and_routes_keys_only_for_its_request() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
+            StreamStagingBudget::with_limit(8 * 1024 * 1024),
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        wire(&ui, &shared);
+
+        let connection = cm_core::Connection::new(
+            ConnectionId::new(42),
+            None,
+            "Qualification SSH".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings {
+                host: "127.0.0.1".into(),
+                port: 22,
+                username: "tester".into(),
+                auth_method: cm_core::SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            revision: cm_core::application::WorkspaceRevision(1),
+            connections: vec![connection],
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        });
+        ui.set_connections(ModelRc::from(Rc::new(VecModel::from(vec![
+            crate::ConnRow {
+                id: "42".into(),
+                label: "Qualification SSH".into(),
+                host: "tester@127.0.0.1:22".into(),
+                kind: "SSH".into(),
+                status: "".into(),
+                is_group: false,
+                expanded: false,
+                selected: false,
+                depth: 0,
+            },
+        ]))));
+
+        ui.invoke_row_activated(0);
+        let (open_request, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("row activation submits SSH open");
+        assert!(matches!(
+            command,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(id),
+                size: INITIAL_SIZE,
+            } if id == ConnectionId::new(42)
+        ));
+
+        let stale_request = app.submit(AppCommand::Bootstrap).unwrap();
+        assert!(app.0.borrow_mut().take_command().is_some());
+        let stale_open = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+            id: SessionId(70),
+            generation: 3,
+            kind: ConnectionKind::Ssh,
+            status: cm_core::application::ApplicationSessionStatus::Connected,
+        }));
+        assert!(!handle_completion(&ui, &shared, stale_request, &stale_open));
+        assert!(shared.borrow().sessions.current.is_none());
+
+        let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+            id: SessionId(71),
+            generation: 4,
+            kind: ConnectionKind::Ssh,
+            status: cm_core::application::ApplicationSessionStatus::Connected,
+        }));
+        assert!(handle_completion(&ui, &shared, open_request, &opened));
+        let surface = snapshot("ready");
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: SessionId(71),
+                session_generation: 4,
+                surface,
+            },
+        );
+        ui.invoke_key_input("x".into(), 0, 0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                session_id: SessionId(71),
+                session_generation: 4,
+                input: cm_core::SessionInput::Key(_),
+            }
+        ));
+
+        let challenge_id = ChallengeId(901);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id,
+                    session_id: SessionId(71),
+                    session_generation: 4,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::SshHost {
+                        host: "127.0.0.1:22".into(),
+                        fingerprint: "SHA256:test-fingerprint".into(),
+                        changed: false,
+                    },
+                },
+            },
+        );
+        assert!(ui.get_host_key_open());
+        ui.invoke_host_key_accept();
+        let (challenge_request, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("host-key accept callback submits response");
+        assert!(matches!(
+            command,
+            AppCommand::RespondChallenge {
+                session_id: SessionId(71),
+                session_generation: 4,
+                challenge_id: id,
+                response: ChallengeResponse::AcceptSshHostKey,
+            } if id == challenge_id
+        ));
+        assert!(!ui.get_host_key_open());
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            challenge_request,
+            &Ok(AppResult::ChallengeResponded),
+        ));
+        assert!(shared.borrow().sessions.challenge.is_none());
     }
 
     #[test]
