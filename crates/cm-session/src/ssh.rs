@@ -29,11 +29,14 @@ use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::known_hosts::{check_known_hosts_path, known_host_keys_path};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
+use tokio::sync::watch;
 
 use crate::admission::{self, AdmissionProducer};
 use crate::engine_owner::{AdmissionControlSource, Msg, Transport, run_engine_owner};
 use crate::libghostty::EngineError;
+use crate::output::{OUTPUT_QUEUE_ITEMS, OutputChunk, OutputCredits};
+use crate::remote::{self, REMOTE_CHUNK_BYTES, RemoteSender};
 use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
 use cm_core::SshSettings;
 // the auth-input and host-key-verifier *contract* types moved to
@@ -79,6 +82,7 @@ pub enum SshError {
 /// attempt — guards against a hostile/broken server looping the client
 /// forever; every parser loop must be bounded.
 const MAX_KBD_INTERACTIVE_ROUNDS: u32 = 16;
+const MAX_SSH_SOURCE_EVENT_BYTES: usize = 32 * 1024;
 
 /// Password mode can answer one ordinary, hidden password challenge. Other
 /// challenges (OTP, password changes, multiple or echoed prompts) require the
@@ -369,28 +373,37 @@ impl russh::client::Handler for ClientHandler {
 /// Outbound work for the tokio driver: bytes to write to the channel, or a
 /// window resize. (`out_tx` dropping signals shutdown.)
 enum Outbound {
-    Data(Vec<u8>),
+    Data(OutputChunk),
     Resize { cols: u32, rows: u32 },
 }
 
 /// SSH-backed [`Transport`]: hands encoded input/responses and resizes to the
-/// tokio driver over an unbounded channel.
+/// tokio driver over a bounded, capacity-credited channel.
 struct SshTransport {
-    out_tx: UnboundedSender<Outbound>,
+    out_tx: TokioSender<Outbound>,
+    out_credits: OutputCredits,
+    response_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Transport for SshTransport {
     fn write(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            let _ = self.out_tx.send(Outbound::Data(bytes.to_vec()));
+            let _ = self
+                .out_credits
+                .send(&self.out_tx, bytes, |chunk, _| Outbound::Data(chunk));
         }
     }
 
     fn resize(&mut self, size: TerminalSize) {
-        let _ = self.out_tx.send(Outbound::Resize {
+        let _ = self.out_tx.blocking_send(Outbound::Resize {
             cols: u32::from(size.cols),
             rows: u32::from(size.rows),
         });
+    }
+
+    fn response_limit_exceeded(&mut self) {
+        self.response_limit
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -402,11 +415,14 @@ impl Transport for SshTransport {
 pub struct SshTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
+    remote: RemoteSender,
+    response_limit: Arc<std::sync::atomic::AtomicBool>,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     driver_handle: Mutex<Option<JoinHandle<()>>>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SshTerminalSession {
@@ -429,21 +445,31 @@ impl SshTerminalSession {
     ) -> Result<Self, SshError> {
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
+        let (remote, remote_rx) = remote::channel();
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
-        let (out_tx, out_rx) = unbounded_channel::<Outbound>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
+        let out_credits = OutputCredits::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
+        let response_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let start = Instant::now();
 
         // Engine-owner thread (shared byte pump; SSH transport).
         let owner_handle = thread::Builder::new()
             .name("vt-engine-owner".to_owned())
             .spawn({
-                let transport = SshTransport { out_tx };
+                let transport = SshTransport {
+                    out_tx,
+                    out_credits,
+                    response_limit: Arc::clone(&response_limit),
+                };
                 move || {
                     let controls = AdmissionControlSource {
                         controls: &control_rx,
                         admission: &admission_rx,
+                        remote: &remote_rx,
+                        shutdown: None,
                     };
                     run_engine_owner(
                         size,
@@ -475,9 +501,9 @@ impl SshTerminalSession {
 
         // tokio driver thread.
         let driver_cfg = cfg.clone();
-        let driver_control = control_tx.clone();
-        let driver_owner_control = control_tx.clone();
         let driver_admission = admission.clone();
+        let driver_remote = remote.clone();
+        let driver_shutdown = shutdown_rx;
         let driver_status = Arc::clone(&status);
         let driver_handle = thread::Builder::new()
             .name("ssh-driver".to_owned())
@@ -493,7 +519,7 @@ impl SshTerminalSession {
                             SessionStatus::Failed(format!("runtime: {e}")),
                         );
                         driver_admission.close();
-                        let _ = driver_owner_control.send(Msg::Shutdown);
+                        driver_remote.close();
                         return;
                     }
                 };
@@ -503,23 +529,27 @@ impl SshTerminalSession {
                     verifier,
                     known_hosts,
                     size,
-                    &driver_control,
                     out_rx,
                     &driver_status,
                     start,
+                    driver_shutdown,
+                    driver_remote.clone(),
                 ));
                 driver_admission.close();
-                let _ = driver_owner_control.send(Msg::Shutdown);
+                driver_remote.finish();
             })
             .map_err(SshError::Thread)?;
 
         Ok(Self {
             control_tx,
             admission,
+            remote,
+            response_limit,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
             owner_handle: Mutex::new(Some(owner_handle)),
             driver_handle: Mutex::new(Some(driver_handle)),
+            shutdown_tx,
         })
     }
 }
@@ -544,6 +574,8 @@ impl Drop for SshTerminalSession {
             return;
         }
         self.admission.close();
+        self.remote.close();
+        let _ = self.shutdown_tx.send(true);
         let _ = self.control_tx.send(Msg::Shutdown);
     }
 }
@@ -560,6 +592,14 @@ impl Session for SshTerminalSession {
     }
 
     fn status(&self) -> SessionStatus {
+        if self
+            .response_limit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return SessionStatus::Failed(
+                "terminal response exceeded 64 KiB feed limit".to_owned(),
+            );
+        }
         self.status
             .lock()
             .map_or(SessionStatus::Disconnected, |s| s.clone())
@@ -567,6 +607,8 @@ impl Session for SshTerminalSession {
 
     fn shutdown(&self) {
         self.admission.close();
+        self.remote.close();
+        let _ = self.shutdown_tx.send(true);
         let _ = self.control_tx.send(Msg::Shutdown);
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
@@ -605,10 +647,11 @@ async fn drive(
     verifier: Arc<dyn HostKeyVerifier>,
     known_hosts: KnownHosts,
     size: TerminalSize,
-    control_tx: &Sender<Msg>,
-    mut out_rx: UnboundedReceiver<Outbound>,
+    mut out_rx: TokioReceiver<Outbound>,
     status: &Arc<Mutex<SessionStatus>>,
     start: Instant,
+    mut shutdown_rx: watch::Receiver<bool>,
+    remote: RemoteSender,
 ) {
     match drive_inner(
         &cfg,
@@ -616,10 +659,11 @@ async fn drive(
         verifier,
         known_hosts,
         size,
-        control_tx,
         &mut out_rx,
         status,
         start,
+        &mut shutdown_rx,
+        &remote,
     )
     .await
     {
@@ -641,10 +685,11 @@ async fn drive_inner(
     verifier: Arc<dyn HostKeyVerifier>,
     known_hosts: KnownHosts,
     size: TerminalSize,
-    control_tx: &Sender<Msg>,
-    out_rx: &mut UnboundedReceiver<Outbound>,
+    out_rx: &mut TokioReceiver<Outbound>,
     status: &Arc<Mutex<SessionStatus>>,
     start: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    remote: &RemoteSender,
 ) -> Result<(), SshError> {
     tracing::info!(
         host = %cfg.host,
@@ -729,7 +774,7 @@ async fn drive_inner(
         "ssh: shell ready"
     );
 
-    pump(channel, control_tx, out_rx, status, &cfg.host).await;
+    pump(channel, out_rx, status, &cfg.host, shutdown_rx, remote).await;
     Ok(())
 }
 
@@ -1016,20 +1061,52 @@ async fn keyboard_interactive_auth(
 /// Bidirectional pump: channel data → engine owner; outbound → channel.
 async fn pump(
     mut channel: russh::Channel<russh::client::Msg>,
-    control_tx: &Sender<Msg>,
-    out_rx: &mut UnboundedReceiver<Outbound>,
+    out_rx: &mut TokioReceiver<Outbound>,
     status: &Arc<Mutex<SessionStatus>>,
     host: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    remote: &RemoteSender,
 ) {
     let mut exit_code: Option<u32> = None;
     loop {
         tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                break;
+            }
             incoming = channel.wait() => match incoming {
                 Some(russh::ChannelMsg::Data { data }) => {
-                    if control_tx.send(Msg::Bytes(data.to_vec())).is_err() { break; }
+                    if data.len() > MAX_SSH_SOURCE_EVENT_BYTES {
+                        set_status(status, SessionStatus::Failed("SSH source event exceeded 32 KiB".to_owned()));
+                        break;
+                    }
+                    let mut admitted = true;
+                    for part in data.chunks(REMOTE_CHUNK_BYTES) {
+                        if !remote.send_async(part.to_vec(), shutdown_rx).await {
+                            admitted = false;
+                            break;
+                        }
+                    }
+                    if !admitted {
+                        break;
+                    }
                 }
                 Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                    if control_tx.send(Msg::Bytes(data.to_vec())).is_err() { break; }
+                    if data.len() > MAX_SSH_SOURCE_EVENT_BYTES {
+                        set_status(status, SessionStatus::Failed("SSH source event exceeded 32 KiB".to_owned()));
+                        break;
+                    }
+                    let mut admitted = true;
+                    for part in data.chunks(REMOTE_CHUNK_BYTES) {
+                        if !remote.send_async(part.to_vec(), shutdown_rx).await {
+                            admitted = false;
+                            break;
+                        }
+                    }
+                    if !admitted {
+                        break;
+                    }
                 }
                 Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                     exit_code = Some(exit_status);
@@ -1038,8 +1115,10 @@ async fn pump(
                 Some(_) => {}
             },
             outbound = out_rx.recv() => match outbound {
-                Some(Outbound::Data(bytes)) => {
+                Some(Outbound::Data(chunk)) => {
+                    let (bytes, credit) = chunk.into_parts();
                     if channel.data_bytes(bytes).await.is_err() { break; }
+                    drop(credit);
                 }
                 Some(Outbound::Resize { cols, rows }) => {
                     let _ = channel.window_change(cols, rows, 0, 0).await;

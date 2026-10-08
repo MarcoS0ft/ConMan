@@ -25,6 +25,11 @@ const TERMINAL_TYPE: &[u8] = b"xterm-256color";
 
 /// Maximum accepted subnegotiation payload, excluding its option byte.
 pub(crate) const MAX_SUBNEGOTIATION_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SOCKET_READ_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_APPLICATION_OUTPUT_BYTES: usize = MAX_SOCKET_READ_BYTES + 1;
+pub(crate) const MAX_SOCKET_OUTPUT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_APPLICATION_INPUT_CHUNK: usize = 32 * 1024;
+pub(crate) const MAX_NVT_SCRATCH_BYTES: usize = MAX_APPLICATION_INPUT_CHUNK * 2 + 2;
 
 /// A TELNET protocol violation that requires closing the session.
 ///
@@ -34,6 +39,12 @@ pub(crate) enum CodecError {
     /// A peer exceeded the fixed subnegotiation storage limit.
     #[error("TELNET subnegotiation for option {option} exceeds {limit} bytes")]
     SubnegotiationTooLarge { option: u8, limit: usize },
+    /// A driver passed a buffer larger than the one-read codec contract.
+    #[error("TELNET codec input exceeds {limit} bytes")]
+    InputTooLarge { limit: usize },
+    /// One output record exceeded the bounded encoder's input contract.
+    #[error("TELNET application output exceeds {limit} bytes")]
+    ApplicationInputTooLarge { limit: usize },
     /// An `IAC` command other than `IAC` or `SE` appeared inside a completed
     /// subnegotiation frame.
     #[error("invalid TELNET subnegotiation command {command} for option {option}")]
@@ -244,6 +255,15 @@ impl TelnetCodec {
         }
     }
 
+    #[cfg(test)]
+    fn parser_payload_capacity(&self) -> usize {
+        match &self.parser {
+            ParseState::Subnegotiation { bytes, .. }
+            | ParseState::SubnegotiationIac { bytes, .. } => bytes.capacity(),
+            _ => 0,
+        }
+    }
+
     /// Offer/request the option set. Repeated calls are idempotent.
     #[must_use]
     pub(crate) fn start_negotiation(&mut self) -> Vec<u8> {
@@ -267,7 +287,16 @@ impl TelnetCodec {
     /// Parser state survives calls, including after `IAC`, after a negotiation
     /// command, and anywhere inside a subnegotiation.
     pub(crate) fn receive(&mut self, input: &[u8]) -> Result<CodecOutput, CodecError> {
-        let mut output = CodecOutput::default();
+        if input.len() > MAX_SOCKET_READ_BYTES {
+            return Err(CodecError::InputTooLarge {
+                limit: MAX_SOCKET_READ_BYTES,
+            });
+        }
+        let mut output = CodecOutput {
+            application_data: Vec::with_capacity(MAX_APPLICATION_OUTPUT_BYTES),
+            socket_bytes: Vec::with_capacity(MAX_SOCKET_OUTPUT_BYTES),
+            warn_remote_echo_unavailable: false,
+        };
 
         for &byte in input {
             let state = std::mem::replace(&mut self.parser, ParseState::Data);
@@ -292,7 +321,7 @@ impl TelnetCodec {
                 }
                 ParseState::SubnegotiationOption => ParseState::Subnegotiation {
                     option: byte,
-                    bytes: Vec::new(),
+                    bytes: Vec::with_capacity(MAX_SUBNEGOTIATION_BYTES),
                 },
                 ParseState::Subnegotiation { option, bytes } if byte == IAC => {
                     ParseState::SubnegotiationIac { option, bytes }
@@ -327,6 +356,8 @@ impl TelnetCodec {
             };
         }
 
+        debug_assert!(output.application_data.capacity() <= MAX_APPLICATION_OUTPUT_BYTES);
+        debug_assert!(output.socket_bytes.capacity() <= MAX_SOCKET_OUTPUT_BYTES);
         Ok(output)
     }
 
@@ -337,9 +368,19 @@ impl TelnetCodec {
     /// can form `CR LF`. Call [`Self::flush_outbound`] at a semantic input-record
     /// boundary when the CR is known to be literal (for example after handling a
     /// complete key event).
-    #[must_use]
-    pub(crate) fn encode_application(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut nvt = Vec::with_capacity(input.len().saturating_mul(2));
+    pub(crate) fn encode_application(&mut self, input: &[u8]) -> Result<Vec<u8>, CodecError> {
+        if input.len() > MAX_APPLICATION_INPUT_CHUNK {
+            return Err(CodecError::ApplicationInputTooLarge {
+                limit: MAX_APPLICATION_INPUT_CHUNK,
+            });
+        }
+        let mut nvt = Vec::with_capacity(
+            input
+                .len()
+                .saturating_mul(2)
+                .saturating_add(2)
+                .min(MAX_NVT_SCRATCH_BYTES),
+        );
 
         if self.local.enabled(OPTION_BINARY) {
             if self.outbound_pending_cr {
@@ -367,7 +408,10 @@ impl TelnetCodec {
             }
         }
 
-        escape_iac(&nvt)
+        debug_assert!(nvt.capacity() <= MAX_NVT_SCRATCH_BYTES);
+        let encoded = escape_iac(&nvt);
+        debug_assert!(encoded.capacity() <= MAX_NVT_SCRATCH_BYTES);
+        Ok(encoded)
     }
 
     /// Encode an Enter/newline intent without conflating it with a literal CR.
@@ -576,7 +620,10 @@ fn push_subnegotiation_byte(option: u8, bytes: &mut Vec<u8>, byte: u8) -> Result
 }
 
 fn escape_iac(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len().saturating_add(8));
+    let extra = bytes.iter().filter(|&&byte| byte == IAC).count();
+    let encoded_len = bytes.len().saturating_add(extra);
+    assert!(encoded_len <= MAX_NVT_SCRATCH_BYTES);
+    let mut out = Vec::with_capacity(encoded_len);
     push_escaped(&mut out, bytes);
     out
 }
@@ -602,6 +649,68 @@ fn encode_naws(cols: u16, rows: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_read_outputs_and_parser_use_declared_actual_capacity_caps() {
+        let mut codec = TelnetCodec::new(80, 24);
+        let mut payload = vec![b'x'; MAX_SUBNEGOTIATION_BYTES];
+        let mut frame = vec![IAC, SB, 99];
+        frame.append(&mut payload);
+        frame.extend_from_slice(&[IAC, SE]);
+        for chunk in frame.chunks(MAX_SOCKET_READ_BYTES) {
+            let output = codec.receive(chunk).unwrap();
+            assert!(output.application_data.capacity() <= MAX_APPLICATION_OUTPUT_BYTES);
+            assert!(output.socket_bytes.capacity() <= MAX_SOCKET_OUTPUT_BYTES);
+            assert!(codec.parser_payload_capacity() <= MAX_SUBNEGOTIATION_BYTES);
+        }
+        assert_eq!(codec.parser_payload_capacity(), 0);
+
+        let error = codec
+            .receive(&vec![b'x'; MAX_SOCKET_READ_BYTES + 1])
+            .unwrap_err();
+        assert_eq!(
+            error,
+            CodecError::InputTooLarge {
+                limit: MAX_SOCKET_READ_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn codec_subnegotiation_rejects_one_byte_over_limit_without_growing() {
+        let mut codec = TelnetCodec::new(80, 24);
+        codec.receive(&[IAC, SB, 99]).unwrap();
+        assert_eq!(codec.parser_payload_capacity(), MAX_SUBNEGOTIATION_BYTES);
+        for _ in 0..(MAX_SUBNEGOTIATION_BYTES / MAX_SOCKET_READ_BYTES) {
+            codec.receive(&vec![b'x'; MAX_SOCKET_READ_BYTES]).unwrap();
+        }
+        assert_eq!(codec.parser_payload_capacity(), MAX_SUBNEGOTIATION_BYTES);
+        assert!(matches!(
+            codec.receive(b"x"),
+            Err(CodecError::SubnegotiationTooLarge {
+                limit: MAX_SUBNEGOTIATION_BYTES,
+                ..
+            })
+        ));
+        assert_eq!(codec.parser_payload_capacity(), 0);
+    }
+
+    #[test]
+    fn outbound_nvt_and_iac_scratch_stay_within_declared_capacities() {
+        let mut codec = TelnetCodec::new(80, 24);
+        assert!(codec.encode_application(b"\r").unwrap().is_empty());
+        let encoded = codec
+            .encode_application(&[IAC; MAX_APPLICATION_INPUT_CHUNK])
+            .unwrap();
+        assert_eq!(encoded.len(), MAX_NVT_SCRATCH_BYTES);
+        assert!(encoded.capacity() <= MAX_NVT_SCRATCH_BYTES);
+        assert_eq!(
+            codec.encode_application(&[b'x'; MAX_APPLICATION_INPUT_CHUNK + 1]),
+            Err(CodecError::ApplicationInputTooLarge {
+                limit: MAX_APPLICATION_INPUT_CHUNK
+            })
+        );
+    }
 
     fn receive_all(codec: &mut TelnetCodec, chunks: &[&[u8]]) -> CodecOutput {
         let mut combined = CodecOutput::default();
@@ -932,11 +1041,14 @@ mod tests {
     #[test]
     fn outbound_nvt_and_iac_conversion_survive_chunks() {
         let mut codec = TelnetCodec::new(80, 24);
-        assert_eq!(codec.encode_application(b"a\r"), b"a");
-        assert!(codec.encode_application(b"").is_empty());
-        assert_eq!(codec.encode_application(b"\nb\nc\rd"), b"\r\nb\r\nc\r\0d");
-        assert_eq!(codec.encode_application(&[IAC]), vec![IAC, IAC]);
-        assert_eq!(codec.encode_application(b"\r"), Vec::<u8>::new());
+        assert_eq!(codec.encode_application(b"a\r").unwrap(), b"a");
+        assert!(codec.encode_application(b"").unwrap().is_empty());
+        assert_eq!(
+            codec.encode_application(b"\nb\nc\rd").unwrap(),
+            b"\r\nb\r\nc\r\0d"
+        );
+        assert_eq!(codec.encode_application(&[IAC]).unwrap(), vec![IAC, IAC]);
+        assert_eq!(codec.encode_application(b"\r").unwrap(), Vec::<u8>::new());
         assert_eq!(codec.flush_outbound(), b"\r\0");
     }
 
@@ -947,8 +1059,8 @@ mod tests {
 
         for split in 0..=input.len() {
             let mut codec = TelnetCodec::new(80, 24);
-            let mut encoded = codec.encode_application(&input[..split]);
-            encoded.extend(codec.encode_application(&input[split..]));
+            let mut encoded = codec.encode_application(&input[..split]).unwrap();
+            encoded.extend(codec.encode_application(&input[split..]).unwrap());
             encoded.extend(codec.flush_outbound());
             assert_eq!(encoded, expected, "split at {split}");
         }
@@ -958,7 +1070,7 @@ mod tests {
     fn semantic_newline_respects_binary_mode_and_pending_literal_cr() {
         let mut codec = TelnetCodec::new(80, 24);
         assert_eq!(codec.encode_newline(), b"\r\n");
-        assert!(codec.encode_application(b"\r").is_empty());
+        assert!(codec.encode_application(b"\r").unwrap().is_empty());
         assert_eq!(codec.encode_newline(), b"\r\0\r\n");
 
         codec
@@ -967,7 +1079,12 @@ mod tests {
         assert_eq!(codec.encode_newline(), b"\r");
 
         let mut pending_at_negotiation = TelnetCodec::new(80, 24);
-        assert!(pending_at_negotiation.encode_application(b"\r").is_empty());
+        assert!(
+            pending_at_negotiation
+                .encode_application(b"\r")
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             pending_at_negotiation
                 .receive(&[IAC, DO, OPTION_BINARY])
@@ -1008,13 +1125,13 @@ mod tests {
                 .application_data,
             b"\r\0\n"
         );
-        assert_eq!(codec.encode_application(b"\n"), b"\r\n");
+        assert_eq!(codec.encode_application(b"\n").unwrap(), b"\r\n");
 
         codec
             .receive(&[IAC, DO, OPTION_BINARY])
             .expect("enable local binary");
         assert_eq!(
-            codec.encode_application(&[b'\r', b'\n', IAC]),
+            codec.encode_application(&[b'\r', b'\n', IAC]).unwrap(),
             vec![b'\r', b'\n', IAC, IAC]
         );
     }
@@ -1039,17 +1156,23 @@ mod tests {
         let mut frame = vec![IAC, SB, 99];
         frame.extend(std::iter::repeat_n(b'x', MAX_SUBNEGOTIATION_BYTES));
         frame.extend_from_slice(&[IAC, SE]);
-        assert_eq!(accepted.receive(&frame), Ok(CodecOutput::default()));
+        for chunk in frame.chunks(MAX_SOCKET_READ_BYTES) {
+            assert_eq!(accepted.receive(chunk), Ok(CodecOutput::default()));
+        }
 
         let mut rejected = TelnetCodec::new(80, 24);
         let mut oversized = vec![IAC, SB, 99];
         oversized.extend(std::iter::repeat_n(b'x', MAX_SUBNEGOTIATION_BYTES + 1));
+        let error = oversized
+            .chunks(MAX_SOCKET_READ_BYTES)
+            .find_map(|chunk| rejected.receive(chunk).err())
+            .expect("oversized parser input must be rejected");
         assert_eq!(
-            rejected.receive(&oversized),
-            Err(CodecError::SubnegotiationTooLarge {
+            error,
+            CodecError::SubnegotiationTooLarge {
                 option: 99,
                 limit: MAX_SUBNEGOTIATION_BYTES
-            })
+            }
         );
     }
 

@@ -16,7 +16,9 @@ use ironrdp_cliprdr::pdu::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const CF_UNICODETEXT: ClipboardFormatId = ClipboardFormatId(13);
-const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_UTF16_UNITS: usize = 1024 * 1024;
+const MAX_FILE_PATH_BYTES: usize = 1024 * 1024;
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -474,9 +476,9 @@ impl ClipboardBackend {
         if let Some(format) = self.pending_format_requests.pop_front() {
             let response = if format == CF_UNICODETEXT {
                 match self.local.as_ref().map(|(_, snapshot)| snapshot) {
-                    Some(ClipboardSnapshot::Text(text)) => {
-                        OwnedFormatDataResponse::new_unicode_string(&to_windows_lines(text))
-                    }
+                    Some(ClipboardSnapshot::Text(text)) => encode_windows_text(text)
+                        .map(OwnedFormatDataResponse::new_data)
+                        .unwrap_or_else(OwnedFormatDataResponse::new_error),
                     _ => OwnedFormatDataResponse::new_error(),
                 }
             } else {
@@ -1064,7 +1066,7 @@ impl CliprdrBackend for ClipboardBackend {
                 return;
             }
         };
-        if self.active && self.file_transfer_enabled() {
+        if self.active && self.file_transfer_enabled() && valid_remote_file_list(files) {
             self.pending_remote_prepare = Some((revision, files.to_vec(), clip_data_id));
         }
     }
@@ -1082,9 +1084,18 @@ fn formats_for(snapshot: &ClipboardSnapshot) -> Vec<ClipboardFormat> {
 
 fn valid_snapshot(snapshot: &ClipboardSnapshot) -> bool {
     match snapshot {
-        ClipboardSnapshot::Text(text) => text.len() <= MAX_TEXT_BYTES && !text.contains('\0'),
+        ClipboardSnapshot::Text(text) => valid_text_source(text),
         ClipboardSnapshot::Empty => true,
-        ClipboardSnapshot::Files(paths) => !paths.is_empty() && paths.len() <= MAX_FILES,
+        ClipboardSnapshot::Files(paths) => {
+            !paths.is_empty()
+                && paths.len() <= MAX_FILES
+                && paths
+                    .iter()
+                    .try_fold(0usize, |total, path| {
+                        total.checked_add(path.as_os_str().len())
+                    })
+                    .is_some_and(|bytes| bytes <= MAX_FILE_PATH_BYTES)
+        }
     }
 }
 
@@ -1316,12 +1327,61 @@ fn valid_flat_file_name(name: &str) -> bool {
         && !name.ends_with(['.', ' '])
 }
 
-fn to_windows_lines(text: &str) -> String {
-    normalize_lines(text).replace('\n', "\r\n")
+fn valid_text_source(text: &str) -> bool {
+    if text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+        return false;
+    }
+    windows_utf16_units(text).is_some_and(|units| units <= MAX_TEXT_UTF16_UNITS)
 }
 
-fn normalize_lines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+fn windows_utf16_units(text: &str) -> Option<usize> {
+    let mut count = 0usize;
+    let mut previous_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && previous_cr {
+            previous_cr = false;
+            continue;
+        }
+        let units = match ch {
+            '\r' | '\n' => 2,
+            _ => ch.len_utf16(),
+        };
+        count = count.checked_add(units)?;
+        if count > MAX_TEXT_UTF16_UNITS {
+            return None;
+        }
+        previous_cr = ch == '\r';
+    }
+    Some(count)
+}
+
+fn encode_windows_text(text: &str) -> Option<Vec<u8>> {
+    if !valid_text_source(text) {
+        return None;
+    }
+    let units = windows_utf16_units(text)?;
+    let mut encoded = Vec::with_capacity(units.checked_add(1)?.checked_mul(2)?);
+    let mut previous_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && previous_cr {
+            previous_cr = false;
+            continue;
+        }
+        match ch {
+            '\r' | '\n' => {
+                encoded.extend_from_slice(&[b'\r', 0, b'\n', 0]);
+            }
+            other => {
+                let mut pair = [0_u16; 2];
+                for unit in other.encode_utf16(&mut pair).iter().copied() {
+                    encoded.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+        }
+        previous_cr = ch == '\r';
+    }
+    encoded.extend_from_slice(&[0, 0]);
+    Some(encoded)
 }
 
 fn decode_remote_text(data: &[u8]) -> Option<String> {
@@ -1330,15 +1390,65 @@ fn decode_remote_text(data: &[u8]) -> Option<String> {
     }
     let units = data
         .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
-    let terminator = units.iter().position(|unit| *unit == 0)?;
-    if units[terminator + 1..].iter().any(|unit| *unit != 0) {
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    let (terminator, _) = units.enumerate().find(|(_, unit)| *unit == 0)?;
+    if data[(terminator + 1) * 2..]
+        .chunks_exact(2)
+        .any(|pair| pair != [0, 0])
+    {
         return None;
     }
-    let text = String::from_utf16(&units[..terminator]).ok()?;
-    let text = normalize_lines(&text);
-    (text.len() <= MAX_TEXT_BYTES && !text.contains('\0')).then_some(text)
+    let mut text = String::with_capacity(MAX_TEXT_BYTES);
+    let mut previous_cr = false;
+    for decoded in std::char::decode_utf16(
+        data[..terminator * 2]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+    ) {
+        let ch = decoded.ok()?;
+        if ch == '\n' && previous_cr {
+            previous_cr = false;
+            continue;
+        }
+        let was_cr = ch == '\r';
+        let ch = if was_cr { '\n' } else { ch };
+        if text.len().checked_add(ch.len_utf8())? > MAX_TEXT_BYTES {
+            return None;
+        }
+        text.push(ch);
+        previous_cr = was_cr;
+    }
+    Some(text)
+}
+
+fn valid_remote_file_list(files: &[FileDescriptor]) -> bool {
+    if files.is_empty() || files.len() > MAX_FILES {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut names = std::collections::HashSet::with_capacity(files.len());
+    for descriptor in files {
+        if descriptor.relative_path.is_some()
+            || descriptor
+                .attributes
+                .is_some_and(|attributes| attributes.contains(ClipboardFileAttributes::DIRECTORY))
+            || !valid_flat_file_name(&descriptor.name)
+            || !names.insert(descriptor.name.to_lowercase())
+        {
+            return false;
+        }
+        total = match total.checked_add(descriptor.name.len()) {
+            Some(total) if total <= MAX_FILE_PATH_BYTES => total,
+            _ => return false,
+        };
+        let Some(size) = descriptor.file_size else {
+            return false;
+        };
+        if size > MAX_FILE_BYTES {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1361,6 +1471,47 @@ mod tests {
             Some("one\ntwo\nthree")
         );
         assert!(decode_remote_text(&[1]).is_none());
+        assert_eq!(
+            decode_remote_text(
+                &"x".encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            )
+            .as_deref(),
+            Some("x")
+        );
+        let over_limit = "x".repeat(MAX_TEXT_BYTES + 1);
+        let over_limit_wire = over_limit
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(decode_remote_text(&over_limit_wire).is_none());
+    }
+
+    #[test]
+    fn windows_text_conversion_charges_utf8_and_expanded_utf16_limits() {
+        let max = "x".repeat(MAX_TEXT_BYTES);
+        assert!(valid_text_source(&max));
+        let encoded = encode_windows_text(&max).expect("max accepted text");
+        assert_eq!(encoded.len(), MAX_TEXT_BYTES * 2 + 2);
+        assert_eq!(encoded.capacity(), encoded.len());
+        assert!(!valid_text_source(&(max + "x")));
+        assert!(!valid_text_source(
+            &"\n".repeat(MAX_TEXT_UTF16_UNITS / 2 + 1)
+        ));
+        assert!(valid_text_source("one\r\ntwo\nthree"));
+        assert_eq!(
+            decode_remote_text(&encode_windows_text("one\r\ntwo\nthree").unwrap()).as_deref(),
+            Some("one\ntwo\nthree")
+        );
+    }
+
+    #[test]
+    fn file_list_rejects_paths_before_the_backend_clones_them() {
+        let files = vec![FileDescriptor::new("a".repeat(256))];
+        assert!(!valid_remote_file_list(&files));
     }
 
     #[test]

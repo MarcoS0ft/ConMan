@@ -38,6 +38,10 @@ mod libghostty;
 #[cfg(feature = "engine-libghostty")]
 mod local;
 #[cfg(feature = "engine-libghostty")]
+mod output;
+#[cfg(feature = "engine-libghostty")]
+mod remote;
+#[cfg(feature = "engine-libghostty")]
 mod ssh;
 #[cfg(feature = "engine-libghostty")]
 mod telnet;

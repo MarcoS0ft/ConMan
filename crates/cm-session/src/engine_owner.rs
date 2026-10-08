@@ -7,6 +7,7 @@
 //! how a resize is applied to the transport; that is captured by [`Transport`].
 
 use cm_core::latest::LatestSender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
@@ -17,6 +18,8 @@ use cm_core::terminal::{GridSnapshot, Key, TerminalEngine, TerminalSize};
 
 use crate::admission::{AdmissionConsumer, AdmittedCommand};
 use crate::libghostty::{EngineError, LibghosttyEngine};
+use crate::output::OUTPUT_CHUNK_BYTES;
+use crate::remote::RemoteReceiver;
 
 /// Bracketed-paste wire markers (xterm ctlseqs / VT100.net, DECSET 2004).
 /// Single source of truth for the escape bytes, shared by
@@ -33,6 +36,7 @@ const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 /// control-byte stripping), matching `paste`'s earlier behavior exactly so
 /// existing callers/tests see no change unless the app actually asked for
 /// bracketed paste.
+#[cfg(test)]
 pub(crate) fn wrap_paste(bytes: &[u8], bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return bytes.to_vec();
@@ -128,9 +132,31 @@ pub(crate) trait Transport: Send {
     fn write_key(&mut self, bytes: &[u8], _newline_intent: bool) {
         self.write(bytes);
     }
+    /// Write one piece of a logical output record and indicate whether the
+    /// record boundary may flush transport-specific pending state.
+    fn write_chunk(&mut self, bytes: &[u8], _flush_after: bool) {
+        self.write(bytes);
+    }
     /// Propagate a grid resize to the transport (PTY `set_size` / SSH
     /// `window_change`). The engine itself is resized by the owner loop.
     fn resize(&mut self, size: TerminalSize);
+    /// Report a bounded terminal callback overflow before any partial response
+    /// is written to the remote peer.
+    fn response_limit_exceeded(&mut self) {}
+}
+
+fn write_paste<T: Transport>(transport: &mut T, bytes: &[u8], bracketed: bool) {
+    if bracketed {
+        transport.write_chunk(BRACKETED_PASTE_START, false);
+    }
+    let chunks = bytes.chunks(OUTPUT_CHUNK_BYTES);
+    let count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        transport.write_chunk(chunk, !bracketed && index + 1 == count);
+    }
+    if bracketed {
+        transport.write_chunk(BRACKETED_PASTE_END, true);
+    }
 }
 
 /// Transport-neutral snapshot delivery through a replaceable latest slot.
@@ -145,9 +171,9 @@ impl SnapshotSink for LatestSender<GridSnapshot> {
     }
 }
 
-/// Transport-neutral source of engine control messages. Existing local and
-/// SSH sessions retain the exact blocking `Receiver::recv` behavior; TELNET
-/// supplies a prioritized source backed by separate bounded queues.
+/// Transport-neutral source of engine control messages. Providers supply a
+/// priority-ordered source backed by bounded admission and remote-byte lanes;
+/// the plain receiver adapter remains for isolated owner-loop tests.
 pub(crate) trait ControlSource {
     fn recv_msg(&self) -> Result<Msg, ()>;
 }
@@ -161,21 +187,49 @@ impl ControlSource for Receiver<Msg> {
 pub(crate) struct AdmissionControlSource<'a> {
     pub controls: &'a Receiver<Msg>,
     pub admission: &'a AdmissionConsumer,
+    pub remote: &'a RemoteReceiver,
+    pub shutdown: Option<&'a AtomicBool>,
 }
 
 impl ControlSource for AdmissionControlSource<'_> {
     fn recv_msg(&self) -> Result<Msg, ()> {
         loop {
+            if self
+                .shutdown
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(());
+            }
+            if let Some(command) = self.admission.recv_timeout(std::time::Duration::ZERO) {
+                return Ok(Msg::Admitted(command));
+            }
+            let mut deferred_control = None;
             match self.controls.try_recv() {
-                Ok(message) => return Ok(message),
+                Ok(Msg::Shutdown) => return Ok(Msg::Shutdown),
+                Ok(message) => deferred_control = Some(message),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+            if let Some(bytes) = self.remote.try_recv() {
+                return Ok(Msg::Bytes(bytes));
+            }
+            if self.remote.is_finished() {
+                return Err(());
+            }
+            if let Some(message) = deferred_control {
+                return Ok(message);
+            }
             if let Some(command) = self
                 .admission
-                .recv_timeout(std::time::Duration::from_millis(5))
+                .recv_timeout(std::time::Duration::from_millis(1))
             {
                 return Ok(Msg::Admitted(command));
+            }
+            if let Some(bytes) = self
+                .remote
+                .recv_timeout(std::time::Duration::from_millis(1))
+            {
+                return Ok(Msg::Bytes(bytes));
             }
         }
     }
@@ -222,7 +276,12 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 // Forward any replies the engine produced to host queries (e.g. the
                 // DSR cursor-position report). ConPTY blocks ~3 s at startup waiting
                 // for these (B7); remote shells benefit from the same prompt reply.
-                transport.write(&engine.take_responses());
+                let responses = engine.take_responses();
+                if engine.take_response_overflowed() {
+                    transport.response_limit_exceeded();
+                    break;
+                }
+                transport.write(&responses);
                 let offset = scroll.effective_offset(engine.scrollback_len());
                 let snap = engine.snapshot(offset);
                 if !logged_nonempty && snap.cells.iter().any(|c| !c.grapheme.is_empty()) {
@@ -321,8 +380,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                                 break;
                             }
                         }
-                        let wrapped = wrap_paste(bytes, engine.bracketed_paste_enabled());
-                        transport.write(&wrapped);
+                        write_paste(&mut transport, bytes, engine.bracketed_paste_enabled());
                     }
                     cm_core::session::SessionCommand::Input(
                         cm_core::session::SessionInput::Scroll(offset),
@@ -488,6 +546,44 @@ mod tests {
         assert_eq!(wrap_paste(input, false), input.to_vec());
     }
 
+    #[test]
+    fn production_paste_writer_streams_bounded_slices_from_the_source() {
+        struct Profiles(Vec<(usize, usize, bool)>);
+        impl Transport for Profiles {
+            fn write(&mut self, bytes: &[u8]) {
+                self.write_chunk(bytes, true);
+            }
+            fn write_chunk(&mut self, bytes: &[u8], flush_after: bool) {
+                self.0
+                    .push((bytes.as_ptr() as usize, bytes.len(), flush_after));
+            }
+            fn resize(&mut self, _size: TerminalSize) {}
+        }
+
+        let mut source = Vec::with_capacity(1024 * 1024);
+        source.resize(1024 * 1024, b'z');
+        let source_start = source.as_ptr() as usize;
+        let mut transport = Profiles(Vec::new());
+        write_paste(&mut transport, &source, true);
+
+        assert_eq!(transport.0.first().unwrap().1, BRACKETED_PASTE_START.len());
+        assert!(!transport.0.first().unwrap().2);
+        assert_eq!(transport.0.last().unwrap().1, BRACKETED_PASTE_END.len());
+        assert!(transport.0.last().unwrap().2);
+        let body = &transport.0[1..transport.0.len() - 1];
+        assert_eq!(
+            body.iter().map(|(_, len, _)| len).sum::<usize>(),
+            source.len()
+        );
+        let mut offset = 0;
+        for (ptr, len, flush_after) in body {
+            assert!(*len <= OUTPUT_CHUNK_BYTES);
+            assert_eq!(*ptr, source_start + offset);
+            assert!(!*flush_after);
+            offset += *len;
+        }
+    }
+
     // ── run_engine_owner: Msg::Paste end-to-end via a fake Transport ───────
 
     /// Records every byte sequence written to it; ignores resizes (not
@@ -530,6 +626,7 @@ mod tests {
             cm_core::AdmissionResult::Accepted { sequence: 1 },
         );
         let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
         let (snapshot_tx, _snapshot_rx) = cm_core::latest::latest_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (write_tx, write_rx) = std::sync::mpsc::channel();
@@ -543,6 +640,8 @@ mod tests {
             let controls = AdmissionControlSource {
                 controls: &control_rx,
                 admission: &consumer,
+                remote: &remote_rx,
+                shutdown: None,
             };
             run_engine_owner(
                 TerminalSize { rows: 24, cols: 80 },
@@ -554,6 +653,7 @@ mod tests {
                 start,
             );
         });
+        drop(remote_tx);
         ready_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap()

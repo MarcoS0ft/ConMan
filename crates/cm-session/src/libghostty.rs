@@ -45,6 +45,8 @@ const GRAPHEME_BUF_LEN: usize = 16;
 /// Thus the public contract is the smaller of the line and memory ceilings;
 /// dense rows can retain fewer lines, without unbounded per-pane memory.
 const MAX_SCROLLBACK_BYTES_PER_PANE: usize = 64 * 1024 * 1024;
+/// Maximum retained host-query response bytes produced by one terminal feed.
+pub(crate) const MAX_TERMINAL_RESPONSE_BYTES: usize = 64 * 1024;
 
 fn scrollback_memory_budget(max_lines: usize) -> usize {
     if max_lines == 0 {
@@ -73,7 +75,26 @@ pub struct LibghosttyEngine {
     /// during `feed`; drained by [`take_responses`](TerminalEngine::take_responses).
     /// Shared (`Rc`) because the callback and the engine both reference it; both
     /// stay on the single owner thread, so `!Send` is fine.
-    responses: Rc<RefCell<Vec<u8>>>,
+    responses: Rc<RefCell<ResponseBuffer>>,
+}
+
+#[derive(Debug)]
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    overflowed: bool,
+}
+
+fn append_response(buffer: &mut ResponseBuffer, data: &[u8]) {
+    if buffer
+        .bytes
+        .len()
+        .checked_add(data.len())
+        .is_none_or(|len| len > MAX_TERMINAL_RESPONSE_BYTES)
+    {
+        buffer.overflowed = true;
+    } else {
+        buffer.bytes.extend_from_slice(data);
+    }
 }
 
 impl LibghosttyEngine {
@@ -93,10 +114,13 @@ impl LibghosttyEngine {
         // Capture the terminal's PTY-write replies (e.g. the DSR cursor-position
         // report) so the session can forward them to the PTY. Required on Windows:
         // ConPTY queries `CSI 6 n` at startup and stalls ~3 s if unanswered (B7).
-        let responses = Rc::new(RefCell::new(Vec::new()));
+        let responses = Rc::new(RefCell::new(ResponseBuffer {
+            bytes: Vec::with_capacity(MAX_TERMINAL_RESPONSE_BYTES),
+            overflowed: false,
+        }));
         let sink = responses.clone();
         term.on_pty_write(move |_term, data: &[u8]| {
-            sink.borrow_mut().extend_from_slice(data);
+            append_response(&mut sink.borrow_mut(), data);
         })
         .map_err(|e| EngineError::Init(format!("on_pty_write: {e:?}")))?;
 
@@ -196,11 +220,23 @@ impl LibghosttyEngine {
         encoder.encode_to_vec(&event, &mut out)?;
         Ok(out)
     }
+
+    pub(crate) fn take_response_overflowed(&mut self) -> bool {
+        std::mem::replace(&mut self.responses.borrow_mut().overflowed, false)
+    }
 }
 
 impl TerminalEngine for LibghosttyEngine {
     fn feed(&mut self, bytes: &[u8]) {
         // vt_write never fails and never panics on malformed input.
+        let mut responses = self.responses.borrow_mut();
+        let capacity = responses.bytes.capacity();
+        if capacity < MAX_TERMINAL_RESPONSE_BYTES {
+            responses
+                .bytes
+                .reserve_exact(MAX_TERMINAL_RESPONSE_BYTES - capacity);
+        }
+        drop(responses);
         self.term.vt_write(bytes);
     }
 
@@ -310,7 +346,12 @@ impl TerminalEngine for LibghosttyEngine {
     }
 
     fn take_responses(&mut self) -> Vec<u8> {
-        std::mem::take(&mut *self.responses.borrow_mut())
+        let mut responses = self.responses.borrow_mut();
+        if responses.bytes.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut responses.bytes)
+        }
     }
 }
 
@@ -492,6 +533,21 @@ fn map_mouse_button(button: MouseButton) -> mouse::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_builder_stays_at_cap_and_marks_overflow() {
+        let mut buffer = ResponseBuffer {
+            bytes: Vec::with_capacity(MAX_TERMINAL_RESPONSE_BYTES),
+            overflowed: false,
+        };
+        append_response(&mut buffer, &vec![7; MAX_TERMINAL_RESPONSE_BYTES]);
+        assert_eq!(buffer.bytes.len(), MAX_TERMINAL_RESPONSE_BYTES);
+        assert_eq!(buffer.bytes.capacity(), MAX_TERMINAL_RESPONSE_BYTES);
+        append_response(&mut buffer, b"x");
+        assert!(buffer.overflowed);
+        assert_eq!(buffer.bytes.len(), MAX_TERMINAL_RESPONSE_BYTES);
+        assert_eq!(buffer.bytes.capacity(), MAX_TERMINAL_RESPONSE_BYTES);
+    }
 
     fn engine(rows: u16, cols: u16) -> LibghosttyEngine {
         LibghosttyEngine::new(TerminalSize { rows, cols }, TerminalOptions::default())

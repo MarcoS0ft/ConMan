@@ -29,6 +29,8 @@ use self::codec::TelnetCodec;
 use crate::admission::{self, AdmissionConsumer, AdmissionProducer};
 use crate::engine_owner::{ControlSource, Msg, Transport, run_engine_owner};
 use crate::libghostty::EngineError;
+use crate::output::{OUTPUT_CHUNK_BYTES, OUTPUT_QUEUE_ITEMS, OutputChunk, OutputCredits};
+use crate::remote::{self, REMOTE_CHUNK_BYTES, RemoteReceiver, RemoteSender};
 use crate::session::{Session, SessionStatus, Surface, TerminalSession};
 
 /// Maximum time allowed for opening the TCP connection.
@@ -40,11 +42,7 @@ const CONTROL_QUEUE_CAPACITY: usize = 256;
 const CONTROL_OVERLOAD_REASON: &str = "TELNET UI control queue overloaded";
 /// Decoded remote bytes use their own queue so hostile output cannot occupy
 /// capacity reserved for user controls.
-const REMOTE_QUEUE_CAPACITY: usize = 16;
 const QUEUE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
-/// Bounds encoded terminal records waiting for the socket driver. The engine
-/// owner backpressures here until the driver consumes or shutdown drops it.
-const OUTBOUND_QUEUE_CAPACITY: usize = 4;
 /// Tokio may not be able to cancel an OS resolver's blocking worker. Explicit
 /// runtime shutdown bounds the driver join even when such work remains stuck.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -74,7 +72,10 @@ pub enum TelnetError {
 
 /// Outbound work for the socket driver.
 enum Outbound {
-    Data(Vec<u8>),
+    Data {
+        chunk: OutputChunk,
+        flush_after: bool,
+    },
     Newline,
     Resize(TerminalSize),
 }
@@ -83,6 +84,8 @@ enum Outbound {
 /// one task owns all parser, negotiation, NVT, and resize state.
 struct TelnetTransport {
     out_tx: TokioSender<Outbound>,
+    out_credits: OutputCredits,
+    response_limit: Arc<AtomicBool>,
 }
 
 /// TELNET's prioritized engine input: UI controls are always checked before
@@ -90,7 +93,7 @@ struct TelnetTransport {
 /// interrupts the blocking receive without adding a dispatcher thread.
 struct TelnetControlSource {
     ui_rx: Receiver<Msg>,
-    remote_rx: Receiver<Msg>,
+    remote_rx: RemoteReceiver,
     admission: AdmissionConsumer,
     shutdown: Arc<AtomicBool>,
 }
@@ -109,16 +112,18 @@ impl ControlSource for TelnetControlSource {
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Disconnected) => true,
             };
-            let remote_disconnected = match self.remote_rx.try_recv() {
-                Ok(message) => return Ok(message),
-                Err(TryRecvError::Empty) => false,
-                Err(TryRecvError::Disconnected) => true,
-            };
+            if let Some(bytes) = self.remote_rx.try_recv() {
+                return Ok(Msg::Bytes(bytes));
+            }
+            let remote_disconnected = self.remote_rx.is_finished();
             if ui_disconnected && remote_disconnected {
                 return Err(());
             }
             let result = if ui_disconnected {
-                self.remote_rx.recv_timeout(QUEUE_RETRY_INTERVAL)
+                self.remote_rx
+                    .recv_timeout(QUEUE_RETRY_INTERVAL)
+                    .map(Msg::Bytes)
+                    .ok_or(RecvTimeoutError::Disconnected)
             } else {
                 self.ui_rx.recv_timeout(QUEUE_RETRY_INTERVAL)
             };
@@ -133,8 +138,17 @@ impl ControlSource for TelnetControlSource {
 
 impl Transport for TelnetTransport {
     fn write(&mut self, bytes: &[u8]) {
+        self.write_chunk(bytes, true);
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8], flush_after: bool) {
         if !bytes.is_empty() {
-            let _ = self.out_tx.blocking_send(Outbound::Data(bytes.to_vec()));
+            let _ = self
+                .out_credits
+                .send(&self.out_tx, bytes, |chunk, last| Outbound::Data {
+                    chunk,
+                    flush_after: flush_after && last,
+                });
         }
     }
 
@@ -149,6 +163,10 @@ impl Transport for TelnetTransport {
     fn resize(&mut self, size: TerminalSize) {
         let _ = self.out_tx.blocking_send(Outbound::Resize(size));
     }
+
+    fn response_limit_exceeded(&mut self) {
+        self.response_limit.store(true, Ordering::Release);
+    }
 }
 
 /// A live interactive TELNET terminal session.
@@ -160,6 +178,8 @@ pub struct TelnetTerminalSession {
     status: Arc<Mutex<SessionStatus>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_flag: Arc<AtomicBool>,
+    remote: RemoteSender,
+    response_limit: Arc<AtomicBool>,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     driver_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -179,19 +199,26 @@ impl TelnetTerminalSession {
     ) -> Result<Self, TelnetError> {
         let (control_tx, control_rx) = mpsc::sync_channel::<Msg>(CONTROL_QUEUE_CAPACITY);
         let (admission, admission_rx) = admission::channel();
-        let (remote_tx, remote_rx) = mpsc::sync_channel::<Msg>(REMOTE_QUEUE_CAPACITY);
+        let (remote, remote_rx) = remote::channel();
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
-        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTBOUND_QUEUE_CAPACITY);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
+        let out_credits = OutputCredits::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let owner_remote = remote.clone();
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
+        let response_limit = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
 
         let owner_handle = thread::Builder::new()
             .name("vt-engine-owner".to_owned())
             .spawn({
-                let transport = TelnetTransport { out_tx };
+                let transport = TelnetTransport {
+                    out_tx,
+                    out_credits,
+                    response_limit: Arc::clone(&response_limit),
+                };
                 let control = TelnetControlSource {
                     ui_rx: control_rx,
                     remote_rx,
@@ -203,6 +230,7 @@ impl TelnetTerminalSession {
                     run_engine_owner(
                         size, options, transport, &control, &snapshots, &ready_tx, start,
                     );
+                    owner_remote.close();
                 }
             })
             .map_err(TelnetError::Thread)?;
@@ -225,6 +253,7 @@ impl TelnetTerminalSession {
         let driver_status = Arc::clone(&status);
         let driver_admission = admission.clone();
         let driver_shutdown_tx = shutdown_tx.clone();
+        let driver_remote = remote.clone();
         let driver_shutdown_flag = Arc::clone(&shutdown_flag);
         let driver_handle = thread::Builder::new()
             .name("telnet-driver".to_owned())
@@ -248,13 +277,14 @@ impl TelnetTerminalSession {
                 runtime.block_on(drive(
                     driver_cfg,
                     size,
-                    &remote_tx,
+                    &driver_remote,
                     out_rx,
                     shutdown_rx,
                     &driver_status,
                     start,
                 ));
                 driver_admission.close();
+                driver_remote.finish();
                 driver_shutdown_flag.store(true, Ordering::Release);
                 let _ = driver_shutdown_tx.send(true);
                 shutdown_runtime(runtime);
@@ -268,6 +298,8 @@ impl TelnetTerminalSession {
             status,
             shutdown_tx,
             shutdown_flag,
+            remote,
+            response_limit,
             owner_handle: Mutex::new(Some(owner_handle)),
             driver_handle: Mutex::new(Some(driver_handle)),
         })
@@ -307,6 +339,7 @@ impl TelnetTerminalSession {
 impl Drop for TelnetTerminalSession {
     fn drop(&mut self) {
         self.admission.close();
+        self.remote.close();
         self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         let _ = self.control_tx.try_send(Msg::Shutdown);
@@ -319,6 +352,11 @@ impl Session for TelnetTerminalSession {
     }
 
     fn status(&self) -> SessionStatus {
+        if self.response_limit.load(Ordering::Acquire) {
+            return SessionStatus::Failed(
+                "terminal response exceeded 64 KiB feed limit".to_owned(),
+            );
+        }
         self.status
             .lock()
             .map_or(SessionStatus::Disconnected, |status| status.clone())
@@ -326,6 +364,7 @@ impl Session for TelnetTerminalSession {
 
     fn shutdown(&self) {
         self.admission.close();
+        self.remote.close();
         self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self
@@ -378,7 +417,7 @@ fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
 async fn drive(
     cfg: TelnetSettings,
     size: TerminalSize,
-    remote_tx: &SyncSender<Msg>,
+    remote_tx: &RemoteSender,
     out_rx: TokioReceiver<Outbound>,
     shutdown_rx: watch::Receiver<bool>,
     status: &Arc<Mutex<SessionStatus>>,
@@ -402,7 +441,7 @@ async fn drive(
 async fn drive_inner(
     cfg: &TelnetSettings,
     size: TerminalSize,
-    remote_tx: &SyncSender<Msg>,
+    remote_tx: &RemoteSender,
     mut out_rx: TokioReceiver<Outbound>,
     mut shutdown_rx: watch::Receiver<bool>,
     status: &Arc<Mutex<SessionStatus>>,
@@ -494,28 +533,29 @@ async fn pump(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     codec: &mut TelnetCodec,
-    remote_tx: &SyncSender<Msg>,
+    remote_tx: &RemoteSender,
     out_rx: &mut TokioReceiver<Outbound>,
     shutdown_rx: &mut watch::Receiver<bool>,
     host: &str,
     port: u16,
 ) -> Result<(), TelnetError> {
     let mut buffer = [0_u8; 8192];
-    let mut pending_remote: Option<Msg> = None;
     let mut peer_eof = false;
     loop {
-        if peer_eof && pending_remote.is_none() {
+        if peer_eof {
             tracing::info!(host, port, "telnet: peer closed session");
             return Ok(());
         }
         tokio::select! {
-            read = reader.read(&mut buffer), if pending_remote.is_none() && !peer_eof => {
+            read = reader.read(&mut buffer), if !peer_eof => {
                 let count = read.map_err(|error| TelnetError::Io(error.to_string()))?;
                 if count == 0 {
                     let finished = codec.finish();
                     peer_eof = true;
                     if !finished.application_data.is_empty() {
-                        pending_remote = Some(Msg::Bytes(finished.application_data));
+                        for part in finished.application_data.chunks(REMOTE_CHUNK_BYTES) {
+                            if !remote_tx.send_async(part.to_vec(), shutdown_rx).await { return Ok(()); }
+                        }
                     }
                     continue;
                 }
@@ -535,29 +575,30 @@ async fn pump(
                     return Ok(());
                 }
                 if !output.application_data.is_empty() {
-                    match remote_tx.try_send(Msg::Bytes(output.application_data)) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(message)) => pending_remote = Some(message),
-                        Err(TrySendError::Disconnected(_)) => return Ok(()),
+                    for part in output.application_data.chunks(REMOTE_CHUNK_BYTES) {
+                        if !remote_tx.send_async(part.to_vec(), shutdown_rx).await { return Ok(()); }
                     }
                 }
             }
-            () = tokio::time::sleep(QUEUE_RETRY_INTERVAL), if pending_remote.is_some() => {
-                let message = pending_remote.take().expect("guarded pending remote message");
-                match remote_tx.try_send(message) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(message)) => pending_remote = Some(message),
-                    Err(TrySendError::Disconnected(_)) => return Ok(()),
-                }
-            }
             outbound = out_rx.recv() => match outbound {
-                Some(Outbound::Data(bytes)) => {
-                    let mut encoded = codec.encode_application(&bytes);
-                    encoded.extend_from_slice(&codec.flush_outbound());
-                    if !encoded.is_empty()
-                        && !write_all_or_shutdown(writer, &encoded, shutdown_rx).await?
-                    {
-                        return Ok(());
+                Some(Outbound::Data {
+                    chunk,
+                    flush_after,
+                }) => {
+                    let chunks = chunk.as_bytes().chunks(OUTPUT_CHUNK_BYTES);
+                    let count = chunks.len();
+                    for (index, part) in chunks.enumerate() {
+                        let mut encoded = codec
+                            .encode_application(part)
+                            .expect("driver splits TELNET application data into bounded chunks");
+                        if flush_after && index + 1 == count {
+                            encoded.extend_from_slice(&codec.flush_outbound());
+                        }
+                        if !encoded.is_empty()
+                            && !write_all_or_shutdown(writer, &encoded, shutdown_rx).await?
+                        {
+                            return Ok(());
+                        }
                     }
                 }
                 Some(Outbound::Newline) => {
@@ -641,6 +682,7 @@ mod tests {
         drop(snapshot_tx);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (admission, _admission_rx) = admission::channel();
+        let (remote, _remote_rx) = remote::channel();
         let session = TelnetTerminalSession {
             control_tx,
             admission,
@@ -648,6 +690,8 @@ mod tests {
             status: Arc::new(Mutex::new(SessionStatus::Connected)),
             shutdown_tx,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            response_limit: Arc::new(AtomicBool::new(false)),
             owner_handle: Mutex::new(None),
             driver_handle: Mutex::new(None),
         };
@@ -675,7 +719,7 @@ mod tests {
     #[test]
     fn telnet_control_source_prioritizes_ui_over_remote_output() {
         let (ui_tx, ui_rx) = mpsc::sync_channel(2);
-        let (remote_tx, remote_rx) = mpsc::sync_channel(2);
+        let (remote_tx, remote_rx) = remote::channel();
         let (_admission_tx, admission) = admission::channel();
         let source = TelnetControlSource {
             ui_rx,
@@ -683,9 +727,7 @@ mod tests {
             admission,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
-        remote_tx
-            .send(Msg::Bytes(b"remote".to_vec()))
-            .expect("queue remote");
+        remote_tx.send(b"remote".to_vec()).expect("queue remote");
         ui_tx.send(Msg::Paste(b"ui".to_vec())).expect("queue UI");
 
         assert!(matches!(source.recv_msg(), Ok(Msg::Paste(bytes)) if bytes == b"ui"));
@@ -703,17 +745,22 @@ mod tests {
 
     #[test]
     fn outbound_queue_backpressures_and_receiver_drop_cancels_sender() {
-        let (out_tx, out_rx) = tokio::sync::mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(OUTPUT_QUEUE_ITEMS);
+        let out_credits = OutputCredits::new();
         let (progress_tx, progress_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let mut transport = TelnetTransport { out_tx };
-            for _ in 0..OUTBOUND_QUEUE_CAPACITY + 1 {
+            let mut transport = TelnetTransport {
+                out_tx,
+                out_credits,
+                response_limit: Arc::new(AtomicBool::new(false)),
+            };
+            for _ in 0..OUTPUT_QUEUE_ITEMS + 1 {
                 transport.write(b"x");
                 progress_tx.send(()).expect("record completed send");
             }
         });
 
-        for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        for _ in 0..OUTPUT_QUEUE_ITEMS {
             progress_rx
                 .recv_timeout(Duration::from_secs(1))
                 .expect("queue capacity should be available");

@@ -12,8 +12,8 @@
 //! threads are used (tokio is reserved for the network transports in /).
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use cm_core::LocalSettings;
@@ -27,6 +27,8 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use crate::admission::{self, AdmissionProducer};
 use crate::engine_owner::{AdmissionControlSource, Msg, Transport, run_engine_owner, timing};
 use crate::libghostty::EngineError;
+use crate::output::OUTPUT_CHUNK_BYTES;
+use crate::remote::{self, RemoteSender};
 use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
 
 #[cfg(test)]
@@ -73,6 +75,7 @@ pub enum SessionError {
 struct PtyTransport {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
+    response_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Transport for PtyTransport {
@@ -80,12 +83,21 @@ impl Transport for PtyTransport {
         if bytes.is_empty() {
             return;
         }
-        let _ = self.writer.write_all(bytes);
+        for chunk in bytes.chunks(OUTPUT_CHUNK_BYTES) {
+            if self.writer.write_all(chunk).is_err() {
+                break;
+            }
+        }
         let _ = self.writer.flush();
     }
 
     fn resize(&mut self, size: TerminalSize) {
         let _ = self.master.resize(to_pty_size(size));
+    }
+
+    fn response_limit_exceeded(&mut self) {
+        self.response_limit
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -99,6 +111,8 @@ impl Transport for PtyTransport {
 pub struct LocalTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
+    remote: RemoteSender,
+    response_limit: Arc<std::sync::atomic::AtomicBool>,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
@@ -155,28 +169,30 @@ impl LocalTerminalSession {
             tracing::warn!(error = %e, "local: pty open failed");
             SessionError::OpenPty(e.to_string())
         })?;
+        let response_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transport = PtyTransport {
             writer,
             master: pair.master,
+            response_limit: Arc::clone(&response_limit),
         };
 
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
+        let (remote, remote_rx) = remote::channel();
         let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
 
         // B7 startup-latency instrumentation (trace-level; see engine_owner::timing).
         let start = std::time::Instant::now();
 
-        let reader_tx = control_tx.clone();
         let reader_admission = admission.clone();
-        let reader_shutdown_tx = control_tx.clone();
+        let reader_remote = remote.clone();
         let reader_handle = thread::Builder::new()
             .name("pty-reader".to_owned())
             .spawn(move || {
-                reader_loop(reader, &reader_tx, start);
+                reader_loop(reader, &reader_remote, start);
                 reader_admission.close();
-                let _ = reader_shutdown_tx.send(Msg::Shutdown);
+                reader_remote.finish();
             })
             .map_err(SessionError::Thread)?;
 
@@ -186,6 +202,8 @@ impl LocalTerminalSession {
                 let controls = AdmissionControlSource {
                     controls: &control_rx,
                     admission: &admission_rx,
+                    remote: &remote_rx,
+                    shutdown: None,
                 };
                 run_engine_owner(
                     size,
@@ -204,6 +222,8 @@ impl LocalTerminalSession {
             Ok(Ok(())) => Ok(Self {
                 control_tx,
                 admission,
+                remote,
+                response_limit,
                 surface: Surface::TerminalGrid(snapshot_rx),
                 owner_handle: Mutex::new(Some(owner_handle)),
                 reader_handle: Mutex::new(Some(reader_handle)),
@@ -267,6 +287,7 @@ impl Drop for LocalTerminalSession {
             let _ = child.kill();
         }
         self.admission.close();
+        self.remote.close();
         let _ = self.control_tx.send(Msg::Shutdown);
     }
 }
@@ -283,6 +304,14 @@ impl Session for LocalTerminalSession {
     }
 
     fn status(&self) -> SessionStatus {
+        if self
+            .response_limit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return SessionStatus::Failed(
+                "terminal response exceeded 64 KiB feed limit".to_owned(),
+            );
+        }
         match self.exit_status() {
             Some(status) => {
                 if !self
@@ -306,6 +335,7 @@ impl Session for LocalTerminalSession {
             let _ = child.kill();
         }
         self.admission.close();
+        self.remote.close();
         let _ = self.control_tx.send(Msg::Shutdown);
         if let Some(h) = self.owner_handle.lock().ok().and_then(|mut g| g.take()) {
             let _ = h.join();
@@ -353,11 +383,7 @@ fn build_command(cfg: &LocalSettings) -> CommandBuilder {
 }
 
 /// PTY reader thread: forward output chunks until EOF or error.
-fn reader_loop(
-    mut reader: Box<dyn Read + Send>,
-    control_tx: &Sender<Msg>,
-    start: std::time::Instant,
-) {
+fn reader_loop(mut reader: Box<dyn Read + Send>, remote: &RemoteSender, start: std::time::Instant) {
     let mut buf = [0u8; READ_BUF_LEN];
     let mut first = true;
     let dump_raw = std::env::var_os("CONMAN_TIMING_RAW").is_some();
@@ -376,7 +402,9 @@ fn reader_loop(
                         .collect();
                     timing(start, &format!("reader chunk ({n} bytes): {hex}"));
                 }
-                if control_tx.send(Msg::Bytes(buf[..n].to_vec())).is_err() {
+                let mut chunk = Vec::with_capacity(n);
+                chunk.extend_from_slice(&buf[..n]);
+                if remote.send(chunk).is_err() {
                     break; // owner gone
                 }
             }
