@@ -68,6 +68,25 @@ test("authenticated bootstrap requires matching build, UUID epoch, control state
   assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, schema: 2 } }, manifest));
 });
 
+test("canonical UUID validation accepts non-RFC version and variant bits", () => {
+  const canonical = "019a1234-5678-0000-0def-0123456789ab";
+  const value = {
+    bootstrap: {
+      ...bootstrap,
+      gateway_epoch: canonical,
+      workspace_transfer_id: "019a1234-5678-0000-0def-0123456789ac",
+      sessions: [{
+        id: "019a1234-5678-0000-0def-0123456789ad",
+        generation: "0",
+        kind: "ssh",
+        status: { type: "connecting" },
+      }],
+    },
+  };
+  assert.equal(validateAuthenticated(value, manifest), value.bootstrap);
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...value.bootstrap, gateway_epoch: canonical.toUpperCase() } }, manifest));
+});
+
 test("secure socket URL stays same-origin and ticket is carried only in the first message", () => {
   const socket = secureSocketUrl("https://conman.example/path");
   assert.equal(socket.href, "wss://conman.example/api/v1/ws");

@@ -1,5 +1,7 @@
 const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// Match cm-web-protocol::CanonicalUuid: lowercase, hyphenated Uuid spelling.
+// The wire contract does not require RFC version or variant bits.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/;
 const CAPABILITIES = new Set([
   "ssh", "telnet", "rdp", "gateway_terminal", "saved_credentials", "import", "export",
