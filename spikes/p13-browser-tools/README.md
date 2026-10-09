@@ -192,9 +192,11 @@ which exceeds the expected terminal viewport after the documented resize.
 After `history-produced`, a
 trusted `wheel` input scrolls the terminal; `history-visible` requires a newer
 acknowledged snapshot with a nonzero scroll offset and the marker visible.
+Trusted terminal typing is paced at 35 ms per character so the browser UI can
+consume keyboard input without filling its bounded input queue.
 Click the session tab's close control and wait for `session-closed`, then
 double-click the saved profile row again. The reopened session must have a
-different exact session generation, connect without another host-key challenge,
+different exact session identity (session ID plus generation), connect without another host-key challenge,
 become terminal-ready, and display and ACK its own marker. The observer rejects
 terminal surfaces or data associated with the closed generation. This lifecycle
 checks close and fresh reopen; it does not simulate a browser transport reconnect.

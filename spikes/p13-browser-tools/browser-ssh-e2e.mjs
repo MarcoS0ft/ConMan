@@ -294,7 +294,7 @@ export function observeWire() {
     return {
       initialSessionClosed: targetSessionClosed(),
       reopenedSessionOpened: reopenedSessionOpened(),
-      reopenedSessionGenerationChanged: targetSessionKey !== null && reopenedSessionKey !== null && targetSessionKey !== reopenedSessionKey,
+      reopenedSessionIdentityChanged: targetSessionKey !== null && reopenedSessionKey !== null && targetSessionKey !== reopenedSessionKey,
       reopenedConnected: reopenedConnected(),
       reopenedTerminalReady: reopenedTerminalReady(),
       reopenedMarkerObserved: reopenedMarkerObserved(),
@@ -712,6 +712,8 @@ async function dispatchTrustedAscii(cdp, value) {
     const key = asciiKeyboardStroke(char);
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, code: key.code, modifiers: key.modifiers, windowsVirtualKeyCode: key.windowsVirtualKeyCode });
+    // Let the WASM-backed UI consume input before queueing the next character.
+    await delay(35);
   }
 }
 
