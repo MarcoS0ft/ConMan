@@ -182,6 +182,19 @@ def check_cargo_configs(root: Path) -> None:
             config = tomllib.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             fail(f"Cargo config is unreadable: {path}: {exc}")
+        if not tracked and config:
+            build = config.get("build")
+            if (
+                set(config) == {"build"}
+                and isinstance(build, dict)
+                and set(build) == {"build-dir"}
+                and isinstance(build["build-dir"], str)
+                and bool(build["build-dir"].strip())
+            ):
+                # Cargo's build-dir only relocates intermediate artifacts. The
+                # package build separately pins final artifacts with
+                # CARGO_TARGET_DIR; reject every other user config setting.
+                continue
         forbidden_top = set(config) - ({"env"} if tracked else set())
         if forbidden_top:
             fail(f"Cargo config contains unstamped settings: {path}")

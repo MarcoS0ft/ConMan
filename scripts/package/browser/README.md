@@ -33,6 +33,9 @@ directory's parent must exist and the output itself must be fresh and external
 to the checkout. Temporary files, the stamp, generated modules and the verified
 `package` remain under the output directory. Failed builds leave their output
 available for diagnosis; a retry uses a fresh output directory.
+The user Cargo config may set only `[build].build-dir` to relocate intermediate
+artifacts. The build command sets `CARGO_TARGET_DIR` from the explicit argument
+for final artifacts; other user Cargo config settings remain rejected.
 Install the pinned parser dependency before building. This command verifies the
 source identity again after compilation and does not make a deployment claim.
 
