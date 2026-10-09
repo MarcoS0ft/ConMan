@@ -1438,10 +1438,7 @@ fn wire_delete_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
 }
 
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    crate::tree::now_secs()
 }
 
 pub(super) fn wire_refresh(ui: &crate::AppWindow, shared: &SharedUiState) {
