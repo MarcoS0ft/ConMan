@@ -91,6 +91,28 @@ struct PendingTerminalTransfer {
     remaining_chunks: usize,
 }
 
+#[derive(Clone)]
+struct SessionDispatchCheck {
+    wire_session_id: CanonicalUuid,
+    generation: u64,
+    owner: SessionOwner,
+    core_session_id: cm_core::application::SessionId,
+    require_input: bool,
+    challenge: Option<(CanonicalUuid, cm_core::application::ChallengeId)>,
+}
+
+struct ExternalDispatchContext {
+    auth: AuthManager,
+    lease: Arc<GatewayLease>,
+    sessions: Arc<Mutex<crate::session_registry::SessionRegistry>>,
+    auth_session_id: AuthSessionId,
+    socket_instance: u64,
+    expected_generation: u64,
+    socket_live: Arc<std::sync::atomic::AtomicBool>,
+    owner_required: bool,
+    session_check: Option<SessionDispatchCheck>,
+}
+
 impl std::fmt::Debug for ConnectionPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConnectionPermit([shared])")
@@ -1039,6 +1061,9 @@ async fn handle_command_text(
         )
         .await;
     }
+    let mut resolved_session = None;
+    let mut resolved_challenge_id = None;
+    let mut session_dispatch_check = None;
     if command_has_session(&envelope.command) {
         let (Some(session_id), Some(session_generation)) = (
             envelope.session_id.0.as_ref(),
@@ -1070,25 +1095,72 @@ async fn handle_command_text(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resolve(session_id, session_generation.0, owner, require_input);
-        let registry_error = match resolved {
-            Ok(_) => None,
+        let resolved = match resolved {
+            Ok(value) => value,
             Err(crate::session_registry::RegistryError::WrongOwner) => {
-                Some(WireErrorCode::LeaseRevoked)
+                let error = wire_error(WireErrorCode::LeaseRevoked, "session is unavailable");
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(error),
+                )
+                .await;
             }
-            Err(_) => Some(WireErrorCode::StaleSession),
+            Err(_) => {
+                let error = wire_error(WireErrorCode::StaleSession, "session is unavailable");
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(error),
+                )
+                .await;
+            }
         };
-        if let Some(code) = registry_error {
-            let error = wire_error(code, "session is unavailable");
-            return send_wire_reply(
-                socket,
-                &request_id,
-                &state.gateway_epoch,
-                lease_generation,
-                None,
-                Some(error),
-            )
-            .await;
+        if let cm_web_protocol::CommandDto::RespondChallenge { challenge_id, .. } =
+            &envelope.command
+        {
+            let resolved_challenge = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resolve_challenge(resolved.core_id, resolved.generation, owner, challenge_id);
+            let Ok(core_challenge_id) = resolved_challenge else {
+                let error = wire_error(WireErrorCode::StaleSession, "challenge is unavailable");
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(error),
+                )
+                .await;
+            };
+            resolved_challenge_id = Some(core_challenge_id);
+            session_dispatch_check = Some(SessionDispatchCheck {
+                wire_session_id: session_id.clone(),
+                generation: session_generation.0,
+                owner,
+                core_session_id: resolved.core_id,
+                require_input,
+                challenge: Some((challenge_id.clone(), core_challenge_id)),
+            });
+        } else {
+            session_dispatch_check = Some(SessionDispatchCheck {
+                wire_session_id: session_id.clone(),
+                generation: session_generation.0,
+                owner,
+                core_session_id: resolved.core_id,
+                require_input,
+                challenge: None,
+            });
         }
+        resolved_session = Some(resolved);
     }
     let mapped = crate::wire_mapping::map_command(
         envelope,
@@ -1098,6 +1170,8 @@ async fn handle_command_text(
             control_state,
             socket_instance: authority.socket_instance,
             auth_session_id: authority.auth_session_id.as_uuid(),
+            resolved_session,
+            challenge_id: resolved_challenge_id,
             query_request_id,
         },
     );
@@ -1145,15 +1219,17 @@ async fn handle_command_text(
         _ => None,
     };
     let owner_required = cm_web_protocol::command_requires_owner(&envelope.command);
-    let dispatch_guard = external_dispatch_guard(
-        state.auth.clone(),
-        Arc::clone(&state.lease),
-        authority.auth_session_id,
-        authority.socket_instance,
-        authority.lease_generation,
-        Arc::clone(authenticated_socket),
+    let dispatch_guard = external_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: authority.lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
         owner_required,
-    );
+        session_check: session_dispatch_check,
+    });
     let admission = if let Some((id, descriptor)) = idempotency {
         let query_guard = dispatch_guard.clone();
         match state.bridge.try_admit_mutation(
@@ -1427,21 +1503,49 @@ fn wire_error(code: cm_web_protocol::WireErrorCode, message: &'static str) -> Er
     }
 }
 
-fn external_dispatch_guard(
-    auth: AuthManager,
-    lease: Arc<GatewayLease>,
-    auth_session_id: AuthSessionId,
-    socket_instance: u64,
-    expected_generation: u64,
-    socket_live: Arc<std::sync::atomic::AtomicBool>,
-    owner_required: bool,
-) -> DispatchGuard {
+fn external_dispatch_guard(context: ExternalDispatchContext) -> DispatchGuard {
     DispatchGuard::new(move || {
-        if !auth.is_session_active(auth_session_id) || !socket_live.load(Ordering::Acquire) {
+        if !context.auth.is_session_active(context.auth_session_id)
+            || !context.socket_live.load(Ordering::Acquire)
+        {
             return Err(DispatchFailure::Unauthorized);
         }
-        if owner_required {
-            lease.validate_dispatch(auth_session_id, socket_instance, expected_generation)?;
+        if context.owner_required {
+            context.lease.validate_dispatch(
+                context.auth_session_id,
+                context.socket_instance,
+                context.expected_generation,
+            )?;
+        }
+        if let Some(session_check) = &context.session_check {
+            let registry = context
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let resolved = registry
+                .resolve(
+                    &session_check.wire_session_id,
+                    session_check.generation,
+                    session_check.owner,
+                    session_check.require_input,
+                )
+                .map_err(|_| DispatchFailure::StaleSession)?;
+            if resolved.core_id != session_check.core_session_id {
+                return Err(DispatchFailure::StaleSession);
+            }
+            if let Some((wire_challenge_id, expected_challenge_id)) = &session_check.challenge
+                && registry
+                    .resolve_challenge(
+                        resolved.core_id,
+                        resolved.generation,
+                        resolved.owner,
+                        wire_challenge_id,
+                    )
+                    .ok()
+                    != Some(*expected_challenge_id)
+            {
+                return Err(DispatchFailure::StaleSession);
+            }
         }
         Ok(())
     })
@@ -2681,15 +2785,17 @@ mod authority_tests {
         let authority = lease.open_socket(session_id).unwrap();
         let generation = authority.lease_generation;
         let socket_instance = authority.socket_instance;
-        let guard = external_dispatch_guard(
-            auth.clone(),
-            Arc::clone(&lease),
-            session_id,
+        let guard = external_dispatch_guard(ExternalDispatchContext {
+            auth: auth.clone(),
+            lease: Arc::clone(&lease),
+            sessions: Arc::new(Mutex::new(crate::session_registry::SessionRegistry::new())),
+            auth_session_id: session_id,
             socket_instance,
-            generation,
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            true,
-        );
+            expected_generation: generation,
+            socket_live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            owner_required: true,
+            session_check: None,
+        });
 
         let application = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
         let observed = Rc::clone(&application.0);
@@ -2729,15 +2835,17 @@ mod authority_tests {
                     Uuid::from_u128(2),
                 ),
                 AppCommand::RequestControl,
-                external_dispatch_guard(
-                    auth.clone(),
-                    Arc::clone(&lease),
-                    session_id,
+                external_dispatch_guard(ExternalDispatchContext {
+                    auth: auth.clone(),
+                    lease: Arc::clone(&lease),
+                    sessions: Arc::new(Mutex::new(crate::session_registry::SessionRegistry::new())),
+                    auth_session_id: session_id,
                     socket_instance,
-                    generation,
-                    Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                    true,
-                ),
+                    expected_generation: generation,
+                    socket_live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    owner_required: true,
+                    session_check: None,
+                }),
             )
             .unwrap();
         auth.revoke_all(crate::auth::RevocationReason::Logout);
@@ -2749,6 +2857,166 @@ mod authority_tests {
                 crate::application_bridge::Rejection::Dispatch(DispatchFailure::Unauthorized)
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn session_and_challenge_alias_invalidation_block_queued_dispatch() {
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
+        let auth_session_id = auth
+            .authenticate_http_session(&login.cookie, None, false)
+            .unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        let authority = lease.open_socket(auth_session_id).unwrap();
+        let owner = SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation: authority.lease_generation,
+        };
+        let sessions = Arc::new(Mutex::new(crate::session_registry::SessionRegistry::new()));
+        let stale_wire_id = CanonicalUuid(Uuid::from_u128(801));
+        let challenge_wire_session = CanonicalUuid(Uuid::from_u128(802));
+        let challenge_wire_id = CanonicalUuid(Uuid::from_u128(803));
+        {
+            let mut registry = sessions.lock().unwrap();
+            registry
+                .register(
+                    &stale_wire_id,
+                    cm_core::application::SessionId(41),
+                    3,
+                    owner,
+                )
+                .unwrap();
+            registry
+                .register(
+                    &challenge_wire_session,
+                    cm_core::application::SessionId(42),
+                    4,
+                    owner,
+                )
+                .unwrap();
+            registry
+                .register_challenge(
+                    cm_core::application::SessionId(42),
+                    4,
+                    owner,
+                    &challenge_wire_id,
+                    cm_core::application::ChallengeId(55),
+                )
+                .unwrap();
+        }
+
+        let application = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
+        let observed = Rc::clone(&application.0);
+        let (bridge, mut bridge_owner) =
+            crate::application_bridge::bridge_channel(94, application).unwrap();
+        let socket_live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let generation = authority.lease_generation;
+        let socket_instance = authority.socket_instance;
+        let stale_session_check = SessionDispatchCheck {
+            wire_session_id: stale_wire_id.clone(),
+            generation: 3,
+            owner,
+            core_session_id: cm_core::application::SessionId(41),
+            require_input: true,
+            challenge: None,
+        };
+        let mut stale_session = bridge
+            .try_admit_guarded(
+                crate::application_bridge::RequestOwnerKey::wire(
+                    94,
+                    socket_instance,
+                    auth_session_id,
+                    generation,
+                    Uuid::from_u128(804),
+                ),
+                AppCommand::SessionInput {
+                    session_id: cm_core::application::SessionId(41),
+                    session_generation: 3,
+                    input: cm_core::SessionInput::Scroll(0),
+                },
+                external_dispatch_guard(ExternalDispatchContext {
+                    auth: auth.clone(),
+                    lease: Arc::clone(&lease),
+                    sessions: Arc::clone(&sessions),
+                    auth_session_id,
+                    socket_instance,
+                    expected_generation: generation,
+                    socket_live: Arc::clone(&socket_live),
+                    owner_required: true,
+                    session_check: Some(stale_session_check),
+                }),
+            )
+            .unwrap();
+
+        let challenge_check = SessionDispatchCheck {
+            wire_session_id: challenge_wire_session.clone(),
+            generation: 4,
+            owner,
+            core_session_id: cm_core::application::SessionId(42),
+            require_input: true,
+            challenge: Some((
+                challenge_wire_id.clone(),
+                cm_core::application::ChallengeId(55),
+            )),
+        };
+        let mut stale_challenge = bridge
+            .try_admit_guarded(
+                crate::application_bridge::RequestOwnerKey::wire(
+                    94,
+                    socket_instance,
+                    auth_session_id,
+                    generation,
+                    Uuid::from_u128(805),
+                ),
+                AppCommand::RespondChallenge {
+                    session_id: cm_core::application::SessionId(42),
+                    session_generation: 4,
+                    challenge_id: cm_core::application::ChallengeId(55),
+                    response: cm_core::application::ChallengeResponse::AcceptSshHostKey,
+                },
+                external_dispatch_guard(ExternalDispatchContext {
+                    auth: auth.clone(),
+                    lease: Arc::clone(&lease),
+                    sessions: Arc::clone(&sessions),
+                    auth_session_id,
+                    socket_instance,
+                    expected_generation: generation,
+                    socket_live,
+                    owner_required: true,
+                    session_check: Some(challenge_check),
+                }),
+            )
+            .unwrap();
+
+        {
+            let mut registry = sessions.lock().unwrap();
+            assert!(registry.invalidate(cm_core::application::SessionId(41), 3));
+            assert_eq!(
+                registry.cancel_challenge_and_get_wire(
+                    cm_core::application::SessionId(42),
+                    4,
+                    cm_core::application::ChallengeId(55),
+                ),
+                Some(challenge_wire_id)
+            );
+        }
+        bridge_owner.process_wake_turn();
+        assert_eq!(observed.borrow().accepted_count(), 0);
+        for response in [
+            stale_session.response.try_recv(),
+            stale_challenge.response.try_recv(),
+        ] {
+            assert!(matches!(
+                response,
+                Ok(crate::application_bridge::BridgeResponse::Rejected(
+                    crate::application_bridge::Rejection::Dispatch(DispatchFailure::StaleSession)
+                ))
+            ));
+        }
     }
 
     fn identity(value: u128) -> AuthSessionId {

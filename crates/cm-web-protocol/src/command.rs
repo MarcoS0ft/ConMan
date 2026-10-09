@@ -710,12 +710,20 @@ fn validate_mutation(value: &WorkspaceMutationDto) -> Result<(), crate::Protocol
             secret_intent,
         } => {
             validate_connection(value)?;
-            if !matches!(secret_intent, InlineSecretIntentDto::Keep {})
-                && !matches!(
-                    &value.credential_source.0,
-                    Some(CredentialSourceDto::Inline(_))
-                )
-            {
+            let inline_source = matches!(
+                &value.credential_source.0,
+                Some(CredentialSourceDto::Inline(_))
+            );
+            let secret_intent_valid = match secret_intent {
+                InlineSecretIntentDto::Keep {} => true,
+                // Preserve the frozen inline-secret contract and additionally
+                // allow Clear for a genuinely source-less profile creation.
+                InlineSecretIntentDto::Clear {} => {
+                    inline_source || value.credential_source.0.is_none()
+                }
+                InlineSecretIntentDto::Replace { .. } => inline_source,
+            };
+            if !secret_intent_valid {
                 return Err(crate::ProtocolError::InvalidRequest);
             }
             Ok(())
@@ -815,5 +823,72 @@ fn validate_session_input(value: &SessionInputDto) -> Result<(), crate::Protocol
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ssh_connection(source: Option<CredentialSourceDto>) -> ConnectionDto {
+        ConnectionDto {
+            id: DecimalI64(0),
+            group_id: RequiredNullable(None),
+            name: "SSH profile".to_owned(),
+            kind: ConnectionKindDto::Ssh,
+            settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                host: "example.invalid".to_owned(),
+                port: 22,
+                username: "operator".to_owned(),
+                auth_method: SshAuthMethodDto::Agent {},
+            }),
+            credential_source: RequiredNullable(source),
+            sort: DecimalI64(0),
+            created_at: DecimalI64(0),
+            updated_at: DecimalI64(0),
+        }
+    }
+
+    fn validate(
+        source: Option<CredentialSourceDto>,
+        intent: InlineSecretIntentDto,
+    ) -> Result<(), crate::ProtocolError> {
+        validate_mutation(&WorkspaceMutationDto::UpsertConnection {
+            value: ssh_connection(source),
+            secret_intent: intent,
+        })
+    }
+
+    #[test]
+    fn inline_secret_shapes_keep_contract_and_allow_source_less_clear() {
+        let inline = || {
+            CredentialSourceDto::Inline(InlineCredentialDto {
+                username: "operator".to_owned(),
+                domain: RequiredNullable(None),
+                has_secret: true,
+            })
+        };
+        let replace = || InlineSecretIntentDto::Replace {
+            transfer_id: CanonicalUuid(uuid::Uuid::from_u128(1)),
+        };
+
+        assert!(validate(None, InlineSecretIntentDto::Keep {}).is_ok());
+        assert!(validate(None, InlineSecretIntentDto::Clear {}).is_ok());
+        assert!(validate(Some(inline()), InlineSecretIntentDto::Clear {}).is_ok());
+        assert!(validate(Some(inline()), replace()).is_ok());
+        assert_eq!(
+            validate(None, replace()),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        for source in [
+            CredentialSourceDto::Object(DecimalI64(3)),
+            CredentialSourceDto::Prompt,
+        ] {
+            assert!(validate(Some(source.clone()), InlineSecretIntentDto::Keep {}).is_ok());
+            assert_eq!(
+                validate(Some(source), InlineSecretIntentDto::Clear {}),
+                Err(crate::ProtocolError::InvalidRequest)
+            );
+        }
     }
 }

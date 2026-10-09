@@ -5,17 +5,22 @@
 
 use std::io::{self, Write};
 
+use crate::session_registry::ResolvedSession;
 use cm_core::application::{
     AppCommand, AppError, AppField, AppResult, ApplicationControl, ApplicationSessionStatus,
-    BundledFont, Capability, ChallengeKind, CredentialSecretIntent, GatewayPreferences,
-    InlineSecretIntent, LocalSettingsIntent, MutationOutcome, MutationResult, SecretChange,
-    SecretRefId, UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+    BundledFont, Capability, ChallengeId, ChallengeKind, ChallengeResponse, CredentialSecretIntent,
+    GatewayPreferences, InlineSecretIntent, LocalSettingsIntent, MutationOutcome, MutationResult,
+    SecretChange, SecretRefId, SessionTarget, UnknownOutcomeReason, WorkspaceDto,
+    WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
     CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
-    CredentialRef, CredentialSource, Density, Group, GroupId, LocalSettings, RdpSettings,
-    SshAuthMethod, SshSettings, TelnetSettings, TerminalTheme, ThemeMode,
+    CredentialRef, CredentialSource, Density, Group, GroupId, Key as CoreKey,
+    KeyEvent as CoreKeyEvent, KeyModifiers as CoreKeyModifiers, LocalSettings,
+    MouseAction as CoreMouseAction, MouseButton as CoreMouseButton, MouseEvent as CoreMouseEvent,
+    RdpSettings, SessionInput as CoreSessionInput, SshAuthMethod, SshSettings, TelnetSettings,
+    TerminalSize, TerminalTheme, ThemeMode,
 };
 use cm_web_protocol::{
     AccentColorDto, AppFieldDto, AuthenticatedDto, BootstrapResultDto, BuildId, BundledFontDto,
@@ -39,6 +44,10 @@ pub(crate) struct CommandContext {
     pub control_state: ControlStateDto,
     pub socket_instance: u64,
     pub auth_session_id: Uuid,
+    /// Resolved by HTTP after exact owner/session/generation validation.
+    pub resolved_session: Option<ResolvedSession>,
+    /// Resolved from the owner/session-scoped challenge alias registry.
+    pub challenge_id: Option<ChallengeId>,
     /// Resolved by the actor's idempotency registry. Required only for QueryOutcome.
     pub query_request_id: Option<cm_core::RequestId>,
 }
@@ -111,15 +120,88 @@ pub(crate) fn map_command(
         CommandDto::ClipboardPasteText { .. } => {
             return Err(unavailable(Capability::TextClipboard));
         }
-        CommandDto::RespondChallenge { .. } => return Err(unavailable(Capability::SecretStore)),
-        CommandDto::OpenSession { .. } => return Err(unavailable(Capability::GatewayTerminal)),
-        CommandDto::CloseSession { .. }
-        | CommandDto::DetachSession { .. }
-        | CommandDto::AttachSession { .. }
-        | CommandDto::SessionInput { .. }
-        | CommandDto::ResizeSession { .. }
-        | CommandDto::SetViewport { .. } => {
-            return Err(MappingError::Application(AppError::NotFound));
+        CommandDto::RespondChallenge { response, .. } => {
+            let session = require_session(context.resolved_session)?;
+            let challenge_id = context
+                .challenge_id
+                .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?;
+            let response = match response {
+                cm_web_protocol::ChallengeResponseDto::AcceptSshHostKey {} => {
+                    ChallengeResponse::AcceptSshHostKey
+                }
+                cm_web_protocol::ChallengeResponseDto::RejectSshHostKey {} => {
+                    ChallengeResponse::RejectSshHostKey
+                }
+                cm_web_protocol::ChallengeResponseDto::Cancel {} => ChallengeResponse::Cancel,
+                cm_web_protocol::ChallengeResponseDto::AcceptRdpCertificate {}
+                | cm_web_protocol::ChallengeResponseDto::RejectRdpCertificate {}
+                | cm_web_protocol::ChallengeResponseDto::Password { .. }
+                | cm_web_protocol::ChallengeResponseDto::PrivateKey { .. }
+                | cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { .. } => {
+                    return Err(unavailable(Capability::SecretStore));
+                }
+            };
+            AppCommand::RespondChallenge {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                challenge_id,
+                response,
+            }
+        }
+        CommandDto::OpenSession { target, size } => {
+            let target = match target {
+                cm_web_protocol::SessionTargetDto::Saved { connection_id } => {
+                    SessionTarget::Saved(ConnectionId::new(connection_id.0))
+                }
+                cm_web_protocol::SessionTargetDto::GatewayTerminal {} => {
+                    return Err(unavailable(Capability::GatewayTerminal));
+                }
+                cm_web_protocol::SessionTargetDto::QuickConnect { .. } => {
+                    return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+                }
+            };
+            AppCommand::OpenSession {
+                target,
+                size: TerminalSize {
+                    rows: size.rows,
+                    cols: size.cols,
+                },
+            }
+        }
+        CommandDto::CloseSession {} => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::CloseSession {
+                session_id: session.core_id,
+                session_generation: session.generation,
+            }
+        }
+        CommandDto::SessionInput { input } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::SessionInput {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                input: map_session_input(input)?,
+            }
+        }
+        CommandDto::ResizeSession { cols, rows } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::ResizeSession {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                cols,
+                rows,
+            }
+        }
+        CommandDto::SetViewport { offset } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::SetViewport {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                offset,
+            }
+        }
+        CommandDto::DetachSession {} | CommandDto::AttachSession {} => {
+            return Err(unavailable(Capability::ControlTransfer));
         }
     };
 
@@ -132,6 +214,71 @@ pub(crate) fn map_command(
     })
 }
 
+fn require_session(session: Option<ResolvedSession>) -> Result<ResolvedSession, MappingError> {
+    session.ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))
+}
+
+fn map_session_input(
+    value: cm_web_protocol::SessionInputDto,
+) -> Result<CoreSessionInput, MappingError> {
+    use cm_web_protocol::SessionInputDto as I;
+    Ok(match value {
+        I::Key { event } => CoreSessionInput::Key(CoreKeyEvent {
+            key: match event.key {
+                cm_web_protocol::KeyDto::Char { value } => CoreKey::Char(value),
+                cm_web_protocol::KeyDto::Enter {} => CoreKey::Enter,
+                cm_web_protocol::KeyDto::Tab {} => CoreKey::Tab,
+                cm_web_protocol::KeyDto::Backspace {} => CoreKey::Backspace,
+                cm_web_protocol::KeyDto::Escape {} => CoreKey::Escape,
+                cm_web_protocol::KeyDto::Up {} => CoreKey::Up,
+                cm_web_protocol::KeyDto::Down {} => CoreKey::Down,
+                cm_web_protocol::KeyDto::Left {} => CoreKey::Left,
+                cm_web_protocol::KeyDto::Right {} => CoreKey::Right,
+                cm_web_protocol::KeyDto::Home {} => CoreKey::Home,
+                cm_web_protocol::KeyDto::End {} => CoreKey::End,
+                cm_web_protocol::KeyDto::PageUp {} => CoreKey::PageUp,
+                cm_web_protocol::KeyDto::PageDown {} => CoreKey::PageDown,
+                cm_web_protocol::KeyDto::Insert {} => CoreKey::Insert,
+                cm_web_protocol::KeyDto::Delete {} => CoreKey::Delete,
+                cm_web_protocol::KeyDto::F { value } => CoreKey::F(value),
+            },
+            mods: CoreKeyModifiers {
+                ctrl: event.mods.ctrl,
+                alt: event.mods.alt,
+                shift: event.mods.shift,
+                sup: event.mods.sup,
+            },
+        }),
+        I::Mouse { event } => CoreSessionInput::Mouse(CoreMouseEvent {
+            button: match event.button {
+                cm_web_protocol::MouseButtonDto::Left => CoreMouseButton::Left,
+                cm_web_protocol::MouseButtonDto::Middle => CoreMouseButton::Middle,
+                cm_web_protocol::MouseButtonDto::Right => CoreMouseButton::Right,
+                cm_web_protocol::MouseButtonDto::ScrollUp => CoreMouseButton::ScrollUp,
+                cm_web_protocol::MouseButtonDto::ScrollDown => CoreMouseButton::ScrollDown,
+            },
+            action: match event.action {
+                cm_web_protocol::MouseActionDto::Press => CoreMouseAction::Press,
+                cm_web_protocol::MouseActionDto::Release => CoreMouseAction::Release,
+                cm_web_protocol::MouseActionDto::Move => CoreMouseAction::Move,
+            },
+            row: event.row,
+            col: event.col,
+            mods: CoreKeyModifiers {
+                ctrl: event.mods.ctrl,
+                alt: event.mods.alt,
+                shift: event.mods.shift,
+                sup: event.mods.sup,
+            },
+        }),
+        I::Scroll { offset } => CoreSessionInput::Scroll(offset),
+        I::Paste { .. } => return Err(unavailable(Capability::TextClipboard)),
+        I::Rdp { .. } | I::RdpClipboard { .. } => {
+            return Err(unavailable(Capability::Rdp));
+        }
+    })
+}
+
 fn map_mutation(
     value: cm_web_protocol::WorkspaceMutationDto,
 ) -> Result<WorkspaceMutation, MappingError> {
@@ -140,16 +287,25 @@ fn map_mutation(
         W::UpsertConnection {
             value,
             secret_intent,
-        } => WorkspaceMutation::UpsertConnection {
-            value: map_connection(value)?,
-            secret_intent: match secret_intent {
-                InlineSecretIntentDto::Keep {} => InlineSecretIntent::Keep,
-                InlineSecretIntentDto::Replace { .. } | InlineSecretIntentDto::Clear {} => {
-                    return Err(unavailable(Capability::SecretStore));
-                }
-            },
-            local_settings_intent: LocalSettingsIntent::Preserve,
-        },
+        } => {
+            let source_less = value.credential_source.0.is_none();
+            let value = map_connection(value)?;
+            WorkspaceMutation::UpsertConnection {
+                local_settings_intent: if value.kind == ConnectionKind::LocalTerminal {
+                    LocalSettingsIntent::Preserve
+                } else {
+                    LocalSettingsIntent::Replace
+                },
+                value,
+                secret_intent: match secret_intent {
+                    InlineSecretIntentDto::Keep {} => InlineSecretIntent::Keep,
+                    InlineSecretIntentDto::Clear {} if source_less => InlineSecretIntent::Clear,
+                    InlineSecretIntentDto::Replace { .. } | InlineSecretIntentDto::Clear {} => {
+                        return Err(unavailable(Capability::SecretStore));
+                    }
+                },
+            }
+        }
         W::DeleteConnection { id } => WorkspaceMutation::DeleteConnection {
             id: ConnectionId::new(id.0),
         },
@@ -536,15 +692,22 @@ pub(crate) fn map_result(
                 },
             })
         }
-        A::SessionAttached(_) | A::SessionClosed | A::SessionDetached => {
-            return Err(unavailable(Capability::GatewayTerminal));
+        A::SessionClosed => MappedResult::Inline(ResultDto::SessionClosed {}),
+        A::SessionInputAccepted { sequence } => {
+            MappedResult::Inline(ResultDto::SessionInputAccepted {
+                sequence: DecimalU64(sequence),
+            })
         }
-        A::SessionInputAccepted { .. } | A::SessionResized { .. } | A::ViewportSet => {
-            return Err(unavailable(Capability::GatewayTerminal));
+        A::SessionResized { cols, rows } => {
+            MappedResult::Inline(ResultDto::SessionResized { cols, rows })
+        }
+        A::ViewportSet => MappedResult::Inline(ResultDto::ViewportSet {}),
+        A::SessionAttached(_) | A::SessionDetached => {
+            return Err(unavailable(Capability::ControlTransfer));
         }
         A::Search(_) => return Err(unavailable(Capability::Search)),
         A::ClipboardAccepted { .. } => return Err(unavailable(Capability::TextClipboard)),
-        A::ChallengeResponded => return Err(unavailable(Capability::SecretStore)),
+        A::ChallengeResponded => MappedResult::Inline(ResultDto::ChallengeResponded {}),
     })
 }
 
@@ -1215,7 +1378,22 @@ mod tests {
             control_state,
             socket_instance: 17,
             auth_session_id: Uuid::from_u128(18),
+            resolved_session: None,
+            challenge_id: None,
             query_request_id: None,
+        }
+    }
+
+    fn resolved_session() -> ResolvedSession {
+        ResolvedSession {
+            core_id: cm_core::application::SessionId(42),
+            generation: 7,
+            owner: crate::session_registry::SessionOwner {
+                auth_session_id: Uuid::from_u128(18),
+                socket_instance: 17,
+                lease_generation: 9,
+            },
+            accepts_input: true,
         }
     }
 
@@ -1229,6 +1407,19 @@ mod tests {
             expected_revision: RequiredNullable(Some(DecimalU64(4))),
             idempotency_id: RequiredNullable(Some(uuid(3))),
             command,
+        }
+    }
+
+    fn result_context(session_wire_id: Option<CanonicalUuid>) -> ResultContext {
+        ResultContext {
+            build_id: serde_json::from_str(&format!("\"{}\"", "a".repeat(64))).unwrap(),
+            gateway_epoch: uuid(1),
+            lease_generation: 9,
+            control_state: ControlStateDto::ControlledByThisBrowser,
+            transfer_id: None,
+            delivery: ResultDelivery::Reply,
+            session_wire_id,
+            original_request_id: uuid(2),
         }
     }
 
@@ -1300,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_open_session_is_rejected_before_core_command_translation() {
+    fn saved_open_session_maps_to_core_session_target() {
         let command = CommandEnvelope {
             expected_revision: RequiredNullable(None),
             idempotency_id: RequiredNullable(None),
@@ -1313,14 +1504,218 @@ mod tests {
             ..envelope(CommandDto::Bootstrap {})
         };
 
-        let error = map_command(command, context(ControlStateDto::ControlledByThisBrowser))
-            .expect_err("session route is not enabled in this gateway slice");
+        let mapped = map_command(command, context(ControlStateDto::ControlledByThisBrowser))
+            .expect("saved SSH sessions are supported");
         assert!(matches!(
-            error,
-            MappingError::Application(AppError::CapabilityUnavailable {
-                capability: Capability::GatewayTerminal
-            })
+            mapped.command,
+            AppCommand::OpenSession {
+                target: cm_core::application::SessionTarget::Saved(id),
+                size: TerminalSize { rows: 24, cols: 80 },
+            } if id == ConnectionId::new(42)
         ));
+    }
+
+    #[test]
+    fn owner_scoped_session_input_and_challenge_alias_map_to_core_ids() {
+        let mut command = envelope(CommandDto::SessionInput {
+            input: cm_web_protocol::SessionInputDto::Key {
+                event: cm_web_protocol::KeyEventDto {
+                    key: cm_web_protocol::KeyDto::Enter {},
+                    mods: cm_web_protocol::KeyModifiersDto {
+                        ctrl: false,
+                        alt: false,
+                        shift: true,
+                        sup: false,
+                    },
+                },
+            },
+        });
+        command.expected_revision = RequiredNullable(None);
+        command.idempotency_id = RequiredNullable(None);
+        command.session_id = RequiredNullable(Some(uuid(88)));
+        command.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        let mapped = map_command(command, ctx).expect("authorized session input maps");
+        assert!(matches!(
+            mapped.command,
+            AppCommand::SessionInput {
+                session_id: cm_core::application::SessionId(42),
+                session_generation: 7,
+                input: CoreSessionInput::Key(CoreKeyEvent {
+                    key: CoreKey::Enter,
+                    mods: CoreKeyModifiers { shift: true, .. },
+                }),
+            }
+        ));
+
+        let mut challenge = envelope(CommandDto::RespondChallenge {
+            challenge_id: uuid(89),
+            response: cm_web_protocol::ChallengeResponseDto::AcceptSshHostKey {},
+        });
+        challenge.expected_revision = RequiredNullable(None);
+        challenge.idempotency_id = RequiredNullable(None);
+        challenge.session_id = RequiredNullable(Some(uuid(88)));
+        challenge.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        ctx.challenge_id = Some(ChallengeId(123));
+        let mapped = map_command(challenge, ctx).expect("challenge alias maps");
+        assert!(matches!(
+            mapped.command,
+            AppCommand::RespondChallenge {
+                session_id: cm_core::application::SessionId(42),
+                session_generation: 7,
+                challenge_id: ChallengeId(123),
+                response: ChallengeResponse::AcceptSshHostKey,
+            }
+        ));
+    }
+
+    #[test]
+    fn session_close_resize_and_viewport_commands_use_resolved_core_identity() {
+        let commands = [
+            CommandDto::CloseSession {},
+            CommandDto::ResizeSession {
+                cols: 100,
+                rows: 36,
+            },
+            CommandDto::SetViewport { offset: 17 },
+        ];
+        for command in commands {
+            let mut request = envelope(command.clone());
+            request.expected_revision = RequiredNullable(None);
+            request.idempotency_id = RequiredNullable(None);
+            request.session_id = RequiredNullable(Some(uuid(88)));
+            request.session_generation = RequiredNullable(Some(DecimalU64(7)));
+            let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+            ctx.resolved_session = Some(resolved_session());
+            let mapped = map_command(request, ctx).unwrap();
+            match command {
+                CommandDto::CloseSession {} => assert!(matches!(
+                    mapped.command,
+                    AppCommand::CloseSession {
+                        session_id: cm_core::application::SessionId(42),
+                        session_generation: 7,
+                    }
+                )),
+                CommandDto::ResizeSession { .. } => assert!(matches!(
+                    mapped.command,
+                    AppCommand::ResizeSession {
+                        session_id: cm_core::application::SessionId(42),
+                        session_generation: 7,
+                        cols: 100,
+                        rows: 36,
+                    }
+                )),
+                CommandDto::SetViewport { .. } => assert!(matches!(
+                    mapped.command,
+                    AppCommand::SetViewport {
+                        session_id: cm_core::application::SessionId(42),
+                        session_generation: 7,
+                        offset: 17,
+                    }
+                )),
+                _ => unreachable!("the test cases are all session commands"),
+            }
+        }
+    }
+
+    #[test]
+    fn session_results_map_with_browser_session_alias_and_exact_ack_fields() {
+        let session_alias = uuid(88);
+        let opened = map_result(
+            AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: cm_core::application::SessionId(42),
+                generation: 7,
+                kind: ConnectionKind::Ssh,
+                status: ApplicationSessionStatus::Connecting,
+            }),
+            result_context(Some(session_alias.clone())),
+        )
+        .unwrap();
+        assert!(matches!(
+            opened,
+            MappedResult::Inline(ResultDto::SessionOpened {
+                value: cm_web_protocol::SessionDto {
+                    id,
+                    generation: DecimalU64(7),
+                    kind: cm_web_protocol::SessionKindDto::Ssh,
+                    status: cm_web_protocol::SessionStatusDto::Connecting {},
+                }
+            }) if id == session_alias
+        ));
+
+        for (result, expected) in [
+            (
+                AppResult::SessionInputAccepted { sequence: 5 },
+                ResultDto::SessionInputAccepted {
+                    sequence: DecimalU64(5),
+                },
+            ),
+            (
+                AppResult::SessionResized {
+                    cols: 120,
+                    rows: 44,
+                },
+                ResultDto::SessionResized {
+                    cols: 120,
+                    rows: 44,
+                },
+            ),
+            (AppResult::ViewportSet, ResultDto::ViewportSet {}),
+            (AppResult::SessionClosed, ResultDto::SessionClosed {}),
+            (
+                AppResult::ChallengeResponded,
+                ResultDto::ChallengeResponded {},
+            ),
+        ] {
+            assert!(matches!(
+                map_result(result, result_context(None)).unwrap(),
+                MappedResult::Inline(value) if value == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn no_secret_profile_creation_accepts_clear_and_replaces_nonlocal_settings() {
+        let command = envelope(CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                value: ConnectionDto {
+                    id: DecimalI64(0),
+                    group_id: RequiredNullable(None),
+                    name: "SSH profile".to_string(),
+                    kind: ConnectionKindDto::Ssh,
+                    settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                        host: "example.invalid".to_string(),
+                        port: 22,
+                        username: "operator".to_string(),
+                        auth_method: SshAuthMethodDto::Agent {},
+                    }),
+                    credential_source: RequiredNullable(None),
+                    sort: DecimalI64(0),
+                    created_at: DecimalI64(0),
+                    updated_at: DecimalI64(0),
+                },
+                secret_intent: InlineSecretIntentDto::Clear {},
+            },
+        });
+        let mapped = map_command(command, context(ControlStateDto::ControlledByThisBrowser))
+            .expect("source-less profile creation may clear absent inline secret");
+        let AppCommand::Mutate { operation, .. } = mapped.command else {
+            panic!("expected profile mutation");
+        };
+        let WorkspaceMutation::UpsertConnection {
+            value,
+            local_settings_intent,
+            secret_intent,
+        } = operation
+        else {
+            panic!("expected connection upsert");
+        };
+        assert_eq!(value.kind, ConnectionKind::Ssh);
+        assert_eq!(local_settings_intent, LocalSettingsIntent::Replace);
+        assert!(matches!(secret_intent, InlineSecretIntent::Clear));
     }
 
     #[test]

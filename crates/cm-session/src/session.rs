@@ -13,9 +13,9 @@ pub use cm_core::session::{
     SessionStatus, Surface,
 };
 
+use cm_core::StagedArc;
 use cm_core::latest::LatestReceiver;
 use cm_core::terminal::GridSnapshot;
-use cm_core::StagedArc;
 
 /// A live terminal session over some byte-stream transport.
 ///

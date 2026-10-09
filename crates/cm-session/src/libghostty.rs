@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::MAX_TERMINAL_HISTORY_BYTES_PER_PANE;
 use cm_core::TerminalOptions;
 use cm_core::terminal::{
     Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers,
@@ -45,7 +46,6 @@ const MAX_GRAPHEME_UTF8_BYTES: usize = GRAPHEME_BUF_LEN * 4;
 /// enforce the configured line ceiling in snapshots and whole-buffer text.
 /// Thus the public contract is the smaller of the line and memory ceilings;
 /// dense rows can retain fewer lines, without unbounded per-pane memory.
-const MAX_SCROLLBACK_BYTES_PER_PANE: usize = 64 * 1024 * 1024;
 /// Maximum retained host-query response bytes produced by one terminal feed.
 pub(crate) const MAX_TERMINAL_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -53,7 +53,7 @@ fn scrollback_memory_budget(max_lines: usize) -> usize {
     if max_lines == 0 {
         0
     } else {
-        MAX_SCROLLBACK_BYTES_PER_PANE
+        MAX_TERMINAL_HISTORY_BYTES_PER_PANE
     }
 }
 
@@ -855,18 +855,21 @@ mod tests {
     #[test]
     fn scrollback_memory_budget_is_hard_bounded_for_extreme_limits() {
         assert_eq!(scrollback_memory_budget(0), 0);
-        assert_eq!(scrollback_memory_budget(1), MAX_SCROLLBACK_BYTES_PER_PANE);
+        assert_eq!(
+            scrollback_memory_budget(1),
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
+        );
         assert_eq!(
             scrollback_memory_budget(cm_core::MAX_SCROLLBACK_LIMIT),
-            MAX_SCROLLBACK_BYTES_PER_PANE
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
         );
         assert_eq!(
             scrollback_memory_budget(1_000_000),
-            MAX_SCROLLBACK_BYTES_PER_PANE
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
         );
         assert_eq!(
             scrollback_memory_budget(usize::MAX),
-            MAX_SCROLLBACK_BYTES_PER_PANE
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
         );
     }
 
@@ -878,7 +881,7 @@ mod tests {
         assert!(e.scrollback_len() <= cm_core::MAX_SCROLLBACK_LIMIT as u32);
         assert_eq!(
             scrollback_memory_budget(e.max_scrollback_lines),
-            MAX_SCROLLBACK_BYTES_PER_PANE
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
         );
     }
 
@@ -896,7 +899,7 @@ mod tests {
         assert_eq!(e.buffer_text().len(), requested_lines + 4);
         assert_eq!(
             scrollback_memory_budget(e.max_scrollback_lines),
-            MAX_SCROLLBACK_BYTES_PER_PANE
+            MAX_TERMINAL_HISTORY_BYTES_PER_PANE
         );
     }
 

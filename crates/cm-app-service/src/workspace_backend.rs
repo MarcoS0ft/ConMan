@@ -28,6 +28,9 @@ use crate::{BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSe
 
 const OUTCOME_CAPACITY: usize = 1_024;
 const OUTCOME_RETENTION: Duration = Duration::from_secs(10 * 60);
+const MAX_TERMINAL_COLS: u16 = 512;
+const MAX_TERMINAL_ROWS: u16 = 256;
+const MAX_TERMINAL_CELLS: usize = 131_072;
 
 struct RetainedOutcome {
     request_id: RequestId,
@@ -332,6 +335,7 @@ impl WorkspaceCommandBackend {
         target: SessionTarget,
         size: cm_core::TerminalSize,
     ) -> Result<AppResult, AppError> {
+        validate_terminal_size(size.cols, size.rows)?;
         let connection_id = match target {
             SessionTarget::Saved(connection_id) => connection_id,
             SessionTarget::QuickConnect(connection) => {
@@ -520,6 +524,7 @@ impl WorkspaceCommandBackend {
         cols: u16,
         rows: u16,
     ) -> Result<AppResult, AppError> {
+        validate_terminal_size(cols, rows)?;
         match self
             .actor
             .try_admit(key, SessionCommand::ResizeCells { cols, rows })
@@ -610,7 +615,7 @@ impl WorkspaceCommandBackend {
     }
 
     fn bootstrap(&self) -> Result<cm_core::application::BootstrapDto, AppError> {
-        let capabilities = Vec::new();
+        let capabilities = vec![Capability::Ssh];
         let sessions = Vec::new();
         let workspace = self.load_workspace(WorkspaceResultOverhead::Bootstrap {
             capabilities: &capabilities,
@@ -624,14 +629,18 @@ impl WorkspaceCommandBackend {
             preferences: self.preferences.clone(),
             sessions,
             limits: cm_core::application::EffectiveLimits {
-                max_sessions: 0,
+                max_sessions: cm_session::MAX_SESSION_ACTOR_SLOTS as u8,
                 max_rdp_sessions: 0,
                 max_rdp_width: 0,
                 max_rdp_height: 0,
                 max_rdp_aggregate_pixels: 0,
-                max_terminal_cols: 0,
-                max_terminal_rows: 0,
-                max_terminal_history_bytes: 0,
+                max_terminal_cols: MAX_TERMINAL_COLS,
+                max_terminal_rows: MAX_TERMINAL_ROWS,
+                max_terminal_history_bytes: if self.preferences.scrollback_limit == 0 {
+                    0
+                } else {
+                    cm_session::MAX_TERMINAL_HISTORY_BYTES_PER_PANE as u64
+                },
                 max_import_bytes: 0,
                 max_clipboard_bytes: 0,
                 max_secret_bytes: 0,
@@ -886,9 +895,18 @@ impl WorkspaceCommandBackend {
         {
             return Err(AppError::NotFound);
         }
-        let InlineSecretIntent::Keep = secret_intent else {
-            return Err(unavailable(Capability::SecretStore));
-        };
+        match &secret_intent {
+            InlineSecretIntent::Keep => {}
+            InlineSecretIntent::Clear
+                if value.credential_source.is_none()
+                    && existing.is_none_or(|current| current.credential_source.is_none()) =>
+            {
+                // A source-less connection has no secret to retain or clear.
+            }
+            InlineSecretIntent::Replace(_) | InlineSecretIntent::Clear => {
+                return Err(unavailable(Capability::SecretStore));
+            }
+        }
         if matches!(
             &value.credential_source,
             Some(CredentialSource::Inline { .. })
@@ -1341,6 +1359,21 @@ fn effective_ssh_settings(
         effective.username = username.to_owned();
     }
     effective
+}
+
+fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), AppError> {
+    let cells = usize::from(cols)
+        .checked_mul(usize::from(rows))
+        .ok_or(AppError::ResourceLimit)?;
+    if cols == 0
+        || rows == 0
+        || cols > MAX_TERMINAL_COLS
+        || rows > MAX_TERMINAL_ROWS
+        || cells > MAX_TERMINAL_CELLS
+    {
+        return Err(AppError::ResourceLimit);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2077,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_and_list_use_the_real_bounded_snapshot_and_zero_capabilities() {
+    fn bootstrap_and_list_use_the_real_bounded_snapshot_and_only_advertise_ssh() {
         let (mut backend, path, _) = backend();
         let ids = request_ids(2);
         let bootstrap = backend
@@ -2091,9 +2124,15 @@ mod tests {
             bootstrap.control,
             ApplicationControl::ControlledByThisApplication
         );
-        assert!(bootstrap.capabilities.is_empty());
+        assert_eq!(bootstrap.capabilities, [Capability::Ssh]);
         assert!(bootstrap.sessions.is_empty());
-        assert_eq!(bootstrap.limits.max_sessions, 0);
+        assert_eq!(bootstrap.limits.max_sessions, 8);
+        assert_eq!(bootstrap.limits.max_terminal_cols, MAX_TERMINAL_COLS);
+        assert_eq!(bootstrap.limits.max_terminal_rows, MAX_TERMINAL_ROWS);
+        assert_eq!(
+            bootstrap.limits.max_terminal_history_bytes,
+            cm_session::MAX_TERMINAL_HISTORY_BYTES_PER_PANE as u64
+        );
         assert_eq!(bootstrap.workspace.revision, WorkspaceRevision(0));
         assert_eq!(
             bootstrap.preferences.bundled_font,
@@ -2108,6 +2147,25 @@ mod tests {
         };
         assert_eq!(workspace.revision, WorkspaceRevision(0));
         assert!(workspace.connections.is_empty());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn bootstrap_projects_disabled_terminal_history_as_zero() {
+        let path = config_path();
+        let config = config_store(&path, "scrollback-limit=0\n");
+        let mut backend = backend_with(
+            SqliteRepository::open_in_memory().unwrap(),
+            Arc::clone(&config),
+        );
+        let bootstrap = backend
+            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .unwrap();
+        let AppResult::Bootstrap(bootstrap) = bootstrap else {
+            panic!("expected bootstrap")
+        };
+        assert_eq!(bootstrap.preferences.scrollback_limit, 0);
+        assert_eq!(bootstrap.limits.max_terminal_history_bytes, 0);
         remove_config(&path);
     }
 
@@ -2438,7 +2496,7 @@ mod tests {
     #[test]
     fn connection_validation_and_secret_guards_precede_database_mutation() {
         let (mut backend, path, _) = backend();
-        let ids = request_ids(5);
+        let ids = request_ids(7);
         let invalid = Connection {
             settings: ConnectionSettings::Local(LocalSettings::default()),
             ..new_connection("invalid", None)
@@ -2528,8 +2586,60 @@ mod tests {
             ),
             Err(unavailable(Capability::SecretStore))
         );
+        let credential_id = backend
+            .repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "stored key".to_owned(),
+                kind: CredentialKind::SshKey,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+        let mut stored_object = new_connection("stored object", None);
+        stored_object.credential_source = Some(CredentialSource::Object(credential_id));
+        stored_object.id = backend
+            .repository
+            .upsert_connection(&stored_object)
+            .unwrap();
+        stored_object.credential_source = None;
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[4],
+                0,
+                WorkspaceMutation::UpsertConnection {
+                    value: stored_object,
+                    secret_intent: InlineSecretIntent::Clear,
+                    local_settings_intent: LocalSettingsIntent::Replace,
+                },
+            ),
+            Err(unavailable(Capability::SecretStore))
+        );
+
+        let mut empty_agent = new_connection("empty agent", None);
+        let ConnectionSettings::Ssh(settings) = &mut empty_agent.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
         assert!(matches!(
-            query(&mut backend, ids[4]),
+            mutate(
+                &mut backend,
+                ids[5],
+                0,
+                WorkspaceMutation::UpsertConnection {
+                    value: empty_agent,
+                    secret_intent: InlineSecretIntent::Clear,
+                    local_settings_intent: LocalSettingsIntent::Replace,
+                },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ConnectionId(id),
+            }) if id == ConnectionId::new(3)
+        ));
+        assert!(matches!(
+            query(&mut backend, ids[6]),
             MutationOutcome::Unknown { .. }
         ));
         remove_config(&path);
@@ -3298,6 +3408,94 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(backend.actor.occupied_slots(), 0);
         assert!(backend.sessions.iter().all(Option::is_none));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn ssh_open_and_resize_enforce_the_advertised_terminal_bounds() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("agent", None);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend_with_dependencies(
+            repository,
+            config,
+            test_dependencies(false, Arc::clone(&calls)),
+        );
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(22),
+            generation: 4,
+        };
+        let requests = request_ids(4);
+
+        assert_eq!(
+            backend.execute(
+                requests[0],
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize {
+                        cols: MAX_TERMINAL_COLS + 1,
+                        rows: 1,
+                    },
+                },
+            ),
+            Err(AppError::ResourceLimit)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.actor.occupied_slots(), 0);
+
+        assert!(matches!(
+            backend.execute(
+                requests[1],
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize {
+                        cols: MAX_TERMINAL_COLS,
+                        rows: MAX_TERMINAL_ROWS,
+                    },
+                },
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            backend.execute(
+                requests[2],
+                None,
+                AppCommand::ResizeSession {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    cols: MAX_TERMINAL_COLS,
+                    rows: MAX_TERMINAL_ROWS,
+                },
+            ),
+            Ok(AppResult::SessionResized {
+                cols: MAX_TERMINAL_COLS,
+                rows: MAX_TERMINAL_ROWS,
+            })
+        );
+        assert_eq!(
+            backend.execute(
+                requests[3],
+                None,
+                AppCommand::ResizeSession {
+                    session_id: allocation.session_id,
+                    session_generation: allocation.generation,
+                    cols: 1,
+                    rows: MAX_TERMINAL_ROWS + 1,
+                },
+            ),
+            Err(AppError::ResourceLimit)
+        );
         remove_config(&path);
     }
 

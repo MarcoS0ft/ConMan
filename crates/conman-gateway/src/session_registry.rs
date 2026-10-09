@@ -204,6 +204,35 @@ impl SessionRegistry {
         Some(CanonicalUuid(challenge.wire_id))
     }
 
+    /// Resolve a browser challenge alias only under the exact active owner and
+    /// native session generation which received it. The Core router remains
+    /// responsible for challenge kind, expiry, and one-answer enforcement.
+    pub(crate) fn resolve_challenge(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        owner: SessionOwner,
+        wire_id: &CanonicalUuid,
+    ) -> Result<ChallengeId, RegistryError> {
+        let entry = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+            .ok_or(RegistryError::NotFound)?;
+        if entry.owner != owner {
+            return Err(RegistryError::WrongOwner);
+        }
+        if !entry.accepts_input {
+            return Err(RegistryError::Inactive);
+        }
+        entry
+            .challenge
+            .filter(|challenge| challenge.wire_id == wire_id.0)
+            .map(|challenge| challenge.core_id)
+            .ok_or(RegistryError::NotFound)
+    }
+
     /// A challenge is addressable only after Core actually issued it and only
     /// while its exact owning session remains active.
     pub(crate) fn register_challenge(
@@ -338,6 +367,30 @@ mod tests {
         registry
             .register_challenge(SessionId(4), 6, owner(), &challenge_wire, ChallengeId(88))
             .expect("issued challenge");
+        assert_eq!(
+            registry.resolve_challenge(SessionId(4), 6, owner(), &challenge_wire),
+            Ok(ChallengeId(88))
+        );
+        assert_eq!(
+            registry.resolve_challenge(SessionId(4), 7, owner(), &challenge_wire),
+            Err(RegistryError::NotFound)
+        );
+        assert_eq!(
+            registry.resolve_challenge(
+                SessionId(4),
+                6,
+                SessionOwner {
+                    socket_instance: 13,
+                    ..owner()
+                },
+                &challenge_wire,
+            ),
+            Err(RegistryError::WrongOwner)
+        );
+        assert_eq!(
+            registry.resolve_challenge(SessionId(4), 6, owner(), &uuid(3)),
+            Err(RegistryError::NotFound)
+        );
         assert_eq!(
             registry.register_challenge(
                 SessionId(4),

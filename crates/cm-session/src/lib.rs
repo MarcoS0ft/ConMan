@@ -14,6 +14,12 @@
 //!
 //! The libghostty engine requires the zig 0.15.2 toolchain.
 
+/// Hard memory ceiling for retained terminal history in one terminal pane.
+///
+/// This remains available without the optional libghostty engine feature so
+/// backend capability projection can report the same limit the engine enforces.
+pub const MAX_TERMINAL_HISTORY_BYTES_PER_PANE: usize = 64 * 1024 * 1024;
+
 mod admission;
 mod challenge_router;
 
