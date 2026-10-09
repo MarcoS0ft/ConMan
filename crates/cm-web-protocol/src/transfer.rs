@@ -1265,9 +1265,7 @@ impl TransferRegistry {
                 Ok(outcome)
             }
             BinaryRecordType::Cancel => {
-                if direction != opposite_direction(entry.permit.direction)
-                    || direction != socket_state.context.endpoint.inbound_direction()
-                {
+                if direction != socket_state.context.endpoint.inbound_direction() {
                     return Err(TransferError::ProtocolViolation);
                 }
                 let sequence = &mut self
@@ -1738,9 +1736,7 @@ impl TransferRegistry {
         if entry.state == PermitState::AckSentAwaitingConsumer {
             return Err(TransferError::NotReady);
         }
-        if direction != socket_state.context.endpoint.outbound_direction()
-            || direction != opposite_direction(entry.permit.direction)
-        {
+        if direction != socket_state.context.endpoint.outbound_direction() {
             return Err(TransferError::InvalidPermit);
         }
         let direction_slot = direction_index(direction);

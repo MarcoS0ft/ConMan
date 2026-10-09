@@ -307,6 +307,50 @@ fn cancel_record_releases_permit_and_adds_replay_tombstone() {
         registry.register_permit(socket, permit(8, TransferDirection::GatewayToBrowser), 2),
         Err(cm_web_protocol::TransferError::DuplicateTransferId)
     );
+    let mut replay = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Cancel,
+        TransferDirection::BrowserToGateway,
+        1,
+        uuid(8),
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut replay, 3,),
+        Err(cm_web_protocol::TransferError::ProtocolViolation)
+    );
+}
+
+#[test]
+fn sender_cancel_from_inbound_direction_is_accepted_for_exact_permit() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Gateway);
+    let id = uuid(8_001);
+    registry
+        .register_permit(
+            socket,
+            permit(8_001, TransferDirection::BrowserToGateway),
+            0,
+        )
+        .unwrap();
+    let mut cancel = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Cancel,
+        TransferDirection::BrowserToGateway,
+        0,
+        id,
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut cancel, 1,),
+        Ok(TransferProgress::Cancelled)
+    );
+    assert_eq!(registry.usage().live_permits, 0);
 }
 
 #[test]
@@ -397,6 +441,238 @@ fn outbound_cancel_releases_retained_bytes_after_control_send() {
     assert_eq!(registry.usage().reserved_transfer_bytes, 0);
     assert_eq!(registry.usage().outbound_frame_staging_bytes, 0);
     assert_eq!(registry.usage().live_permits, 0);
+}
+
+#[test]
+fn sender_cancel_after_ack_timeout_releases_only_its_transfer_and_sibling_completes() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Gateway);
+    let other_socket = registry
+        .open_connection(TransferSocketContext {
+            endpoint: TransferEndpoint::Gateway,
+            gateway_epoch: uuid(EPOCH),
+            lease_generation: 1,
+        })
+        .unwrap();
+    let cancelled_id = uuid(31_001);
+    registry
+        .queue_outbound(
+            socket,
+            permit(31_001, TransferDirection::GatewayToBrowser),
+            b"cancel after ACK timeout",
+            0,
+        )
+        .unwrap();
+    let sibling_id = uuid(31_002);
+    registry
+        .register_permit(
+            socket,
+            permit(31_002, TransferDirection::BrowserToGateway),
+            0,
+        )
+        .unwrap();
+    let data = registry
+        .prepare_outbound_record(socket, cancelled_id.clone())
+        .unwrap();
+    registry.outbound_record_sent(data, 1).unwrap();
+    assert_eq!(registry.usage().live_permits, 2);
+
+    // The terminal stream's five-second ACK timeout has elapsed, while the
+    // registry permit is still live (its independent absolute TTL is longer).
+    let cancel_at = 5_001;
+    assert_eq!(registry.usage().live_permits, 2);
+    assert!(matches!(
+        registry.prepare_cancel(
+            other_socket,
+            cancelled_id.clone(),
+            TransferDirection::GatewayToBrowser,
+        ),
+        Err(cm_web_protocol::TransferError::ProtocolViolation)
+    ));
+    assert!(matches!(
+        registry.prepare_cancel(
+            socket,
+            cancelled_id.clone(),
+            TransferDirection::BrowserToGateway,
+        ),
+        Err(cm_web_protocol::TransferError::InvalidPermit)
+    ));
+    let cancel = registry
+        .prepare_cancel(
+            socket,
+            cancelled_id.clone(),
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap();
+    assert_eq!(
+        parse_binary_record(
+            registry.outbound_record_bytes(&cancel),
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .header
+        .record_type,
+        BinaryRecordType::Cancel
+    );
+    registry.outbound_record_sent(cancel, cancel_at).unwrap();
+    assert_eq!(registry.usage().live_permits, 1);
+
+    // A sibling browser upload can still use the reverse direction, receive
+    // its ACK, and hand its exact payload to the consumer.
+    let mut sibling_data = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Data { final_chunk: true },
+        TransferDirection::BrowserToGateway,
+        0,
+        sibling_id.clone(),
+        0,
+        1,
+        7,
+        b"sibling",
+    );
+    assert_eq!(
+        registry.receive_binary(
+            socket,
+            TransferDirection::BrowserToGateway,
+            &mut sibling_data,
+            cancel_at + 1,
+        ),
+        Ok(TransferProgress::AckRequired)
+    );
+    let ack = registry.prepare_ack(socket, sibling_id.clone()).unwrap();
+    registry.outbound_record_sent(ack, cancel_at + 2).unwrap();
+    let completed = registry
+        .acknowledge_received(socket, sibling_id, cancel_at + 2)
+        .unwrap();
+    let binding = permit(31_002, TransferDirection::BrowserToGateway).session;
+    let completed = registry
+        .validate_completed(completed, binding.as_ref())
+        .unwrap();
+    assert_eq!(completed.as_bytes(), b"sibling");
+
+    // A late ACK for the cancelled transfer has no live registration and is
+    // a protocol error; cancellation does not create an ACK exception.
+    let mut late_ack = frame(
+        TransferKindDto::ClipboardText,
+        BinaryRecordType::Ack,
+        TransferDirection::BrowserToGateway,
+        1,
+        cancelled_id,
+        0,
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(
+        registry.receive_binary(
+            socket,
+            TransferDirection::BrowserToGateway,
+            &mut late_ack,
+            cancel_at + 3,
+        ),
+        Err(cm_web_protocol::TransferError::ProtocolViolation)
+    );
+}
+
+#[test]
+fn cancel_cannot_be_prepared_after_registry_expiration() {
+    let (mut registry, socket) = registry_for(TransferEndpoint::Gateway);
+    let id = uuid(31_003);
+    registry
+        .queue_outbound(
+            socket,
+            permit(31_003, TransferDirection::GatewayToBrowser),
+            b"expires",
+            0,
+        )
+        .unwrap();
+    let data = registry
+        .prepare_outbound_record(socket, id.clone())
+        .unwrap();
+    registry.outbound_record_sent(data, 1).unwrap();
+
+    let expired = registry.expire(cm_web_protocol::PERMIT_TTL_MS + 1);
+    assert_eq!(expired.len(), 1);
+    assert!(matches!(
+        registry.prepare_cancel(socket, id, TransferDirection::GatewayToBrowser),
+        Err(cm_web_protocol::TransferError::ProtocolViolation)
+    ));
+}
+
+#[test]
+fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
+    let (mut registry, failed_socket) = registry_for(TransferEndpoint::Gateway);
+    let other_socket = registry
+        .open_connection(TransferSocketContext {
+            endpoint: TransferEndpoint::Gateway,
+            gateway_epoch: uuid(EPOCH),
+            lease_generation: 1,
+        })
+        .unwrap();
+
+    registry
+        .queue_outbound(
+            failed_socket,
+            permit(31_004, TransferDirection::GatewayToBrowser),
+            b"cancelled transfer",
+            0,
+        )
+        .unwrap();
+    registry
+        .queue_outbound(
+            failed_socket,
+            permit(31_005, TransferDirection::GatewayToBrowser),
+            b"sibling transfer",
+            0,
+        )
+        .unwrap();
+    assert_eq!(registry.usage().live_permits, 2);
+    let failed_socket_bytes = registry.usage().reserved_transfer_bytes;
+
+    registry
+        .queue_outbound(
+            other_socket,
+            permit(31_006, TransferDirection::GatewayToBrowser),
+            b"other socket transfer",
+            0,
+        )
+        .unwrap();
+    let other_socket_bytes = registry.usage().reserved_transfer_bytes - failed_socket_bytes;
+    assert_eq!(registry.usage().live_permits, 3);
+
+    let cancel = registry
+        .prepare_cancel(
+            failed_socket,
+            uuid(31_004),
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap();
+    assert!(registry.usage().outbound_frame_staging_bytes > 0);
+    registry.outbound_record_failed(cancel, 1).unwrap();
+
+    let usage = registry.usage();
+    assert_eq!(usage.authenticated_connections, 1);
+    assert_eq!(usage.live_permits, 1);
+    assert_eq!(usage.reserved_transfer_bytes, other_socket_bytes);
+    assert_eq!(usage.outbound_frame_staging_bytes, 0);
+
+    // The independent socket's retained transfer is still usable after the
+    // uncertain CANCEL write invalidates its sibling socket.
+    let record = registry
+        .prepare_outbound_record(other_socket, uuid(31_006))
+        .unwrap();
+    assert_eq!(
+        parse_binary_record(
+            registry.outbound_record_bytes(&record),
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .header
+        .record_type,
+        BinaryRecordType::Data { final_chunk: true }
+    );
+    registry.outbound_record_sent(record, 2).unwrap();
+    assert_eq!(registry.usage().live_permits, 1);
+    assert_eq!(registry.usage().reserved_transfer_bytes, other_socket_bytes);
 }
 
 #[test]
@@ -738,7 +1014,7 @@ fn session_generation_change_invalidates_active_session_transfer() {
 }
 
 #[test]
-fn cancel_record_with_data_direction_is_rejected_and_closes_socket() {
+fn cancel_record_from_wrong_endpoint_direction_is_rejected_and_closes_socket() {
     let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     registry
         .register_permit(
@@ -750,7 +1026,7 @@ fn cancel_record_with_data_direction_is_rejected_and_closes_socket() {
     let mut cancel = frame(
         TransferKindDto::ClipboardText,
         BinaryRecordType::Cancel,
-        TransferDirection::GatewayToBrowser,
+        TransferDirection::BrowserToGateway,
         0,
         uuid(22_004),
         0,
@@ -759,7 +1035,7 @@ fn cancel_record_with_data_direction_is_rejected_and_closes_socket() {
         &[],
     );
     assert_eq!(
-        registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut cancel, 1),
+        registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut cancel, 1),
         Err(cm_web_protocol::TransferError::ProtocolViolation)
     );
     assert_eq!(registry.usage().live_permits, 0);
