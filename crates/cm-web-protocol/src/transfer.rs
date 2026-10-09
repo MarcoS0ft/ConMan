@@ -1,6 +1,6 @@
 //! Fixed-header WIRE2 framing plus a process-wide, single-owner transfer
-//! registry. Call [`TransferRegistry::expire`] from the owner task's timer and
-//! forward every returned timeout to its originating request. Install the
+//! registry. Call [`TransferRegistry::expire_socket`] from each socket owner's
+//! timer and forward returned timeouts to their originating requests. Install the
 //! binary-message limit in the WebSocket transport before it buffers input.
 
 use std::fmt;
@@ -1156,12 +1156,21 @@ impl TransferRegistry {
         let record =
             parse_binary_record(bytes, direction).map_err(|_| TransferError::ProtocolViolation)?;
         let direction_index = direction_index(direction);
-        let socket_state = self
-            .socket(socket)
-            .ok_or(TransferError::UnknownConnection)?;
-        if record.header.gateway_epoch != socket_state.context.gateway_epoch
-            || record.header.record_seq != socket_state.recv_seq[direction_index]
-            || socket_state.recv_seq[direction_index] == u32::MAX
+        let (gateway_epoch, recv_seq, endpoint, lease_generation, active) = {
+            let socket_state = self
+                .socket(socket)
+                .ok_or(TransferError::UnknownConnection)?;
+            (
+                socket_state.context.gateway_epoch.clone(),
+                socket_state.recv_seq[direction_index],
+                socket_state.context.endpoint,
+                socket_state.context.lease_generation,
+                socket_state.active[direction_index],
+            )
+        };
+        if record.header.gateway_epoch != gateway_epoch
+            || record.header.record_seq != recv_seq
+            || recv_seq == u32::MAX
         {
             return Err(TransferError::ProtocolViolation);
         }
@@ -1174,16 +1183,20 @@ impl TransferRegistry {
         if entry.permit.kind != record.header.kind {
             return Err(TransferError::ProtocolViolation);
         }
+        self.reject_expired_permit(permit_index, now_ms)?;
+        let entry = self.permits[permit_index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
         match record.header.record_type {
             BinaryRecordType::Data { .. } => {
                 if entry.permit.direction != direction
-                    || direction != socket_state.context.endpoint.inbound_direction()
-                    || entry.permit.lease_generation != socket_state.context.lease_generation
+                    || direction != endpoint.inbound_direction()
+                    || entry.permit.lease_generation != lease_generation
                 {
                     return Err(TransferError::ProtocolViolation);
                 }
                 let active_index = direction_index;
-                if let Some(active) = socket_state.active[active_index] {
+                if let Some(active) = active {
                     if active != permit_index {
                         return Err(TransferError::ProtocolViolation);
                     }
@@ -1265,7 +1278,7 @@ impl TransferRegistry {
                 Ok(outcome)
             }
             BinaryRecordType::Cancel => {
-                if direction != socket_state.context.endpoint.inbound_direction() {
+                if direction != endpoint.inbound_direction() {
                     return Err(TransferError::ProtocolViolation);
                 }
                 let sequence = &mut self
@@ -1281,7 +1294,7 @@ impl TransferRegistry {
             BinaryRecordType::Ack => {
                 if entry.permit.direction == direction
                     || direction != opposite_direction(entry.permit.direction)
-                    || direction != socket_state.context.endpoint.inbound_direction()
+                    || direction != endpoint.inbound_direction()
                     || entry.state != PermitState::CompleteAwaitingAck
                     || entry.next_chunk != entry.chunk_count
                 {
@@ -1311,6 +1324,7 @@ impl TransferRegistry {
         let index = self
             .find_permit(socket, &transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
+        self.reject_expired_permit(index, now_ms)?;
         let entry = self.permits[index]
             .as_ref()
             .ok_or(TransferError::ProtocolViolation)?;
@@ -1472,10 +1486,12 @@ impl TransferRegistry {
         &mut self,
         socket: TransferSocketId,
         transfer_id: CanonicalUuid,
+        now_ms: u64,
     ) -> Result<PreparedTransferRecord, TransferError> {
         let index = self
             .find_permit(socket, &transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
+        self.reject_expired_permit(index, now_ms)?;
         let socket_state = self
             .socket(socket)
             .ok_or(TransferError::UnknownConnection)?;
@@ -1573,6 +1589,7 @@ impl TransferRegistry {
         let index = self
             .find_permit(record.socket, &record.transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
+        self.reject_expired_permit(index, now_ms)?;
         {
             let entry = self.permits[index]
                 .as_ref()
@@ -1658,10 +1675,12 @@ impl TransferRegistry {
         &mut self,
         socket: TransferSocketId,
         transfer_id: CanonicalUuid,
+        now_ms: u64,
     ) -> Result<PreparedTransferRecord, TransferError> {
         let index = self
             .find_permit(socket, &transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
+        self.reject_expired_permit(index, now_ms)?;
         let socket_state = self
             .socket(socket)
             .ok_or(TransferError::UnknownConnection)?;
@@ -1808,6 +1827,27 @@ impl TransferRegistry {
     }
 
     pub fn expire(&mut self, now_ms: u64) -> ExpirationBatch {
+        self.expire_matching(None, now_ms)
+    }
+
+    /// Expire only transfers owned by `socket`. Each WebSocket owner must use
+    /// this method so its maintenance timer cannot consume another socket's
+    /// timeout events.
+    pub fn expire_socket(
+        &mut self,
+        socket: TransferSocketId,
+        now_ms: u64,
+    ) -> Result<ExpirationBatch, TransferError> {
+        self.socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        Ok(self.expire_matching(Some(socket), now_ms))
+    }
+
+    fn expire_matching(
+        &mut self,
+        socket: Option<TransferSocketId>,
+        now_ms: u64,
+    ) -> ExpirationBatch {
         let mut expired = ExpirationBatch::new();
         for slot in &mut self.tombstones {
             if slot
@@ -1821,10 +1861,10 @@ impl TransferRegistry {
             let Some(entry) = self.permits[index].as_ref() else {
                 continue;
             };
-            let absolute_expired = now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS;
-            let idle_expired = entry.state == PermitState::Assembling
-                && now_ms.saturating_sub(entry.last_progress_ms) >= ASSEMBLY_IDLE_TTL_MS;
-            if absolute_expired || idle_expired {
+            if socket.is_some_and(|socket| entry.socket != socket) {
+                continue;
+            }
+            if permit_expired(entry, now_ms) {
                 let event = ExpiredTransfer {
                     transfer_id: entry.permit.transfer_id.clone(),
                     kind: entry.permit.kind,
@@ -1838,6 +1878,19 @@ impl TransferRegistry {
             }
         }
         expired
+    }
+
+    fn reject_expired_permit(&mut self, index: usize, now_ms: u64) -> Result<(), TransferError> {
+        if self
+            .permits
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| permit_expired(entry, now_ms))
+        {
+            let _ = self.release_permit(index, now_ms);
+            return Err(TransferError::Expired);
+        }
+        Ok(())
     }
 
     /// Epoch or lease changes invalidate all permits on the socket before new
@@ -2043,6 +2096,12 @@ fn direction_index(direction: TransferDirection) -> usize {
     }
 }
 
+fn permit_expired(entry: &PermitEntry, now_ms: u64) -> bool {
+    now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS
+        || (entry.state == PermitState::Assembling
+            && now_ms.saturating_sub(entry.last_progress_ms) >= ASSEMBLY_IDLE_TTL_MS)
+}
+
 fn opposite_direction(direction: TransferDirection) -> TransferDirection {
     match direction {
         TransferDirection::BrowserToGateway => TransferDirection::GatewayToBrowser,
@@ -2093,6 +2152,443 @@ mod tests {
 
     fn id(value: &str) -> CanonicalUuid {
         serde_json::from_str(&format!("\"00000000-0000-4000-8000-{value}\"")).unwrap()
+    }
+
+    fn test_id(value: u128) -> CanonicalUuid {
+        CanonicalUuid(Uuid::from_u128(value))
+    }
+
+    fn test_socket(
+        registry: &mut TransferRegistry,
+        endpoint: TransferEndpoint,
+    ) -> TransferSocketId {
+        registry
+            .open_connection(TransferSocketContext {
+                endpoint,
+                gateway_epoch: test_id(1),
+                lease_generation: 1,
+            })
+            .unwrap()
+    }
+
+    fn test_clipboard_permit(transfer_id: u128, direction: TransferDirection) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::ClipboardText,
+            direction,
+            consumer: TransferConsumer::ClipboardPaste,
+            request_id: Some(test_id(transfer_id + 10_000)),
+            lease_generation: 1,
+            session: Some(TransferSessionBinding {
+                session_id: test_id(2),
+                generation: 1,
+            }),
+        }
+    }
+
+    fn test_workspace_permit(transfer_id: u128) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::WorkspaceSnapshot,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::WorkspaceSnapshot,
+            request_id: Some(test_id(transfer_id + 10_000)),
+            lease_generation: 1,
+            session: None,
+        }
+    }
+
+    fn test_record(
+        header: BinaryRecordHeader,
+        direction: TransferDirection,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = encode_binary_record_header(&header, payload, direction)
+            .unwrap()
+            .to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn socket_expiry_isolated_and_idle_deadline_reclaims_assembly_credits() {
+        let mut registry = TransferRegistry::new();
+        let expired_socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let other_socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        registry
+            .register_permit(
+                expired_socket,
+                test_clipboard_permit(31, TransferDirection::GatewayToBrowser),
+                0,
+            )
+            .unwrap();
+        registry
+            .register_permit(
+                other_socket,
+                test_clipboard_permit(32, TransferDirection::GatewayToBrowser),
+                0,
+            )
+            .unwrap();
+
+        let mut first_chunk = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(31),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            &vec![b'a'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                expired_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut first_chunk,
+                1_000,
+            ),
+            Ok(TransferProgress::AcceptedChunk {
+                next_chunk: 1,
+                chunk_count: 2,
+            })
+        );
+        assert_eq!(registry.usage().live_permits, 2);
+        assert!(registry.usage().reserved_transfer_bytes > 0);
+
+        assert!(
+            registry
+                .expire_socket(expired_socket, 5_999)
+                .unwrap()
+                .is_empty()
+        );
+        let expired = registry.expire_socket(expired_socket, 6_000).unwrap();
+        let event = expired.iter().next().expect("idle timeout event");
+        assert_eq!(event.transfer_id, test_id(31));
+        assert_eq!(event.kind, TransferKindDto::ClipboardText);
+        assert_eq!(event.consumer, TransferConsumer::ClipboardPaste);
+        assert_eq!(event.request_id, Some(test_id(10_031)));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(registry.usage().live_permits, 1);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+
+        let mut late_data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(31),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(
+                expired_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_data,
+                6_001,
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+        assert_eq!(registry.usage().live_permits, 1);
+        assert!(
+            registry
+                .expire_socket(other_socket, PERMIT_TTL_MS - 1)
+                .unwrap()
+                .is_empty()
+        );
+        let other_expired = registry.expire_socket(other_socket, PERMIT_TTL_MS).unwrap();
+        assert_eq!(other_expired.len(), 1);
+        assert_eq!(
+            other_expired.iter().next().unwrap().transfer_id,
+            test_id(32)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+    }
+
+    #[test]
+    fn absolute_deadline_is_not_extended_by_accepted_chunks() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        registry
+            .register_permit(socket, test_workspace_permit(41), 0)
+            .unwrap();
+        let payload = vec![b'x'; MAX_BINARY_PAYLOAD_BYTES];
+        let total_bytes = 8 * MAX_BINARY_PAYLOAD_BYTES + 1;
+        for chunk_index in 0..8 {
+            let mut chunk = test_record(
+                BinaryRecordHeader {
+                    kind: TransferKindDto::WorkspaceSnapshot,
+                    record_type: BinaryRecordType::Data { final_chunk: false },
+                    record_seq: chunk_index,
+                    gateway_epoch: test_id(1),
+                    transfer_id: test_id(41),
+                    chunk_index,
+                    chunk_count: 9,
+                    total_bytes: total_bytes as u32,
+                },
+                TransferDirection::GatewayToBrowser,
+                &payload,
+            );
+            let progress_ms = 1 + u64::from(chunk_index) * 4_000;
+            assert!(matches!(
+                registry.receive_binary(
+                    socket,
+                    TransferDirection::GatewayToBrowser,
+                    &mut chunk,
+                    progress_ms,
+                ),
+                Ok(TransferProgress::AcceptedChunk { .. })
+            ));
+            if chunk_index < 7 {
+                assert!(
+                    registry
+                        .expire_socket(socket, progress_ms + 3_999)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        assert!(
+            registry
+                .expire_socket(socket, PERMIT_TTL_MS - 1)
+                .unwrap()
+                .is_empty()
+        );
+        let expired = registry.expire_socket(socket, PERMIT_TTL_MS).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired.iter().next().unwrap().transfer_id, test_id(41));
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+    }
+
+    #[test]
+    fn late_ack_after_socket_expiry_is_rejected() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(51, TransferDirection::GatewayToBrowser),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            registry.expire_socket(socket, PERMIT_TTL_MS).unwrap().len(),
+            1
+        );
+
+        let mut late_ack = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(51),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::BrowserToGateway,
+            &[],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut late_ack,
+                PERMIT_TTL_MS + 1,
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+    }
+
+    #[test]
+    fn late_data_releases_assembly_without_waiting_for_socket_timer() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(61, TransferDirection::GatewayToBrowser),
+                0,
+            )
+            .unwrap();
+        let mut first_chunk = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(61),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            &vec![b'a'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut first_chunk,
+                0,
+            ),
+            Ok(TransferProgress::AcceptedChunk {
+                next_chunk: 1,
+                chunk_count: 2,
+            })
+        );
+        assert!(registry.usage().reserved_transfer_bytes > 0);
+
+        let mut late_chunk = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(61),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_chunk,
+                ASSEMBLY_IDLE_TTL_MS,
+            ),
+            Err(TransferError::Expired)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+        assert!(
+            registry
+                .expire_socket(socket, ASSEMBLY_IDLE_TTL_MS)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn late_ack_releases_outbound_reservation_without_waiting_for_timer() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        registry
+            .queue_outbound(
+                socket,
+                test_clipboard_permit(62, TransferDirection::GatewayToBrowser),
+                b"outbound",
+                0,
+            )
+            .unwrap();
+        assert!(registry.usage().reserved_transfer_bytes > 0);
+        let mut late_ack = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(62),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::BrowserToGateway,
+            &[],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut late_ack,
+                PERMIT_TTL_MS,
+            ),
+            Err(TransferError::Expired)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert!(
+            registry
+                .expire_socket(socket, PERMIT_TTL_MS)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn outbound_record_preparation_rejects_and_releases_expired_permit() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        registry
+            .queue_outbound(
+                socket,
+                test_clipboard_permit(63, TransferDirection::GatewayToBrowser),
+                b"outbound",
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.prepare_outbound_record(socket, test_id(63), PERMIT_TTL_MS),
+            Err(TransferError::Expired)
+        ));
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn ack_preparation_rejects_expired_completed_assembly() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(64, TransferDirection::GatewayToBrowser),
+                0,
+            )
+            .unwrap();
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(64),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 4,
+            },
+            TransferDirection::GatewayToBrowser,
+            b"data",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut data, 0,),
+            Ok(TransferProgress::AckRequired)
+        );
+        assert!(matches!(
+            registry.prepare_ack(socket, test_id(64), PERMIT_TTL_MS),
+            Err(TransferError::Expired)
+        ));
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
     }
 
     fn terminal_registry(

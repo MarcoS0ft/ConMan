@@ -496,8 +496,9 @@ impl BrowserApplication {
                 .map_err(|_| WireAdapterError::InvalidTransfer)?;
         }
         let mut transfers = self.transfers.borrow_mut();
+        let prepare_now_ms = self.transport.now_ms();
         let ack = transfers
-            .prepare_ack(self.socket, transfer_id.clone())
+            .prepare_ack(self.socket, transfer_id.clone(), prepare_now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         if !self
             .transport
@@ -505,11 +506,12 @@ impl BrowserApplication {
         {
             return Err(WireAdapterError::InvalidTransfer);
         }
+        let sent_now_ms = self.transport.now_ms();
         transfers
-            .outbound_record_sent(ack, now_ms)
+            .outbound_record_sent(ack, sent_now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         let completed = transfers
-            .acknowledge_received(self.socket, transfer_id.clone(), now_ms)
+            .acknowledge_received(self.socket, transfer_id.clone(), sent_now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         let validated = transfers
             .validate_completed(completed, Some(&binding))

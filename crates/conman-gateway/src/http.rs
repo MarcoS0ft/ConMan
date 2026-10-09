@@ -41,6 +41,7 @@ use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
+    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -62,6 +63,8 @@ pub(crate) const MAX_ACTIVE_HTTP_REQUESTS: usize = 32;
 const MAX_HTTP_BODY: usize = 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_HEADER_BUFFER: usize = 16 * 1024;
+const TRANSFER_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(25);
+const TERMINAL_CHUNK_FASTLANE_BURST: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
@@ -89,6 +92,12 @@ pub(crate) struct ConnectionPermit {
 struct PendingTerminalTransfer {
     key: TerminalSessionKey,
     remaining_chunks: usize,
+    expires_at: Instant,
+}
+
+struct QueuedWorkspaceTransfer {
+    chunk_count: usize,
+    expires_at: Instant,
 }
 
 #[derive(Clone)]
@@ -112,6 +121,8 @@ struct ExternalDispatchContext {
     owner_required: bool,
     session_check: Option<SessionDispatchCheck>,
 }
+
+const WS_MESSAGE_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 impl std::fmt::Debug for ConnectionPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -673,7 +684,7 @@ async fn websocket_session(
     let auth_session_id = authenticated.auth_session_id();
     let authenticated_socket = authenticated.dispatch_token();
     let Ok(authority) = state.lease.open_socket(auth_session_id) else {
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
     let (lease_generation, control_state) = authority.current_context();
@@ -687,7 +698,7 @@ async fn websocket_session(
         Some(owner) => match state.bridge.register_notification_writer(owner) {
             Ok(registration) => Some(registration.receiver),
             Err(_) => {
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = send_ws_message(&mut socket, Message::Close(None)).await;
                 return;
             }
         },
@@ -707,7 +718,7 @@ async fn websocket_session(
         })
     };
     let Ok(transfer_socket) = transfer_socket_result else {
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
 
@@ -723,7 +734,7 @@ async fn websocket_session(
         Ok(submission) => submission,
         Err(_) => {
             close_transfer_socket(&state, transfer_socket);
-            let _ = socket.send(Message::Close(None)).await;
+            let _ = send_ws_message(&mut socket, Message::Close(None)).await;
             return;
         }
     };
@@ -731,12 +742,12 @@ async fn websocket_session(
     let response = tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
     let Ok(Some(response)) = response else {
         close_transfer_socket(&state, transfer_socket);
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
     let Ok((result, _session_wire_id, receipt)) = response.into_completion() else {
         close_transfer_socket(&state, transfer_socket);
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
     let Ok(result) = *result else {
@@ -748,7 +759,7 @@ async fn websocket_session(
         Ok(value) => value,
         Err(_) => {
             close_transfer_socket(&state, transfer_socket);
-            let _ = socket.send(Message::Close(None)).await;
+            let _ = send_ws_message(&mut socket, Message::Close(None)).await;
             return;
         }
     };
@@ -756,7 +767,7 @@ async fn websocket_session(
         Ok(value) => value,
         Err(_) => {
             close_transfer_socket(&state, transfer_socket);
-            let _ = socket.send(Message::Close(None)).await;
+            let _ = send_ws_message(&mut socket, Message::Close(None)).await;
             return;
         }
     };
@@ -781,10 +792,10 @@ async fn websocket_session(
     }) = mapped
     else {
         close_transfer_socket(&state, transfer_socket);
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
-    let Some(bootstrap_chunks) = queue_workspace_transfer(
+    let Some(bootstrap_transfer) = queue_workspace_transfer(
         &state,
         transfer_socket,
         transfer_id.clone(),
@@ -793,15 +804,18 @@ async fn websocket_session(
         payload,
     ) else {
         close_transfer_socket(&state, transfer_socket);
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
     let Some(text) = encode_json_bounded(&value, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
         close_transfer_socket(&state, transfer_socket);
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
-    if socket.send(Message::Text(text.into())).await.is_err() {
+    if send_ws_message(&mut socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
         close_transfer_socket(&state, transfer_socket);
         return;
     }
@@ -811,7 +825,7 @@ async fn websocket_session(
         &state,
         transfer_socket,
         transfer_id,
-        bootstrap_chunks,
+        bootstrap_transfer,
     )
     .await
     {
@@ -821,6 +835,12 @@ async fn websocket_session(
     let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
         HashMap::with_capacity(8);
     let mut terminal_send_order = VecDeque::with_capacity(8);
+    let mut maintenance = tokio::time::interval_at(
+        Instant::now() + TRANSFER_MAINTENANCE_INTERVAL,
+        TRANSFER_MAINTENANCE_INTERVAL,
+    );
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut chunk_fastlane_burst = 0usize;
     loop {
         tokio::select! {
             biased;
@@ -835,10 +855,39 @@ async fn websocket_session(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    let _ = socket.send(Message::Close(Some(CloseFrame {
+                    let _ = send_ws_message(&mut socket, Message::Close(Some(CloseFrame {
                         code: 1001,
                         reason: "server shutdown".into(),
                     }))).await;
+                    break;
+                }
+            }
+            _ = maintenance.tick() => {
+                chunk_fastlane_burst = 0;
+                if !service_terminal_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut terminal_transfers,
+                    &mut terminal_send_order,
+                ).await {
+                    break;
+                }
+            }
+            _ = tokio::task::yield_now(), if terminal_chunk_fastlane_allowed(
+                terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0),
+                chunk_fastlane_burst,
+            ) => {
+                chunk_fastlane_burst += 1;
+                if !service_terminal_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut terminal_transfers,
+                    &mut terminal_send_order,
+                ).await {
                     break;
                 }
             }
@@ -865,7 +914,7 @@ async fn websocket_session(
                     break;
                 };
                 if notification_owner.lease_generation != notification.lease_generation
-                    || socket.send(Message::Text(text.into())).await.is_err()
+                    || send_ws_message(&mut socket, Message::Text(text.into())).await.is_err()
                 {
                     break;
                 }
@@ -897,8 +946,26 @@ async fn websocket_session(
                                 let Some(pending) = terminal_transfers.remove(&transfer_id) else { break; };
                                 let mut terminal = state.terminal_stream.lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if terminal.acknowledged(&pending.key, &transfer_id).is_err() {
-                                    break;
+                                let recovery = terminal.acknowledged(&pending.key, &transfer_id, std::time::Instant::now());
+                                let Ok(recovery) = recovery else { break; };
+                                if let Some(recovery) = recovery {
+                                    match recovery {
+                                        crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface { session_id, generation } => {
+                                            if notification_owner.is_none_or(|owner| {
+                                                !request_terminal_session_refresh(&state, owner, session_id, generation)
+                                            }) {
+                                                break;
+                                            }
+                                        }
+                                        crate::streaming::terminal::TerminalRecoveryAction::CancelSession { session_id, generation } => {
+                                            if notification_owner.is_none_or(|owner| {
+                                                !request_terminal_session_cancel(&state, owner, session_id, generation)
+                                            }) {
+                                                break;
+                                            }
+                                        }
+                                        crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer { .. } => break,
+                                    }
                                 }
                                 let _ = terminal.unregister(&pending.key);
                             }
@@ -938,28 +1005,10 @@ async fn websocket_session(
                         }
                     }
                     Message::Ping(bytes) => {
-                        if socket.send(Message::Pong(bytes)).await.is_err() { break; }
+                        if send_ws_message(&mut socket, Message::Pong(bytes)).await.is_err() { break; }
                     }
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
-                }
-            }
-            _ = async {
-                if terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0) {
-                    tokio::task::yield_now().await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            } => {
-                if !service_terminal_tick(
-                    &mut socket,
-                    &state,
-                    transfer_socket,
-                    notification_owner,
-                    &mut terminal_transfers,
-                    &mut terminal_send_order,
-                ).await {
-                    break;
                 }
             }
         }
@@ -981,19 +1030,31 @@ async fn websocket_session(
         let _ = terminal.unregister(&pending.key);
     }
     if !*state.shutdown.borrow() {
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
     }
 }
 
 async fn send_auth_failure(socket: &mut WebSocket) -> Result<(), ()> {
-    socket
-        .send(Message::Text(auth_failure_text()?.into()))
-        .await
-        .map_err(|_| ())?;
-    socket
-        .send(authentication_policy_close())
-        .await
-        .map_err(|_| ())
+    send_ws_message(socket, Message::Text(auth_failure_text()?.into())).await?;
+    send_ws_message(socket, authentication_policy_close()).await
+}
+
+/// All server WebSocket writes use one per-message deadline. Callers treat a
+/// timeout like a failed transport and end the socket's owning loop.
+async fn send_ws_message(socket: &mut WebSocket, message: Message) -> Result<(), ()> {
+    send_ws_message_before(socket, message, Instant::now() + WS_MESSAGE_WRITE_DEADLINE).await
+}
+
+async fn send_ws_message_before(
+    socket: &mut WebSocket,
+    message: Message,
+    deadline: Instant,
+) -> Result<(), ()> {
+    let deadline = deadline.min(Instant::now() + WS_MESSAGE_WRITE_DEADLINE);
+    match tokio::time::timeout_at(deadline, socket.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
 }
 
 fn auth_failure_text() -> Result<String, ()> {
@@ -1417,7 +1478,7 @@ async fn handle_command_text(
             transfer_id,
             payload,
         } => {
-            let Some(chunks) = queue_workspace_transfer(
+            let Some(queued_transfer) = queue_workspace_transfer(
                 state,
                 transfer_socket,
                 transfer_id.clone(),
@@ -1440,7 +1501,8 @@ async fn handle_command_text(
                 return false;
             }
             receipt.written();
-            send_workspace_transfer(socket, state, transfer_socket, transfer_id, chunks).await
+            send_workspace_transfer(socket, state, transfer_socket, transfer_id, queued_transfer)
+                .await
         }
         crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. } => false,
     }
@@ -1572,7 +1634,9 @@ async fn send_wire_reply(
     let Some(text) = encode_json_bounded(&reply, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
         return false;
     };
-    socket.send(Message::Text(text.into())).await.is_ok()
+    send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_ok()
 }
 
 fn queue_workspace_transfer(
@@ -1582,8 +1646,9 @@ fn queue_workspace_transfer(
     lease_generation: u64,
     request_id: Option<CanonicalUuid>,
     payload: Vec<u8>,
-) -> Option<usize> {
+) -> Option<QueuedWorkspaceTransfer> {
     let chunk_count = payload.len().div_ceil(MAX_BINARY_PAYLOAD_BYTES).max(1);
+    let expires_at = Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS);
     let permit = TransferPermit {
         transfer_id,
         kind: TransferKindDto::WorkspaceSnapshot,
@@ -1604,7 +1669,10 @@ fn queue_workspace_transfer(
             monotonic_ms(),
         )
         .is_ok()
-        .then_some(chunk_count)
+        .then_some(QueuedWorkspaceTransfer {
+            chunk_count,
+            expires_at,
+        })
 }
 
 async fn send_workspace_transfer(
@@ -1612,23 +1680,37 @@ async fn send_workspace_transfer(
     state: &HttpState,
     transfer_socket: cm_web_protocol::TransferSocketId,
     transfer_id: CanonicalUuid,
-    chunk_count: usize,
+    queued: QueuedWorkspaceTransfer,
 ) -> bool {
-    for _ in 0..chunk_count {
+    for _ in 0..queued.chunk_count {
+        if Instant::now() >= queued.expires_at {
+            let _ = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expire_socket(transfer_socket, monotonic_ms());
+            return false;
+        }
         let (record, bytes) = {
             let mut transfers = state
                 .transfers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let record =
-                match transfers.prepare_outbound_record(transfer_socket, transfer_id.clone()) {
-                    Ok(value) => value,
-                    Err(_) => return false,
-                };
+            let record = match transfers.prepare_outbound_record(
+                transfer_socket,
+                transfer_id.clone(),
+                monotonic_ms(),
+            ) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
             let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
             (record, bytes)
         };
-        if socket.send(Message::Binary(bytes)).await.is_err() {
+        if send_ws_message_before(socket, Message::Binary(bytes), queued.expires_at)
+            .await
+            .is_err()
+        {
             let _ = state
                 .transfers
                 .lock()
@@ -1646,41 +1728,49 @@ async fn send_workspace_transfer(
             return false;
         }
     }
-    let acknowledged = tokio::time::timeout(
-        Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
-        async {
-            loop {
-                match socket.recv().await {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let mut bytes = bytes.to_vec();
-                        let progress = state
-                            .transfers
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .receive_binary(
-                                transfer_socket,
-                                TransferDirection::BrowserToGateway,
-                                &mut bytes,
-                                monotonic_ms(),
-                            );
-                        if progress == Ok(TransferProgress::Acknowledged) {
-                            break true;
-                        }
+    let acknowledged = tokio::time::timeout_at(queued.expires_at, async {
+        loop {
+            match socket.recv().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let mut bytes = bytes.to_vec();
+                    let progress = state
+                        .transfers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .receive_binary(
+                            transfer_socket,
+                            TransferDirection::BrowserToGateway,
+                            &mut bytes,
+                            monotonic_ms(),
+                        );
+                    if progress == Ok(TransferProgress::Acknowledged) {
+                        break true;
+                    }
+                    break false;
+                }
+                Some(Ok(Message::Ping(bytes))) => {
+                    if send_ws_message_before(socket, Message::Pong(bytes), queued.expires_at)
+                        .await
+                        .is_err()
+                    {
                         break false;
                     }
-                    Some(Ok(Message::Ping(bytes))) => {
-                        if socket.send(Message::Pong(bytes)).await.is_err() {
-                            break false;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break false,
-                    Some(Ok(Message::Text(_))) => break false,
                 }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break false,
+                Some(Ok(Message::Text(_))) => break false,
             }
-        },
-    )
+        }
+    })
     .await;
+    if acknowledged.is_err() {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expire_socket(transfer_socket, monotonic_ms());
+        return false;
+    }
     matches!(acknowledged, Ok(true))
 }
 
@@ -1692,6 +1782,37 @@ async fn service_terminal_tick(
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
 ) -> bool {
+    let Ok(recoveries) =
+        expire_socket_transfers(state, transfer_socket, owner, pending, send_order)
+    else {
+        return false;
+    };
+    for (expired_owner, recovery) in recoveries {
+        if owner != Some(expired_owner) {
+            return false;
+        }
+        match recovery {
+            crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface {
+                session_id,
+                generation,
+            } => {
+                if !request_terminal_session_refresh(state, expired_owner, session_id, generation) {
+                    return false;
+                }
+            }
+            crate::streaming::terminal::TerminalRecoveryAction::CancelSession {
+                session_id,
+                generation,
+            } => {
+                if !request_terminal_session_cancel(state, expired_owner, session_id, generation) {
+                    return false;
+                }
+            }
+            crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer { .. } => {
+                return false;
+            }
+        }
+    }
     if let Some(owner) = owner {
         let actions = {
             let mut terminal = state
@@ -1754,6 +1875,104 @@ async fn service_terminal_tick(
     send_one_terminal_record(socket, state, transfer_socket, pending, send_order).await
 }
 
+fn expire_socket_transfers(
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    socket_owner: Option<SessionOwner>,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> Result<
+    Vec<(
+        SessionOwner,
+        crate::streaming::terminal::TerminalRecoveryAction,
+    )>,
+    (),
+> {
+    expire_socket_transfers_at(
+        state,
+        transfer_socket,
+        socket_owner,
+        pending,
+        send_order,
+        monotonic_ms(),
+    )
+}
+
+fn expire_socket_transfers_at(
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    socket_owner: Option<SessionOwner>,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+    now_ms: u64,
+) -> Result<
+    Vec<(
+        SessionOwner,
+        crate::streaming::terminal::TerminalRecoveryAction,
+    )>,
+    (),
+> {
+    let expired = state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expire_socket(transfer_socket, now_ms)
+        .map_err(|_| ())?;
+    let mut recoveries = Vec::new();
+    if expired.iter().any(|event| {
+        event.kind != TransferKindDto::TerminalSnapshot
+            || event.consumer != TransferConsumer::TerminalSurface
+            || event.request_id.is_some()
+    }) {
+        // WIRE1 has already returned a workspace transfer handle before its
+        // binary payload is sent. It has no frozen follow-up failure DTO, so
+        // close this exact socket and let its teardown release remaining
+        // socket-owned permits; never consume another socket's expiry.
+        return Err(());
+    }
+    if expired.iter().any(|event| {
+        pending.get(&event.transfer_id).is_none_or(|transfer| {
+            let key = &transfer.key;
+            let exact_owner = SessionOwner {
+                auth_session_id: key.auth_session_id,
+                socket_instance: key.socket_instance,
+                lease_generation: key.lease_generation,
+            };
+            socket_owner != Some(exact_owner)
+        })
+    }) {
+        return Err(());
+    }
+    for event in expired.iter() {
+        let Some(transfer) = pending.get(&event.transfer_id) else {
+            return Err(());
+        };
+        let key = transfer.key.clone();
+        let owner = SessionOwner {
+            auth_session_id: key.auth_session_id,
+            socket_instance: key.socket_instance,
+            lease_generation: key.lease_generation,
+        };
+        let recovery = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transfer_expired(&key, &event.transfer_id)
+            .map_err(|_| ())?;
+        pending.remove(&event.transfer_id);
+        send_order.retain(|queued| queued != &event.transfer_id);
+        let _ = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister(&key);
+        if let Some(recovery) = recovery {
+            recoveries.push((owner, recovery));
+        }
+    }
+    Ok(recoveries)
+}
+
 async fn send_terminal_announcement(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -1789,7 +2008,10 @@ async fn send_terminal_announcement(
     let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
         return false;
     };
-    if socket.send(Message::Text(text.into())).await.is_err() {
+    if send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
         return false;
     }
     {
@@ -1828,6 +2050,7 @@ async fn send_terminal_announcement(
             generation: announcement.key.session_generation,
         }),
     };
+    let expires_at = Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS);
     let queued = state
         .transfers
         .lock()
@@ -1846,6 +2069,7 @@ async fn send_terminal_announcement(
         PendingTerminalTransfer {
             key: announcement.key,
             remaining_chunks: chunk_count,
+            expires_at,
         },
     );
     send_order.push_back(announcement.transfer_id);
@@ -1917,6 +2141,9 @@ async fn send_terminal_cancel(
     {
         return false;
     }
+    let Some(expires_at) = pending.get(transfer_id).map(|transfer| transfer.expires_at) else {
+        return false;
+    };
     let record = {
         let mut transfers = state
             .transfers
@@ -1935,7 +2162,10 @@ async fn send_terminal_cancel(
         }
     };
     let (record, bytes) = record;
-    if socket.send(Message::Binary(bytes)).await.is_err() {
+    if send_ws_message_before(socket, Message::Binary(bytes), expires_at)
+        .await
+        .is_err()
+    {
         let _ = state
             .transfers
             .lock()
@@ -2022,12 +2252,22 @@ async fn send_one_terminal_record(
             break id;
         }
     };
+    let Some(expires_at) = pending
+        .get(&transfer_id)
+        .map(|transfer| transfer.expires_at)
+    else {
+        return false;
+    };
     let record = {
         let mut transfers = state
             .transfers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match transfers.prepare_outbound_record(transfer_socket, transfer_id.clone()) {
+        match transfers.prepare_outbound_record(
+            transfer_socket,
+            transfer_id.clone(),
+            monotonic_ms(),
+        ) {
             Ok(record) => {
                 let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
                 (record, bytes)
@@ -2036,7 +2276,10 @@ async fn send_one_terminal_record(
         }
     };
     let (record, bytes) = record;
-    if socket.send(Message::Binary(bytes)).await.is_err() {
+    if send_ws_message_before(socket, Message::Binary(bytes), expires_at)
+        .await
+        .is_err()
+    {
         let _ = state
             .transfers
             .lock()
@@ -2078,6 +2321,10 @@ fn monotonic_ms() -> u64 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64
+}
+
+fn terminal_chunk_fastlane_allowed(has_pending_chunks: bool, burst: usize) -> bool {
+    has_pending_chunks && burst < TERMINAL_CHUNK_FASTLANE_BURST
 }
 
 struct BoundedJson(Vec<u8>, usize);
@@ -2316,6 +2563,18 @@ mod authority_tests {
     }
 
     #[test]
+    fn terminal_chunk_fastlane_yields_after_a_bounded_burst() {
+        for burst in 0..TERMINAL_CHUNK_FASTLANE_BURST {
+            assert!(terminal_chunk_fastlane_allowed(true, burst));
+        }
+        assert!(!terminal_chunk_fastlane_allowed(
+            true,
+            TERMINAL_CHUNK_FASTLANE_BURST
+        ));
+        assert!(!terminal_chunk_fastlane_allowed(false, 0));
+    }
+
+    #[test]
     fn cancelling_one_terminal_transfer_preserves_sibling_permit_on_same_socket() {
         let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
         let epoch = uuid(100);
@@ -2367,7 +2626,7 @@ mod authority_tests {
         assert_eq!(transfers.usage().live_permits, 1);
 
         let data = transfers
-            .prepare_outbound_record(socket, second_id.clone())
+            .prepare_outbound_record(socket, second_id.clone(), 1)
             .unwrap();
         let header = cm_web_protocol::parse_binary_record(
             transfers.outbound_record_bytes(&data),
@@ -2582,6 +2841,7 @@ mod authority_tests {
                 PendingTerminalTransfer {
                     key: terminal_key.clone(),
                     remaining_chunks: 1,
+                    expires_at: Instant::now() + Duration::from_secs(30),
                 },
             );
             send_order.push_back(transfer_id.clone());
@@ -2632,7 +2892,7 @@ mod authority_tests {
         let (sibling_header, sibling_record) = {
             let mut transfers = transfers.lock().unwrap();
             let record = transfers
-                .prepare_outbound_record(transfer_socket, second_id.clone())
+                .prepare_outbound_record(transfer_socket, second_id.clone(), 1)
                 .unwrap();
             let header = cm_web_protocol::parse_binary_record(
                 transfers.outbound_record_bytes(&record),
@@ -2680,9 +2940,209 @@ mod authority_tests {
         terminal_stream
             .lock()
             .unwrap()
-            .acknowledged(&second_key, &second_id)
+            .acknowledged(&second_key, &second_id, std::time::Instant::now())
             .unwrap();
         assert_eq!(transfers.lock().unwrap().usage().live_permits, 0);
+    }
+
+    #[test]
+    fn per_socket_maintenance_expiry_settles_exact_terminal_and_preserves_other_socket() {
+        let uuid = |value| Uuid::from_u128(value);
+        let first_owner = SessionOwner {
+            auth_session_id: uuid(501),
+            socket_instance: 11,
+            lease_generation: 7,
+        };
+        let second_owner = SessionOwner {
+            auth_session_id: uuid(502),
+            socket_instance: 12,
+            lease_generation: 7,
+        };
+        let first_key = TerminalSessionKey {
+            auth_session_id: first_owner.auth_session_id,
+            socket_instance: first_owner.socket_instance,
+            lease_generation: first_owner.lease_generation,
+            wire_session_id: CanonicalUuid(uuid(503)),
+            session_generation: 1,
+        };
+        let second_key = TerminalSessionKey {
+            auth_session_id: second_owner.auth_session_id,
+            socket_instance: second_owner.socket_instance,
+            lease_generation: second_owner.lease_generation,
+            wire_session_id: CanonicalUuid(uuid(504)),
+            session_generation: 1,
+        };
+        let first_id = CanonicalUuid(uuid(505));
+        let second_id = CanonicalUuid(uuid(506));
+        let epoch = CanonicalUuid(uuid(507));
+        let mut transfer_registry = TransferRegistry::new();
+        let first_socket = transfer_registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch.clone(),
+                lease_generation: first_owner.lease_generation,
+            })
+            .unwrap();
+        let second_socket = transfer_registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch,
+                lease_generation: second_owner.lease_generation,
+            })
+            .unwrap();
+        let staging = StreamStagingBudget::native_gateway();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(staging)));
+        let grid = || GridSnapshot {
+            size: TerminalSize { rows: 1, cols: 1 },
+            cells: vec![Cell::default()],
+            cursor: CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        };
+        let mut pending = HashMap::new();
+        for (owner, key, session_id, transfer_id, socket, created_ms) in [
+            (
+                first_owner,
+                &first_key,
+                SessionId(51),
+                &first_id,
+                first_socket,
+                0,
+            ),
+            (
+                second_owner,
+                &second_key,
+                SessionId(52),
+                &second_id,
+                second_socket,
+                29_000,
+            ),
+        ] {
+            terminal_stream
+                .lock()
+                .unwrap()
+                .register(key.clone(), session_id)
+                .unwrap();
+            let delivery = notifications
+                .prepare(AppNotification::TerminalSurface {
+                    session_id,
+                    session_generation: key.session_generation,
+                    surface: Arc::new(grid()),
+                })
+                .unwrap();
+            let announcement = {
+                let mut terminal = terminal_stream.lock().unwrap();
+                terminal
+                    .enqueue(key, transfer_id.clone(), delivery)
+                    .unwrap();
+                let announcement = terminal.next_announcement_for_owner(owner).unwrap();
+                terminal
+                    .announcement_sent(&announcement, std::time::Instant::now())
+                    .unwrap();
+                announcement
+            };
+            let (bytes, credit) = terminal_stream
+                .lock()
+                .unwrap()
+                .take_transfer_payload(key, transfer_id)
+                .unwrap()
+                .into_parts();
+            transfer_registry
+                .queue_outbound_owned(
+                    socket,
+                    TransferPermit {
+                        transfer_id: transfer_id.clone(),
+                        kind: TransferKindDto::TerminalSnapshot,
+                        direction: TransferDirection::GatewayToBrowser,
+                        consumer: TransferConsumer::TerminalSurface,
+                        request_id: None,
+                        lease_generation: owner.lease_generation,
+                        session: Some(TransferSessionBinding {
+                            session_id: key.wire_session_id.clone(),
+                            generation: key.session_generation,
+                        }),
+                    },
+                    TransferPayload::new_with_retention(bytes, Box::new(credit)),
+                    created_ms,
+                )
+                .unwrap();
+            if owner == first_owner {
+                assert_eq!(announcement.key, first_key);
+                pending.insert(
+                    transfer_id.clone(),
+                    PendingTerminalTransfer {
+                        key: key.clone(),
+                        remaining_chunks: 1,
+                        expires_at: Instant::now() + Duration::from_secs(30),
+                    },
+                );
+            } else {
+                assert_eq!(announcement.key, second_key);
+            }
+        }
+
+        let app = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
+        let (bridge, _owner) = crate::application_bridge::bridge_channel(508, app).unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let state = HttpState {
+            auth: test_auth(),
+            package: Arc::new(VerifiedPackage::test_package()),
+            external_origin: Arc::from("https://localhost:19443"),
+            external_authority: Arc::from("localhost:19443"),
+            bridge,
+            gateway_epoch: CanonicalUuid(uuid(507)),
+            lease: Arc::new(GatewayLease::new()),
+            transfers: Arc::new(Mutex::new(transfer_registry)),
+            terminal_stream: Arc::clone(&terminal_stream),
+            bridge_epoch: 508,
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown,
+        };
+        let mut send_order = VecDeque::from([first_id.clone()]);
+        let recoveries = expire_socket_transfers_at(
+            &state,
+            first_socket,
+            Some(first_owner),
+            &mut pending,
+            &mut send_order,
+            30_000,
+        )
+        .unwrap();
+        assert!(pending.is_empty());
+        assert!(send_order.is_empty());
+        assert_eq!(
+            recoveries,
+            vec![(
+                first_owner,
+                crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface {
+                    session_id: SessionId(51),
+                    generation: 1,
+                }
+            )]
+        );
+        assert_eq!(state.transfers.lock().unwrap().usage().live_permits, 1);
+        let record = state
+            .transfers
+            .lock()
+            .unwrap()
+            .prepare_outbound_record(second_socket, second_id.clone(), 30_001)
+            .unwrap();
+        state
+            .transfers
+            .lock()
+            .unwrap()
+            .outbound_record_sent(record, 30_001)
+            .unwrap();
+        assert_eq!(state.transfers.lock().unwrap().usage().live_permits, 1);
     }
 
     #[tokio::test]
@@ -2769,6 +3229,87 @@ mod authority_tests {
         );
         let _ = shutdown_tx.send(true);
         server.await.unwrap().unwrap();
+    }
+
+    async fn slow_writer_route(
+        upgrade: WebSocketUpgrade,
+        State(timeout_observed): State<tokio::sync::mpsc::UnboundedSender<Option<Duration>>>,
+    ) -> Response {
+        upgrade
+            .max_frame_size(1_048_576)
+            .max_message_size(1_048_576)
+            .on_upgrade(move |mut socket| async move {
+                let bytes = Bytes::from(vec![b'x'; 1_048_576]);
+                let mut timed_out_after = None;
+                for _ in 0..256 {
+                    let started = Instant::now();
+                    if send_ws_message_before(
+                        &mut socket,
+                        Message::Binary(bytes.clone()),
+                        Instant::now() + Duration::from_millis(100),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        timed_out_after = Some(started.elapsed());
+                        break;
+                    }
+                }
+                let _ = timeout_observed.send(timed_out_after);
+            })
+    }
+
+    #[tokio::test]
+    async fn loopback_slow_websocket_reader_hits_bounded_writer_deadline() {
+        assert_eq!(WS_MESSAGE_WRITE_DEADLINE, Duration::from_secs(30));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (timeout_tx, mut timeout_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/slow", get(slow_writer_route))
+            .with_state(timeout_tx);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (handshake_tx, handshake_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /slow HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let mut response = Vec::new();
+            let mut byte = [0u8; 1];
+            while !response.ends_with(b"\r\n\r\n") {
+                assert!(response.len() < 16 * 1024, "oversized handshake response");
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+                response.push(byte[0]);
+            }
+            assert!(response.starts_with(b"HTTP/1.1 101"), "{response:?}");
+            handshake_tx.send(()).unwrap();
+            // Keep the peer open without draining the server's frames.
+            release_rx.recv().unwrap();
+        });
+        tokio::task::spawn_blocking(move || handshake_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let elapsed = tokio::time::timeout(Duration::from_secs(5), timeout_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("writer should time out while the peer is not reading");
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(5),
+            "injected 100 ms write deadline elapsed after {elapsed:?}"
+        );
+        release_tx.send(()).unwrap();
+        client.await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

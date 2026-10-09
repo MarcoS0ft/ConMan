@@ -386,7 +386,8 @@ impl TerminalStreamRegistry {
         &mut self,
         key: &TerminalSessionKey,
         transfer_id: &CanonicalUuid,
-    ) -> Result<(), TerminalStreamError> {
+        now: Instant,
+    ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
         let slot = self
             .slot_mut(key)
             .ok_or(TerminalStreamError::UnknownSession)?;
@@ -397,10 +398,36 @@ impl TerminalStreamRegistry {
         if !pending.queued || &pending.transfer_id != transfer_id {
             return Err(TerminalStreamError::TransferMismatch);
         }
+        let Some(announced_at) = pending.announced_at else {
+            return Err(TerminalStreamError::NotReady);
+        };
+        let cancel_requested = pending.cancel_requested;
         slot.in_flight.take();
+        if slot.closed || cancel_requested {
+            if !slot.closed {
+                Self::promote_latest(slot);
+            }
+            return Ok(None);
+        }
+        if now.saturating_duration_since(announced_at) >= ACK_TIMEOUT {
+            slot.failures = slot.failures.saturating_add(1);
+            if slot.failures >= MAX_RESYNC_FAILURES {
+                slot.closed = true;
+                slot.latest.take();
+                return Ok(Some(TerminalRecoveryAction::CancelSession {
+                    session_id: slot.session_id,
+                    generation: slot.key.session_generation,
+                }));
+            }
+            Self::promote_latest(slot);
+            return Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            }));
+        }
         slot.failures = 0;
         Self::promote_latest(slot);
-        Ok(())
+        Ok(None)
     }
 
     /// Settle a payload whose move-only queue operation was rejected before a
@@ -488,6 +515,51 @@ impl TerminalStreamRegistry {
         }
         slot.in_flight.take();
         if slot.closed {
+            return Ok(None);
+        }
+        slot.failures = slot.failures.saturating_add(1);
+        if slot.failures >= MAX_RESYNC_FAILURES {
+            slot.closed = true;
+            slot.latest.take();
+            Ok(Some(TerminalRecoveryAction::CancelSession {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            }))
+        } else {
+            Self::promote_latest(slot);
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id: slot.session_id,
+                generation: slot.key.session_generation,
+            }))
+        }
+    }
+
+    /// Settle an exact terminal transfer after the WIRE2 registry expires and
+    /// releases its permit. A cancellation already requested by this producer
+    /// has already charged its failure and returned recovery actions, so this
+    /// callback only releases that receipt and promotes the newest live
+    /// surface. A spontaneous expiry counts as one failed delivery.
+    pub(crate) fn transfer_expired(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<Option<TerminalRecoveryAction>, TerminalStreamError> {
+        let slot = self
+            .slot_mut(key)
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let pending = slot
+            .in_flight
+            .as_ref()
+            .ok_or(TerminalStreamError::NotReady)?;
+        if !pending.queued || pending.payload.is_some() || &pending.transfer_id != transfer_id {
+            return Err(TerminalStreamError::TransferMismatch);
+        }
+        let cancel_requested = pending.cancel_requested;
+        slot.in_flight.take();
+        if slot.closed || cancel_requested {
+            if !slot.closed {
+                Self::promote_latest(slot);
+            }
             return Ok(None);
         }
         slot.failures = slot.failures.saturating_add(1);
@@ -940,11 +1012,128 @@ mod tests {
         // This call represents TransferRegistry's validated Acknowledged
         // result. The transfer payload owner keeps its same credit until its
         // permit releases the moved allocation.
-        stream.acknowledged(&key, &transfer_id(1)).unwrap();
+        assert_eq!(
+            stream.acknowledged(&key, &transfer_id(1), Instant::now()),
+            Ok(None)
+        );
         assert_eq!(notifications.retained_records(), 0);
         assert_eq!(staging.used_bytes(), body_credit.bytes() + credit.bytes());
         drop((wire, credit, body_credit));
         assert_eq!(staging.used_bytes(), 0);
+    }
+
+    #[test]
+    fn late_ack_uses_timeout_recovery_and_does_not_override_requested_cancel() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let key = key(19, 28);
+        let session_id = SessionId(190);
+        let mut sibling_key = key.clone();
+        sibling_key.wire_session_id = CanonicalUuid(Uuid::from_u128(0x404));
+        sibling_key.session_generation = 29;
+        let sibling_id = SessionId(191);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream.register(sibling_key.clone(), sibling_id).unwrap();
+
+        let first_id = transfer_id(1901);
+        stream
+            .enqueue(
+                &key,
+                first_id.clone(),
+                staged_delivery(&notifications, &staging, session_id, key.session_generation),
+            )
+            .unwrap();
+        let first = stream.next_announcement_for_owner(owner(&key)).unwrap();
+        let first_sent = Instant::now();
+        stream.announcement_sent(&first, first_sent).unwrap();
+        drop(stream.take_transfer_payload(&key, &first_id).unwrap());
+
+        // The WIRE2 registry accepted ACK before the socket's timeout poll ran.
+        // The producer still enforces its own five-second deadline.
+        assert_eq!(
+            stream.acknowledged(&key, &first_id, first_sent + ACK_TIMEOUT),
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id,
+                generation: key.session_generation,
+            }))
+        );
+        assert_eq!(stream.slot_mut(&key).unwrap().failures, 1);
+        assert_eq!(notifications.retained_records(), 0);
+
+        let second_id = transfer_id(1902);
+        stream
+            .enqueue(
+                &key,
+                second_id.clone(),
+                staged_delivery(&notifications, &staging, session_id, key.session_generation),
+            )
+            .unwrap();
+        let second = stream.next_announcement_for_owner(owner(&key)).unwrap();
+        let second_sent = Instant::now();
+        stream.announcement_sent(&second, second_sent).unwrap();
+        drop(stream.take_transfer_payload(&key, &second_id).unwrap());
+        let third_id = transfer_id(1903);
+        stream
+            .enqueue(
+                &key,
+                third_id.clone(),
+                staged_delivery(&notifications, &staging, session_id, key.session_generation),
+            )
+            .unwrap();
+
+        assert_eq!(
+            stream.timeouts_for_owner(owner(&key), second_sent + ACK_TIMEOUT),
+            vec![
+                TerminalRecoveryAction::CancelTransfer {
+                    key: key.clone(),
+                    transfer_id: second_id.clone(),
+                },
+                TerminalRecoveryAction::ResyncSurface {
+                    session_id,
+                    generation: key.session_generation,
+                },
+            ]
+        );
+        assert_eq!(
+            stream.acknowledged(&key, &second_id, second_sent + ACK_TIMEOUT),
+            Ok(None),
+            "a cancellation-requested transfer cannot turn into success or charge twice"
+        );
+        assert_eq!(stream.slot_mut(&key).unwrap().failures, 2);
+        assert_eq!(notifications.retained_records(), 1);
+
+        let third = stream.next_announcement_for_owner(owner(&key)).unwrap();
+        let third_sent = second_sent + ACK_TIMEOUT;
+        stream.announcement_sent(&third, third_sent).unwrap();
+        drop(stream.take_transfer_payload(&key, &third_id).unwrap());
+        assert_eq!(
+            stream.acknowledged(&key, &third_id, third_sent + ACK_TIMEOUT),
+            Ok(Some(TerminalRecoveryAction::CancelSession {
+                session_id,
+                generation: key.session_generation,
+            }))
+        );
+        assert!(stream.slot_mut(&key).unwrap().closed);
+        assert!(!stream.slot_mut(&sibling_key).unwrap().closed);
+        assert_eq!(notifications.retained_records(), 0);
+
+        stream
+            .enqueue(
+                &sibling_key,
+                transfer_id(1911),
+                staged_delivery(
+                    &notifications,
+                    &staging,
+                    sibling_id,
+                    sibling_key.session_generation,
+                ),
+            )
+            .unwrap();
+        let sibling = stream
+            .next_announcement_for_owner(owner(&sibling_key))
+            .unwrap();
+        assert_eq!(sibling.key, sibling_key);
     }
 
     #[test]
@@ -1035,7 +1224,10 @@ mod tests {
         assert_eq!(staging.used_bytes(), after_second);
         assert_eq!(notifications.retained_records(), 2);
 
-        stream.acknowledged(&key, &transfer_id(10)).unwrap();
+        assert_eq!(
+            stream.acknowledged(&key, &transfer_id(10), Instant::now()),
+            Ok(None)
+        );
         let latest = stream.next_announcement_for_owner(owner(&key)).unwrap();
         assert_eq!(latest.surface_sequence, 3);
         assert_eq!(latest.transfer_id, transfer_id(12));
@@ -1044,7 +1236,10 @@ mod tests {
             .take_transfer_payload(&key, &transfer_id(12))
             .unwrap();
         let (latest_bytes, latest_credit) = latest_payload.into_parts();
-        stream.acknowledged(&key, &transfer_id(12)).unwrap();
+        assert_eq!(
+            stream.acknowledged(&key, &transfer_id(12), Instant::now()),
+            Ok(None)
+        );
         assert_eq!(notifications.retained_records(), 0);
         drop((first_bytes, first_credit, latest_bytes, latest_credit));
         assert_eq!(staging.used_bytes(), 0);
@@ -1390,6 +1585,116 @@ mod tests {
         );
         assert_eq!(notifications.retained_records(), 0);
         assert!(stream.next_announcement_for_owner(owner(&key)).is_none());
+    }
+
+    #[test]
+    fn transfer_expiry_settles_exact_permit_and_bounds_live_recovery() {
+        let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let key = key(18, 27);
+        let session_id = SessionId(180);
+        let mut sibling_key = key.clone();
+        sibling_key.wire_session_id = CanonicalUuid(Uuid::from_u128(0x303));
+        sibling_key.session_generation = 28;
+        let sibling_id = SessionId(181);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(key.clone(), session_id).unwrap();
+        stream.register(sibling_key.clone(), sibling_id).unwrap();
+
+        macro_rules! start_transfer {
+            ($id:expr, $sent_at:expr) => {{
+                let id = $id;
+                stream
+                    .enqueue(
+                        &key,
+                        id.clone(),
+                        staged_delivery(
+                            &notifications,
+                            &staging,
+                            session_id,
+                            key.session_generation,
+                        ),
+                    )
+                    .unwrap();
+                let announcement = stream
+                    .next_announcement_for_owner(owner(&key))
+                    .expect("live session has an announcement");
+                assert_eq!(announcement.key, key);
+                assert_eq!(announcement.transfer_id, id);
+                stream.announcement_sent(&announcement, $sent_at).unwrap();
+                drop(stream.take_transfer_payload(&key, &id).unwrap());
+            }};
+        }
+
+        let first_id = transfer_id(1801);
+        start_transfer!(first_id.clone(), Instant::now());
+        assert_eq!(
+            stream.transfer_expired(&key, &transfer_id(1899)),
+            Err(TerminalStreamError::TransferMismatch),
+            "a stale permit ID cannot settle the in-flight surface"
+        );
+        assert_eq!(notifications.retained_records(), 1);
+        assert_eq!(
+            stream.transfer_expired(&key, &first_id),
+            Ok(Some(TerminalRecoveryAction::ResyncSurface {
+                session_id,
+                generation: key.session_generation,
+            }))
+        );
+        assert_eq!(notifications.retained_records(), 0);
+
+        let second_id = transfer_id(1802);
+        let timed_out_at = Instant::now();
+        start_transfer!(second_id.clone(), timed_out_at);
+        assert_eq!(
+            stream.timeouts_for_owner(owner(&key), timed_out_at + ACK_TIMEOUT),
+            vec![
+                TerminalRecoveryAction::CancelTransfer {
+                    key: key.clone(),
+                    transfer_id: second_id.clone(),
+                },
+                TerminalRecoveryAction::ResyncSurface {
+                    session_id,
+                    generation: key.session_generation,
+                },
+            ]
+        );
+        assert_eq!(
+            stream.transfer_expired(&key, &second_id),
+            Ok(None),
+            "expiry settles the already-requested timeout cancellation without charging twice"
+        );
+        assert_eq!(stream.slot_mut(&key).unwrap().failures, 2);
+
+        let third_id = transfer_id(1803);
+        start_transfer!(third_id.clone(), Instant::now());
+        assert_eq!(
+            stream.transfer_expired(&key, &third_id),
+            Ok(Some(TerminalRecoveryAction::CancelSession {
+                session_id,
+                generation: key.session_generation,
+            }))
+        );
+        assert!(stream.slot_mut(&key).unwrap().closed);
+        assert!(!stream.slot_mut(&sibling_key).unwrap().closed);
+        assert_eq!(notifications.retained_records(), 0);
+
+        stream
+            .enqueue(
+                &sibling_key,
+                transfer_id(1811),
+                staged_delivery(
+                    &notifications,
+                    &staging,
+                    sibling_id,
+                    sibling_key.session_generation,
+                ),
+            )
+            .unwrap();
+        let sibling_announcement = stream
+            .next_announcement_for_owner(owner(&sibling_key))
+            .expect("the sibling generation remains independently active");
+        assert_eq!(sibling_announcement.key, sibling_key);
     }
 
     #[test]

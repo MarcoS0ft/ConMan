@@ -309,8 +309,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 return Ok(true);
             }
             let mut registry = runtime.transfers.borrow_mut();
+            let prepare_now_ms = transport.now_ms();
             let ack = registry
-                .prepare_ack(runtime.socket, header.transfer_id.clone())
+                .prepare_ack(runtime.socket, header.transfer_id.clone(), prepare_now_ms)
                 .map_err(|_| {
                     js_error("The gateway transfer acknowledgement could not be prepared.")
                 })?;
@@ -319,11 +320,12 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     "The gateway transfer acknowledgement could not be sent.",
                 ));
             }
+            let sent_now_ms = transport.now_ms();
             registry
-                .outbound_record_sent(ack, now)
+                .outbound_record_sent(ack, sent_now_ms)
                 .map_err(|_| js_error("The gateway transfer acknowledgement failed."))?;
             let completed = registry
-                .acknowledge_received(runtime.socket, header.transfer_id.clone(), now)
+                .acknowledge_received(runtime.socket, header.transfer_id.clone(), sent_now_ms)
                 .map_err(|_| js_error("The gateway transfer handoff failed."))?;
             let validated = registry
                 .validate_completed(completed, None)

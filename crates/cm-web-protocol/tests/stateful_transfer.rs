@@ -116,7 +116,9 @@ fn complete_empty_clipboard(
         ),
         Ok(TransferProgress::AckRequired)
     );
-    let ack = registry.prepare_ack(socket, transfer_id.clone()).unwrap();
+    let ack = registry
+        .prepare_ack(socket, transfer_id.clone(), id as u64)
+        .unwrap();
     registry.outbound_record_sent(ack, id as u64 + 1).unwrap();
     registry
         .acknowledge_received(socket, transfer_id, id as u64 + 1)
@@ -128,7 +130,7 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
     let (mut registry, socket) = registry_for(TransferEndpoint::Browser);
     let id = uuid(1);
     registry
-        .register_permit(socket, permit(1, TransferDirection::GatewayToBrowser), 0)
+        .register_permit(socket, permit(1, TransferDirection::GatewayToBrowser), 10)
         .unwrap();
     let first = vec![b'a'; MAX_BINARY_PAYLOAD_BYTES];
     let last = b"z";
@@ -149,7 +151,7 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
                 socket,
                 TransferDirection::GatewayToBrowser,
                 &mut first_frame,
-                1
+                11
             )
             .unwrap(),
         TransferProgress::AcceptedChunk {
@@ -174,7 +176,7 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
                 socket,
                 TransferDirection::GatewayToBrowser,
                 &mut final_frame,
-                2
+                12
             )
             .unwrap(),
         TransferProgress::AckRequired
@@ -185,20 +187,20 @@ fn assembles_exact_multichunk_transfer_and_hands_off_only_after_ack() {
     );
     assert_eq!(
         registry
-            .acknowledge_received(socket, id.clone(), 2)
+            .acknowledge_received(socket, id.clone(), 12)
             .unwrap_err(),
         cm_web_protocol::TransferError::NotReady
     );
-    let ack = registry.prepare_ack(socket, id.clone()).unwrap();
+    let ack = registry.prepare_ack(socket, id.clone(), 12).unwrap();
     let parsed = parse_binary_record(
         registry.outbound_record_bytes(&ack),
         TransferDirection::BrowserToGateway,
     )
     .unwrap();
     assert_eq!(parsed.header.record_type, BinaryRecordType::Ack);
-    registry.outbound_record_sent(ack, 3).unwrap();
+    registry.outbound_record_sent(ack, 13).unwrap();
     let completed = registry
-        .acknowledge_received(socket, id.clone(), 3)
+        .acknowledge_received(socket, id.clone(), 13)
         .unwrap();
     let session = permit(1, TransferDirection::GatewayToBrowser).session;
     let completed = registry
@@ -362,16 +364,16 @@ fn dropping_prepared_record_releases_pending_frame_credit() {
             socket,
             permit(9, TransferDirection::GatewayToBrowser),
             b"frame",
-            0,
+            10,
         )
         .unwrap();
     let prepared = registry
-        .prepare_outbound_record(socket, id.clone())
+        .prepare_outbound_record(socket, id.clone(), 11)
         .unwrap();
     assert!(registry.usage().outbound_frame_staging_bytes > 0);
     drop(prepared);
     assert_eq!(registry.usage().outbound_frame_staging_bytes, 0);
-    let retry = registry.prepare_outbound_record(socket, id).unwrap();
+    let retry = registry.prepare_outbound_record(socket, id, 12).unwrap();
     drop(retry);
     assert_eq!(registry.usage().outbound_frame_staging_bytes, 0);
 }
@@ -459,7 +461,7 @@ fn sender_cancel_after_ack_timeout_releases_only_its_transfer_and_sibling_comple
             socket,
             permit(31_001, TransferDirection::GatewayToBrowser),
             b"cancel after ACK timeout",
-            0,
+            10,
         )
         .unwrap();
     let sibling_id = uuid(31_002);
@@ -467,13 +469,13 @@ fn sender_cancel_after_ack_timeout_releases_only_its_transfer_and_sibling_comple
         .register_permit(
             socket,
             permit(31_002, TransferDirection::BrowserToGateway),
-            0,
+            10,
         )
         .unwrap();
     let data = registry
-        .prepare_outbound_record(socket, cancelled_id.clone())
+        .prepare_outbound_record(socket, cancelled_id.clone(), 11)
         .unwrap();
-    registry.outbound_record_sent(data, 1).unwrap();
+    registry.outbound_record_sent(data, 12).unwrap();
     assert_eq!(registry.usage().live_permits, 2);
 
     // The terminal stream's five-second ACK timeout has elapsed, while the
@@ -538,7 +540,9 @@ fn sender_cancel_after_ack_timeout_releases_only_its_transfer_and_sibling_comple
         ),
         Ok(TransferProgress::AckRequired)
     );
-    let ack = registry.prepare_ack(socket, sibling_id.clone()).unwrap();
+    let ack = registry
+        .prepare_ack(socket, sibling_id.clone(), cancel_at + 1)
+        .unwrap();
     registry.outbound_record_sent(ack, cancel_at + 2).unwrap();
     let completed = registry
         .acknowledge_received(socket, sibling_id, cancel_at + 2)
@@ -582,15 +586,15 @@ fn cancel_cannot_be_prepared_after_registry_expiration() {
             socket,
             permit(31_003, TransferDirection::GatewayToBrowser),
             b"expires",
-            0,
+            10,
         )
         .unwrap();
     let data = registry
-        .prepare_outbound_record(socket, id.clone())
+        .prepare_outbound_record(socket, id.clone(), 11)
         .unwrap();
-    registry.outbound_record_sent(data, 1).unwrap();
+    registry.outbound_record_sent(data, 12).unwrap();
 
-    let expired = registry.expire(cm_web_protocol::PERMIT_TTL_MS + 1);
+    let expired = registry.expire(cm_web_protocol::PERMIT_TTL_MS + 11);
     assert_eq!(expired.len(), 1);
     assert!(matches!(
         registry.prepare_cancel(socket, id, TransferDirection::GatewayToBrowser),
@@ -614,7 +618,7 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
             failed_socket,
             permit(31_004, TransferDirection::GatewayToBrowser),
             b"cancelled transfer",
-            0,
+            10,
         )
         .unwrap();
     registry
@@ -622,7 +626,7 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
             failed_socket,
             permit(31_005, TransferDirection::GatewayToBrowser),
             b"sibling transfer",
-            0,
+            10,
         )
         .unwrap();
     assert_eq!(registry.usage().live_permits, 2);
@@ -633,7 +637,7 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
             other_socket,
             permit(31_006, TransferDirection::GatewayToBrowser),
             b"other socket transfer",
-            0,
+            10,
         )
         .unwrap();
     let other_socket_bytes = registry.usage().reserved_transfer_bytes - failed_socket_bytes;
@@ -647,7 +651,7 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
         )
         .unwrap();
     assert!(registry.usage().outbound_frame_staging_bytes > 0);
-    registry.outbound_record_failed(cancel, 1).unwrap();
+    registry.outbound_record_failed(cancel, 11).unwrap();
 
     let usage = registry.usage();
     assert_eq!(usage.authenticated_connections, 1);
@@ -658,7 +662,7 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
     // The independent socket's retained transfer is still usable after the
     // uncertain CANCEL write invalidates its sibling socket.
     let record = registry
-        .prepare_outbound_record(other_socket, uuid(31_006))
+        .prepare_outbound_record(other_socket, uuid(31_006), 11)
         .unwrap();
     assert_eq!(
         parse_binary_record(
@@ -715,7 +719,7 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
         Ok(TransferProgress::AckRequired)
     );
     assert!(secret_frame.iter().all(|byte| *byte == 0));
-    let ack = registry.prepare_ack(socket, id.clone()).unwrap();
+    let ack = registry.prepare_ack(socket, id.clone(), 1).unwrap();
     registry.outbound_record_sent(ack, 2).unwrap();
     let completed = registry.acknowledge_received(socket, id, 2).unwrap();
     let completed = registry.validate_completed(completed, None).unwrap();
@@ -827,11 +831,11 @@ fn endpoint_role_gates_data_and_secret_outbound() {
             socket,
             secret_permit,
             TransferPayload::new(b"browser-owned-secret".to_vec()),
-            0,
+            10,
         )
         .unwrap();
     let prepared = registry
-        .prepare_outbound_record(socket, secret_id.clone())
+        .prepare_outbound_record(socket, secret_id.clone(), 11)
         .unwrap();
     assert_eq!(
         parse_binary_record(
@@ -1183,12 +1187,12 @@ fn outbound_sender_retains_until_ack_and_cancellation_releases() {
             socket,
             permit(6, TransferDirection::GatewayToBrowser),
             &data,
-            0,
+            10,
         )
         .unwrap();
     for expected_chunk in 0..2 {
         let record = registry
-            .prepare_outbound_record(socket, id.clone())
+            .prepare_outbound_record(socket, id.clone(), expected_chunk as u64 + 10)
             .unwrap();
         let parsed = parse_binary_record(
             registry.outbound_record_bytes(&record),
@@ -1197,7 +1201,7 @@ fn outbound_sender_retains_until_ack_and_cancellation_releases() {
         .unwrap();
         assert_eq!(parsed.header.chunk_index, expected_chunk);
         registry
-            .outbound_record_sent(record, expected_chunk as u64 + 1)
+            .outbound_record_sent(record, expected_chunk as u64 + 11)
             .unwrap();
     }
     let mut ack = frame(
@@ -1213,11 +1217,11 @@ fn outbound_sender_retains_until_ack_and_cancellation_releases() {
     );
     assert_eq!(
         registry
-            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 3)
+            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 13)
             .unwrap(),
         TransferProgress::Acknowledged
     );
-    assert!(registry.prepare_outbound_record(socket, id).is_err());
+    assert!(registry.prepare_outbound_record(socket, id, 14).is_err());
 }
 
 #[test]
@@ -1247,14 +1251,14 @@ fn credited_terminal_payload_moves_into_permit_and_releases_on_ack_or_cancel() {
                 b"CMTS payload".to_vec(),
                 Box::new(DropCount(Arc::clone(&released))),
             ),
-            0,
+            10,
         )
         .unwrap();
     assert_eq!(released.load(Ordering::Relaxed), 0);
     let data = registry
-        .prepare_outbound_record(socket, ack_id.clone())
+        .prepare_outbound_record(socket, ack_id.clone(), 11)
         .unwrap();
-    registry.outbound_record_sent(data, 1).unwrap();
+    registry.outbound_record_sent(data, 12).unwrap();
     let mut ack = frame(
         TransferKindDto::TerminalSnapshot,
         BinaryRecordType::Ack,
@@ -1268,7 +1272,7 @@ fn credited_terminal_payload_moves_into_permit_and_releases_on_ack_or_cancel() {
     );
     assert_eq!(
         registry
-            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 2)
+            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 13)
             .unwrap(),
         TransferProgress::Acknowledged
     );
@@ -1283,7 +1287,7 @@ fn credited_terminal_payload_moves_into_permit_and_releases_on_ack_or_cancel() {
                 b"CMTS payload".to_vec(),
                 Box::new(DropCount(Arc::clone(&released))),
             ),
-            3,
+            14,
         )
         .unwrap();
     assert_eq!(released.load(Ordering::Relaxed), 1);
@@ -1300,7 +1304,7 @@ fn credited_terminal_payload_moves_into_permit_and_releases_on_ack_or_cancel() {
     );
     assert_eq!(
         registry
-            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut cancel, 4)
+            .receive_binary(socket, TransferDirection::BrowserToGateway, &mut cancel, 15)
             .unwrap(),
         TransferProgress::Cancelled
     );
