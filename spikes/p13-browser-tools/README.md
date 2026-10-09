@@ -115,11 +115,12 @@ host, fixture port and username, select Agent auth, and save it. Wait for the
 actual mutation commit and a fresh workspace snapshot containing the profile,
 then double-click that visible tree row to open the session. Wait for the actual
 SSH host-key challenge, capture it, and accept it through the visible
-HostKeyDialog. After the actual
-Connected notification, insert the marker command directly without clicking
-the terminal canvas, press Enter, then wait for the command's exact standalone output
-row and its correlated terminal-snapshot ACK. Example shape (coordinates must
-come from the current package's screenshot):
+HostKeyDialog. A double-click is sent as two trusted mouse press/release pairs.
+After the actual Connected notification, send the marker command to the focused
+terminal with trusted keyboard down/up events, without clicking the terminal
+canvas, then press Enter. Wait for the command's exact standalone output row
+and its correlated terminal-snapshot ACK. Example shape (coordinates must come
+from the current package's screenshot):
 
 Failure evidence includes capped counts for fixed Runtime exception categories;
 it never records raw exception text or stacks. A zero count does not rule out

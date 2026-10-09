@@ -456,11 +456,42 @@ async function installEventDiagnostics(cdp) {
   await evaluate(cdp, `(()=>{if(window.__conmanInputTrace)return true;const events=['pointerdown','pointerup','mousedown','mouseup','focusin','focusout'];const tags=['canvas','input','textarea','button','div'];const ids=['canvas','gateway-password','login-button'];const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return tags.includes(tag)?tag:'other'};const id=e=>e&&ids.includes(e.id)?e.id:'other';const clamp=n=>Number.isFinite(n)?Math.max(-10000,Math.min(10000,Math.round(n*10)/10)):null;const ring=[];window.__conmanInputTrace=ring;for(const type of events)document.addEventListener(type,e=>{const target=e.target;const canvas=document.querySelector('#canvas');ring.push({type,isTrusted:!!e.isTrusted,targetTag:category(target),targetId:id(target),x:clamp(e.clientX),y:clamp(e.clientY),activeTag:category(document.activeElement),canvasFocused:document.activeElement===canvas,documentFocused:document.hasFocus(),visible:document.visibilityState==='visible'});if(ring.length>32)ring.shift()},true);return true})()`);
 }
 
+function asciiKeyboardStroke(char) {
+  if (/^[a-z]$/i.test(char)) return { key: char, code: `Key${char.toUpperCase()}`, text: char, unmodifiedText: char.toLowerCase(), modifiers: char === char.toUpperCase() ? 8 : 0, windowsVirtualKeyCode: char.toUpperCase().charCodeAt(0) };
+  if (/^[0-9]$/.test(char)) return { key: char, code: `Digit${char}`, text: char, unmodifiedText: char, modifiers: 0, windowsVirtualKeyCode: char.charCodeAt(0) };
+  if (char === ' ') return { key: ' ', code: 'Space', text: ' ', unmodifiedText: ' ', modifiers: 0, windowsVirtualKeyCode: 32 };
+  const keys = {
+    '`': ['Backquote', 192, '`', 0], '~': ['Backquote', 192, '`', 8],
+    '-': ['Minus', 189, '-', 0], '_': ['Minus', 189, '-', 8], '=': ['Equal', 187, '=', 0], '+': ['Equal', 187, '=', 8],
+    '[': ['BracketLeft', 219, '[', 0], '{': ['BracketLeft', 219, '[', 8], ']': ['BracketRight', 221, ']', 0], '}': ['BracketRight', 221, ']', 8],
+    '\\': ['Backslash', 220, '\\', 0], '|': ['Backslash', 220, '\\', 8], ';': ['Semicolon', 186, ';', 0], ':': ['Semicolon', 186, ';', 8],
+    "'": ['Quote', 222, "'", 0], '"': ['Quote', 222, "'", 8], ',': ['Comma', 188, ',', 0], '<': ['Comma', 188, ',', 8],
+    '.': ['Period', 190, '.', 0], '>': ['Period', 190, '.', 8], '/': ['Slash', 191, '/', 0], '?': ['Slash', 191, '/', 8],
+    '!': ['Digit1', 49, '1', 8], '@': ['Digit2', 50, '2', 8], '#': ['Digit3', 51, '3', 8], '$': ['Digit4', 52, '4', 8], '%': ['Digit5', 53, '5', 8],
+    '^': ['Digit6', 54, '6', 8], '&': ['Digit7', 55, '7', 8], '*': ['Digit8', 56, '8', 8], '(': ['Digit9', 57, '9', 8], ')': ['Digit0', 48, '0', 8],
+  }[char];
+  if (!keys) throw new Error('Command marker contains a character outside trusted ASCII keyboard input');
+  return { key: char, code: keys[0], text: char, unmodifiedText: keys[2], modifiers: keys[3], windowsVirtualKeyCode: keys[1] };
+}
+
+async function dispatchTrustedAscii(cdp, value) {
+  for (const char of value) {
+    const key = asciiKeyboardStroke(char);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, code: key.code, modifiers: key.modifiers, windowsVirtualKeyCode: key.windowsVirtualKeyCode });
+  }
+}
+
 async function click(cdp, x, y, clickCount = 1, evidence) {
   if (evidence) await recordPointerDiagnostic(cdp, evidence, x, y);
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount });
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount });
+  const counts = clickCount === 2 ? [1, 2] : [1];
+  for (let index = 0; index < counts.length; index++) {
+    const count = counts[index];
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: count });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: count });
+    if (index + 1 < counts.length) await delay(60);
+  }
 }
 
 async function runActions(cdp, actions, outDir, evidence, wire, marker) {
@@ -468,7 +499,7 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
     if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1, evidence);
     else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
-    else if (action.type === 'command-marker') await cdp.send('Input.insertText', { text: `printf '%s\\n' '${marker}'` });
+    else if (action.type === 'command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
     else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'key') {
       if (action.key === 'CTRL+A') {
@@ -479,7 +510,8 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
       } else {
         const key = { ENTER: 'Enter', TAB: 'Tab', ESCAPE: 'Escape', BACKSPACE: 'Backspace' }[action.key];
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key });
+        const windowsVirtualKeyCode = { ENTER: 13, TAB: 9, ESCAPE: 27, BACKSPACE: 8 }[action.key];
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
       }
     } else if (action.type === 'screenshot') {
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
