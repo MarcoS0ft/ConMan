@@ -50,6 +50,10 @@ struct SessionView {
     renderer: TerminalRenderer,
     latest: Option<Arc<GridSnapshot>>,
     frame: Option<PresentedFrame>,
+    // While pending, identifies the most recently submitted resize intent.
+    latest_resize_request: Option<RequestId>,
+    // Monotonic request watermark for the grid last accepted by the service.
+    last_accepted_resize_request: Option<RequestId>,
     size: TerminalSize,
     target_pixels: (u32, u32),
     requested_viewport: u32,
@@ -644,14 +648,35 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
     } else {
         None
     };
-    view.size = size;
     view.target_pixels = target_pixels;
     drop(state);
     if let Some(frame) = frame {
         publish_frame(ui, shared, key, frame);
     }
-    if resized {
-        submit_session(
+    let latest_pending_resize = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .current
+            .as_ref()
+            .filter(|view| view.key == key)
+            .and_then(|view| view.latest_resize_request)
+            .and_then(|request| state.sessions.pending.get(&request))
+            .and_then(|action| match action {
+                SessionAction::Resize(pending_key, pending_size) if *pending_key == key => {
+                    Some(*pending_size)
+                }
+                _ => None,
+            })
+    };
+    // A pending newer grid overrides the currently accepted grid as the
+    // desired intent. Returning to the accepted size must enqueue a corrective
+    // resize when that newer request is still outstanding.
+    let resize_needed = resized || latest_pending_resize.is_some_and(|pending| pending != size);
+    let resize_pending = latest_pending_resize == Some(size);
+    if resize_needed
+        && !resize_pending
+        && let Some(request) = submit_session(
             ui,
             shared,
             AppCommand::ResizeSession {
@@ -661,7 +686,15 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
                 rows: size.rows,
             },
             SessionAction::Resize(key, size),
-        );
+        )
+        && let Some(view) = shared
+            .borrow_mut()
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)
+    {
+        view.latest_resize_request = Some(request);
     }
 }
 
@@ -731,6 +764,8 @@ pub(super) fn handle_completion(
                 requested_viewport: 0,
                 latest: None,
                 frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
                 surface_valid: false,
             };
             shared.borrow_mut().sessions.current = Some(view);
@@ -827,7 +862,33 @@ pub(super) fn handle_completion(
             );
         }
         (SessionAction::Resize(key, size), Ok(AppResult::SessionResized { cols, rows }))
-            if current_key(shared) == Some(key) && *cols == size.cols && *rows == size.rows => {}
+            if current_key(shared) == Some(key)
+                && *cols == size.cols
+                && *rows == size.rows
+                && shared
+                    .borrow()
+                    .sessions
+                    .current
+                    .as_ref()
+                    .is_some_and(|view| {
+                        view.last_accepted_resize_request
+                            .is_none_or(|accepted| request > accepted)
+                    }) =>
+        {
+            if let Some(view) = shared
+                .borrow_mut()
+                .sessions
+                .current
+                .as_mut()
+                .filter(|view| view.key == key)
+            {
+                view.size = TerminalSize {
+                    cols: *cols,
+                    rows: *rows,
+                };
+                view.last_accepted_resize_request = Some(request);
+            }
+        }
         (SessionAction::Viewport(key, offset), Ok(AppResult::ViewportSet))
             if current_key(shared) == Some(key)
                 && shared
@@ -1440,6 +1501,8 @@ mod tests {
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1503,6 +1566,8 @@ mod tests {
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1566,6 +1631,8 @@ mod tests {
             renderer,
             latest: Some(source.clone()),
             frame: Some(old_frame),
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: source.size,
             target_pixels: old_target,
             requested_viewport: 0,
@@ -1596,6 +1663,198 @@ mod tests {
     }
 
     #[test]
+    fn rejected_resize_retries_and_return_to_accepted_grid_queues_correction() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let observer = Rc::new(RecordingPresentationObserver::default());
+        let budget = StreamStagingBudget::with_limit(16 * 1024 * 1024);
+        let source = snapshot("resize retry");
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            observer.clone(),
+            budget,
+        )));
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+        let key = SessionKey {
+            id: SessionId(773),
+            generation: 6,
+        };
+        let renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let accepted_pixels = checked_natural_pixel_size(&renderer, source.size).unwrap();
+        shared.borrow_mut().sessions.current = Some(SessionView {
+            key,
+            status: "connected".into(),
+            renderer,
+            latest: Some(source.clone()),
+            frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
+            size: source.size,
+            target_pixels: accepted_pixels,
+            requested_viewport: 0,
+            surface_valid: true,
+        });
+
+        let first_grid = {
+            ui.invoke_surface_resized(640.0, 480.0);
+            let (request, command) = app.0.borrow_mut().take_command().expect("first resize");
+            let AppCommand::ResizeSession { cols, rows, .. } = command else {
+                panic!("expected ResizeSession")
+            };
+            let requested = TerminalSize { cols, rows };
+            assert_ne!(requested, source.size);
+            assert_eq!(
+                shared.borrow().sessions.current.as_ref().unwrap().size,
+                source.size
+            );
+
+            // A repeat while this exact grid is pending must not enqueue a
+            // duplicate, even though the accepted grid is still the old one.
+            ui.invoke_surface_resized(640.0, 480.0);
+            assert!(app.0.borrow_mut().take_command().is_none());
+            (request, requested)
+        };
+
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            first_grid.0,
+            &Err(AppError::ResourceLimit),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            source.size
+        );
+
+        // The identical surface callback retries after the rejected request.
+        ui.invoke_surface_resized(640.0, 480.0);
+        let (retry_request, retry_command) = app.0.borrow_mut().take_command().expect("retry");
+        assert!(
+            matches!(retry_command, AppCommand::ResizeSession { cols, rows, .. }
+            if (TerminalSize { cols, rows }) == first_grid.1)
+        );
+
+        // Move through S2 and back to S1. S1 is submitted again because S2 is
+        // the latest desired request, while the older S1 request remains in
+        // flight and must not suppress this request.
+        ui.invoke_surface_resized(720.0, 500.0);
+        let (middle_request, middle_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("intermediate resize");
+        let AppCommand::ResizeSession { cols, rows, .. } = middle_command else {
+            panic!("expected intermediate ResizeSession")
+        };
+        let middle_grid = TerminalSize { cols, rows };
+        ui.invoke_surface_resized(640.0, 480.0);
+        let (latest_s1_request, latest_s1_command) =
+            app.0.borrow_mut().take_command().expect("latest S1 resize");
+        assert!(matches!(
+            latest_s1_command,
+            AppCommand::ResizeSession { .. }
+        ));
+
+        // Returning to accepted S0 while S1 is the latest pending request
+        // queues a newer corrective S0 request.
+        ui.invoke_surface_resized(accepted_pixels.0 as f32, accepted_pixels.1 as f32);
+        let (correction_request, correction_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("corrective resize");
+        let AppCommand::ResizeSession { cols, rows, .. } = correction_command else {
+            panic!("expected corrective ResizeSession")
+        };
+        let correction_grid = TerminalSize { cols, rows };
+        assert_eq!(correction_grid, source.size);
+        assert!(correction_request > latest_s1_request);
+
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            latest_s1_request,
+            &Ok(AppResult::SessionResized {
+                cols: first_grid.1.cols,
+                rows: first_grid.1.rows,
+            }),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            first_grid.1
+        );
+
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            correction_request,
+            &Err(AppError::ResourceLimit),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            first_grid.1
+        );
+
+        // Repeating S0 now retries because the accepted grid is S1.
+        ui.invoke_surface_resized(accepted_pixels.0 as f32, accepted_pixels.1 as f32);
+        let (retry_s0_request, retry_s0_command) =
+            app.0.borrow_mut().take_command().expect("S0 retry");
+        assert!(
+            matches!(retry_s0_command, AppCommand::ResizeSession { cols, rows, .. }
+            if (TerminalSize { cols, rows }) == correction_grid)
+        );
+
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            retry_s0_request,
+            &Ok(AppResult::SessionResized {
+                cols: correction_grid.cols,
+                rows: correction_grid.rows,
+            }),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            correction_grid
+        );
+
+        // A late S1 success predating the accepted S0 must not clobber it.
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            retry_request,
+            &Ok(AppResult::SessionResized {
+                cols: first_grid.1.cols,
+                rows: first_grid.1.rows,
+            }),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            correction_grid
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            middle_request,
+            &Ok(AppResult::SessionResized {
+                cols: middle_grid.cols,
+                rows: middle_grid.rows,
+            }),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.current.as_ref().unwrap().size,
+            correction_grid
+        );
+
+        ui.invoke_surface_resized(accepted_pixels.0 as f32, accepted_pixels.1 as f32);
+        assert!(app.0.borrow_mut().take_command().is_none());
+    }
+
+    #[test]
     fn presentation_observer_sees_only_current_healthy_published_surfaces() {
         i_slint_backend_testing::init_no_event_loop();
         let app = Rc::new(TestApplication::default());
@@ -1623,6 +1882,8 @@ mod tests {
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1783,6 +2044,8 @@ mod tests {
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
@@ -1949,10 +2212,7 @@ mod tests {
         ));
         assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
         #[cfg(feature = "ui-introspection")]
-        assert_eq!(
-            rendered_status_label(&ui),
-            "Connecting · Qualification SSH"
-        );
+        assert_eq!(rendered_status_label(&ui), "Connecting · Qualification SSH");
 
         let stale_request = app.submit(AppCommand::Bootstrap).unwrap();
         assert!(app.0.borrow_mut().take_command().is_some());
@@ -1966,10 +2226,7 @@ mod tests {
         assert!(shared.borrow().sessions.current.is_none());
         assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
         #[cfg(feature = "ui-introspection")]
-        assert_eq!(
-            rendered_status_label(&ui),
-            "Connecting · Qualification SSH"
-        );
+        assert_eq!(rendered_status_label(&ui), "Connecting · Qualification SSH");
 
         let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
             id: SessionId(71),
@@ -1990,10 +2247,7 @@ mod tests {
         );
         assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
         #[cfg(feature = "ui-introspection")]
-        assert_eq!(
-            rendered_status_label(&ui),
-            "Connected · Qualification SSH"
-        );
+        assert_eq!(rendered_status_label(&ui), "Connected · Qualification SSH");
 
         // An unregistered late Open completion must not replace the active
         // session's identity. A registered close result for a different
@@ -2035,10 +2289,7 @@ mod tests {
         );
         assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
         #[cfg(feature = "ui-introspection")]
-        assert_eq!(
-            rendered_status_label(&ui),
-            "Connected · Qualification SSH"
-        );
+        assert_eq!(rendered_status_label(&ui), "Connected · Qualification SSH");
         ui.invoke_key_input("x".into(), 0, 0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
@@ -2159,6 +2410,8 @@ mod tests {
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            latest_resize_request: None,
+            last_accepted_resize_request: None,
             size: INITIAL_SIZE,
             target_pixels: (0, 0),
             requested_viewport: 0,
