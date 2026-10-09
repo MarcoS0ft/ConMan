@@ -182,6 +182,37 @@ plus private screenshots and excludes challenge payloads. The deliberately
 captured challenge screenshot is private evidence. This proves browser-observed
 transfer presentation acceptance, not physical display scanout.
 
+The SSH action file also verifies a real terminal resize and scrollback view,
+then closes and reopens the saved profile. After resizing the viewport, send
+`terminal-size-report` and wait for `session-resized` and `resize-proof`; the
+proof matches the WIRE resize result to a newer acknowledged CMTS snapshot and
+the shell's `stty size` output. Press Enter after `terminal-size-report`.
+`terminal-history-fill` writes 128 numbered rows and a completion sentinel,
+which exceeds the expected terminal viewport after the documented resize.
+After `history-produced`, a
+trusted `wheel` input scrolls the terminal; `history-visible` requires a newer
+acknowledged snapshot with a nonzero scroll offset and the marker visible.
+Click the session tab's close control and wait for `session-closed`, then
+double-click the saved profile row again. The reopened session must have a
+different exact session generation, connect without another host-key challenge,
+become terminal-ready, and display and ACK its own marker. The observer rejects
+terminal surfaces or data associated with the closed generation. This lifecycle
+checks close and fresh reopen; it does not simulate a browser transport reconnect.
+
+The action file must include these additional steps in order after the initial
+`terminal-marker` screenshot: `resize-viewport`, `session-resized`,
+`terminal-size-report`, `resize-proof`, screenshot `resize-proof`,
+`terminal-history-fill`, `history-produced`, trusted `wheel`, `history-visible`,
+screenshot `history-viewport`, click the exact session tab close control,
+`session-closed`, screenshot `session-closed`, double-click the saved profile,
+then wait for `reopened-session`, `reopened-connected`,
+`reopened-terminal-ready`, send `reopened-command-marker`,
+press Enter, then wait for `reopened-terminal-marker` and
+`reopened-terminal-ack`, and capture
+`reopened-marker`. All click and wheel coordinates must be measured from the
+current fixture screenshot. Keep the terminal focused for terminal commands;
+the lifecycle flow must not add a terminal focus click.
+
 Login waits for visible, enabled controls in the `login-required` state.
 Failure evidence includes allowlisted command/result/error counts, the last
 sixteen pointer targets, and thirty-two pointer/focus events with their trust flags. These

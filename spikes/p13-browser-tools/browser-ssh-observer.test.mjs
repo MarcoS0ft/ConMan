@@ -77,6 +77,51 @@ function terminalMarkerSnapshot(marker) {
   return Buffer.concat([header, ...cells]);
 }
 
+function terminalSnapshot({ rows, cols, textRows = [], scrollbackLen = rows, scrollOffset = 0 }) {
+  const header = Buffer.alloc(32);
+  header.write('CMTS', 0, 'ascii'); header.writeUInt16LE(1, 4);
+  header.writeUInt16LE(rows, 6); header.writeUInt16LE(cols, 8);
+  header.writeUInt16LE(0, 10); header.writeUInt16LE(0, 12);
+  header.writeUInt32LE(scrollbackLen, 16); header.writeUInt32LE(scrollOffset, 20);
+  header.writeUInt32LE(rows * cols, 24);
+  const cells = [];
+  for (let row = 0; row < rows; row++) {
+    const value = [...(textRows[row] ?? '')].slice(0, cols);
+    for (let col = 0; col < cols; col++) {
+      const cell = Buffer.alloc(15);
+      const grapheme = value[col] ?? ' ';
+      cell[10] = 1; cell.writeUInt16LE(Buffer.byteLength(grapheme), 12);
+      Buffer.from(grapheme).copy(cell, 14); cells.push(cell);
+    }
+  }
+  return Buffer.concat([header, ...cells]);
+}
+
+function sendTerminalSurface(wire, sessionId, generation, transferHex, sequence, snapshot) {
+  const transferUuid = `${transferHex.slice(0, 8)}-${transferHex.slice(8, 12)}-${transferHex.slice(12, 16)}-${transferHex.slice(16, 20)}-${transferHex.slice(20)}`;
+  wire.pushText('in', JSON.stringify(notificationEnvelope({
+    type: 'terminal_surface', transfer_id: transferUuid, session_id: sessionId,
+    session_generation: generation, surface_sequence: String(sequence),
+  })));
+  wire.push('in', cmw2({ kind: 8, flag: 1, id: transferHex, body: snapshot, count: 1, total: snapshot.length }), MARKER);
+  wire.push('out', cmw2({ kind: 8, flag: 4, id: transferHex }), MARKER);
+}
+
+function setupSavedTarget(wire, openRequest = 'open-target') {
+  wire.profileName = MARKER;
+  wire.pushText('out', JSON.stringify(commandEnvelope('save-profile', {
+    type: 'mutate', operation: { type: 'upsert_connection', value: connectionDto('0', MARKER), secret_intent: { type: 'keep' } },
+  })));
+  wire.pushText('in', JSON.stringify(replyEnvelope('save-profile', {
+    type: 'mutation_committed', revision: '2', result: { type: 'connection_id', id: '77' },
+  })));
+  const workspace = Buffer.from(JSON.stringify({ workspace: { revision: '2', connections: [connectionDto('77', MARKER)], groups: [], credentials: [], credential_folders: [] } }));
+  wire.push('in', cmw2({ kind: 7, flag: 1, id: '00000000000040008000000000000001', body: workspace, count: 1, total: workspace.length }), MARKER);
+  wire.pushText('out', JSON.stringify(commandEnvelope(openRequest, { type: 'open_session', target: { type: 'saved', connection_id: '77' }, size: { rows: 24, cols: 80 } })));
+  wire.pushText('in', JSON.stringify(replyEnvelope(openRequest, { type: 'session_opened', value: { id: SESSION_A, generation: '1', kind: 'ssh', status: { type: 'connecting' } } })));
+  return wire.targetSessionKey;
+}
+
 function issueHostChallenge(wire, sessionId, challengeId) {
   wire.pushText('in', JSON.stringify(notificationEnvelope({
     type: 'challenge_issued',
@@ -211,4 +256,58 @@ test('observer fails closed when more than eight distinct sessions arrive', () =
   assert.equal(wire.observerError, 'WIRE observer session bound exceeded');
   assert.equal(wire.isProofReady(), false);
   assert.throws(() => wire.assertHealthy(), /session bound exceeded/);
+});
+
+test('lifecycle proof binds resize, viewport, close, and reopened marker to exact generations', () => {
+  const wire = observeWire();
+  const originalKey = setupSavedTarget(wire);
+  const opened = (sessionId, generation) => ({ type: 'session_opened', value: { id: sessionId, generation, kind: 'ssh', status: { type: 'connecting' } } });
+  const sizeSnapshot = terminalSnapshot({ rows: 5, cols: 80, scrollbackLen: 5, textRows: ['5 80', MARKER] });
+  sendTerminalSurface(wire, SESSION_A, '1', '00000000000040008000000000000011', 1, sizeSnapshot);
+  assert.equal(wire.hasTargetTerminalReady(), true);
+
+  wire.pushText('out', JSON.stringify(commandEnvelope('resize-1', { type: 'resize_session', rows: 5, cols: 80 }, SESSION_A, '1')));
+  wire.pushText('in', JSON.stringify(replyEnvelope('resize-1', { type: 'session_resized', rows: 5, cols: 80 })));
+  sendTerminalSurface(wire, SESSION_A, '1', '00000000000040008000000000000012', 2, sizeSnapshot);
+  assert.equal(wire.hasTargetResizeProof(), true);
+
+  const historySnapshot = terminalSnapshot({ rows: 5, cols: 80, scrollbackLen: 60, scrollOffset: 12, textRows: [MARKER, 'P13_HISTORY_COMPLETE'] });
+  wire.pushText('out', JSON.stringify(commandEnvelope('viewport-1', { type: 'set_viewport', offset: 12 }, SESSION_A, '1')));
+  wire.pushText('in', JSON.stringify(replyEnvelope('viewport-1', { type: 'viewport_set' })));
+  sendTerminalSurface(wire, SESSION_A, '1', '00000000000040008000000000000013', 3, historySnapshot);
+  assert.equal(wire.hasTargetHistoryFilled(), true);
+  assert.equal(wire.hasTargetHistoryVisible(), true);
+
+  // Later acknowledged frames may no longer contain the size-report row or
+  // the scrolled marker. Once proven at the matching ACK, retain that evidence.
+  sendTerminalSurface(wire, SESSION_A, '1', '00000000000040008000000000000016', 4,
+    terminalSnapshot({ rows: 5, cols: 80, scrollbackLen: 60, scrollOffset: 0 }));
+  assert.equal(wire.hasTargetResizeProof(), true);
+  assert.equal(wire.hasTargetHistoryVisible(), true);
+  assert.deepEqual(wire.lifecycleEvidence().resizeSnapshot, { rows: 5, cols: 80, sttyRows: 5, sttyCols: 80 });
+  assert.deepEqual(wire.lifecycleEvidence().historySnapshot, { rows: 5, scrollbackLen: 60, scrollOffset: 12, markerVisible: true });
+
+  wire.pushText('out', JSON.stringify(commandEnvelope('close-1', { type: 'close_session' }, SESSION_A, '1')));
+  wire.pushText('in', JSON.stringify(replyEnvelope('close-1', { type: 'session_closed' })));
+  assert.equal(wire.hasTargetSessionClosed(), true);
+  wire.pushText('out', JSON.stringify(commandEnvelope('reopen-1', { type: 'open_session', target: { type: 'saved', connection_id: '77' }, size: { rows: 24, cols: 80 } })));
+  wire.pushText('in', JSON.stringify(replyEnvelope('reopen-1', opened(SESSION_A, '2'))));
+  assert.equal(wire.reopenedSessionKey, `${SESSION_A}:2`);
+  assert.notEqual(wire.reopenedSessionKey, originalKey);
+  assert.equal(wire.hasReopenedTerminalReady(), false);
+  assert.equal(wire.hasReopenedMarkerAck(), false);
+  wire.pushText('in', JSON.stringify(notificationEnvelope({ type: 'session_changed', session_id: SESSION_A, session_generation: '2', status: { type: 'connected' } })));
+  sendTerminalSurface(wire, SESSION_A, '2', '00000000000040008000000000000014', 1, terminalMarkerSnapshot(MARKER));
+  assert.equal(wire.hasReopenedConnected(), true);
+  assert.equal(wire.hasReopenedTerminalReady(), true);
+  assert.equal(wire.hasReopenedMarker(), true);
+  assert.equal(wire.hasReopenedMarkerAck(), true);
+  assert.equal(wire.observerError, null);
+
+  wire.pushText('in', JSON.stringify(notificationEnvelope({
+    type: 'terminal_surface', transfer_id: '00000000-0000-4000-8000-000000000015',
+    session_id: SESSION_A, session_generation: '1', surface_sequence: '4',
+  })));
+  assert.equal(wire.observerError, 'Terminal surface arrived after the exact session was closed');
+  assert.equal(wire.hasReopenedTerminalReady(), false);
 });

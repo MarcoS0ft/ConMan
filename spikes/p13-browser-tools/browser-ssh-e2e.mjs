@@ -133,28 +133,41 @@ function decodeCmw2(frame) {
   return { kind: frame[4], flag: frame[5], seq: frame.readUInt32LE(12), id: frame.subarray(32, 48).toString('hex'), index: frame.readUInt32LE(48), count: frame.readUInt32LE(52), total: frame.readUInt32LE(56), body: frame.subarray(60) };
 }
 
-function cmtsMarker(bytes, marker) {
-  if (bytes.length < 32 || bytes.toString('ascii', 0, 4) !== 'CMTS' || bytes.readUInt16LE(4) !== 1) return false;
+function cmtsSummary(bytes, marker) {
+  if (bytes.length < 32 || bytes.toString('ascii', 0, 4) !== 'CMTS' || bytes.readUInt16LE(4) !== 1) return null;
   const rows = bytes.readUInt16LE(6), cols = bytes.readUInt16LE(8), count = bytes.readUInt32LE(24);
   const cursorRow = bytes.readUInt16LE(10), cursorCol = bytes.readUInt16LE(12);
-  if (!rows || rows > 256 || !cols || cols > 512 || cursorRow >= rows || cursorCol >= cols || bytes[14] > 2 || (bytes[15] & ~3) !== 0 || bytes.readUInt32LE(20) > bytes.readUInt32LE(16) || count !== rows * cols || bytes.length > MAX_TERMINAL_TRANSFER || bytes.readUInt32LE(28) !== 0) return false;
-  let off = 32, row = '', found = false;
+  const scrollbackLen = bytes.readUInt32LE(16), scrollOffset = bytes.readUInt32LE(20);
+  if (!rows || rows > 256 || !cols || cols > 512 || cursorRow >= rows || cursorCol >= cols || bytes[14] > 2 || (bytes[15] & ~3) !== 0 || scrollOffset > scrollbackLen || count !== rows * cols || bytes.length > MAX_TERMINAL_TRANSFER || bytes.readUInt32LE(28) !== 0) return null;
+  let off = 32, row = '', found = false, sttySize = null, historyComplete = false;
   for (let i = 0; i < count; i++) {
-    if (off + 14 > bytes.length) return false;
+    if (off + 14 > bytes.length) return null;
     const attr = bytes.readUInt16LE(off + 8), width = bytes[off + 10], len = bytes.readUInt16LE(off + 12);
-    if (attr & ~0xff || (width !== 1 && width !== 2) || bytes[off + 11] !== 0) return false;
+    if (attr & ~0xff || (width !== 1 && width !== 2) || bytes[off + 11] !== 0) return null;
     for (const color of [off, off + 4]) {
-      if (bytes[color] > 2 || (bytes[color] === 0 && bytes.subarray(color + 1, color + 4).some((v) => v !== 0)) || (bytes[color] === 1 && bytes.subarray(color + 2, color + 4).some((v) => v !== 0))) return false;
+      if (bytes[color] > 2 || (bytes[color] === 0 && bytes.subarray(color + 1, color + 4).some((v) => v !== 0)) || (bytes[color] === 1 && bytes.subarray(color + 2, color + 4).some((v) => v !== 0))) return null;
     }
     off += 14;
-    if (len > 4096 || off + len > bytes.length) return false;
+    if (len > 4096 || off + len > bytes.length) return null;
     const slice = bytes.subarray(off, off + len), grapheme = slice.toString('utf8');
-    if (!Buffer.from(grapheme, 'utf8').equals(slice)) return false;
+    if (!Buffer.from(grapheme, 'utf8').equals(slice)) return null;
     off += len;
     row += grapheme;
-    if ((i + 1) % cols === 0) { if (row.trim() === marker) found = true; row = ''; }
+    if ((i + 1) % cols === 0) {
+      const trimmed = row.trim();
+      if (trimmed === marker) found = true;
+      if (trimmed === 'P13_HISTORY_COMPLETE') historyComplete = true;
+      const size = /^(\d{1,3}) (\d{1,3})$/.exec(trimmed);
+      if (size) sttySize = { rows: Number(size[1]), cols: Number(size[2]) };
+      row = '';
+    }
   }
-  return off === bytes.length && found;
+  if (off !== bytes.length) return null;
+  return { rows, cols, scrollbackLen, scrollOffset, foundMarker: found, sttySize, historyComplete };
+}
+
+function cmtsMarker(bytes, marker) {
+  return cmtsSummary(bytes, marker)?.foundMarker === true;
 }
 
 export function observeWire() {
@@ -169,26 +182,40 @@ export function observeWire() {
   const sessionKeys = new Set();
   const profileMutationRequests = new Set();
   const targetOpenRequests = new Set();
+  const resizeRequests = new Map();
+  const viewportRequests = new Map();
+  const closeRequests = new Map();
+  const closedSessions = new Set();
+  const closedTransferIds = new Set();
   const terminalTransferSessions = new Map();
   const markerSnapshotSessions = new Set();
   const markerAckSessions = new Set();
-  const pendingTargetTerminalTransfers = new Set();
+  const pendingTargetTerminalTransfers = new Map();
+  const terminalSurfaceSeen = new Set();
+  const terminalReadySessions = new Set();
+  const latestSurfaceSequences = new Map();
+  const latestAcknowledgedSnapshots = new Map();
+  const resizeResults = new Map();
+  const viewportResults = new Map();
+  const resizeProofs = new Map();
+  const historyProofs = new Map();
   let targetSessionKey = null;
+  let reopenedSessionKey = null;
   let profileConnectionId = null;
   let observerError = null;
-  let targetSurfaceSeen = false;
-  let targetTerminalReadyLatched = false;
   const diagnostics = {
     outgoingCommandKinds: Object.fromEntries([...WIRE_COMMAND_KINDS, 'other'].map((kind) => [kind, 0])),
     profileMutationReplyResults: Object.fromEntries([...WIRE_RESULT_KINDS, 'other'].map((kind) => [kind, 0])),
     profileMutationReplyErrors: Object.fromEntries([...WIRE_ERROR_CODES, 'other'].map((kind) => [kind, 0])),
   };
+  const counts = { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, targetTerminalTransfersReassembled: 0, targetTerminalTransfersAcked: 0, resizeRequests: 0, resizeResults: 0, viewportRequests: 0, viewportResults: 0, sessionCloseRequests: 0, sessionCloseResults: 0, reopenedSessions: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 };
   const countKind = (counts, allowed, value) => { counts[allowed.includes(value) ? value : 'other']++; };
   const makeSessionKey = (id, generation) => {
     if (typeof id !== 'string' || !id || !['string', 'number'].includes(typeof generation)
         || (typeof generation === 'number' && !Number.isSafeInteger(generation))) return null;
     return `${id}:${String(generation)}`;
   };
+  const targetSession = (key) => key !== null && (key === targetSessionKey || key === reopenedSessionKey);
   const failClosed = (reason) => { observerError ??= reason; };
   const addSession = (set, key, label) => {
     if (set.has(key)) return true;
@@ -221,8 +248,66 @@ export function observeWire() {
   const targetConnected = () => targetSessionKey !== null && connectedSessions.has(targetSessionKey);
   const targetMarkerObserved = () => targetSessionKey !== null && markerSnapshotSessions.has(targetSessionKey);
   const targetMarkerAcknowledged = () => targetSessionKey !== null && markerAckSessions.has(targetSessionKey);
-  const targetTerminalReady = () => observerError === null && targetSessionKey !== null
-    && targetSurfaceSeen && targetTerminalReadyLatched;
+  const terminalReadyFor = (key) => observerError === null && targetSession(key)
+    && terminalSurfaceSeen.has(key) && terminalReadySessions.has(key);
+  const targetTerminalReady = () => terminalReadyFor(targetSessionKey);
+  const reopenedTerminalReady = () => terminalReadyFor(reopenedSessionKey);
+  const targetSessionClosed = () => observerError === null && targetSessionKey !== null && closedSessions.has(targetSessionKey);
+  const reopenedSessionOpened = () => observerError === null && reopenedSessionKey !== null && openedSessions.has(reopenedSessionKey);
+  const reopenedConnected = () => observerError === null && reopenedSessionKey !== null && connectedSessions.has(reopenedSessionKey);
+  const targetResized = () => observerError === null && targetSessionKey !== null && resizeResults.has(targetSessionKey);
+  const targetResizeProof = () => {
+    if (observerError !== null || targetSessionKey === null) return false;
+    return resizeProofs.has(targetSessionKey);
+  };
+  const targetHistoryFilled = () => {
+    if (observerError !== null || targetSessionKey === null) return false;
+    const snapshot = latestAcknowledgedSnapshots.get(targetSessionKey);
+    return !!snapshot && snapshot.summary.scrollbackLen > snapshot.summary.rows && snapshot.summary.scrollbackLen <= 1000000
+      && snapshot.summary.historyComplete;
+  };
+  const targetHistoryVisible = () => {
+    if (observerError !== null || targetSessionKey === null) return false;
+    return historyProofs.has(targetSessionKey);
+  };
+  const captureResizeProof = (key, snapshot) => {
+    const result = resizeResults.get(key);
+    if (result && snapshot && snapshot.sequence > result.baseline
+        && snapshot.summary.rows === result.rows && snapshot.summary.cols === result.cols
+        && snapshot.summary.sttySize?.rows === result.rows && snapshot.summary.sttySize?.cols === result.cols) {
+      resizeProofs.set(key, snapshot);
+    }
+  };
+  const captureHistoryProof = (key, snapshot) => {
+    const viewport = viewportResults.get(key);
+    if (viewport && viewport.offset > 0 && snapshot && snapshot.sequence > viewport.baseline
+        && snapshot.summary.scrollOffset > 0 && snapshot.summary.foundMarker) {
+      historyProofs.set(key, snapshot);
+    }
+  };
+  const reopenedMarkerObserved = () => observerError === null && reopenedSessionKey !== null && markerSnapshotSessions.has(reopenedSessionKey);
+  const reopenedMarkerAcknowledged = () => observerError === null && reopenedSessionKey !== null && markerAckSessions.has(reopenedSessionKey);
+  const lifecycleEvidence = () => {
+    const resize = targetSessionKey === null ? null : resizeResults.get(targetSessionKey);
+    const resizeSnapshot = targetSessionKey === null ? null : resizeProofs.get(targetSessionKey)?.summary;
+    const historySnapshot = targetSessionKey === null ? null : historyProofs.get(targetSessionKey)?.summary;
+    return {
+      initialSessionClosed: targetSessionClosed(),
+      reopenedSessionOpened: reopenedSessionOpened(),
+      reopenedSessionGenerationChanged: targetSessionKey !== null && reopenedSessionKey !== null && targetSessionKey !== reopenedSessionKey,
+      reopenedConnected: reopenedConnected(),
+      reopenedTerminalReady: reopenedTerminalReady(),
+      reopenedMarkerObserved: reopenedMarkerObserved(),
+      reopenedMarkerAcknowledged: reopenedMarkerAcknowledged(),
+      resizeResult: resize ? { rows: resize.rows, cols: resize.cols } : null,
+      resizeSnapshot: resizeSnapshot ? { rows: resizeSnapshot.rows, cols: resizeSnapshot.cols, sttyRows: resizeSnapshot.sttySize?.rows ?? null, sttyCols: resizeSnapshot.sttySize?.cols ?? null } : null,
+      historySnapshot: historySnapshot ? { rows: historySnapshot.rows, scrollbackLen: historySnapshot.scrollbackLen, scrollOffset: historySnapshot.scrollOffset, markerVisible: historySnapshot.foundMarker } : null,
+      resizeViewportResults: counts.resizeResults,
+      viewportResults: counts.viewportResults,
+      closeResults: counts.sessionCloseResults,
+      staleFrameAfterClose: observerError === 'Terminal data arrived after the exact session was closed' || observerError === 'Terminal surface arrived after the exact session was closed',
+    };
+  };
   const targetProofReady = () => observerError === null
     && targetSessionKey !== null
     && openedSessions.has(targetSessionKey)
@@ -232,16 +317,28 @@ export function observeWire() {
     && targetMarkerObserved()
     && targetMarkerAcknowledged();
   return {
-    counts: { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, targetTerminalTransfersReassembled: 0, targetTerminalTransfersAcked: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 },
+    counts,
     diagnostics,
     buffers: 0,
     get observerError() { return observerError; },
     get profileConnectionId() { return profileConnectionId; },
     get targetSessionKey() { return targetSessionKey; },
+    get reopenedSessionKey() { return reopenedSessionKey; },
     hasTargetChallenge: targetHasChallenge,
     hasTargetChallengeAccepted: targetChallengeAccepted,
     hasTargetConnected: targetConnected,
     hasTargetTerminalReady: targetTerminalReady,
+    hasTargetResized: targetResized,
+    hasTargetResizeProof: targetResizeProof,
+    hasTargetHistoryFilled: targetHistoryFilled,
+    hasTargetHistoryVisible: targetHistoryVisible,
+    hasTargetSessionClosed: targetSessionClosed,
+    hasReopenedSession: reopenedSessionOpened,
+    hasReopenedConnected: reopenedConnected,
+    hasReopenedTerminalReady: reopenedTerminalReady,
+    hasReopenedMarker: reopenedMarkerObserved,
+    hasReopenedMarkerAck: reopenedMarkerAcknowledged,
+    lifecycleEvidence,
     hasTargetMarker: targetMarkerObserved,
     hasTargetMarkerAck: targetMarkerAcknowledged,
     isProofReady: targetProofReady,
@@ -280,8 +377,9 @@ export function observeWire() {
           workspacePartial.delete(r.id);
         }
       }
-      if (direction === 'in' && r.kind === 8 && (r.flag === 0 || r.flag === 1)) {
+        if (direction === 'in' && r.kind === 8 && (r.flag === 0 || r.flag === 1)) {
         this.counts.incomingTerminalRecords++;
+        if (closedTransferIds.has(r.id)) { failClosed('Terminal data arrived after the exact session was closed'); return; }
         if (!r.count || r.count > 256 || r.index >= r.count || r.total > MAX_TERMINAL_TRANSFER || r.flag !== (r.index + 1 === r.count ? 1 : 0) || r.count !== Math.max(1, Math.ceil(r.total / (64 * 1024))) || r.body.length !== (r.index + 1 === r.count ? r.total - (64 * 1024) * (r.count - 1) : 64 * 1024)) return;
         let p = partial.get(r.id);
         if (!p) { if (partial.size >= 2) { failClosed('WIRE terminal reassembly bound exceeded'); return; } p = { count: r.count, total: r.total, chunks: new Array(r.count), bytes: 0, createdAt: Date.now() }; partial.set(r.id, p); }
@@ -291,7 +389,8 @@ export function observeWire() {
         if (p.chunks.every(Boolean)) {
           const joined = Buffer.concat(p.chunks, p.bytes);
           const binding = terminalTransferSessions.get(r.id);
-          if (joined.length === p.total && binding && binding.sessionKey === targetSessionKey && cmtsMarker(joined, marker)) {
+          const summary = joined.length === p.total ? cmtsSummary(joined, marker) : null;
+          if (summary && binding && targetSession(binding.sessionKey) && summary.foundMarker) {
             const retainedForSession = [...markerTransfers.values()].filter((key) => key === binding.sessionKey).length;
             if ((markerTransfers.size >= MAX_RETAINED_TRANSFERS || retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION) && !markerTransfers.has(r.id)) failClosed('WIRE marker transfer bound exceeded');
             else if (markerTransfers.has(r.id) && markerTransfers.get(r.id) !== binding.sessionKey) failClosed('WIRE marker transfer identity changed');
@@ -301,11 +400,12 @@ export function observeWire() {
               markerTransfers.set(r.id, binding.sessionKey);
             }
           }
-          if (joined.length === p.total && binding?.sessionKey === targetSessionKey && !targetTerminalReadyLatched) {
-            if (pendingTargetTerminalTransfers.size >= MAX_RETAINED_TRANSFERS_PER_SESSION && !pendingTargetTerminalTransfers.has(r.id)) failClosed('WIRE target terminal readiness bound exceeded');
+          if (summary && binding && targetSession(binding.sessionKey) && !closedSessions.has(binding.sessionKey)) {
+            const retainedForSession = [...pendingTargetTerminalTransfers.values()].filter((pending) => pending.sessionKey === binding.sessionKey).length;
+            if (retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION && !pendingTargetTerminalTransfers.has(r.id)) failClosed('WIRE target terminal readiness bound exceeded');
             else if (!pendingTargetTerminalTransfers.has(r.id)) {
-              pendingTargetTerminalTransfers.add(r.id);
-              this.counts.targetTerminalTransfersReassembled++;
+              pendingTargetTerminalTransfers.set(r.id, { sessionKey: binding.sessionKey, sequence: binding.sequence, summary });
+              if (binding.sessionKey === targetSessionKey) this.counts.targetTerminalTransfersReassembled++;
             }
           }
           terminalTransferSessions.delete(r.id);
@@ -314,9 +414,19 @@ export function observeWire() {
       }
       if (direction === 'out' && r.kind === 8 && r.flag === 4) {
         this.counts.outgoingTerminalAcks++;
-        if (pendingTargetTerminalTransfers.delete(r.id)) {
-          targetTerminalReadyLatched = true;
-          this.counts.targetTerminalTransfersAcked++;
+        if (closedTransferIds.has(r.id)) { failClosed('Terminal ACK arrived after the exact session was closed'); return; }
+        const pending = pendingTargetTerminalTransfers.get(r.id);
+        if (pending) {
+          pendingTargetTerminalTransfers.delete(r.id);
+          terminalReadySessions.add(pending.sessionKey);
+          const prior = latestAcknowledgedSnapshots.get(pending.sessionKey);
+          if (!prior || pending.sequence > prior.sequence) {
+            const snapshot = { sequence: pending.sequence, summary: pending.summary };
+            latestAcknowledgedSnapshots.set(pending.sessionKey, snapshot);
+            captureResizeProof(pending.sessionKey, snapshot);
+            captureHistoryProof(pending.sessionKey, snapshot);
+          }
+          if (pending.sessionKey === targetSessionKey) this.counts.targetTerminalTransfersAcked++;
         }
         const key = markerTransfers.get(r.id);
         if (key) {
@@ -337,6 +447,28 @@ export function observeWire() {
         if (direction === 'out' && typeof envelope.command?.type === 'string') {
           countKind(diagnostics.outgoingCommandKinds, WIRE_COMMAND_KINDS, envelope.command.type);
         }
+        const commandSessionKey = makeSessionKey(envelope.session_id, envelope.session_generation);
+        if (direction === 'out' && requestId && targetSession(commandSessionKey)) {
+          if (envelope.command?.type === 'resize_session') {
+            if (resizeRequests.size >= MAX_OBSERVER_SESSIONS && !resizeRequests.has(requestId)) failClosed('WIRE resize request bound exceeded');
+            else {
+              resizeRequests.set(requestId, { sessionKey: commandSessionKey, baseline: latestSurfaceSequences.get(commandSessionKey) ?? 0n });
+              this.counts.resizeRequests++;
+            }
+          } else if (envelope.command?.type === 'set_viewport' && Number.isSafeInteger(envelope.command.offset) && envelope.command.offset >= 0) {
+            if (viewportRequests.size >= MAX_OBSERVER_SESSIONS && !viewportRequests.has(requestId)) failClosed('WIRE viewport request bound exceeded');
+            else {
+              viewportRequests.set(requestId, { sessionKey: commandSessionKey, offset: envelope.command.offset, baseline: latestSurfaceSequences.get(commandSessionKey) ?? 0n });
+              this.counts.viewportRequests++;
+            }
+          } else if (envelope.command?.type === 'close_session') {
+            if (closeRequests.size >= MAX_OBSERVER_SESSIONS && !closeRequests.has(requestId)) failClosed('WIRE session close request bound exceeded');
+            else {
+              closeRequests.set(requestId, { sessionKey: commandSessionKey });
+              this.counts.sessionCloseRequests++;
+            }
+          }
+        }
         if (direction === 'out' && requestId && envelope.command?.type === 'mutate'
             && envelope.command.operation?.type === 'upsert_connection'
             && envelope.command.operation.value?.name === this.profileName) {
@@ -352,6 +484,42 @@ export function observeWire() {
             setProfileConnectionId(envelope.result.result.id);
           } else if (envelope.result || envelope.error) profileMutationRequests.delete(requestId);
         }
+        if (direction === 'in' && requestId && resizeRequests.has(requestId)) {
+          const request = resizeRequests.get(requestId);
+          resizeRequests.delete(requestId);
+          if (envelope.result?.type === 'session_resized'
+              && Number.isInteger(envelope.result.cols) && Number.isInteger(envelope.result.rows)) {
+            resizeResults.set(request.sessionKey, { cols: envelope.result.cols, rows: envelope.result.rows, baseline: request.baseline });
+            captureResizeProof(request.sessionKey, latestAcknowledgedSnapshots.get(request.sessionKey));
+            this.counts.resizeResults++;
+          }
+        }
+        if (direction === 'in' && requestId && viewportRequests.has(requestId)) {
+          const request = viewportRequests.get(requestId);
+          viewportRequests.delete(requestId);
+          if (envelope.result?.type === 'viewport_set') {
+            viewportResults.set(request.sessionKey, { offset: request.offset, baseline: request.baseline });
+            captureHistoryProof(request.sessionKey, latestAcknowledgedSnapshots.get(request.sessionKey));
+            this.counts.viewportResults++;
+          }
+        }
+        if (direction === 'in' && requestId && closeRequests.has(requestId)) {
+          const request = closeRequests.get(requestId);
+          closeRequests.delete(requestId);
+          if (envelope.result?.type === 'session_closed') {
+            if (closedSessions.size >= MAX_OBSERVER_SESSIONS && !closedSessions.has(request.sessionKey)) failClosed('WIRE closed session bound exceeded');
+            else {
+              closedSessions.add(request.sessionKey);
+              for (const [transferId, binding] of terminalTransferSessions) {
+                if (binding.sessionKey === request.sessionKey && closedTransferIds.size < MAX_RETAINED_TRANSFERS) closedTransferIds.add(transferId);
+              }
+              for (const [transferId, pending] of pendingTargetTerminalTransfers) {
+                if (pending.sessionKey === request.sessionKey && closedTransferIds.size < MAX_RETAINED_TRANSFERS) closedTransferIds.add(transferId);
+              }
+              this.counts.sessionCloseResults++;
+            }
+          }
+        }
         if (direction === 'out' && requestId && envelope.command?.type === 'open_session'
             && profileConnectionId !== null && envelope.command.target?.type === 'saved'
             && String(envelope.command.target.connection_id) === profileConnectionId) {
@@ -365,11 +533,18 @@ export function observeWire() {
           const key = makeSessionKey(opened?.id, opened?.generation);
           if (!key || opened.kind !== 'ssh' || !addSession(openedSessions, key, 'opened session')) {
             if (!observerError) failClosed('Target SSH open result was invalid');
-          } else if (targetSessionKey !== null && targetSessionKey !== key) {
-            failClosed('Multiple sessions opened for the target profile');
-          } else {
+          } else if (targetSessionKey === null) {
             targetSessionKey = key;
             this.counts.sessionOpened++;
+          } else if (targetSessionKey !== key && reopenedSessionKey === null && closedSessions.has(targetSessionKey)) {
+            if (key === targetSessionKey) failClosed('Reopened SSH session did not advance its generation');
+            else {
+              reopenedSessionKey = key;
+              this.counts.reopenedSessions++;
+              this.counts.sessionOpened++;
+            }
+          } else {
+            failClosed('Unexpected additional SSH session opened for the target profile');
           }
         }
       }
@@ -379,6 +554,7 @@ export function observeWire() {
             && typeof item.challenge.challenge_id === 'string' && typeof item.challenge.session_id === 'string') {
           const key = makeSessionKey(item.challenge.session_id, item.challenge.session_generation);
           if (!key) { failClosed('SSH host challenge identity was invalid'); return; }
+          if (key === reopenedSessionKey) { failClosed('Reopened SSH session unexpectedly required host-key verification'); return; }
           if (hostChallengeIds.size >= MAX_OBSERVER_SESSIONS && !hostChallengeIds.has(item.challenge.challenge_id)) { failClosed('WIRE host challenge bound exceeded'); return; }
           if (!addSession(challengeSessions, key, 'challenge session')) return;
           const prior = hostChallengeIds.get(item.challenge.challenge_id);
@@ -389,6 +565,7 @@ export function observeWire() {
         if (direction === 'in' && item.type === 'session_changed' && item.status?.type === 'connected') {
           const key = makeSessionKey(item.session_id, item.session_generation);
           if (!key) failClosed('Connected session identity was invalid');
+          else if (closedSessions.has(key)) failClosed('Closed SSH session received a connected status');
           else if (addSession(connectedSessions, key, 'connected session')) this.counts.connectedNotifications++;
         }
         if (direction === 'in' && item.type === 'terminal_surface' && typeof item.transfer_id === 'string'
@@ -396,12 +573,20 @@ export function observeWire() {
           const key = makeSessionKey(item.session_id, item.session_generation);
           const id = item.transfer_id.replaceAll('-', '').toLowerCase();
           if (!key) { failClosed('Terminal surface identity was invalid'); return; }
-          if (key === targetSessionKey && openedSessions.has(key)) {
+          if (closedSessions.has(key)) { failClosed('Terminal surface arrived after the exact session was closed'); return; }
+          if (targetSession(key) && openedSessions.has(key) && typeof item.surface_sequence === 'string' && /^\d{1,20}$/.test(item.surface_sequence)) {
+            const sequence = BigInt(item.surface_sequence);
+            const previousSequence = latestSurfaceSequences.get(key);
+            const priorBinding = terminalTransferSessions.get(id);
+            if (previousSequence !== undefined && sequence <= previousSequence && (!priorBinding || priorBinding.sessionKey !== key || priorBinding.sequence !== sequence)) {
+              failClosed('Target terminal surface sequence did not advance'); return;
+            }
+            if (priorBinding && (priorBinding.sessionKey !== key || priorBinding.sequence !== sequence)) { failClosed('Terminal transfer binding changed'); return; }
             const retainedForSession = [...terminalTransferSessions.values()].filter((binding) => binding.sessionKey === key).length;
             if ((terminalTransferSessions.size >= MAX_RETAINED_TRANSFERS || retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION) && !terminalTransferSessions.has(id)) { failClosed('WIRE terminal transfer binding bound exceeded'); return; }
-            if (terminalTransferSessions.has(id) && terminalTransferSessions.get(id).sessionKey !== key) { failClosed('WIRE terminal transfer identity changed'); return; }
-            terminalTransferSessions.set(id, { sessionKey: key });
-            targetSurfaceSeen = true;
+            terminalTransferSessions.set(id, { sessionKey: key, sequence });
+            terminalSurfaceSeen.add(key);
+            latestSurfaceSequences.set(key, sequence);
             this.counts.terminalSurfaceNotifications++;
           }
         }
@@ -431,20 +616,22 @@ function parseActions(json, marker) {
     if (a.type === 'text' && typeof a.value === 'string' && a.value.length <= 256) return a;
     if (a.type === 'profile-name') return { type: 'profile-name' };
     if (a.type === 'command-marker') return { type: 'command-marker' };
+    if (a.type === 'reopened-command-marker' || a.type === 'terminal-size-report' || a.type === 'terminal-history-fill') return { type: a.type };
     if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
+    if (a.type === 'resize-viewport' && Number.isInteger(a.width) && a.width >= 640 && a.width <= 2560 && Number.isInteger(a.height) && a.height >= 480 && a.height <= 1600) return a;
+    if (a.type === 'wheel' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && Number.isInteger(a.deltaY) && a.deltaY !== 0 && Math.abs(a.deltaY) <= 2000) return a;
     if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) return a;
     if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) return a;
-    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
+    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
     throw new Error('step must be click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
   });
   const conditions = actions.filter((a) => a.type === 'wait-for').map((a) => a.condition);
-  for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack']) {
+  for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack']) {
     if (!conditions.includes(condition)) throw new Error(`actions file must wait for ${condition}`);
   }
   if (!actions.some((a) => a.type === 'profile-name') || !actions.some((a) => a.type === 'command-marker') || !actions.some((a) => a.type === 'key' && a.key === 'ENTER')) throw new Error('actions file must create a named SSH profile through the UI and send the marker command');
   if (!actions.some((a) => a.type === 'screenshot' && a.name === 'host-key-challenge') || !actions.some((a) => a.type === 'screenshot' && a.name === 'terminal-marker')) throw new Error('actions file must capture host-key challenge and terminal output screenshots');
   const connectedWait = actions.findIndex((a) => a.type === 'wait-for' && a.condition === 'session-connected');
-  if (actions.slice(connectedWait + 1).some((a) => a.type === 'click')) throw new Error('Do not click after connection; this flow verifies session-open focus directly');
   const position = (predicate) => actions.findIndex(predicate);
   const terminalReadyWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-ready');
   const challengeWait = position((a) => a.type === 'wait-for' && a.condition === 'host-key-challenge');
@@ -458,7 +645,34 @@ function parseActions(json, marker) {
   const markerWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-marker');
   const ackWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-ack');
   const outputShot = position((a) => a.type === 'screenshot' && a.name === 'terminal-marker');
-  if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < markerWait && markerWait < ackWait && ackWait < outputShot)) throw new Error('actions file SSH stages are out of order');
+  const sessionResized = position((a) => a.type === 'wait-for' && a.condition === 'session-resized');
+  const resizeAction = position((a) => a.type === 'resize-viewport');
+  const sizeReport = position((a) => a.type === 'terminal-size-report');
+  const resizeProof = position((a) => a.type === 'wait-for' && a.condition === 'resize-proof');
+  const resizeShot = position((a) => a.type === 'screenshot' && a.name === 'resize-proof');
+  const historyFill = position((a) => a.type === 'terminal-history-fill');
+  const historyProduced = position((a) => a.type === 'wait-for' && a.condition === 'history-produced');
+  const wheel = position((a) => a.type === 'wheel');
+  const historyVisible = position((a) => a.type === 'wait-for' && a.condition === 'history-visible');
+  const historyShot = position((a) => a.type === 'screenshot' && a.name === 'history-viewport');
+  const closeClick = actions.findIndex((a, i) => i > historyShot && i < actions.findIndex((b) => b.type === 'wait-for' && b.condition === 'session-closed') && a.type === 'click');
+  const sessionClosed = position((a) => a.type === 'wait-for' && a.condition === 'session-closed');
+  const closeShot = position((a) => a.type === 'screenshot' && a.name === 'session-closed');
+  const reopenClick = actions.findIndex((a, i) => i > closeShot && a.type === 'click' && (a.clickCount ?? 1) === 2);
+  const reopened = position((a) => a.type === 'wait-for' && a.condition === 'reopened-session');
+  const reopenedConnectedAt = position((a) => a.type === 'wait-for' && a.condition === 'reopened-connected');
+  const reopenedReadyAt = position((a) => a.type === 'wait-for' && a.condition === 'reopened-terminal-ready');
+  const reopenedCommand = position((a) => a.type === 'reopened-command-marker');
+  const enterAfter = (index) => actions.findIndex((a, i) => i > index && a.type === 'key' && a.key === 'ENTER');
+  const firstEnter = enterAfter(command);
+  const sizeEnter = enterAfter(sizeReport);
+  const historyEnter = enterAfter(historyFill);
+  const reopenedEnter = enterAfter(reopenedCommand);
+  const reopenedMarkerAt = position((a) => a.type === 'wait-for' && a.condition === 'reopened-terminal-marker');
+  const reopenedAckAt = position((a) => a.type === 'wait-for' && a.condition === 'reopened-terminal-ack');
+  const reopenedShot = position((a) => a.type === 'screenshot' && a.name === 'reopened-marker');
+  if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < firstEnter && firstEnter < markerWait && markerWait < ackWait && ackWait < outputShot && outputShot < resizeAction && resizeAction < sessionResized && sessionResized < sizeReport && sizeReport < sizeEnter && sizeEnter < resizeProof && resizeProof < resizeShot && resizeShot < historyFill && historyFill < historyEnter && historyEnter < historyProduced && historyProduced < wheel && wheel < historyVisible && historyVisible < historyShot && historyShot < closeClick && closeClick < sessionClosed && sessionClosed < closeShot && closeShot < reopenClick && reopenClick < reopened && reopened < reopenedConnectedAt && reopenedConnectedAt < reopenedReadyAt && reopenedReadyAt < reopenedCommand && reopenedCommand < reopenedEnter && reopenedEnter < reopenedMarkerAt && reopenedMarkerAt < reopenedAckAt && reopenedAckAt < reopenedShot)) throw new Error('actions file SSH lifecycle stages are out of order');
+  if (actions.slice(connectedWait + 1, historyShot + 1).some((a) => a.type === 'click')) throw new Error('Do not click between initial session focus and the terminal history scroll');
   return actions;
 }
 
@@ -519,6 +733,11 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
     else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
     else if (action.type === 'command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
+    else if (action.type === 'reopened-command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
+    else if (action.type === 'terminal-size-report') await dispatchTrustedAscii(cdp, `stty size; printf '%s\\n' '${marker}'`);
+    else if (action.type === 'terminal-history-fill') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'; /usr/bin/seq -f 'P13_HISTORY_%03g' 1 128; printf '%s\\n' 'P13_HISTORY_COMPLETE'`);
+    else if (action.type === 'resize-viewport') await cdp.send('Emulation.setDeviceMetricsOverride', { width: action.width, height: action.height, deviceScaleFactor: 1, mobile: false });
+    else if (action.type === 'wheel') await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: action.x, y: action.y, deltaX: 0, deltaY: action.deltaY });
     else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'key') {
       if (action.key === 'CTRL+A') {
@@ -547,6 +766,16 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
         'terminal-ready': () => wire.hasTargetTerminalReady(),
         'terminal-marker': () => wire.hasTargetMarker(),
         'terminal-ack': () => wire.hasTargetMarkerAck(),
+        'session-resized': () => wire.hasTargetResized(),
+        'resize-proof': () => wire.hasTargetResizeProof(),
+        'history-produced': () => wire.hasTargetHistoryFilled(),
+        'history-visible': () => wire.hasTargetHistoryVisible(),
+        'session-closed': () => wire.hasTargetSessionClosed(),
+        'reopened-session': () => wire.hasReopenedSession(),
+        'reopened-connected': () => wire.hasReopenedConnected(),
+        'reopened-terminal-ready': () => wire.hasReopenedTerminalReady(),
+        'reopened-terminal-marker': () => wire.hasReopenedMarker(),
+        'reopened-terminal-ack': () => wire.hasReopenedMarkerAck(),
       }[action.condition];
       await waitFor(() => { wire.assertHealthy(); return condition(); }, action.timeoutMs, action.condition);
     }
@@ -645,6 +874,20 @@ async function main() {
     const preBytes = Buffer.from(pre.data, 'base64'); await writeFile(path.join(config.outDir, 'workspace-before.png'), preBytes, { mode: 0o600 }); evidence.screenshots['workspace-before.png'] = createHash('sha256').update(preBytes).digest('hex');
     await runActions(cdp, actions, config.outDir, evidence, wire, config.marker);
     wire.assertHealthy();
+    evidence.sessionLifecycle = wire.lifecycleEvidence();
+    for (const [check, passed] of Object.entries({
+      resizeResultMatchedSnapshotAndStty: wire.hasTargetResizeProof(),
+      historyProducedAndScrolledToMarker: wire.hasTargetHistoryVisible(),
+      initialSessionClosed: wire.hasTargetSessionClosed(),
+      reopenedSessionObserved: wire.hasReopenedSession(),
+      reopenedSessionConnected: wire.hasReopenedConnected(),
+      reopenedTerminalReady: wire.hasReopenedTerminalReady(),
+      reopenedMarkerObserved: wire.hasReopenedMarker(),
+      reopenedMarkerAcknowledged: wire.hasReopenedMarkerAck(),
+    })) {
+      evidence.checks[check] = passed;
+      if (!passed) throw new Error(`Required SSH lifecycle stage was not observed: ${check}`);
+    }
     evidence.checks.profileSaveCommitted = wire.counts.profileMutationCommitted > 0;
     evidence.checks.profilePublishedInWorkspaceSnapshot = wire.counts.profileSnapshots > 0 && wire.profileConnectionId !== null;
     evidence.profileCreatedViaTrustedUi = evidence.checks.profileSaveCommitted && evidence.checks.profilePublishedInWorkspaceSnapshot;
@@ -672,7 +915,7 @@ async function main() {
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.sessionLifecycle = wire.lifecycleEvidence(); evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
     if (cdp) {
       try {
         evidence.inputEvents = await evaluate(cdp, `Array.isArray(window.__conmanInputTrace)?window.__conmanInputTrace.slice(-32):[]`);
