@@ -121,6 +121,10 @@ the terminal canvas, press Enter, then wait for the command's exact standalone o
 row and its correlated terminal-snapshot ACK. Example shape (coordinates must
 come from the current package's screenshot):
 
+Failure evidence includes capped counts for fixed Runtime exception categories;
+it never records raw exception text or stacks. A zero count does not rule out
+an internal error that did not surface as a browser Runtime exception.
+
 ```json
 [
   {"type":"click","x":0,"y":0},

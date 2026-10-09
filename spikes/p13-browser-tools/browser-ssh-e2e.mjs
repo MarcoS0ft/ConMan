@@ -532,6 +532,7 @@ async function main() {
   const evidence = { result: 'RUNNING', browserVersion: null, baseOrigin: config.base.origin, marker: config.marker, checks: {}, wire: null, screenshots: {}, startedAt: new Date().toISOString() };
   let ws, cdp; const wire = observeWire();
   const apiWebsocketRequests = new Set();
+  const runtimeExceptions = { wasmUnreachableOrTimeUnsupported: 0, other: 0 };
   wire.profileName = config.marker;
   try { await waitFor(async () => { try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; } }, 12000, 'isolated Chromium DevTools'); }
   catch (e) { await stopBrowser(browser); await rm(profile, { recursive: true, force: true }); throw e; }
@@ -560,6 +561,14 @@ async function main() {
     cdp.on('Network.webSocketFrameReceived', (p) => wire.pushText('in', p.response.payloadData));
     cdp.on('Network.webSocketFrameSent', (p) => wire.pushText('out', p.response.payloadData));
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
+    cdp.on('Runtime.exceptionThrown', (event) => {
+      const details = event?.exceptionDetails;
+      const diagnostic = `${typeof details?.text === 'string' ? details.text : ''} ${typeof details?.exception?.description === 'string' ? details.exception.description : ''}`;
+      const category = /unreachable|systemtime|time.{0,24}unsupported|unsupported.{0,24}time/i.test(diagnostic)
+        ? 'wasmUnreachableOrTimeUnsupported'
+        : 'other';
+      if (runtimeExceptions[category] < 1000000) runtimeExceptions[category]++;
+    });
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: config.base.href });
@@ -606,12 +615,12 @@ async function main() {
     const post = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     const postBytes = Buffer.from(post.data, 'base64'); await writeFile(path.join(config.outDir, 'terminal-after.png'), postBytes, { mode: 0o600 }); evidence.screenshots['terminal-after.png'] = createHash('sha256').update(postBytes).digest('hex');
     wire.assertHealthy();
-    evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
+    evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
     if (cdp) {
       try {
         evidence.inputEvents = await evaluate(cdp, `Array.isArray(window.__conmanInputTrace)?window.__conmanInputTrace.slice(-32):[]`);
