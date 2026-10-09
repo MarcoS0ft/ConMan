@@ -21,9 +21,11 @@ use std::time::Duration;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
 use cm_core::{
     AdmissionResult, AppStateService, LocalSettings, RdpSettings, SessionCommand, SessionInput,
-    SessionProvider, SettingsService, SshSettings, TelnetSettings,
+    SessionProvider, SettingsService, SshSettings, StagedArc, TelnetSettings,
 };
-use cm_session::{CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SshAuthInput};
+use cm_session::{
+    CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SessionStatus, SshAuthInput,
+};
 use cm_update::{UpdateHandle, UpdateSnapshot};
 use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, VecModel};
 
@@ -33,6 +35,15 @@ use crate::selection::PaneSelectionState;
 use crate::terminal_renderer::{TerminalFontSystem, TerminalRenderer, TerminalTheme};
 use crate::tree::ConnectionTree;
 use crate::{AppConfig, AppWindow, ConnRow, CredRow, PaletteAction, TabItem, ToastEntry};
+
+pub(super) fn session_status_dot(status: &SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Connecting => "connecting",
+        SessionStatus::Connected => "connected",
+        SessionStatus::Failed(_) | SessionStatus::ResourceLimit => "error",
+        SessionStatus::Disconnected | SessionStatus::Exited(_) => "disconnected",
+    }
+}
 
 mod util;
 
@@ -169,7 +180,7 @@ struct ExtraPaneState {
     endpoint_id: cm_core::SessionEndpointId,
     session: Box<dyn Session>,
     renderer: TerminalRenderer,
-    last: Option<GridSnapshot>,
+    last: Option<StagedArc<GridSnapshot>>,
     cols: u16,
     rows: u16,
     scale: f32,
@@ -298,7 +309,7 @@ struct Tab {
     session: Box<dyn Session>,
     // Terminal tabs:
     renderer: TerminalRenderer,
-    last: Option<GridSnapshot>,
+    last: Option<StagedArc<GridSnapshot>>,
     cols: u16,
     rows: u16,
     // RDP tabs (0 / None when terminal):
@@ -1110,4 +1121,5 @@ mod toast_tests {
         assert_eq!(toast.message.as_str(), "Keychain access denied");
         assert_eq!(*next.borrow(), 8);
     }
+
 }

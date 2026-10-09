@@ -17,7 +17,8 @@ use cm_core::ssh::{HostKeyVerifier, SshAuthInput};
 use cm_core::{
     AdmissionResult, FrameUpdate, GridSnapshot, LocalSettings, MouseEvent, RdpCursor,
     RdpInputEvent, RdpSettings, Session, SessionCommand, SessionInput, SessionProvider,
-    SessionSetupError, SessionStatus, SshSettings, Surface, TelnetSettings, TerminalSize,
+    SessionSetupError, SessionStatus, SshSettings, StagedArc, StreamStagingBudget, Surface,
+    TelnetSettings, TerminalSize,
 };
 
 type SharedCursor = Arc<Mutex<(RdpCursor, bool)>>;
@@ -48,11 +49,11 @@ struct ScriptedSessionShared {
 impl ScriptedSession {
     fn new(
         status: Arc<Mutex<SessionStatus>>,
-        terminal_outputs: Arc<Mutex<Vec<LatestSender<GridSnapshot>>>>,
+        terminal_outputs: Arc<Mutex<Vec<LatestSender<StagedArc<GridSnapshot>>>>>,
         session_id: usize,
         shared: ScriptedSessionShared,
     ) -> Self {
-        let (tx, rx) = latest_channel();
+        let (tx, rx) = latest_channel::<StagedArc<GridSnapshot>>();
         terminal_outputs
             .lock()
             .expect("ScriptedSession terminal output mutex poisoned")
@@ -170,7 +171,8 @@ pub(crate) struct MockSessionProvider {
     telnet_connect_calls: AtomicUsize,
     inputs: Arc<Mutex<Vec<SessionInput>>>,
     shutdowns: Arc<AtomicUsize>,
-    terminal_outputs: Arc<Mutex<Vec<LatestSender<GridSnapshot>>>>,
+    terminal_outputs: Arc<Mutex<Vec<LatestSender<StagedArc<GridSnapshot>>>>>,
+    terminal_staging: StreamStagingBudget,
     rdp_outputs: Arc<Mutex<Vec<LatestSender<FrameUpdate>>>>,
     cursors: Mutex<Vec<SharedCursor>>,
     next_session_id: AtomicUsize,
@@ -192,7 +194,7 @@ impl MockSessionProvider {
         }
     }
 
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(terminal_staging: StreamStagingBudget) -> Arc<Self> {
         Arc::new(Self {
             next_remote_status: Mutex::new(Arc::new(Mutex::new(SessionStatus::Connected))),
             ssh_connect_calls: AtomicUsize::new(0),
@@ -201,6 +203,7 @@ impl MockSessionProvider {
             inputs: Arc::new(Mutex::new(Vec::new())),
             shutdowns: Arc::new(AtomicUsize::new(0)),
             terminal_outputs: Arc::new(Mutex::new(Vec::new())),
+            terminal_staging,
             rdp_outputs: Arc::new(Mutex::new(Vec::new())),
             cursors: Mutex::new(Vec::new()),
             next_session_id: AtomicUsize::new(0),
@@ -334,12 +337,18 @@ impl MockSessionProvider {
     /// Publish a terminal grid to the selected scripted session. Sessions
     /// are indexed in provider creation order; the startup local tab is 0.
     pub(crate) fn publish_terminal_grid(&self, session_index: usize, snapshot: GridSnapshot) {
+        let bytes = fixture_snapshot_capacity(&snapshot);
+        let credit = self
+            .terminal_staging
+            .try_reserve(bytes)
+            .expect("terminal fixture snapshot must fit the explicit test budget")
+            .commit();
         self.terminal_outputs
             .lock()
             .expect("MockSessionProvider terminal output mutex poisoned")
             .get(session_index)
             .expect("scripted terminal session index")
-            .publish(snapshot)
+            .publish(StagedArc::new(snapshot, credit))
             .expect("scripted terminal receiver must remain live");
     }
 
@@ -425,6 +434,27 @@ impl MockSessionProvider {
             .cloned()
             .collect()
     }
+}
+
+/// Capacity charged for a fixture snapshot using the same owned-allocation
+/// formula as the native snapshot staging path.
+fn fixture_snapshot_capacity(snapshot: &GridSnapshot) -> usize {
+    let mut bytes = std::mem::size_of::<GridSnapshot>()
+        .checked_add(2 * std::mem::size_of::<usize>())
+        .and_then(|bytes| {
+            snapshot
+                .cells
+                .capacity()
+                .checked_mul(std::mem::size_of::<cm_core::terminal::Cell>())
+                .and_then(|cells| bytes.checked_add(cells))
+        })
+        .expect("fixture snapshot allocation size overflow");
+    for cell in &snapshot.cells {
+        bytes = bytes
+            .checked_add(cell.grapheme.capacity())
+            .expect("fixture snapshot grapheme allocation size overflow");
+    }
+    bytes
 }
 
 impl SessionProvider for MockSessionProvider {

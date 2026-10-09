@@ -14,15 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
-use cm_core::StreamStagingBudget;
 use cm_core::application::SessionId;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
     ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationFailureKind,
     ApplicationMailbox, CriticalOverflow, CriticalOverflowSignals, NotificationBudget,
     NotificationDelivery, NotificationError, RequestId, ResultClass, SessionCancelError,
-    SessionRetirement, SubmitError,
+    SessionResyncError, SessionRetirement, SubmitError,
 };
+use cm_core::{GridSnapshot, StagedArc, StreamStagingBudget};
 use cm_platform::WorkspaceGuard;
 
 mod workspace_backend;
@@ -59,15 +59,31 @@ pub trait NativeCommandBackend: Send + 'static {
     fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation>;
 
     /// Poll one owned session/challenge notification without blocking.
-    fn try_recv_notification(&mut self) -> Option<AppNotification>;
+    fn try_recv_event(&mut self) -> Option<NativeBackendEvent>;
 
     /// Apply the frozen overflow action to the exact owner generation. This
     /// callback must be nonblocking and idempotent.
-    fn handle_notification_overflow(&mut self, overflow: cm_core::application::CriticalOverflow);
+    fn handle_notification_overflow(
+        &mut self,
+        overflow: cm_core::application::CriticalOverflow,
+    ) -> Option<cm_core::application::CriticalOverflow>;
 
     /// Fail closed if exact overflow events could not be retained. Backends
     /// must cancel or fail every active session/challenge owner.
     fn fail_closed_notification_overflow(&mut self);
+}
+
+/// One event polled from the serialized native backend owner. Terminal
+/// snapshots retain the provider's source allocation credit through the C1
+/// notification lane; other notifications use Core's ordinary accounting.
+#[derive(Debug)]
+pub enum NativeBackendEvent {
+    Notification(AppNotification),
+    TerminalSurface {
+        session_id: SessionId,
+        session_generation: u64,
+        surface: StagedArc<GridSnapshot>,
+    },
 }
 
 /// Owner-issued identity for a session open accepted by this service epoch.
@@ -219,6 +235,32 @@ impl ApplicationDeliverySource for NativeApplicationDeliverySource {
             action: cm_core::application::OverflowAction::CancelSession,
         };
         self.overflow_signals.signal_worker(cancellation);
+        Ok(())
+    }
+
+    fn request_surface_resync(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Result<(), SessionResyncError> {
+        let shared = self.shared.borrow();
+        if shared.closed {
+            return Err(SessionResyncError::ServiceStopping);
+        }
+        let active = shared.sessions.iter().flatten().any(|slot| {
+            slot.allocation.session_id == session_id
+                && slot.allocation.generation == session_generation
+                && slot.state == SessionSlotState::Active
+        });
+        if !active {
+            return Err(SessionResyncError::NotFound);
+        }
+        drop(shared);
+        self.overflow_signals.signal_worker(CriticalOverflow {
+            session_id,
+            generation: session_generation,
+            action: cm_core::application::OverflowAction::ResyncSurface,
+        });
         Ok(())
     }
 }
@@ -1079,22 +1121,46 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
                 backend.fail_closed_notification_overflow();
             }
             for overflow in batch.events.into_iter().flatten() {
-                backend.handle_notification_overflow(overflow);
+                if let Some(escalation) = backend.handle_notification_overflow(overflow) {
+                    backend.handle_notification_overflow(escalation);
+                    overflow_signals.signal_owner(escalation);
+                }
             }
         }
-        if let Some(notification) = backend.try_recv_notification() {
-            match notification_budget.prepare(notification) {
+        if let Some(event) = backend.try_recv_event() {
+            let prepared = match event {
+                NativeBackendEvent::Notification(notification) => {
+                    notification_budget.prepare(notification)
+                }
+                NativeBackendEvent::TerminalSurface {
+                    session_id,
+                    session_generation,
+                    surface,
+                } => notification_budget.prepare_staged_surface(
+                    session_id,
+                    session_generation,
+                    surface,
+                ),
+            };
+            match prepared {
                 Ok(delivery) => match notification_tx.try_send(delivery) {
                     Ok(()) => {}
                     Err(TrySendError::Full(delivery) | TrySendError::Disconnected(delivery)) => {
                         if let Some(overflow) = delivery.critical_overflow() {
-                            backend.handle_notification_overflow(overflow);
+                            if let Some(escalation) = backend.handle_notification_overflow(overflow)
+                            {
+                                backend.handle_notification_overflow(escalation);
+                                overflow_signals.signal_owner(escalation);
+                            }
                             overflow_signals.signal_owner(overflow);
                         }
                     }
                 },
                 Err(cm_core::application::NotificationError::CriticalOverflow(overflow)) => {
-                    backend.handle_notification_overflow(overflow);
+                    if let Some(escalation) = backend.handle_notification_overflow(overflow) {
+                        backend.handle_notification_overflow(escalation);
+                        overflow_signals.signal_owner(escalation);
+                    }
                     overflow_signals.signal_owner(overflow);
                 }
                 Err(cm_core::application::NotificationError::ResourceLimit) => {}
@@ -1161,7 +1227,7 @@ mod tests {
             })
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -1171,7 +1237,8 @@ mod tests {
         fn handle_notification_overflow(
             &mut self,
             _overflow: cm_core::application::CriticalOverflow,
-        ) {
+        ) -> Option<CriticalOverflow> {
+            None
         }
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -1181,7 +1248,8 @@ mod tests {
     }
 
     struct SurfaceNotificationBackend {
-        notifications: VecDeque<AppNotification>,
+        notifications: VecDeque<NativeBackendEvent>,
+        overflow_calls: Option<SyncSender<CriticalOverflow>>,
     }
 
     impl NativeCommandBackend for SurfaceNotificationBackend {
@@ -1194,7 +1262,7 @@ mod tests {
             Err(AppError::NotFound)
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             self.notifications.pop_front()
         }
 
@@ -1202,7 +1270,15 @@ mod tests {
             None
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(
+            &mut self,
+            overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            if let Some(calls) = &self.overflow_calls {
+                let _ = calls.try_send(overflow);
+            }
+            None
+        }
 
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -1263,7 +1339,7 @@ mod tests {
             }
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -1271,8 +1347,12 @@ mod tests {
             self.retired.try_recv().ok()
         }
 
-        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+        fn handle_notification_overflow(
+            &mut self,
+            overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
             let _ = self.cancellations.try_send(overflow);
+            None
         }
 
         fn fail_closed_notification_overflow(&mut self) {}
@@ -1403,7 +1483,7 @@ mod tests {
     fn worker_mailbox_and_detached_receipts_share_one_path_charge_per_surface() {
         let workspace = TempDir::new();
         let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
-        let surface = Arc::new(cm_core::GridSnapshot {
+        let surface = cm_core::GridSnapshot {
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell::default()],
             cursor: cm_core::CursorState {
@@ -1415,21 +1495,39 @@ mod tests {
             scrollback_len: 0,
             scroll_offset: 0,
             mouse_tracking: false,
-        });
-        let surface_weak = Arc::downgrade(&surface);
-        let surface_ptr = Arc::as_ptr(&surface);
+        };
+        let expected_body_bytes = std::mem::size_of::<cm_core::GridSnapshot>()
+            + 2 * std::mem::size_of::<usize>()
+            + surface.cells.capacity() * std::mem::size_of::<cm_core::Cell>()
+            + surface
+                .cells
+                .iter()
+                .map(|cell| cell.grapheme.capacity())
+                .sum::<usize>();
+        let surface = StagedArc::new(
+            surface,
+            path_budget
+                .try_reserve(expected_body_bytes)
+                .unwrap()
+                .commit(),
+        );
         let notifications = (0..2)
-            .map(|index| AppNotification::TerminalSurface {
+            .map(|index| NativeBackendEvent::TerminalSurface {
                 session_id: SessionId(12 + index),
                 session_generation: 4,
-                surface: Arc::clone(&surface),
+                surface: surface.clone(),
             })
             .collect();
         drop(surface);
         let mut service = NativeApplicationService::start(
             WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
             path_budget.clone(),
-            move || Ok(SurfaceNotificationBackend { notifications }),
+            move || {
+                Ok(SurfaceNotificationBackend {
+                    notifications,
+                    overflow_calls: None,
+                })
+            },
         )
         .unwrap();
         service
@@ -1457,22 +1555,25 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(receipts.len(), 2, "worker notifications reach C1 mailbox");
-        let expected_body_bytes = receipts[0].staging_credit().unwrap().bytes();
+        assert_eq!(
+            receipts[0].staging_credit().unwrap().bytes(),
+            expected_body_bytes
+        );
         assert!(
             receipts
                 .iter()
                 .all(|receipt| receipt.staging_credit().unwrap().belongs_to(&path_budget))
         );
-        assert!(matches!(
-            receipts[0].notification(),
-            AppNotification::TerminalSurface { surface: first, .. }
-                if Arc::as_ptr(first) == surface_ptr
-        ));
-        assert!(matches!(
-            receipts[1].notification(),
-            AppNotification::TerminalSurface { surface: second, .. }
-                if Arc::as_ptr(second) == surface_ptr
-        ));
+        let retained_surface = match receipts[0].notification() {
+            AppNotification::TerminalSurface { surface, .. } => Arc::clone(surface),
+            _ => unreachable!("terminal event produced terminal notification"),
+        };
+        let surface_weak = Arc::downgrade(&retained_surface);
+        let second_surface = match receipts[1].notification() {
+            AppNotification::TerminalSurface { surface, .. } => surface,
+            _ => unreachable!("terminal event produced terminal notification"),
+        };
+        assert!(Arc::ptr_eq(&retained_surface, second_surface));
         assert_eq!(
             path_budget.used_bytes(),
             2 * std::mem::size_of::<AppNotification>() + expected_body_bytes,
@@ -1480,10 +1581,6 @@ mod tests {
         );
 
         let retained_path_credit = receipts[0].staging_credit().unwrap();
-        let retained_surface = match receipts[0].notification() {
-            AppNotification::TerminalSurface { surface, .. } => Arc::clone(surface),
-            _ => unreachable!("receipt was asserted to contain a terminal surface"),
-        };
         drop(receipts);
         assert_eq!(path_budget.used_bytes(), expected_body_bytes);
         assert!(surface_weak.upgrade().is_some());
@@ -1491,6 +1588,108 @@ mod tests {
         drop(retained_path_credit);
         assert_eq!(path_budget.used_bytes(), 0);
         assert!(surface_weak.upgrade().is_none());
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn wrong_ledger_staged_surface_triggers_exact_resync_and_releases_credit() {
+        let workspace = TempDir::new();
+        let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let foreign_budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let surface = cm_core::GridSnapshot {
+            size: cm_core::TerminalSize { rows: 1, cols: 1 },
+            cells: vec![cm_core::Cell::default()],
+            cursor: cm_core::CursorState {
+                row: 0,
+                col: 0,
+                visible: false,
+                shape: cm_core::CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        };
+        let backing_bytes = std::mem::size_of::<cm_core::GridSnapshot>()
+            + 2 * std::mem::size_of::<usize>()
+            + surface.cells.capacity() * std::mem::size_of::<cm_core::Cell>()
+            + surface
+                .cells
+                .iter()
+                .map(|cell| cell.grapheme.capacity())
+                .sum::<usize>();
+        let surface = StagedArc::new(
+            surface,
+            foreign_budget.try_reserve(backing_bytes).unwrap().commit(),
+        );
+        let (overflow_tx, overflow_rx) = mpsc::sync_channel(1);
+        let event = NativeBackendEvent::TerminalSurface {
+            session_id: SessionId(71),
+            session_generation: 9,
+            surface,
+        };
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            path_budget.clone(),
+            move || {
+                Ok(SurfaceNotificationBackend {
+                    notifications: VecDeque::from([event]),
+                    overflow_calls: Some(overflow_tx),
+                })
+            },
+        )
+        .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(71))
+            .unwrap();
+        let source = service.delivery_source();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut resync = None;
+        while resync.is_none() && Instant::now() < deadline {
+            service.pump();
+            while let Some(event) = source.try_recv_delivery() {
+                if let ApplicationDeliveryEvent::Notification(delivery) = event
+                    && matches!(
+                        delivery.notification(),
+                        AppNotification::SurfaceResyncRequired {
+                            session_id: SessionId(71),
+                            session_generation: 9,
+                        }
+                    )
+                {
+                    resync = Some(delivery);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            resync.is_some(),
+            "wrong-ledger surface requires exact resync"
+        );
+        assert_eq!(
+            overflow_rx.try_recv().unwrap(),
+            CriticalOverflow {
+                session_id: SessionId(71),
+                generation: 9,
+                action: cm_core::application::OverflowAction::ResyncSurface,
+            },
+            "backend receives the typed owner action"
+        );
+        assert_eq!(
+            foreign_budget.used_bytes(),
+            0,
+            "rejected credit is released"
+        );
+        assert_eq!(
+            path_budget.used_bytes(),
+            0,
+            "mismatched credit is not adopted"
+        );
+        drop(resync);
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
         service.finish_shutdown().unwrap();
@@ -1522,7 +1721,8 @@ mod tests {
             path_budget.clone(),
             move || {
                 Ok(SurfaceNotificationBackend {
-                    notifications: VecDeque::from([notification]),
+                    notifications: VecDeque::from([NativeBackendEvent::Notification(notification)]),
+                    overflow_calls: None,
                 })
             },
         )
@@ -1692,6 +1892,23 @@ mod tests {
         assert_eq!(
             delivery.cancel_session(allocation.session_id, allocation.generation + 1),
             Err(SessionCancelError::NotFound)
+        );
+        assert_eq!(
+            delivery.request_surface_resync(allocation.session_id, allocation.generation + 1),
+            Err(SessionResyncError::NotFound)
+        );
+        assert_eq!(
+            delivery.request_surface_resync(allocation.session_id, allocation.generation),
+            Ok(())
+        );
+        service.pump();
+        assert_eq!(
+            cancellations.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CriticalOverflow {
+                session_id: allocation.session_id,
+                generation: allocation.generation,
+                action: cm_core::application::OverflowAction::ResyncSurface,
+            }
         );
         // Saturate normal C1 admission. Lifecycle cancellation uses its fixed
         // worker signal and remains available without a command slot.
@@ -1995,7 +2212,7 @@ mod tests {
             Ok(AppResult::SessionClosed)
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -2003,8 +2220,12 @@ mod tests {
             None
         }
 
-        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+        fn handle_notification_overflow(
+            &mut self,
+            overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
             let _ = self.calls.try_send(OverflowCall::Exact(overflow));
+            None
         }
 
         fn fail_closed_notification_overflow(&mut self) {
@@ -2022,11 +2243,13 @@ mod tests {
             Ok(AppResult::SessionClosed)
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             if std::mem::take(&mut self.pending) {
-                Some(AppNotification::ApplicationFailure {
-                    reason: ApplicationFailureKind::NotificationOverflow,
-                })
+                Some(NativeBackendEvent::Notification(
+                    AppNotification::ApplicationFailure {
+                        reason: ApplicationFailureKind::NotificationOverflow,
+                    },
+                ))
             } else {
                 None
             }
@@ -2036,7 +2259,12 @@ mod tests {
             None
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
         fn fail_closed_notification_overflow(&mut self) {}
     }
 
@@ -2280,7 +2508,7 @@ mod tests {
             Ok(AppResult::SessionClosed)
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -2290,7 +2518,8 @@ mod tests {
         fn handle_notification_overflow(
             &mut self,
             _overflow: cm_core::application::CriticalOverflow,
-        ) {
+        ) -> Option<CriticalOverflow> {
+            None
         }
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -2490,7 +2719,7 @@ mod tests {
             panic!("intentional worker failure test");
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -2500,7 +2729,8 @@ mod tests {
         fn handle_notification_overflow(
             &mut self,
             _overflow: cm_core::application::CriticalOverflow,
-        ) {
+        ) -> Option<CriticalOverflow> {
+            None
         }
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -2574,7 +2804,7 @@ mod tests {
             }
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -2584,7 +2814,8 @@ mod tests {
         fn handle_notification_overflow(
             &mut self,
             _overflow: cm_core::application::CriticalOverflow,
-        ) {
+        ) -> Option<CriticalOverflow> {
+            None
         }
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -2674,7 +2905,7 @@ mod tests {
             Err(AppError::PersistenceFailed)
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
@@ -2684,7 +2915,8 @@ mod tests {
         fn handle_notification_overflow(
             &mut self,
             _overflow: cm_core::application::CriticalOverflow,
-        ) {
+        ) -> Option<CriticalOverflow> {
+            None
         }
         fn fail_closed_notification_overflow(&mut self) {}
     }

@@ -15,6 +15,7 @@ pub use cm_core::session::{
 
 use cm_core::latest::LatestReceiver;
 use cm_core::terminal::GridSnapshot;
+use cm_core::StagedArc;
 
 /// A live terminal session over some byte-stream transport.
 ///
@@ -26,5 +27,5 @@ use cm_core::terminal::GridSnapshot;
 /// Implementors also implement [`Session`] (unified lifecycle + surface).
 pub trait TerminalSession: Session {
     /// Latest viewport snapshot; poll with `try_recv_latest`.
-    fn snapshots(&self) -> &LatestReceiver<GridSnapshot>;
+    fn snapshots(&self) -> &LatestReceiver<StagedArc<GridSnapshot>>;
 }

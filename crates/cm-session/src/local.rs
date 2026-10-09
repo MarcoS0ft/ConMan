@@ -21,7 +21,7 @@ use cm_core::latest::latest_channel;
 #[cfg(test)]
 use cm_core::terminal::KeyEvent;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
-use cm_core::{LocalSettings, SessionCancelHandle};
+use cm_core::{LocalSettings, SessionCancelHandle, StreamStagingBudget};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::admission::{self, AdmissionProducer};
@@ -75,7 +75,7 @@ pub enum SessionError {
 struct PtyTransport {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
-    response_limit: Arc<std::sync::atomic::AtomicBool>,
+    resource_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Transport for PtyTransport {
@@ -95,8 +95,8 @@ impl Transport for PtyTransport {
         let _ = self.master.resize(to_pty_size(size));
     }
 
-    fn response_limit_exceeded(&mut self) {
-        self.response_limit
+    fn resource_limit_exceeded(&mut self) {
+        self.resource_limit
             .store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -111,7 +111,7 @@ impl Transport for PtyTransport {
 pub struct LocalTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
-    response_limit: Arc<std::sync::atomic::AtomicBool>,
+    resource_limit: Arc<std::sync::atomic::AtomicBool>,
     cancellation: SessionCancelHandle,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
@@ -136,6 +136,7 @@ impl LocalTerminalSession {
         cfg: &LocalSettings,
         size: TerminalSize,
         options: TerminalOptions,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<Self, SessionError> {
         // D1: shell path/argv0 only - never cfg.env (may carry secrets
         // via an inherited/overridden variable) or cfg.args (may carry a
@@ -170,17 +171,17 @@ impl LocalTerminalSession {
             tracing::warn!(error = %e, "local: pty open failed");
             SessionError::OpenPty(e.to_string())
         })?;
-        let response_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resource_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transport = PtyTransport {
             writer,
             master: pair.master,
-            response_limit: Arc::clone(&response_limit),
+            resource_limit: Arc::clone(&resource_limit),
         };
 
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
         let (remote, remote_rx) = remote::channel();
-        let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
+        let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
 
         // B7 startup-latency instrumentation (trace-level; see engine_owner::timing).
@@ -214,6 +215,7 @@ impl LocalTerminalSession {
                     &snapshot_tx,
                     &ready_tx,
                     start,
+                    &terminal_staging,
                 );
             })
             .map_err(SessionError::Thread)?;
@@ -232,7 +234,7 @@ impl LocalTerminalSession {
             Ok(Ok(())) => Ok(Self {
                 control_tx,
                 admission,
-                response_limit,
+                resource_limit,
                 cancellation,
                 surface: Surface::TerminalGrid(snapshot_rx),
                 owner_handle: Mutex::new(Some(owner_handle)),
@@ -272,7 +274,7 @@ impl LocalTerminalSession {
 }
 
 impl TerminalSession for LocalTerminalSession {
-    fn snapshots(&self) -> &cm_core::latest::LatestReceiver<GridSnapshot> {
+    fn snapshots(&self) -> &cm_core::latest::LatestReceiver<cm_core::StagedArc<GridSnapshot>> {
         match &self.surface {
             Surface::TerminalGrid(rx) => rx,
             _ => unreachable!("LocalTerminalSession always has TerminalGrid surface"),
@@ -311,12 +313,10 @@ impl Session for LocalTerminalSession {
 
     fn status(&self) -> SessionStatus {
         if self
-            .response_limit
+            .resource_limit
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return SessionStatus::Failed(
-                "terminal response exceeded 64 KiB feed limit".to_owned(),
-            );
+            return SessionStatus::ResourceLimit;
         }
         match self.exit_status() {
             Some(status) => {
@@ -445,6 +445,10 @@ mod tests {
         }
     }
 
+    fn test_staging() -> cm_core::StreamStagingBudget {
+        cm_core::StreamStagingBudget::with_limit(64 * 1024 * 1024)
+    }
+
     fn row_text(snap: &GridSnapshot, row: u16) -> String {
         let cols = usize::from(snap.size.cols);
         let start = usize::from(row) * cols;
@@ -489,6 +493,7 @@ mod tests {
             &sh(&["-c", "printf 'HELLO_PTY\\n'"]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
         assert!(
@@ -504,6 +509,7 @@ mod tests {
             &sh(&["-c", "sleep 30"]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
         let child_guard = session.child.lock().expect("child lock");
@@ -537,6 +543,7 @@ mod tests {
             &sh(&[]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
         // Type a command whose OUTPUT differs from the echoed input, so a match
@@ -572,6 +579,7 @@ mod tests {
             ]),
             TerminalSize { rows: 4, cols: 40 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
         assert!(wait_for_text(
@@ -624,6 +632,7 @@ mod tests {
             &sh(&[]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
         assert!(matches!(
@@ -669,6 +678,7 @@ mod tests {
             &sh(&["-c", "exit 0"]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
 
@@ -697,6 +707,7 @@ mod tests {
             &sh(&[]),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            test_staging(),
         )
         .expect("spawn");
 
@@ -733,6 +744,7 @@ mod resize_storm_tests {
             &sh(),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            cm_core::StreamStagingBudget::with_limit(64 * 1024 * 1024),
         )
         .unwrap();
         let mut final_size = TerminalSize { rows: 24, cols: 80 };
@@ -795,8 +807,13 @@ mod startup_timing {
         size: TerminalSize,
     ) -> (Duration, Option<Duration>, LocalTerminalSession) {
         let t0 = Instant::now();
-        let s = LocalTerminalSession::spawn(&probe_settings(), size, TerminalOptions::default())
-            .expect("spawn");
+        let s = LocalTerminalSession::spawn(
+            &probe_settings(),
+            size,
+            TerminalOptions::default(),
+            cm_core::StreamStagingBudget::with_limit(64 * 1024 * 1024),
+        )
+        .expect("spawn");
         let spawned = t0.elapsed();
         if std::env::var_os("CONMAN_PROBE_POKE").is_some() {
             assert!(matches!(

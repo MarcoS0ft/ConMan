@@ -663,7 +663,8 @@ fn disposition(s: &dyn Session) -> Disposition {
         SessionStatus::Connected
         | SessionStatus::Disconnected
         | SessionStatus::Exited(_)
-        | SessionStatus::Failed(_) => Disposition::Shutdown,
+        | SessionStatus::Failed(_)
+        | SessionStatus::ResourceLimit => Disposition::Shutdown,
     }
 }
 
@@ -835,7 +836,9 @@ mod tests {
 
     impl FakeSession {
         fn with_status(status: SessionStatus) -> Self {
-            let (_tx, rx) = cm_core::latest::latest_channel::<cm_core::terminal::GridSnapshot>();
+            let (_tx, rx) = cm_core::latest::latest_channel::<
+                cm_core::StagedArc<cm_core::terminal::GridSnapshot>,
+            >();
             Self {
                 status,
                 surface: Surface::TerminalGrid(rx),
@@ -930,5 +933,10 @@ mod tests {
         assert!(matches!(disposition(&exited), Disposition::Shutdown));
         let failed = FakeSession::with_status(SessionStatus::Failed("boom".to_owned()));
         assert!(matches!(disposition(&failed), Disposition::Shutdown));
+        let resource_limited = FakeSession::with_status(SessionStatus::ResourceLimit);
+        assert!(matches!(
+            disposition(&resource_limited),
+            Disposition::Shutdown
+        ));
     }
 }

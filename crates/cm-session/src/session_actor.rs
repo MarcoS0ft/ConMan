@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
+use cm_core::StagedArc;
 use cm_core::application::{AppCommand, ChallengeDto, SessionId};
 use cm_core::latest::SurfaceClosed;
 use cm_core::session::{
@@ -65,7 +66,7 @@ impl SessionReservation {
 
 #[derive(Debug)]
 pub enum SessionActorSurface {
-    Terminal(GridSnapshot),
+    Terminal(StagedArc<GridSnapshot>),
     Framebuffer(FrameUpdate),
 }
 
@@ -280,6 +281,13 @@ impl SessionActor {
         }
     }
 
+    /// Request a fresh terminal surface from this exact live session without
+    /// changing its current viewport. The owner applies the request through
+    /// its existing bounded command admission lane.
+    pub fn refresh_surface(&mut self, key: SessionKey) -> AdmissionResult {
+        self.try_admit(key, SessionCommand::RefreshSurface)
+    }
+
     pub fn respond_challenge(&mut self, command: AppCommand) -> Result<(), ChallengeRouterError> {
         let AppCommand::RespondChallenge {
             session_id,
@@ -344,10 +352,20 @@ impl SessionActor {
                 return Some(SessionActorEvent::Challenge { key, challenge });
             }
             let status = session.status();
-            if status != *last_status {
+            if status == SessionStatus::ResourceLimit || status != *last_status {
                 *last_status = status.clone();
                 self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
-                return Some(SessionActorEvent::Status { key, status });
+                let event = SessionActorEvent::Status { key, status };
+                if matches!(
+                    &event,
+                    SessionActorEvent::Status {
+                        status: SessionStatus::ResourceLimit,
+                        ..
+                    }
+                ) {
+                    let _ = self.cancel(key);
+                }
+                return Some(event);
             }
             let surface = match session.surface() {
                 Surface::TerminalGrid(rx) => match rx.try_recv_latest() {
@@ -536,12 +554,12 @@ mod tests {
         #[allow(clippy::type_complexity)]
         fn new() -> (
             Self,
-            cm_core::latest::LatestSender<GridSnapshot>,
+            cm_core::latest::LatestSender<StagedArc<GridSnapshot>>,
             Arc<AtomicBool>,
             Arc<AtomicBool>,
             Arc<Mutex<Option<thread::JoinHandle<()>>>>,
         ) {
-            let (tx, rx) = latest_channel();
+            let (tx, rx) = latest_channel::<StagedArc<GridSnapshot>>();
             let stopped = Arc::new(AtomicBool::new(false));
             let signalled = Arc::new(AtomicBool::new(false));
             let signal_clone = Arc::clone(&signalled);
@@ -605,6 +623,7 @@ mod tests {
                 },
                 SessionCommand::ResizeCells { .. } => AdmissionResult::Accepted { sequence: 1 },
                 SessionCommand::ResizePixels { .. } => AdmissionResult::Accepted { sequence: 1 },
+                SessionCommand::RefreshSurface => AdmissionResult::Accepted { sequence: 1 },
             }
         }
     }
@@ -651,7 +670,8 @@ mod tests {
         let session_key = key(10, 3);
         let reservation = actor.reserve(session_key).unwrap();
         let (session, tx, _, _, _) = FakeSession::new();
-        tx.publish(GridSnapshot {
+        let staging = cm_core::StreamStagingBudget::with_limit(1024);
+        let snapshot = GridSnapshot {
             size: TerminalSize { rows: 1, cols: 1 },
             cells: vec![Cell {
                 grapheme: "x".into(),
@@ -666,8 +686,19 @@ mod tests {
             scrollback_len: 0,
             scroll_offset: 0,
             mouse_tracking: false,
-        })
-        .unwrap();
+        };
+        let snapshot_bytes = std::mem::size_of::<GridSnapshot>()
+            + 2 * std::mem::size_of::<usize>()
+            + snapshot.cells.capacity() * std::mem::size_of::<Cell>()
+            + snapshot
+                .cells
+                .iter()
+                .map(|cell| cell.grapheme.capacity())
+                .sum::<usize>();
+        let credit = staging.try_reserve(snapshot_bytes).unwrap().commit();
+        let staged = StagedArc::new(snapshot, credit);
+        let (expected_arc, expected_credit) = staged.clone().into_parts();
+        tx.publish(staged).unwrap();
         actor.commit(reservation, Box::new(session)).unwrap();
         assert_eq!(
             actor.cancel(key(10, 2)),
@@ -687,6 +718,15 @@ mod tests {
             ),
             AdmissionResult::Accepted { sequence: 1 }
         );
+        assert_eq!(
+            actor.refresh_surface(key(10, 2)),
+            AdmissionResult::Closed,
+            "a stale generation cannot refresh another session"
+        );
+        assert_eq!(
+            actor.refresh_surface(session_key),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
         let (second, _, _, _, _) = FakeSession::new();
         let failed = actor
             .commit(reservation, Box::new(second))
@@ -700,6 +740,10 @@ mod tests {
             } => {
                 assert_eq!(got, session_key);
                 assert_eq!(grid.cells[0].grapheme, "x");
+                let (actual_arc, actual_credit) = grid.into_parts();
+                assert!(Arc::ptr_eq(&expected_arc, &actual_arc));
+                assert_eq!(actual_credit.bytes(), expected_credit.bytes());
+                assert!(actual_credit.belongs_to(&staging));
             }
             other => panic!("unexpected actor event: {other:?}"),
         }
@@ -770,6 +814,27 @@ mod tests {
         wait_reaped(&mut actor, key);
         assert!(stopped.load(Ordering::Acquire));
         assert_eq!(actor.occupied_slots(), 0);
+    }
+
+    #[test]
+    fn resource_limit_status_is_published_before_exact_session_retirement() {
+        let mut actor = actor();
+        let session_key = key(12, 1);
+        let reservation = actor.reserve(session_key).unwrap();
+        let (mut session, _surface_tx, stopped, signalled, _) = FakeSession::new();
+        session.status = SessionStatus::ResourceLimit;
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        assert!(matches!(
+            actor.try_poll_event(),
+            Some(SessionActorEvent::Status {
+                key,
+                status: SessionStatus::ResourceLimit,
+            }) if key == session_key
+        ));
+        assert!(signalled.load(Ordering::Acquire));
+        wait_reaped(&mut actor, session_key);
+        assert!(stopped.load(Ordering::Acquire));
     }
 
     #[test]
@@ -875,6 +940,7 @@ mod tests {
             KnownHosts::with_paths(dir.join("known-hosts"), None),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            cm_core::StreamStagingBudget::with_limit(64 * 1024 * 1024),
         )
         .expect("real SSH provider starts");
         actor.commit(reservation, Box::new(session)).unwrap();
@@ -963,6 +1029,7 @@ mod tests {
             KnownHosts::with_paths(dir.join("held-known-hosts"), None),
             TerminalSize { rows: 24, cols: 80 },
             TerminalOptions::default(),
+            cm_core::StreamStagingBudget::with_limit(64 * 1024 * 1024),
         )
         .expect("second real SSH provider starts");
         actor.commit(reservation, Box::new(session)).unwrap();

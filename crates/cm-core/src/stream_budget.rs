@@ -191,8 +191,9 @@ impl StagingCredit {
 
 /// An allocation owned by this wrapper and paired with its staging credit.
 ///
-/// The value is placed in an internal `Arc`, which is never exposed. Cloning
-/// the wrapper therefore preserves the credit with every wrapper-owned alias.
+/// Cloning the wrapper preserves the credit with every wrapper-owned alias.
+/// A consuming [`Self::into_parts`] handoff transfers both owners; its caller
+/// must keep the returned credit alive for every alias of the returned `Arc`.
 /// Callers must not put independently shared allocations inside `T` or attach
 /// one credit to multiple allocations.
 #[derive(Debug)]
@@ -214,6 +215,7 @@ impl<T> StagedArc<T> {
     }
 
     /// Transfers the exact shared allocation and its credit to another owner.
+    /// The recipient must retain the credit until all allocation aliases drop.
     pub fn into_parts(self) -> (Arc<T>, StagingCredit) {
         (self.value, self.credit)
     }

@@ -23,7 +23,7 @@ use std::time::Instant;
 use cm_core::Secret;
 use cm_core::latest::latest_channel;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
-use cm_core::{SessionCancelHandle, TerminalOptions};
+use cm_core::{SessionCancelHandle, StreamStagingBudget, TerminalOptions};
 #[cfg(test)]
 use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::known_hosts::{check_known_hosts_path, known_host_keys_path};
@@ -491,7 +491,7 @@ enum Outbound {
 struct SshTransport {
     out_tx: TokioSender<Outbound>,
     out_credits: OutputCredits,
-    response_limit: Arc<std::sync::atomic::AtomicBool>,
+    resource_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Transport for SshTransport {
@@ -510,8 +510,8 @@ impl Transport for SshTransport {
         });
     }
 
-    fn response_limit_exceeded(&mut self) {
-        self.response_limit
+    fn resource_limit_exceeded(&mut self) {
+        self.resource_limit
             .store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -524,7 +524,7 @@ impl Transport for SshTransport {
 pub struct SshTerminalSession {
     control_tx: Sender<Msg>,
     admission: AdmissionProducer,
-    response_limit: Arc<std::sync::atomic::AtomicBool>,
+    resource_limit: Arc<std::sync::atomic::AtomicBool>,
     cancellation: SessionCancelHandle,
     /// Unified surface — always `Surface::TerminalGrid(_)` for this type.
     surface: Surface,
@@ -543,6 +543,9 @@ impl SshTerminalSession {
     /// Returns [`SshError`] only for synchronous setup failures (engine init,
     /// thread spawn). Network/auth/host-key failures surface via `status`.
     /// Terminal options are captured for this session's lifetime.
+    // The explicit caller-owned staging budget and native session ports stay
+    // visible at this constructor boundary; no hidden default ledger is used.
+    #[allow(clippy::too_many_arguments)]
     pub fn connect(
         cfg: &SshSettings,
         target: SessionNetworkTarget,
@@ -551,12 +554,13 @@ impl SshTerminalSession {
         known_hosts: KnownHosts,
         size: TerminalSize,
         options: TerminalOptions,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<Self, SshError> {
         target.validate_for_port(cfg.port)?;
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
         let (remote, remote_rx) = remote::channel();
-        let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
+        let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
         let out_credits = OutputCredits::new();
@@ -572,7 +576,7 @@ impl SshTerminalSession {
             let _ = cancel_control.send(Msg::Shutdown);
         });
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
-        let response_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resource_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let start = Instant::now();
 
         // Engine-owner thread (shared byte pump; SSH transport).
@@ -582,7 +586,7 @@ impl SshTerminalSession {
                 let transport = SshTransport {
                     out_tx,
                     out_credits,
-                    response_limit: Arc::clone(&response_limit),
+                    resource_limit: Arc::clone(&resource_limit),
                 };
                 move || {
                     let controls = AdmissionControlSource {
@@ -599,6 +603,7 @@ impl SshTerminalSession {
                         &snapshot_tx,
                         &ready_tx,
                         start,
+                        &terminal_staging,
                     );
                 }
             })
@@ -664,7 +669,7 @@ impl SshTerminalSession {
         Ok(Self {
             control_tx,
             admission,
-            response_limit,
+            resource_limit,
             cancellation,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
@@ -675,7 +680,7 @@ impl SshTerminalSession {
 }
 
 impl TerminalSession for SshTerminalSession {
-    fn snapshots(&self) -> &cm_core::latest::LatestReceiver<GridSnapshot> {
+    fn snapshots(&self) -> &cm_core::latest::LatestReceiver<cm_core::StagedArc<GridSnapshot>> {
         match &self.surface {
             Surface::TerminalGrid(rx) => rx,
             _ => unreachable!("SshTerminalSession always has TerminalGrid surface"),
@@ -710,12 +715,10 @@ impl Session for SshTerminalSession {
 
     fn status(&self) -> SessionStatus {
         if self
-            .response_limit
+            .resource_limit
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return SessionStatus::Failed(
-                "terminal response exceeded 64 KiB feed limit".to_owned(),
-            );
+            return SessionStatus::ResourceLimit;
         }
         self.status
             .lock()
@@ -731,7 +734,10 @@ impl Session for SshTerminalSession {
             let _ = h.join();
         }
         if let Ok(mut s) = self.status.lock()
-            && !matches!(*s, SessionStatus::Exited(_) | SessionStatus::Failed(_))
+            && !matches!(
+                *s,
+                SessionStatus::Exited(_) | SessionStatus::Failed(_) | SessionStatus::ResourceLimit
+            )
         {
             *s = SessionStatus::Disconnected;
         }
@@ -1303,7 +1309,7 @@ async fn pump(
         None => SessionStatus::Disconnected,
     };
     if let Ok(mut s) = status.lock()
-        && !matches!(*s, SessionStatus::Failed(_))
+        && !matches!(*s, SessionStatus::Failed(_) | SessionStatus::ResourceLimit)
     {
         *s = final_status;
     }

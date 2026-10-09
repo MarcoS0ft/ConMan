@@ -859,11 +859,8 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            if matches!(
-                status,
-                cm_core::application::ApplicationSessionStatus::Failed(_)
-            ) {
-                fail_session(ui, shared, key, &format!("{status:?}"));
+            if let cm_core::application::ApplicationSessionStatus::Failed(reason) = status {
+                fail_session(ui, shared, key, &session_failure_detail(*reason));
                 return true;
             }
             let mut state = shared.borrow_mut();
@@ -958,7 +955,7 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            fail_session(ui, shared, key, &format!("{reason:?}"));
+            fail_session(ui, shared, key, &session_failure_detail(*reason));
             true
         }
         _ => false,
@@ -1237,6 +1234,15 @@ fn status_text(status: cm_core::application::ApplicationSessionStatus) -> &'stat
     }
 }
 
+fn session_failure_detail(reason: cm_core::application::SessionFailureKind) -> String {
+    match reason {
+        cm_core::application::SessionFailureKind::ResourceLimit => {
+            "Terminal resource limit exceeded".to_owned()
+        }
+        _ => format!("{reason:?}"),
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -1245,11 +1251,20 @@ mod tests {
         ssh::{KbdInteractiveChallenge, KbdInteractivePrompt},
         terminal::{Cell, Color, CursorShape, CursorState},
     };
+
     use std::{
         cell::RefCell,
         sync::atomic::{AtomicU64, Ordering},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn resource_limit_failure_detail_is_human_readable() {
+        assert_eq!(
+            session_failure_detail(cm_core::application::SessionFailureKind::ResourceLimit),
+            "Terminal resource limit exceeded"
+        );
+    }
 
     #[derive(Default)]
     struct TestClock(AtomicU64);

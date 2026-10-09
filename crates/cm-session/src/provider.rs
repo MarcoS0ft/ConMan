@@ -15,7 +15,7 @@ use cm_core::session_ports::{
 };
 use cm_core::ssh::{HostKeyVerifier, SshAuthInput};
 use cm_core::terminal::TerminalSize;
-use cm_core::{LocalSettings, RdpSettings, SshSettings, TelnetSettings};
+use cm_core::{LocalSettings, RdpSettings, SshSettings, StreamStagingBudget, TelnetSettings};
 
 use crate::local::LocalTerminalSession;
 use crate::rdp::{CertStore, RdpSession};
@@ -55,10 +55,12 @@ impl SessionTrustStorePaths {
 pub struct SessionProviderImpl {
     clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
     trust_store_paths: SessionTrustStorePaths,
+    terminal_staging: StreamStagingBudget,
 }
 
 impl SessionProviderImpl {
-    /// Construct the provider from explicit trust-store locations.
+    /// Construct the provider from explicit trust-store locations and the
+    /// caller-owned terminal snapshot staging ledger.
     ///
     /// No filesystem setup is performed here; the composition root prepares
     /// and validates paths under the selected desktop or workspace policy.
@@ -66,10 +68,12 @@ impl SessionProviderImpl {
     pub fn new(
         clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
         trust_store_paths: SessionTrustStorePaths,
+        terminal_staging: StreamStagingBudget,
     ) -> Self {
         Self {
             clipboard_root,
             trust_store_paths,
+            terminal_staging,
         }
     }
 
@@ -92,7 +96,7 @@ impl SessionProvider for SessionProviderImpl {
         size: TerminalSize,
         options: TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
-        LocalTerminalSession::spawn(settings, size, options)
+        LocalTerminalSession::spawn(settings, size, options, self.terminal_staging.clone())
             .map(|s| Box::new(s) as Box<dyn Session>)
             .map_err(|e| SessionSetupError::new(e.to_string()))
     }
@@ -114,6 +118,7 @@ impl SessionProvider for SessionProviderImpl {
             self.ssh_known_hosts(),
             size,
             options,
+            self.terminal_staging.clone(),
         )
         .map(|s| Box::new(s) as Box<dyn Session>)
         .map_err(|e| SessionSetupError::new(e.to_string()))
@@ -126,9 +131,15 @@ impl SessionProvider for SessionProviderImpl {
         size: TerminalSize,
         options: TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
-        TelnetTerminalSession::connect(settings, target, size, options)
-            .map(|session| Box::new(session) as Box<dyn Session>)
-            .map_err(|error| SessionSetupError::new(error.to_string()))
+        TelnetTerminalSession::connect(
+            settings,
+            target,
+            size,
+            options,
+            self.terminal_staging.clone(),
+        )
+        .map(|session| Box::new(session) as Box<dyn Session>)
+        .map_err(|error| SessionSetupError::new(error.to_string()))
     }
 
     fn connect_rdp(
@@ -169,7 +180,11 @@ mod tests {
             None,
             root.path().join("workspace/rdp-cert-trust.json"),
         );
-        let provider = SessionProviderImpl::new(None, paths.clone());
+        let provider = SessionProviderImpl::new(
+            None,
+            paths.clone(),
+            StreamStagingBudget::with_limit(1024 * 1024),
+        );
         assert_eq!(provider.trust_store_paths, paths);
 
         let known_hosts = format!("{:?}", provider.ssh_known_hosts());
@@ -199,7 +214,8 @@ mod tests {
         let trust_path = root.path().join("rdp-cert-trust.json");
         symlink(root.path().join("absent.json"), &trust_path).unwrap();
         let paths = SessionTrustStorePaths::new(root.path().join("known_hosts"), None, trust_path);
-        let provider = SessionProviderImpl::new(None, paths);
+        let provider =
+            SessionProviderImpl::new(None, paths, StreamStagingBudget::with_limit(1024 * 1024));
 
         assert!(provider.rdp_cert_store().is_err());
     }

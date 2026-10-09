@@ -144,7 +144,7 @@ fn stale_font_family_uses_effective_default() {
     config_store
         .set_value(SettingKey::FontFamily.as_str(), "Definitely Missing Font")
         .expect("seed stale family");
-    let provider = MockSessionProvider::new();
+    let provider = MockSessionProvider::new(support::test_terminal_staging_budget());
     let h = cm_ui::build_for_test(cm_ui::AppConfig {
         repo,
         import_repo,

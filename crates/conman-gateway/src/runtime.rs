@@ -14,12 +14,13 @@ use std::{
 };
 
 use cm_app_service::{
-    BackendInitError, NativeApplicationService, NativeCommandBackend, NativeSessionAllocation,
-    ShutdownProgress, WorkspaceBackendDependencies, prepare_workspace_backend,
+    BackendInitError, NativeApplicationService, NativeBackendEvent, NativeCommandBackend,
+    NativeSessionAllocation, ShutdownProgress, WorkspaceBackendDependencies,
+    prepare_workspace_backend,
 };
 use cm_core::application::{
-    AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
-    ApplicationDeliverySource, CriticalOverflow, RequestId,
+    AppCommand, AppError, AppResult, ApplicationDeliveryEvent, ApplicationDeliverySource,
+    CriticalOverflow, RequestId,
 };
 use cm_core::{
     AppConfigStore, CredentialStore, SessionDestinationAuthorizer, SessionProvider,
@@ -63,12 +64,15 @@ impl NativeCommandBackend for BoxedBackend {
         self.0.try_recv_retired_session()
     }
 
-    fn try_recv_notification(&mut self) -> Option<AppNotification> {
-        self.0.try_recv_notification()
+    fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+        self.0.try_recv_event()
     }
 
-    fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
-        self.0.handle_notification_overflow(overflow);
+    fn handle_notification_overflow(
+        &mut self,
+        overflow: CriticalOverflow,
+    ) -> Option<CriticalOverflow> {
+        self.0.handle_notification_overflow(overflow)
     }
 
     fn fail_closed_notification_overflow(&mut self) {
@@ -341,6 +345,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         let workspace = config.workspace_dir.clone();
         let destination_policy = config.destination_policy.clone();
         let stream_staging_budget = StreamStagingBudget::native_gateway();
+        let provider_staging_budget = stream_staging_budget.clone();
         let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(
             stream_staging_budget.clone(),
         )));
@@ -348,7 +353,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             bridge_epoch,
             stream_staging_budget,
             Arc::clone(&terminal_stream),
-            move || prepare_guarded_workspace(&workspace, destination_policy),
+            move || prepare_guarded_workspace(&workspace, destination_policy, provider_staging_budget),
         )?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
@@ -436,6 +441,7 @@ async fn shutdown_signal() -> Result<(), String> {
 pub(crate) fn prepare_guarded_workspace(
     workspace: &Path,
     destination_policy: DestinationPolicy,
+    terminal_staging: StreamStagingBudget,
 ) -> Result<(WorkspaceGuard, Box<dyn NativeCommandBackend>), String> {
     let guard = WorkspaceGuard::acquire(workspace)
         .map_err(|_| "could not acquire gateway workspace".to_owned())?;
@@ -449,8 +455,11 @@ pub(crate) fn prepare_guarded_workspace(
         .map_err(|_| "workspace database is unavailable".to_owned())?;
     let config: Arc<dyn AppConfigStore> = Arc::new(TextConfigStore::new(&config_path));
     let session_trust_paths = SessionTrustStorePaths::new(ssh_known_hosts, None, rdp_cert_trust);
-    let session_provider: Arc<dyn SessionProvider> =
-        Arc::new(SessionProviderImpl::new(None, session_trust_paths));
+    let session_provider: Arc<dyn SessionProvider> = Arc::new(SessionProviderImpl::new(
+        None,
+        session_trust_paths,
+        terminal_staging,
+    ));
     initialize_native_keyring();
     let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
     let destination_authorizer: Arc<dyn SessionDestinationAuthorizer> = Arc::new(
@@ -775,6 +784,7 @@ mod backend_adapter_tests {
         AppCommand, AppNotification, ApplicationFailureKind, ApplicationMailbox, CriticalOverflow,
         OverflowAction, SessionId, SessionTarget,
     };
+    use cm_app_service::NativeBackendEvent;
 
     use super::{BoxedBackend, NativeCommandBackend, NativeSessionAllocation};
 
@@ -804,12 +814,18 @@ mod backend_adapter_tests {
             self.retired_session.take()
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
-            self.notification.take()
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+            self.notification
+                .take()
+                .map(NativeBackendEvent::Notification)
         }
 
-        fn handle_notification_overflow(&mut self, overflow: CriticalOverflow) {
+        fn handle_notification_overflow(
+            &mut self,
+            overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
             *self.handled_overflow.lock().expect("overflow test mutex") = Some(overflow);
+            None
         }
 
         fn fail_closed_notification_overflow(&mut self) {
@@ -833,12 +849,12 @@ mod backend_adapter_tests {
         }));
 
         assert!(matches!(
-            backend.try_recv_notification(),
-            Some(AppNotification::ApplicationFailure {
+            backend.try_recv_event(),
+            Some(NativeBackendEvent::Notification(AppNotification::ApplicationFailure {
                 reason: ApplicationFailureKind::ServiceStopping
-            })
+            }))
         ));
-        assert!(backend.try_recv_notification().is_none());
+        assert!(backend.try_recv_event().is_none());
 
         let overflow = CriticalOverflow {
             session_id: SessionId(17),

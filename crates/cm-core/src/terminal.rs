@@ -300,6 +300,16 @@ pub trait TerminalEngine {
     /// Resize the grid to `size`.
     fn resize(&mut self, size: TerminalSize);
 
+    /// Return a checked upper bound for the allocation produced by the next
+    /// snapshot of the engine's current grid, including the `Arc<GridSnapshot>` backing,
+    /// cell-vector storage, and all nested grapheme-string capacities.
+    ///
+    /// Session providers reserve this amount before calling [`snapshot`],
+    /// then reconcile the reservation to the returned snapshot's measured
+    /// capacity. Return `None` when the implementation cannot provide a safe
+    /// bound; callers must fail closed without allocating a snapshot.
+    fn snapshot_allocation_upper_bound(&self) -> Option<usize>;
+
     /// Produce an owned snapshot of the viewport starting `scroll_offset`
     /// lines above the live tail (`0` = the tail — the earlier sole
     /// behavior). Implementations **clamp** `scroll_offset` to the available

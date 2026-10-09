@@ -33,7 +33,8 @@ use cm_core::application::{AppCommand, ChallengeKind, ChallengeResponse, Session
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
     AdmissionResult, CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret,
-    Session, SessionCommand, SessionInput, SessionNetworkTarget, SshSettings, TerminalOptions,
+    Session, SessionCommand, SessionInput, SessionNetworkTarget, SshSettings, StreamStagingBudget,
+    TerminalOptions,
 };
 
 trait TerminalInputTestExt {
@@ -80,6 +81,7 @@ impl SshTerminalSession {
         verifier: Arc<dyn HostKeyVerifier>,
         known_hosts: KnownHosts,
         size: TerminalSize,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<RealSshTerminalSession, cm_session::SshError> {
         Self::connect_target(
             settings,
@@ -88,6 +90,7 @@ impl SshTerminalSession {
             verifier,
             known_hosts,
             size,
+            terminal_staging,
         )
     }
 
@@ -98,6 +101,7 @@ impl SshTerminalSession {
         verifier: Arc<dyn HostKeyVerifier>,
         known_hosts: KnownHosts,
         size: TerminalSize,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<RealSshTerminalSession, cm_session::SshError> {
         RealSshTerminalSession::connect(
             settings,
@@ -107,8 +111,13 @@ impl SshTerminalSession {
             known_hosts,
             size,
             TerminalOptions::default(),
+            terminal_staging,
         )
     }
+}
+
+fn test_staging() -> StreamStagingBudget {
+    StreamStagingBudget::with_limit(64 * 1024 * 1024)
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +407,7 @@ fn password_mode_accepts_keyboard_interactive_password_and_empty_round() {
             Arc::new(AcceptAll),
             known_hosts_in(&dir),
             default_size(),
+            test_staging(),
         )
         .expect("spawn session");
         if password == "test-password" {
@@ -434,6 +444,7 @@ fn ssh_password_live_device() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn session");
     wait_for_connected(&session, Duration::from_secs(10));
@@ -466,6 +477,7 @@ fn ssh_password_auth_success_and_echo_round_trip() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -506,6 +518,7 @@ fn approved_address_dials_without_resolving_hostname_and_keeps_host_identity() {
         verifier.clone(),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("start explicitly approved connection");
     wait_for_connected(&session, Duration::from_secs(5));
@@ -534,6 +547,7 @@ fn ssh_password_auth_failure_surfaces_failed_status() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -573,6 +587,7 @@ fn ssh_publickey_auth_success() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -600,6 +615,7 @@ fn ssh_publickey_auth_wrong_key_surfaces_failed_status() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -640,6 +656,7 @@ fn ssh_kbd_interactive_single_round_success() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -676,6 +693,7 @@ fn ssh_kbd_interactive_wrong_answer_surfaces_failed_status() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -718,6 +736,7 @@ fn ssh_kbd_interactive_multi_prompt_round_success() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -755,6 +774,7 @@ fn ssh_kbd_interactive_round_trips_ordered_answers_through_router() {
         router.host_key_verifier(),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn SSH session");
 
@@ -822,6 +842,7 @@ fn ssh_kbd_interactive_two_rounds_success() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -869,6 +890,7 @@ fn ssh_kbd_interactive_empty_challenge_round_fails_soft() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -907,6 +929,7 @@ fn ssh_kbd_interactive_handler_abort_surfaces_failed_status() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -961,6 +984,7 @@ fn ssh_credential_password_auth_success_via_keychain() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1005,6 +1029,7 @@ fn ssh_credential_key_material_auth_success_via_keychain() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1053,6 +1078,7 @@ fn ssh_host_key_unknown_accept_stores_via_full_connect() {
         verifier.clone(),
         KnownHosts::with_paths(known_hosts_path.clone(), None),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1082,6 +1108,7 @@ fn ssh_host_trust_accepts_through_owned_challenge_router() {
         router.host_key_verifier(),
         KnownHosts::with_paths(known_hosts_path.clone(), None),
         default_size(),
+        test_staging(),
     )
     .expect("spawn SSH session");
     let challenge = next_router_challenge(&router, Duration::from_secs(5));
@@ -1120,6 +1147,7 @@ fn ssh_host_key_unknown_reject_aborts_connection() {
         verifier.clone(),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1153,6 +1181,7 @@ fn ssh_host_trust_rejects_through_owned_challenge_router() {
         router.host_key_verifier(),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn SSH session");
 
@@ -1187,6 +1216,7 @@ fn cancellation_handle_and_router_close_wake_blocked_ssh_host_challenge() {
         router.host_key_verifier(),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn SSH session");
 
@@ -1232,6 +1262,7 @@ fn ssh_host_key_mismatch_prompts_verifier_over_full_connect() {
         verifier.clone(),
         KnownHosts::with_paths(known_hosts_path, None),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1269,6 +1300,7 @@ fn ssh_clean_disconnect_after_client_shutdown() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1302,6 +1334,7 @@ fn ssh_server_side_abrupt_close_never_panics() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1356,6 +1389,7 @@ fn ssh_connect_refused_surfaces_failed_no_panic() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session (connect failure is async)");
 
@@ -1378,6 +1412,7 @@ fn ssh_garbage_banner_fails_soft_no_panic() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1402,6 +1437,7 @@ fn ssh_truncated_connection_fails_soft_no_panic() {
         Arc::new(AcceptAll),
         known_hosts_in(&dir),
         default_size(),
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1525,6 +1561,7 @@ fn ssh_publickey_runs_mark42_over_real_sshd() {
         Arc::new(AcceptAll),
         known_hosts,
         TerminalSize { rows: 24, cols: 80 },
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1649,6 +1686,7 @@ fn ssh_publickey_rsa_authenticates_when_server_requires_sha2() {
         Arc::new(AcceptAll),
         known_hosts,
         TerminalSize { rows: 24, cols: 80 },
+        test_staging(),
     )
     .expect("spawn ssh session");
 
@@ -1719,9 +1757,15 @@ fn ssh_publickey_rsa_live_host_requiring_sha2() {
         passphrase: None,
     };
 
-    let session =
-        SshTerminalSession::connect(&cfg, auth, Arc::new(AcceptAll), known_hosts, default_size())
-            .expect("spawn ssh session");
+    let session = SshTerminalSession::connect(
+        &cfg,
+        auth,
+        Arc::new(AcceptAll),
+        known_hosts,
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
 
     wait_for_connected(&session, Duration::from_secs(15));
 

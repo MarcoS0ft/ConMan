@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use cm_core::terminal::{GridSnapshot, Key, KeyEvent, KeyModifiers, TerminalSize};
 use cm_core::{
-    AdmissionResult, Session, SessionCommand, SessionInput, SessionNetworkTarget, TelnetSettings,
-    TerminalOptions,
+    AdmissionResult, Session, SessionCommand, SessionInput, SessionNetworkTarget,
+    StreamStagingBudget, TelnetSettings, TerminalOptions,
 };
 use cm_session::{
     SessionStatus, TelnetTerminalSession as RealTelnetTerminalSession, TerminalSession,
@@ -51,14 +51,20 @@ impl TelnetTerminalSession {
     fn connect(
         settings: &TelnetSettings,
         size: TerminalSize,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<RealTelnetTerminalSession, cm_session::TelnetError> {
         RealTelnetTerminalSession::connect(
             settings,
             SessionNetworkTarget::NativeResolution,
             size,
             TerminalOptions::default(),
+            terminal_staging,
         )
     }
+}
+
+fn test_staging() -> StreamStagingBudget {
+    StreamStagingBudget::with_limit(64 * 1024 * 1024)
 }
 
 const IAC: u8 = 255;
@@ -247,7 +253,8 @@ fn negotiation_render_input_terminal_type_naws_and_eof() {
         // Drop the socket: client must classify clean EOF as Disconnected.
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     wait_for_connected(&session);
     wait_for_text(&session, "LOOPBACK_OK");
 
@@ -284,7 +291,8 @@ fn connection_refusal_surfaces_failed_status() {
     let port = listener.local_addr().expect("listener address").port();
     drop(listener);
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     match wait_for_terminal_status(&session) {
         SessionStatus::Failed(reason) => assert!(reason.contains("connect failed")),
         status => panic!("expected failed connection, got {status:?}"),
@@ -308,7 +316,8 @@ fn oversized_subnegotiation_fails_soft() {
             .expect("write oversized subnegotiation");
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     match wait_for_terminal_status(&session) {
         SessionStatus::Failed(reason) => assert!(reason.contains("protocol error")),
         status => panic!("expected protocol failure, got {status:?}"),
@@ -329,7 +338,8 @@ fn shutdown_while_connected_joins_promptly() {
         assert_eq!(stream.read(&mut byte).expect("wait for client close"), 0);
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     wait_for_connected(&session);
     let started = Instant::now();
     session.shutdown();
@@ -359,7 +369,8 @@ fn shutdown_interrupts_blocked_socket_write() {
         drop(stream);
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     wait_for_connected(&session);
     ready_rx
         .recv_timeout(Duration::from_secs(1))
@@ -431,7 +442,8 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
         reply_tx.send(responses).expect("send VT responses");
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     wait_for_connected(&session);
     wait_for_text(&session, "FINAL_LIVENESS_MARKER");
     let responses = reply_rx
@@ -468,7 +480,8 @@ fn hostile_vt_query_saturation_shutdown_remains_prompt() {
         close_rx.recv().expect("keep peer open through shutdown");
     });
 
-    let session = TelnetTerminalSession::connect(&settings(port), size()).expect("start session");
+    let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+        .expect("start session");
     wait_for_connected(&session);
     ready_rx
         .recv_timeout(Duration::from_secs(1))
@@ -560,7 +573,8 @@ fn telnet_live_authorized_smoke() {
     }
 
     for attempt in 0..2 {
-        let session = TelnetTerminalSession::connect(&cfg, size()).expect("start live TELNET");
+        let session = TelnetTerminalSession::connect(&cfg, size(), test_staging())
+            .expect("start live TELNET");
         wait_for_connected(&session);
         login(&session, &username, &password, timeout);
 
@@ -609,7 +623,8 @@ fn telnet_live_reconnects_after_explicit_shutdown() {
     let cfg = TelnetSettings { host, port };
 
     for _ in 0..2 {
-        let session = TelnetTerminalSession::connect(&cfg, size()).expect("start live TELNET");
+        let session = TelnetTerminalSession::connect(&cfg, size(), test_staging())
+            .expect("start live TELNET");
         wait_for_connected(&session);
         session.send_key(KeyEvent {
             key: Key::Enter,

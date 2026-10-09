@@ -167,6 +167,15 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
             }
             ui.set_session_status(SharedString::from("error"));
         }
+        SessionStatus::ResourceLimit => {
+            ui.set_overlay_connecting(false);
+            ui.set_overlay_error(true);
+            ui.set_launchpad_open(false);
+            ui.set_error_is_failure(true);
+            ui.set_error_reason(SharedString::from("Terminal resource limit exceeded"));
+            ui.set_error_detail(SharedString::default());
+            ui.set_session_status(SharedString::from("error"));
+        }
         SessionStatus::Disconnected => {
             // #3: a clean disconnect is not a failure - neutral
             // "Session ended" framing (see `error_is_failure`'s doc comment,
@@ -215,6 +224,7 @@ mod tests {
             (SessionStatus::Connecting, "connecting"),
             (SessionStatus::Connected, "connected"),
             (SessionStatus::Failed("test".into()), "error"),
+            (SessionStatus::ResourceLimit, "error"),
             (SessionStatus::Disconnected, "disconnected"),
             (
                 SessionStatus::Exited(ExitStatus {
@@ -225,12 +235,7 @@ mod tests {
             ),
         ];
         for (status, expected_dot) in cases {
-            let dot = match &status {
-                SessionStatus::Connecting => "connecting",
-                SessionStatus::Connected => "connected",
-                SessionStatus::Failed(_) => "error",
-                SessionStatus::Disconnected | SessionStatus::Exited(_) => "disconnected",
-            };
+            let dot = super::super::session_status_dot(&status);
             assert_eq!(dot, expected_dot, "status {status:?} -> dot {dot}");
         }
     }

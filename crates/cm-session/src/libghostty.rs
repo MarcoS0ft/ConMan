@@ -35,6 +35,7 @@ const NOMINAL_CELL_PX_H: u32 = 16;
 /// Grapheme-cluster scratch buffer length. 16 codepoints comfortably covers a
 /// base char plus combining marks / ZWJ emoji sequences.
 const GRAPHEME_BUF_LEN: usize = 16;
+const MAX_GRAPHEME_UTF8_BYTES: usize = GRAPHEME_BUF_LEN * 4;
 
 /// libghostty's C option is documented by the Rust wrapper as a line count,
 /// but Ghostty's backing screen interprets it as a byte budget. There is no
@@ -142,7 +143,14 @@ impl LibghosttyEngine {
 
         let mut buf = ['\0'; GRAPHEME_BUF_LEN];
         let grapheme = match grid.graphemes(&mut buf) {
-            Ok(n) => buf[..n].iter().collect::<String>(),
+            Ok(n) => {
+                let utf8_len = buf[..n].iter().map(|ch| ch.len_utf8()).sum();
+                let mut text = String::with_capacity(utf8_len);
+                for ch in &buf[..n] {
+                    text.push(*ch);
+                }
+                text
+            }
             Err(_) => String::new(),
         };
 
@@ -227,6 +235,16 @@ impl LibghosttyEngine {
 }
 
 impl TerminalEngine for LibghosttyEngine {
+    fn snapshot_allocation_upper_bound(&self) -> Option<usize> {
+        std::mem::size_of::<GridSnapshot>()
+            .checked_add(2 * std::mem::size_of::<usize>())?
+            .checked_add(
+                self.size
+                    .cell_count()
+                    .checked_mul(std::mem::size_of::<Cell>() + MAX_GRAPHEME_UTF8_BYTES)?,
+            )
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
         // vt_write never fails and never panics on malformed input.
         let mut responses = self.responses.borrow_mut();
@@ -757,6 +775,31 @@ mod tests {
         assert_eq!(s.scroll_offset, 0);
         assert_eq!(cell_at(&s, 0, 0).grapheme, "h");
         assert!(s.cursor.visible);
+    }
+
+    #[test]
+    fn snapshot_allocation_bound_covers_current_grid_after_rejected_resize() {
+        let mut e = engine(4, 10);
+        let original_size = e.size;
+        e.resize(TerminalSize { rows: 0, cols: 0 });
+        let snapshot = e.snapshot(0);
+        assert_eq!(snapshot.size, original_size);
+
+        let actual_capacity = std::mem::size_of::<GridSnapshot>()
+            + 2 * std::mem::size_of::<usize>()
+            + snapshot.cells.capacity() * std::mem::size_of::<Cell>()
+            + snapshot
+                .cells
+                .iter()
+                .map(|cell| cell.grapheme.capacity())
+                .sum::<usize>();
+        let bound = e
+            .snapshot_allocation_upper_bound()
+            .expect("current grid has a bounded allocation");
+        assert!(
+            actual_capacity <= bound,
+            "actual snapshot capacity {actual_capacity} exceeds preallocation bound {bound}"
+        );
     }
 
     #[test]

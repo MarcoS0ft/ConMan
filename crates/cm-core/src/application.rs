@@ -70,6 +70,15 @@ pub enum SessionCancelError {
     #[error("application service is stopping")]
     ServiceStopping,
 }
+
+/// Failure from a nonblocking request to refresh one session surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SessionResyncError {
+    #[error("session was not found")]
+    NotFound,
+    #[error("application service is stopping")]
+    ServiceStopping,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreviewId(pub u64);
 
@@ -700,13 +709,22 @@ impl NotificationBudget {
         })?;
         if let Some(credit) = &source_credit {
             let Some(budget) = &self.stream_staging_budget else {
-                return Err(NotificationError::ResourceLimit);
+                return Err(critical_overflow_for(&notification).map_or(
+                    NotificationError::ResourceLimit,
+                    NotificationError::CriticalOverflow,
+                ));
             };
             let Some((_, allocation_bytes)) = allocation else {
-                return Err(NotificationError::ResourceLimit);
+                return Err(critical_overflow_for(&notification).map_or(
+                    NotificationError::ResourceLimit,
+                    NotificationError::CriticalOverflow,
+                ));
             };
             if !credit.belongs_to(budget) || credit.bytes() < allocation_bytes {
-                return Err(NotificationError::ResourceLimit);
+                return Err(critical_overflow_for(&notification).map_or(
+                    NotificationError::ResourceLimit,
+                    NotificationError::CriticalOverflow,
+                ));
             }
         }
         let mut state = self
@@ -988,6 +1006,14 @@ pub trait ApplicationDeliverySource {
         session_id: SessionId,
         session_generation: u64,
     ) -> Result<(), SessionCancelError>;
+
+    /// Request a fresh full surface for one exact active generation. This is
+    /// nonblocking and uses the existing bounded owner signal lane.
+    fn request_surface_resync(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Result<(), SessionResyncError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2341,7 +2367,11 @@ mod tests {
             wrong_budget
                 .prepare_staged_surface(SessionId(8), 3, surface.clone())
                 .unwrap_err(),
-            NotificationError::ResourceLimit,
+            NotificationError::CriticalOverflow(CriticalOverflow {
+                session_id: SessionId(8),
+                generation: 3,
+                action: OverflowAction::ResyncSurface,
+            }),
             "a different path ledger must not accept this source credit",
         );
         // The rejected receipt consumed and dropped its clone, while this
@@ -2387,10 +2417,35 @@ mod tests {
             budget
                 .prepare_staged_surface(SessionId(10), 5, StagedArc::new(empty_grid(), credit))
                 .unwrap_err(),
-            NotificationError::ResourceLimit,
+            NotificationError::CriticalOverflow(CriticalOverflow {
+                session_id: SessionId(10),
+                generation: 5,
+                action: OverflowAction::ResyncSurface,
+            }),
         );
         assert_eq!(budget.retained_records(), 0);
         assert_eq!(budget.retained_bytes(), baseline);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_surface_path_exhaustion_returns_generation_scoped_resync() {
+        let backing_bytes = empty_grid_allocation_bytes();
+        let path = StreamStagingBudget::with_limit(backing_bytes);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let credit = path.try_reserve(backing_bytes).unwrap().commit();
+
+        assert_eq!(
+            budget
+                .prepare_staged_surface(SessionId(11), 6, StagedArc::new(empty_grid(), credit))
+                .unwrap_err(),
+            NotificationError::CriticalOverflow(CriticalOverflow {
+                session_id: SessionId(11),
+                generation: 6,
+                action: OverflowAction::ResyncSurface,
+            }),
+        );
+        assert_eq!(budget.retained_records(), 0);
         assert_eq!(path.used_bytes(), 0);
     }
 

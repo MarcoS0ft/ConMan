@@ -164,7 +164,7 @@ fn harness_with_services(
     let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = sqlite.clone();
     let app_state: Arc<dyn AppStateRepository> = sqlite;
     let config_store: Arc<dyn AppConfigStore> = Arc::new(MemoryConfigStore::default());
-    let provider = MockSessionProvider::new();
+    let provider = MockSessionProvider::new(test_terminal_staging_budget());
     let config = AppConfig {
         repo: repo.clone(),
         import_repo,
@@ -197,6 +197,11 @@ fn harness_with_services(
         .window()
         .set_size(slint::LogicalSize::new(1600.0, 1200.0));
     (harness, repo, provider)
+}
+
+/// Finite per-harness ledger for explicitly staged terminal snapshot fixtures.
+pub(crate) fn test_terminal_staging_budget() -> cm_core::StreamStagingBudget {
+    cm_core::StreamStagingBudget::with_limit(16 * 1024 * 1024)
 }
 
 /// Builds an `AgentModeConfig` with a permanently-elevated

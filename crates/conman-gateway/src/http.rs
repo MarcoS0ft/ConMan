@@ -885,13 +885,30 @@ async fn websocket_session(
                                 if let Some(pending) = terminal_transfers.remove(&transfer_id) {
                                     let mut terminal = state.terminal_stream.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let Ok(recovery) = terminal.peer_transfer_cancelled(&pending.key, &transfer_id) else { break; };
-                                    let _ = terminal.unregister(&pending.key);
-                                    if recovery.is_some() {
-                                        // Resync/cancel remains fail-closed until the actor
-                                        // exposes a dedicated surface-resync admission. Closing
-                                        // this exact owner socket triggers the real session cancel.
-                                        break;
+                                    let recovery = terminal.peer_transfer_cancelled(&pending.key, &transfer_id);
+                                    let Ok(recovery) = recovery else { break; };
+                                    if let Some(recovery) = recovery {
+                                        match recovery {
+                                            crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface { session_id, generation } => {
+                                                if notification_owner.is_none_or(|owner| {
+                                                    !request_terminal_session_refresh(&state, owner, session_id, generation)
+                                                }) {
+                                                    break;
+                                                }
+                                            }
+                                            crate::streaming::terminal::TerminalRecoveryAction::CancelSession { session_id, generation } => {
+                                                if notification_owner.is_none_or(|owner| {
+                                                    !request_terminal_session_cancel(&state, owner, session_id, generation)
+                                                }) {
+                                                    break;
+                                                }
+                                            }
+                                            crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer { .. } => break,
+                                        }
+                                    }
+                                    if terminal.unregister(&pending.key).is_ok() {
+                                        // The producer entry is gone only after its exact transfer
+                                        // permit was validated as released above.
                                     }
                                 }
                             }
@@ -1571,26 +1588,58 @@ async fn service_terminal_tick(
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
 ) -> bool {
-    if owner.is_some_and(|owner| {
-        state
-            .terminal_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .has_pending_cancel_for_owner(owner)
-    }) {
-        return false;
-    }
-    let timed_out = !state
-        .terminal_stream
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .timeouts(std::time::Instant::now())
-        .is_empty();
-    if timed_out {
-        // The transfer registry owns exact permit release on connection close.
-        // The bridge observes the dropped writer and cancels the matching Core
-        // generations through its nonblocking lifecycle port.
-        return false;
+    if let Some(owner) = owner {
+        let actions = {
+            let mut terminal = state
+                .terminal_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = terminal.timeouts_for_owner(owner, std::time::Instant::now());
+            actions.extend(terminal.pending_cancellations_for_owner(owner));
+            actions
+        };
+        for action in actions {
+            match action {
+                crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer {
+                    key,
+                    transfer_id,
+                } => {
+                    let needs_send = pending
+                        .get(&transfer_id)
+                        .is_some_and(|transfer| transfer.key == key);
+                    if needs_send
+                        && !send_terminal_cancel(
+                            socket,
+                            state,
+                            transfer_socket,
+                            pending,
+                            send_order,
+                            &key,
+                            &transfer_id,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface {
+                    session_id,
+                    generation,
+                } => {
+                    if !request_terminal_session_refresh(state, owner, session_id, generation) {
+                        return false;
+                    }
+                }
+                crate::streaming::terminal::TerminalRecoveryAction::CancelSession {
+                    session_id,
+                    generation,
+                } => {
+                    if !request_terminal_session_cancel(state, owner, session_id, generation) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     if let Some(owner) = owner
         && !send_terminal_announcement(socket, state, transfer_socket, owner, pending, send_order)
@@ -1696,6 +1745,158 @@ async fn send_terminal_announcement(
         },
     );
     send_order.push_back(announcement.transfer_id);
+    true
+}
+
+fn request_terminal_session_cancel(
+    state: &HttpState,
+    owner: SessionOwner,
+    session_id: cm_core::application::SessionId,
+    generation: u64,
+) -> bool {
+    let auth_session = AuthSessionId::from_uuid(owner.auth_session_id);
+    if !state.auth.is_session_active(auth_session)
+        || state
+            .lease
+            .validate_dispatch(auth_session, owner.socket_instance, owner.lease_generation)
+            .is_err()
+    {
+        return true;
+    }
+    match state
+        .bridge
+        .request_session_cancel(owner, session_id, generation)
+    {
+        Ok(()) => true,
+        Err(crate::application_bridge::SessionCancelRequestError::StaleBinding) => true,
+        Err(crate::application_bridge::SessionCancelRequestError::Capacity) => false,
+    }
+}
+
+fn request_terminal_session_refresh(
+    state: &HttpState,
+    owner: SessionOwner,
+    session_id: cm_core::application::SessionId,
+    generation: u64,
+) -> bool {
+    let auth_session = AuthSessionId::from_uuid(owner.auth_session_id);
+    if !state.auth.is_session_active(auth_session)
+        || state
+            .lease
+            .validate_dispatch(auth_session, owner.socket_instance, owner.lease_generation)
+            .is_err()
+    {
+        return true;
+    }
+    match state
+        .bridge
+        .request_session_refresh(owner, session_id, generation)
+    {
+        Ok(()) => true,
+        Err(crate::application_bridge::SessionCancelRequestError::StaleBinding) => true,
+        Err(crate::application_bridge::SessionCancelRequestError::Capacity) => false,
+    }
+}
+
+async fn send_terminal_cancel(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+    key: &TerminalSessionKey,
+    transfer_id: &CanonicalUuid,
+) -> bool {
+    if !pending
+        .get(transfer_id)
+        .is_some_and(|transfer| transfer.key == *key)
+    {
+        return false;
+    }
+    let record = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match transfers.prepare_cancel(
+            transfer_socket,
+            transfer_id.clone(),
+            TransferDirection::GatewayToBrowser,
+        ) {
+            Ok(record) => {
+                let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
+                (record, bytes)
+            }
+            Err(_) => return false,
+        }
+    };
+    let (record, bytes) = record;
+    if socket.send(Message::Binary(bytes)).await.is_err() {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    settle_sent_terminal_cancel(
+        &state.transfers,
+        &state.terminal_stream,
+        record,
+        monotonic_ms(),
+        pending,
+        send_order,
+        key,
+        transfer_id,
+    )
+}
+
+/// Commit a locally sent CANCEL across the transfer registry and its terminal
+/// producer. The WebSocket path calls this only after `send().await` succeeds.
+/// Keeping the post-send transition shared lets tests exercise the exact
+/// settlement path without synthesizing a peer confirmation.
+// These are the exact bounded owners and transfer identity required to settle
+// the record and remove only its corresponding queue entry.
+#[allow(clippy::too_many_arguments)]
+fn settle_sent_terminal_cancel(
+    transfers: &Arc<Mutex<TransferRegistry>>,
+    terminal_stream: &Arc<Mutex<TerminalStreamRegistry>>,
+    record: cm_web_protocol::PreparedTransferRecord,
+    now_ms: u64,
+    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+    key: &TerminalSessionKey,
+    transfer_id: &CanonicalUuid,
+) -> bool {
+    if !pending
+        .get(transfer_id)
+        .is_some_and(|transfer| transfer.key == *key)
+    {
+        return false;
+    }
+    if transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, now_ms)
+        .is_err()
+    {
+        return false;
+    }
+    // The registry has now released this exact permit; settle the producer side
+    // immediately instead of waiting for a peer record for the locally sent CANCEL.
+    let settled = terminal_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .transfer_cancelled(key, transfer_id);
+    if settled.is_err() {
+        return false;
+    }
+    let _ = terminal_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unregister(key);
+    pending.remove(transfer_id);
+    send_order.retain(|queued| queued != transfer_id);
     true
 }
 
@@ -1927,7 +2128,15 @@ mod authority_tests {
     use super::*;
     use cm_core::application::{
         Application, ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationMailbox,
-        SessionCancelError, SessionId, SessionRetirement, SubmitError,
+        NotificationBudget, SessionCancelError, SessionId, SessionRetirement, SubmitError,
+    };
+    use cm_core::{
+        AppNotification, Cell, CursorShape, CursorState, GridSnapshot, StreamStagingBudget,
+        TerminalSize,
+    };
+    use cm_web_protocol::{
+        BinaryRecordHeader, TransferEndpoint, TransferPayload, TransferSessionBinding,
+        TransferSocketContext,
     };
     use std::{
         cell::RefCell,
@@ -1977,6 +2186,14 @@ mod authority_tests {
         ) -> Result<(), SessionCancelError> {
             Err(SessionCancelError::NotFound)
         }
+
+        fn request_surface_resync(
+            &self,
+            _session_id: SessionId,
+            _session_generation: u64,
+        ) -> Result<(), cm_core::application::SessionResyncError> {
+            Err(cm_core::application::SessionResyncError::NotFound)
+        }
     }
 
     fn test_auth() -> AuthManager {
@@ -1992,6 +2209,376 @@ mod authority_tests {
             .unwrap()
             .to_string();
         AuthManager::new(crate::auth::PasswordVerifier::parse(&phc).unwrap())
+    }
+
+    #[test]
+    fn cancelling_one_terminal_transfer_preserves_sibling_permit_on_same_socket() {
+        let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
+        let epoch = uuid(100);
+        let first_id = uuid(101);
+        let second_id = uuid(102);
+        let mut transfers = TransferRegistry::new();
+        let socket = transfers
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch.clone(),
+                lease_generation: 7,
+            })
+            .unwrap();
+        for (transfer_id, session) in [
+            (first_id.clone(), uuid(201)),
+            (second_id.clone(), uuid(202)),
+        ] {
+            transfers
+                .queue_outbound_owned(
+                    socket,
+                    TransferPermit {
+                        transfer_id,
+                        kind: TransferKindDto::TerminalSnapshot,
+                        direction: TransferDirection::GatewayToBrowser,
+                        consumer: TransferConsumer::TerminalSurface,
+                        request_id: None,
+                        lease_generation: 7,
+                        session: Some(TransferSessionBinding {
+                            session_id: session,
+                            generation: 1,
+                        }),
+                    },
+                    TransferPayload::new(vec![b'x']),
+                    0,
+                )
+                .unwrap();
+        }
+
+        let cancel = transfers
+            .prepare_cancel(
+                socket,
+                first_id.clone(),
+                TransferDirection::GatewayToBrowser,
+            )
+            .unwrap();
+        transfers.outbound_record_sent(cancel, 1).unwrap();
+        // A successfully sent local CANCEL settles only its own permit; it does not
+        // wait for a peer confirmation before another transfer can make progress.
+        assert_eq!(transfers.usage().live_permits, 1);
+
+        let data = transfers
+            .prepare_outbound_record(socket, second_id.clone())
+            .unwrap();
+        let header = cm_web_protocol::parse_binary_record(
+            transfers.outbound_record_bytes(&data),
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .header
+        .clone();
+        transfers.outbound_record_sent(data, 3).unwrap();
+        let ack = cm_web_protocol::encode_binary_record_header(
+            &BinaryRecordHeader {
+                kind: header.kind,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: epoch,
+                transfer_id: second_id,
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .unwrap();
+        let mut ack = ack.to_vec();
+        assert_eq!(
+            transfers
+                .receive_binary(socket, TransferDirection::BrowserToGateway, &mut ack, 4,)
+                .unwrap(),
+            TransferProgress::Acknowledged
+        );
+        assert_eq!(transfers.usage().live_permits, 0);
+    }
+
+    #[test]
+    fn late_ack_for_locally_cancelled_transfer_is_a_protocol_error() {
+        let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
+        let epoch = uuid(300);
+        let transfer_id = uuid(301);
+        let mut transfers = TransferRegistry::new();
+        let socket = transfers
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch.clone(),
+                lease_generation: 7,
+            })
+            .unwrap();
+        transfers
+            .queue_outbound_owned(
+                socket,
+                TransferPermit {
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::TerminalSnapshot,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::TerminalSurface,
+                    request_id: None,
+                    lease_generation: 7,
+                    session: Some(TransferSessionBinding {
+                        session_id: uuid(302),
+                        generation: 1,
+                    }),
+                },
+                TransferPayload::new(vec![b'x']),
+                0,
+            )
+            .unwrap();
+        let cancel = transfers
+            .prepare_cancel(
+                socket,
+                transfer_id.clone(),
+                TransferDirection::GatewayToBrowser,
+            )
+            .unwrap();
+        transfers.outbound_record_sent(cancel, 1).unwrap();
+        assert_eq!(transfers.usage().live_permits, 0);
+
+        let late_ack = cm_web_protocol::encode_binary_record_header(
+            &BinaryRecordHeader {
+                kind: TransferKindDto::TerminalSnapshot,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: epoch,
+                transfer_id,
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .unwrap();
+        let mut late_ack = late_ack.to_vec();
+        assert!(
+            transfers
+                .receive_binary(
+                    socket,
+                    TransferDirection::BrowserToGateway,
+                    &mut late_ack,
+                    2,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn closed_terminal_cancellation_settles_only_its_transfer_and_preserves_sibling() {
+        let uuid = |value| Uuid::from_u128(value);
+        let owner = SessionOwner {
+            auth_session_id: uuid(401),
+            socket_instance: 8,
+            lease_generation: 7,
+        };
+        let key = |wire_id, generation| TerminalSessionKey {
+            auth_session_id: owner.auth_session_id,
+            socket_instance: owner.socket_instance,
+            lease_generation: owner.lease_generation,
+            wire_session_id: CanonicalUuid(uuid(wire_id)),
+            session_generation: generation,
+        };
+        let first_key = key(402, 1);
+        let second_key = key(403, 1);
+        let first_session = SessionId(41);
+        let second_session = SessionId(42);
+        let first_id = CanonicalUuid(uuid(404));
+        let second_id = CanonicalUuid(uuid(405));
+        let staging = StreamStagingBudget::native_gateway();
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(staging)));
+        let transfers = Arc::new(Mutex::new(TransferRegistry::new()));
+        let transfer_socket = transfers
+            .lock()
+            .unwrap()
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: CanonicalUuid(uuid(406)),
+                lease_generation: owner.lease_generation,
+            })
+            .unwrap();
+
+        let grid = || GridSnapshot {
+            size: TerminalSize { rows: 1, cols: 1 },
+            cells: vec![Cell::default()],
+            cursor: CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        };
+        let mut pending = HashMap::new();
+        let mut send_order = VecDeque::new();
+        for (terminal_key, session, transfer_id) in [
+            (&first_key, first_session, &first_id),
+            (&second_key, second_session, &second_id),
+        ] {
+            terminal_stream
+                .lock()
+                .unwrap()
+                .register(terminal_key.clone(), session)
+                .unwrap();
+            let delivery = notifications
+                .prepare(AppNotification::TerminalSurface {
+                    session_id: session,
+                    session_generation: terminal_key.session_generation,
+                    surface: Arc::new(grid()),
+                })
+                .unwrap();
+            let announcement = {
+                let mut terminal = terminal_stream.lock().unwrap();
+                terminal
+                    .enqueue(terminal_key, transfer_id.clone(), delivery)
+                    .unwrap();
+                let announcement = terminal.next_announcement_for_owner(owner).unwrap();
+                terminal
+                    .announcement_sent(&announcement, std::time::Instant::now())
+                    .unwrap();
+                announcement
+            };
+            assert_eq!(announcement.key, *terminal_key);
+            let (payload_bytes, payload_credit) = terminal_stream
+                .lock()
+                .unwrap()
+                .take_transfer_payload(terminal_key, transfer_id)
+                .unwrap()
+                .into_parts();
+            transfers
+                .lock()
+                .unwrap()
+                .queue_outbound_owned(
+                    transfer_socket,
+                    TransferPermit {
+                        transfer_id: transfer_id.clone(),
+                        kind: TransferKindDto::TerminalSnapshot,
+                        direction: TransferDirection::GatewayToBrowser,
+                        consumer: TransferConsumer::TerminalSurface,
+                        request_id: None,
+                        lease_generation: owner.lease_generation,
+                        session: Some(TransferSessionBinding {
+                            session_id: terminal_key.wire_session_id.clone(),
+                            generation: terminal_key.session_generation,
+                        }),
+                    },
+                    TransferPayload::new_with_retention(payload_bytes, Box::new(payload_credit)),
+                    0,
+                )
+                .unwrap();
+            pending.insert(
+                transfer_id.clone(),
+                PendingTerminalTransfer {
+                    key: terminal_key.clone(),
+                    remaining_chunks: 1,
+                },
+            );
+            send_order.push_back(transfer_id.clone());
+        }
+
+        // Closing a queued producer slot marks exactly its transfer for the
+        // real owner-scoped cancellation poll.
+        terminal_stream.lock().unwrap().close(&first_key).unwrap();
+        let cancellations = terminal_stream
+            .lock()
+            .unwrap()
+            .pending_cancellations_for_owner(owner);
+        assert_eq!(
+            cancellations,
+            vec![
+                crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer {
+                    key: first_key.clone(),
+                    transfer_id: first_id.clone(),
+                }
+            ]
+        );
+        let cancel_record = transfers
+            .lock()
+            .unwrap()
+            .prepare_cancel(
+                transfer_socket,
+                first_id.clone(),
+                TransferDirection::GatewayToBrowser,
+            )
+            .unwrap();
+        // This is the production post-send settlement routine; the test does
+        // not fabricate a Browser CANCEL/ACK to confirm our local CANCEL.
+        assert!(settle_sent_terminal_cancel(
+            &transfers,
+            &terminal_stream,
+            cancel_record,
+            1,
+            &mut pending,
+            &mut send_order,
+            &first_key,
+            &first_id,
+        ));
+        assert!(!pending.contains_key(&first_id));
+        assert!(pending.contains_key(&second_id));
+        assert_eq!(send_order, VecDeque::from([second_id.clone()]));
+        assert_eq!(transfers.lock().unwrap().usage().live_permits, 1);
+
+        let (sibling_header, sibling_record) = {
+            let mut transfers = transfers.lock().unwrap();
+            let record = transfers
+                .prepare_outbound_record(transfer_socket, second_id.clone())
+                .unwrap();
+            let header = cm_web_protocol::parse_binary_record(
+                transfers.outbound_record_bytes(&record),
+                TransferDirection::GatewayToBrowser,
+            )
+            .unwrap()
+            .header
+            .clone();
+            (header, record)
+        };
+        transfers
+            .lock()
+            .unwrap()
+            .outbound_record_sent(sibling_record, 2)
+            .unwrap();
+        let ack = cm_web_protocol::encode_binary_record_header(
+            &BinaryRecordHeader {
+                kind: sibling_header.kind,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: CanonicalUuid(uuid(406)),
+                transfer_id: second_id.clone(),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .unwrap();
+        let mut ack = ack.to_vec();
+        assert_eq!(
+            transfers
+                .lock()
+                .unwrap()
+                .receive_binary(
+                    transfer_socket,
+                    TransferDirection::BrowserToGateway,
+                    &mut ack,
+                    3,
+                )
+                .unwrap(),
+            TransferProgress::Acknowledged
+        );
+        terminal_stream
+            .lock()
+            .unwrap()
+            .acknowledged(&second_key, &second_id)
+            .unwrap();
+        assert_eq!(transfers.lock().unwrap().usage().live_permits, 0);
     }
 
     #[tokio::test]

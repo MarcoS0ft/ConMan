@@ -150,7 +150,7 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
     };
     let target = tab.search.target_pane();
     if target == 0 {
-        let Some(last) = tab.last.as_ref() else {
+        let Some(last) = tab.last.as_deref() else {
             return;
         };
         let offset = offset_to_show_row(last.scrollback_len, target_row);
@@ -159,7 +159,7 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
         let Some(pane) = tab.extra_panes.get(target - 1) else {
             return;
         };
-        let Some(last) = pane.last.as_ref() else {
+        let Some(last) = pane.last.as_deref() else {
             return;
         };
         let offset = offset_to_show_row(last.scrollback_len, target_row);
@@ -481,7 +481,9 @@ mod tests {
     }
     impl NoopSession {
         fn new() -> Self {
-            let (_tx, rx) = cm_core::latest::latest_channel();
+            let (_tx, rx) = cm_core::latest::latest_channel::<
+                cm_core::StagedArc<cm_core::terminal::GridSnapshot>,
+            >();
             Self {
                 surface: cm_session::Surface::TerminalGrid(rx),
                 cancellation: cm_core::SessionCancelHandle::new(|| {}),

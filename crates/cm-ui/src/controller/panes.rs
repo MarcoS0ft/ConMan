@@ -386,7 +386,7 @@ fn build_pane_cells(
                 .then(|| {
                     tab.extra_panes
                         .get(ep_idx)
-                        .and_then(|pane| pane.last.as_ref())
+                        .and_then(|pane| pane.last.as_deref())
                         .map(|snap| sessions::visible_search_highlights(&tab.search, snap))
                 })
                 .flatten()
@@ -429,7 +429,7 @@ fn build_pane_cells(
         // Latest scrollback viewport for this pane's overlay scrollbar
         // (`None` before the first snapshot / for RDP panes → zeros hide it).
         let (scrollback_len, scroll_offset, view_rows) = if rect.pane == 0 {
-            tab.last.as_ref().map_or((0, 0, 0), |snap| {
+            tab.last.as_deref().map_or((0, 0, 0), |snap| {
                 (
                     snap.scrollback_len as i32,
                     snap.scroll_offset as i32,
@@ -439,7 +439,7 @@ fn build_pane_cells(
         } else {
             tab.extra_panes
                 .get(rect.pane - 1)
-                .and_then(|ep| ep.last.as_ref())
+                .and_then(|ep| ep.last.as_deref())
                 .map_or((0, 0, 0), |snap| {
                     (
                         snap.scrollback_len as i32,
@@ -1604,7 +1604,9 @@ pub(super) fn do_close_pane(
         if detach
             && !matches!(
                 ep.session.status(),
-                SessionStatus::Exited(_) | SessionStatus::Failed(_)
+                SessionStatus::Exited(_)
+                    | SessionStatus::Failed(_)
+                    | SessionStatus::ResourceLimit
             )
         {
             st.detached.push(DetachedEntry {
@@ -1696,11 +1698,7 @@ pub(super) fn reattach_session(
         scale,
         util::terminal_theme_for(ui),
     );
-    let status_dot = match session.status() {
-        SessionStatus::Connected => "connected",
-        SessionStatus::Connecting => "connecting",
-        _ => "disconnected",
-    };
+    let status_dot = super::session_status_dot(&session.status());
     let initial_status: &'static str = status_dot;
     {
         let mut st = state.borrow_mut();
@@ -1812,7 +1810,7 @@ mod tests {
         }
 
         fn new_with_resize_sink() -> RecordingSessionParts {
-            let (_tx, rx) = cm_core::latest::latest_channel::<GridSnapshot>();
+            let (_tx, rx) = cm_core::latest::latest_channel::<cm_core::StagedArc<GridSnapshot>>();
             let sent = Arc::new(Mutex::new(Vec::new()));
             let resized = Arc::new(Mutex::new(Vec::new()));
             (
@@ -1862,6 +1860,9 @@ mod tests {
                     .unwrap()
                     .push(TerminalSize { cols, rows }),
                 cm_core::SessionCommand::ResizePixels { .. } => {}
+                // Surface refresh is a transport-side lifecycle command;
+                // this recording UI fake has no surface producer to refresh.
+                cm_core::SessionCommand::RefreshSurface => {}
             }
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         }

@@ -176,12 +176,9 @@ fn status_for(st: &State, conn_id: i64) -> &'static str {
         .tabs
         .iter()
         .find(|t| t.origin_connection_id == Some(cm_core::ConnectionId::new(conn_id)));
-    match tab.map(|t| t.session.status()) {
-        Some(cm_session::SessionStatus::Connecting) => "connecting",
-        Some(cm_session::SessionStatus::Connected) => "connected",
-        Some(cm_session::SessionStatus::Failed(_)) => "error",
-        Some(cm_session::SessionStatus::Disconnected | cm_session::SessionStatus::Exited(_))
-        | None => "disconnected",
+    match tab {
+        Some(tab) => super::session_status_dot(&tab.session.status()),
+        None => "disconnected",
     }
 }
 

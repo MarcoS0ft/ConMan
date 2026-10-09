@@ -49,7 +49,7 @@ use std::sync::mpsc::Receiver;
 
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, AppStateRepository, AppStateService,
-    LoadedAppSettings, SettingsService,
+    LoadedAppSettings, SettingsService, StreamStagingBudget,
 };
 use cm_platform::app_log_dir;
 use cm_platform::single_instance::{self, AcquireOutcome, InstanceIdentity};
@@ -574,9 +574,11 @@ fn build_config(
             .ok_or(cm_platform::PlatformError::NoDataDir)?
             .join("conman/cert_trust.json"),
     );
+    let terminal_staging = StreamStagingBudget::native_gateway();
     let session_provider: Arc<dyn cm_core::SessionProvider> = Arc::new(SessionProviderImpl::new(
         provider_clipboard_root,
         trust_store_paths,
+        terminal_staging,
     ));
 
     Ok(AppConfig {

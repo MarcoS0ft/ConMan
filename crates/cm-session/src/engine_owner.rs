@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use cm_core::TerminalOptions;
 #[cfg(test)]
 use cm_core::terminal::KeyEvent;
 use cm_core::terminal::{GridSnapshot, Key, TerminalEngine, TerminalSize};
+use cm_core::{StagedArc, StreamStagingBudget, TerminalOptions};
 
 use crate::admission::{AdmissionConsumer, AdmittedCommand};
 use crate::libghostty::{EngineError, LibghosttyEngine};
@@ -140,9 +140,9 @@ pub(crate) trait Transport: Send {
     /// Propagate a grid resize to the transport (PTY `set_size` / SSH
     /// `window_change`). The engine itself is resized by the owner loop.
     fn resize(&mut self, size: TerminalSize);
-    /// Report a bounded terminal callback overflow before any partial response
-    /// is written to the remote peer.
-    fn response_limit_exceeded(&mut self) {}
+    /// Report a terminal resource failure that prevents complete surface
+    /// delivery, including bounded engine responses or snapshot staging.
+    fn resource_limit_exceeded(&mut self) {}
 }
 
 fn write_paste<T: Transport>(transport: &mut T, bytes: &[u8], bracketed: bool) {
@@ -162,13 +162,44 @@ fn write_paste<T: Transport>(transport: &mut T, bytes: &[u8], bracketed: bool) {
 /// Transport-neutral snapshot delivery through a replaceable latest slot.
 pub(crate) trait SnapshotSink {
     /// Returns `false` only when the consumer has disconnected.
-    fn send_snapshot(&self, snapshot: GridSnapshot) -> bool;
+    fn send_snapshot(&self, snapshot: StagedArc<GridSnapshot>) -> bool;
 }
 
-impl SnapshotSink for LatestSender<GridSnapshot> {
-    fn send_snapshot(&self, snapshot: GridSnapshot) -> bool {
+impl SnapshotSink for LatestSender<StagedArc<GridSnapshot>> {
+    fn send_snapshot(&self, snapshot: StagedArc<GridSnapshot>) -> bool {
         self.publish(snapshot).is_ok()
     }
+}
+
+fn snapshot_owned_capacity(snapshot: &GridSnapshot) -> Option<usize> {
+    let mut bytes = std::mem::size_of::<GridSnapshot>()
+        .checked_add(2 * std::mem::size_of::<usize>())?
+        .checked_add(
+            snapshot
+                .cells
+                .capacity()
+                .checked_mul(std::mem::size_of::<cm_core::terminal::Cell>())?,
+        )?;
+    for cell in &snapshot.cells {
+        bytes = bytes.checked_add(cell.grapheme.capacity())?;
+    }
+    Some(bytes)
+}
+
+fn staged_snapshot(
+    engine: &LibghosttyEngine,
+    scroll_offset: u32,
+    staging: &StreamStagingBudget,
+) -> Option<StagedArc<GridSnapshot>> {
+    let bound = engine.snapshot_allocation_upper_bound()?;
+    let mut reservation = staging.try_reserve(bound).ok()?;
+    let snapshot = engine.snapshot(scroll_offset);
+    let actual_capacity = snapshot_owned_capacity(&snapshot)?;
+    if actual_capacity > bound {
+        return None;
+    }
+    reservation.reconcile(actual_capacity).ok()?;
+    Some(StagedArc::new(snapshot, reservation.commit()))
 }
 
 /// Transport-neutral source of engine control messages. Providers supply a
@@ -238,6 +269,9 @@ impl ControlSource for AdmissionControlSource<'_> {
 /// Engine-owner loop: construct the engine, report readiness, then process
 /// control messages until `Shutdown` / channel close. Identical for every
 /// transport; the `transport` parameter is the only variation point.
+// Keep the caller-owned staging ledger and native owner ports explicit; do not
+// hide the budget in a default or couple unrelated ports into a parameter bag.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
     size: TerminalSize,
     options: TerminalOptions,
@@ -246,6 +280,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
     snapshot_tx: &S,
     ready_tx: &Sender<Result<(), EngineError>>,
     start: Instant,
+    terminal_staging: &StreamStagingBudget,
 ) {
     let mut engine = match LibghosttyEngine::new(size, options) {
         Ok(engine) => {
@@ -265,6 +300,18 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
     // cheaply knows `scrollback_len` at the moment new bytes are fed.
     let mut scroll = ScrollState::Tail;
 
+    macro_rules! publish_snapshot {
+        ($offset:expr) => {{
+            let Some(snapshot) = staged_snapshot(&engine, $offset, terminal_staging) else {
+                transport.resource_limit_exceeded();
+                break;
+            };
+            if !snapshot_tx.send_snapshot(snapshot) {
+                break;
+            }
+        }};
+    }
+
     while let Ok(msg) = control_rx.recv_msg() {
         match msg {
             Msg::Bytes(bytes) => {
@@ -278,12 +325,15 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 // for these (B7); remote shells benefit from the same prompt reply.
                 let responses = engine.take_responses();
                 if engine.take_response_overflowed() {
-                    transport.response_limit_exceeded();
+                    transport.resource_limit_exceeded();
                     break;
                 }
                 transport.write(&responses);
                 let offset = scroll.effective_offset(engine.scrollback_len());
-                let snap = engine.snapshot(offset);
+                let Some(snap) = staged_snapshot(&engine, offset, terminal_staging) else {
+                    transport.resource_limit_exceeded();
+                    break;
+                };
                 if !logged_nonempty && snap.cells.iter().any(|c| !c.grapheme.is_empty()) {
                     timing(start, "owner: first NON-EMPTY snapshot");
                     // D4/§5.3: parallel `debug!` (the existing `timing`
@@ -312,9 +362,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 // Reveal the live cursor even when the host does not echo input.
                 if !encoded.is_empty() && scroll != ScrollState::Tail {
                     scroll = ScrollState::Tail;
-                    if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
-                        break;
-                    }
+                    publish_snapshot!(0);
                 }
                 // Modified Enter may have a transport-specific escape sequence;
                 // replace bytes with TELNET's newline only for the canonical CR.
@@ -325,9 +373,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
             Msg::Paste(bytes) => {
                 if !bytes.is_empty() && scroll != ScrollState::Tail {
                     scroll = ScrollState::Tail;
-                    if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
-                        break;
-                    }
+                    publish_snapshot!(0);
                 }
                 let wrapped = wrap_paste(&bytes, engine.bracketed_paste_enabled());
                 transport.write(&wrapped);
@@ -340,13 +386,13 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 // meaning against a reflowed grid (same rationale cm-ui uses
                 // to clear a selection on resize) — snap back to the tail.
                 scroll = ScrollState::Tail;
-                let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
+                publish_snapshot!(0);
             }
             #[cfg(test)]
             Msg::SetScroll(requested) => {
                 scroll = ScrollState::set(engine.scrollback_len(), requested);
                 let offset = scroll.effective_offset(engine.scrollback_len());
-                let _ = snapshot_tx.send_snapshot(engine.snapshot(offset));
+                publish_snapshot!(offset);
             }
             Msg::QueryBuffer(reply) => {
                 let _ = reply.send(engine.buffer_text());
@@ -361,9 +407,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                         let encoded = engine.encode_key(ev);
                         if !encoded.is_empty() && scroll != ScrollState::Tail {
                             scroll = ScrollState::Tail;
-                            if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
-                                break;
-                            }
+                            publish_snapshot!(0);
                         }
                         let newline_intent = matches!(ev.key, Key::Enter) && encoded == b"\r";
                         transport.write_key(&encoded, newline_intent);
@@ -376,9 +420,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                     ) => {
                         if !bytes.is_empty() && scroll != ScrollState::Tail {
                             scroll = ScrollState::Tail;
-                            if !snapshot_tx.send_snapshot(engine.snapshot(0)) {
-                                break;
-                            }
+                            publish_snapshot!(0);
                         }
                         write_paste(&mut transport, bytes, engine.bracketed_paste_enabled());
                     }
@@ -386,9 +428,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                         cm_core::session::SessionInput::Scroll(offset),
                     ) => {
                         scroll = ScrollState::set(engine.scrollback_len(), *offset);
-                        let _ = snapshot_tx.send_snapshot(
-                            engine.snapshot(scroll.effective_offset(engine.scrollback_len())),
-                        );
+                        publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
                     }
                     cm_core::session::SessionCommand::ResizeCells { cols, rows } => {
                         let new_size = TerminalSize {
@@ -398,7 +438,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                         transport.resize(new_size);
                         engine.resize(new_size);
                         scroll = ScrollState::Tail;
-                        let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
+                        publish_snapshot!(0);
                     }
                     cm_core::session::SessionCommand::ResizePixels { width, height } => {
                         let new_size = TerminalSize {
@@ -408,7 +448,10 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                         transport.resize(new_size);
                         engine.resize(new_size);
                         scroll = ScrollState::Tail;
-                        let _ = snapshot_tx.send_snapshot(engine.snapshot(0));
+                        publish_snapshot!(0);
+                    }
+                    cm_core::session::SessionCommand::RefreshSurface => {
+                        publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
                     }
                     _ => unreachable!("backend validates command kind before admission"),
                 }
@@ -482,14 +525,21 @@ mod tests {
         }
     }
 
+    fn stage(snapshot: GridSnapshot, budget: &StreamStagingBudget) -> StagedArc<GridSnapshot> {
+        let bytes = snapshot_owned_capacity(&snapshot).unwrap();
+        let credit = budget.try_reserve(bytes).unwrap().commit();
+        StagedArc::new(snapshot, credit)
+    }
+
     #[test]
     fn latest_grid_snapshot_moves_spare_buffers_and_preserves_held_consumer_value() {
-        let (tx, rx) = latest_channel();
+        let (tx, rx) = latest_channel::<StagedArc<GridSnapshot>>();
+        let budget = StreamStagingBudget::with_limit(1024 * 1024);
         let first = snapshot("first", 4, 24);
         let first_producer = snapshot_buffers(&first);
         assert!(first_producer.cells_capacity > first_producer.cells_len);
         assert!(first_producer.grapheme_capacity > first_producer.grapheme_len);
-        assert!(tx.send_snapshot(first));
+        assert!(tx.send_snapshot(stage(first, &budget)));
         // This slot profile is captured on dequeue. Matching both pointers
         // and capacities to the pre-publish profile proves those allocations
         // remained the channel's pending value rather than being cloned.
@@ -504,10 +554,10 @@ mod tests {
         // value. The unread slot replaces the middle snapshot with the newest.
         let middle = snapshot("middle", 5, 32);
         let middle_producer = snapshot_buffers(&middle);
-        assert!(tx.send_snapshot(middle));
+        assert!(tx.send_snapshot(stage(middle, &budget)));
         let newest = snapshot("newest", 6, 40);
         let newest_producer = snapshot_buffers(&newest);
-        assert!(tx.send_snapshot(newest));
+        assert!(tx.send_snapshot(stage(newest, &budget)));
         assert_eq!(consumer_held.cells[0].grapheme, "first");
         assert_eq!(snapshot_buffers(&consumer_held), first_consumer_buffers);
 
@@ -592,6 +642,7 @@ mod tests {
     struct RecordingTransport {
         written: Arc<Mutex<Vec<u8>>>,
         write_signal: Option<std::sync::mpsc::Sender<()>>,
+        resource_failure: Option<Arc<AtomicBool>>,
     }
 
     impl Default for RecordingTransport {
@@ -599,6 +650,7 @@ mod tests {
             Self {
                 written: Arc::new(Mutex::new(Vec::new())),
                 write_signal: None,
+                resource_failure: None,
             }
         }
     }
@@ -613,6 +665,11 @@ mod tests {
             }
         }
         fn resize(&mut self, _size: TerminalSize) {}
+        fn resource_limit_exceeded(&mut self) {
+            if let Some(failed) = &self.resource_failure {
+                failed.store(true, Ordering::Release);
+            }
+        }
     }
 
     #[test]
@@ -627,12 +684,15 @@ mod tests {
         );
         let (control_tx, control_rx) = std::sync::mpsc::channel();
         let (remote_tx, remote_rx) = crate::remote::channel();
-        let (snapshot_tx, _snapshot_rx) = cm_core::latest::latest_channel();
+        let (snapshot_tx, _snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (write_tx, write_rx) = std::sync::mpsc::channel();
         let transport = RecordingTransport {
             written: Arc::new(Mutex::new(Vec::new())),
             write_signal: Some(write_tx),
+            resource_failure: None,
         };
         let written = transport.written.clone();
         let start = Instant::now();
@@ -651,6 +711,7 @@ mod tests {
                 &snapshot_tx,
                 &ready_tx,
                 start,
+                &terminal_staging,
             );
         });
         drop(remote_tx);
@@ -667,6 +728,146 @@ mod tests {
         admission.close();
     }
 
+    #[test]
+    fn exhausted_snapshot_budget_signals_resource_failure_without_publishing() {
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let resource_failure = Arc::new(AtomicBool::new(false));
+        let transport = RecordingTransport {
+            resource_failure: Some(Arc::clone(&resource_failure)),
+            ..RecordingTransport::default()
+        };
+        let staging = Arc::new(StreamStagingBudget::with_limit(1));
+        let worker_staging = Arc::clone(&staging);
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                transport,
+                &control_rx,
+                &snapshot_tx,
+                &ready_tx,
+                start,
+                &worker_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+        control_tx
+            .send(Msg::Bytes(b"resource-limit".to_vec()))
+            .unwrap();
+        worker.join().unwrap();
+
+        assert!(resource_failure.load(Ordering::Acquire));
+        assert_eq!(
+            staging.used_bytes(),
+            0,
+            "failed reservation retains no credit"
+        );
+        assert!(matches!(
+            snapshot_rx.try_recv_latest(),
+            Err(cm_core::latest::SurfaceClosed)
+        ));
+    }
+
+    fn wait_snapshot_matching(
+        receiver: &cm_core::latest::LatestReceiver<StagedArc<GridSnapshot>>,
+        timeout: std::time::Duration,
+        mut predicate: impl FnMut(&GridSnapshot) -> bool,
+    ) -> GridSnapshot {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(snapshot) = receiver.try_recv_latest().unwrap()
+                && predicate(&snapshot)
+            {
+                return (*snapshot).clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("engine owner did not publish the expected snapshot before timeout");
+    }
+
+    #[test]
+    fn admitted_surface_refresh_publishes_on_idle_without_changing_viewport() {
+        let (admission, consumer) = crate::admission::channel();
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let controls = AdmissionControlSource {
+                controls: &control_rx,
+                admission: &consumer,
+                remote: &remote_rx,
+                shutdown: None,
+            };
+            run_engine_owner(
+                TerminalSize { rows: 4, cols: 10 },
+                TerminalOptions::default(),
+                RecordingTransport::default(),
+                &controls,
+                &snapshot_tx,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        let lines = (0..10)
+            .map(|line| format!("L{line}\r\n"))
+            .collect::<String>();
+        control_tx.send(Msg::Bytes(lines.into_bytes())).unwrap();
+        let initial =
+            wait_snapshot_matching(&snapshot_rx, std::time::Duration::from_secs(2), |_| true);
+        assert!(initial.scrollback_len > 0);
+
+        assert_eq!(
+            admission.try_admit(
+                cm_core::SessionCommand::Input(cm_core::SessionInput::Scroll(2)),
+                cm_core::SessionKind::Terminal,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 1 },
+        );
+        let scrolled = wait_snapshot_matching(
+            &snapshot_rx,
+            std::time::Duration::from_secs(2),
+            |snapshot| snapshot.scroll_offset == 2,
+        );
+        assert_eq!(scrolled.scroll_offset, 2);
+
+        assert_eq!(
+            admission.try_admit(
+                cm_core::SessionCommand::RefreshSurface,
+                cm_core::SessionKind::Terminal,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 2 },
+        );
+        let refreshed = wait_snapshot_matching(
+            &snapshot_rx,
+            std::time::Duration::from_secs(2),
+            |snapshot| snapshot.scroll_offset == 2,
+        );
+        assert_eq!(refreshed.scroll_offset, 2);
+        assert_eq!(refreshed.cells, scrolled.cells);
+
+        control_tx.send(Msg::Shutdown).unwrap();
+        drop(remote_tx);
+        worker.join().unwrap();
+        admission.close();
+    }
+
     /// Drives `run_engine_owner` synchronously (on the test thread) with a
     /// scripted message sequence, returning everything the fake transport
     /// received. Used to prove `Msg::Paste` wraps (or doesn't) depending on
@@ -674,7 +875,9 @@ mod tests {
     /// code path the real byte-pump uses, without any PTY/echo involved.
     fn drive(messages: Vec<Msg>) -> Vec<u8> {
         let (control_tx, control_rx) = std::sync::mpsc::channel();
-        let (snapshot_tx, _snapshot_rx) = cm_core::latest::latest_channel();
+        let (snapshot_tx, _snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let transport = RecordingTransport::default();
         let written = transport.written.clone();
@@ -692,6 +895,7 @@ mod tests {
             &snapshot_tx,
             &ready_tx,
             Instant::now(),
+            &terminal_staging,
         );
         ready_rx.try_recv().unwrap().expect("engine init");
         written.lock().unwrap().clone()
@@ -741,7 +945,9 @@ mod tests {
     /// scrollback fills quickly) and returns the final pending snapshot.
     fn drive_snapshots(rows: u16, cols: u16, messages: Vec<Msg>) -> Vec<GridSnapshot> {
         let (control_tx, control_rx) = std::sync::mpsc::channel();
-        let (snapshot_tx, snapshot_rx) = cm_core::latest::latest_channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let transport = RecordingTransport::default();
 
@@ -758,9 +964,15 @@ mod tests {
             &snapshot_tx,
             &ready_tx,
             Instant::now(),
+            &terminal_staging,
         );
         ready_rx.try_recv().unwrap().expect("engine init");
-        snapshot_rx.try_recv_latest().unwrap().into_iter().collect()
+        snapshot_rx
+            .try_recv_latest()
+            .unwrap()
+            .into_iter()
+            .map(|snapshot| (*snapshot).clone())
+            .collect()
     }
 
     /// `Msg::Bytes` for 10 numbered lines ("L0".."L9"), each on its own row —

@@ -140,6 +140,23 @@ impl SessionRegistry {
             .map(|entry| entry.owner)
     }
 
+    /// Return the exact owner only while this session binding still accepts
+    /// commands. `owner_for_core` remains available for routing terminal close
+    /// and retirement notifications after authority has been invalidated.
+    pub(crate) fn active_owner_for_core(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Option<SessionOwner> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry.core_id == session_id && entry.generation == generation && entry.accepts_input
+            })
+            .map(|entry| entry.owner)
+    }
+
     pub(crate) fn wire_for_core(
         &self,
         session_id: SessionId,

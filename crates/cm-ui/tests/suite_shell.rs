@@ -1151,7 +1151,7 @@ fn telnet_session_restore_dispatches_provider() {
         })
         .expect("save session snapshot");
 
-    let provider = support::MockSessionProvider::new();
+    let provider = support::MockSessionProvider::new(support::test_terminal_staging_budget());
     let h = cm_ui::build_for_test(cm_ui::AppConfig {
         repo,
         import_repo: sqlite,

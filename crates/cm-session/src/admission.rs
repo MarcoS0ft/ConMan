@@ -97,6 +97,7 @@ impl AdmissionProducer {
             SessionCommand::Input(_) => SessionCommandKind::Input,
             SessionCommand::ResizeCells { .. } => SessionCommandKind::ResizeCells,
             SessionCommand::ResizePixels { .. } => SessionCommandKind::ResizePixels,
+            SessionCommand::RefreshSurface => SessionCommandKind::RefreshSurface,
         };
         if !supported(&command, kind) {
             return AdmissionResult::Unsupported {
@@ -310,6 +311,7 @@ fn supported(command: &SessionCommand, session: SessionKind) -> bool {
                     | cm_core::session::SessionInput::Scroll(_)
             ) | SessionCommand::ResizeCells { .. }
                 | SessionCommand::ResizePixels { .. }
+                | SessionCommand::RefreshSurface
         ),
         SessionKind::Rdp => matches!(
             command,
@@ -391,6 +393,29 @@ mod tests {
             AdmissionResult::Accepted { sequence: 1 }
         );
         assert_eq!(rx.recv().unwrap().sequence, 1);
+    }
+
+    #[test]
+    fn refresh_surface_is_zero_payload_terminal_only_admission() {
+        let (tx, rx) = channel();
+        assert_eq!(
+            tx.try_admit(SessionCommand::RefreshSurface, SessionKind::Rdp),
+            AdmissionResult::Unsupported {
+                command: SessionCommandKind::RefreshSurface,
+                session: SessionKind::Rdp,
+            }
+        );
+        assert_eq!(
+            tx.try_admit(SessionCommand::RefreshSurface, SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        let admitted = rx.recv().unwrap();
+        assert_eq!(admitted.sequence, 1);
+        assert!(matches!(
+            admitted.command,
+            Some(SessionCommand::RefreshSurface)
+        ));
+        assert_eq!(admitted.bytes, 0);
     }
 
     #[test]

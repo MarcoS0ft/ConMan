@@ -374,7 +374,7 @@ fn do_copy(state: &Rc<RefCell<State>>) {
         };
         let focused = tab.pane_group.focused();
         if focused == 0 {
-            tab.last.as_ref().and_then(|snap| {
+            tab.last.as_deref().and_then(|snap| {
                 Some((
                     tab.endpoint_id,
                     tab.sel.selection_generation()?,
@@ -383,7 +383,7 @@ fn do_copy(state: &Rc<RefCell<State>>) {
             })
         } else {
             tab.extra_panes.get(focused - 1).and_then(|ep| {
-                ep.last.as_ref().and_then(|snap| {
+                ep.last.as_deref().and_then(|snap| {
                     Some((
                         ep.endpoint_id,
                         ep.sel.selection_generation()?,
@@ -558,12 +558,12 @@ pub(super) fn copy_visible_screen(state: &Rc<RefCell<State>>) {
     let focused = tab.pane_group.focused();
     let snapshot = if focused == 0 {
         matches!(tab.session.surface(), Surface::TerminalGrid(_))
-            .then(|| tab.last.as_ref())
+            .then(|| tab.last.as_deref())
             .flatten()
     } else {
         tab.extra_panes.get(focused - 1).and_then(|pane| {
             matches!(pane.session.surface(), Surface::TerminalGrid(_))
-                .then(|| pane.last.as_ref())
+                .then(|| pane.last.as_deref())
                 .flatten()
         })
     };
@@ -813,9 +813,9 @@ fn publish_scroll_state(snap: Option<&GridSnapshot>, ui: &AppWindow) {
 fn scrub_focused_by_fraction(tab: &Tab, frac: f32) {
     let focused = tab.pane_group.focused();
     let (surface, snap) = if focused == 0 {
-        (tab.session.surface(), tab.last.as_ref())
+        (tab.session.surface(), tab.last.as_deref())
     } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
-        (ep.session.surface(), ep.last.as_ref())
+        (ep.session.surface(), ep.last.as_deref())
     } else {
         return;
     };
@@ -835,13 +835,13 @@ fn scrub_pane_by_fraction(tab: &Tab, pane: i32, frac: f32) {
     let (surface, snap, target): (&Surface, Option<&GridSnapshot>, SessionTarget) = if pane == 0 {
         (
             tab.session.surface(),
-            tab.last.as_ref(),
+            tab.last.as_deref(),
             SessionTarget::Primary,
         )
     } else if let Some(ep) = tab.extra_panes.get(pane as usize - 1) {
         (
             ep.session.surface(),
-            ep.last.as_ref(),
+            ep.last.as_deref(),
             SessionTarget::Extra(pane as usize - 1),
         )
     } else {
@@ -915,7 +915,7 @@ fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
     if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(last) = tab.last.as_ref() else {
+    let Some(last) = tab.last.as_deref() else {
         return;
     };
     admit_session_input(
@@ -985,7 +985,7 @@ fn wire_pointer(ctx: &Ctx) {
                 match tab.session.surface() {
                     Surface::TerminalGrid(_) => {
                         let (row, col) = tab.renderer.cell_at(x * base_scale, y * base_scale);
-                        let snap = tab.last.as_ref();
+                        let snap = tab.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
                         match tab.sel.route_pointer(
                             mouse_tracking,
@@ -1036,7 +1036,7 @@ fn wire_pointer(ctx: &Ctx) {
                                         tab.sel.on_pointer(button, kind, (row, col), snap, now);
                                     if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT
                                     {
-                                        completed_copy = tab.last.as_ref().and_then(|snapshot| {
+                                        completed_copy = tab.last.as_deref().and_then(|snapshot| {
                                             Some((
                                                 tab.endpoint_id,
                                                 tab.sel.selection_generation()?,
@@ -1105,7 +1105,7 @@ fn wire_pointer(ctx: &Ctx) {
                 match ep.session.surface() {
                     Surface::TerminalGrid(_) => {
                         let (row, col) = ep.renderer.cell_at(x * ep.scale, y * ep.scale);
-                        let snap = ep.last.as_ref();
+                        let snap = ep.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
                         match ep.sel.route_pointer(
                             mouse_tracking,
@@ -1156,7 +1156,7 @@ fn wire_pointer(ctx: &Ctx) {
                                         ep.sel.on_pointer(button, kind, (row, col), snap, now);
                                     if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT
                                     {
-                                        completed_copy = ep.last.as_ref().and_then(|snapshot| {
+                                        completed_copy = ep.last.as_deref().and_then(|snapshot| {
                                             Some((
                                                 ep.endpoint_id,
                                                 ep.sel.selection_generation()?,
@@ -1268,7 +1268,7 @@ fn wire_scroll(ctx: &Ctx) {
             if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
                 return;
             }
-            let Some(last) = tab.last.as_ref() else {
+            let Some(last) = tab.last.as_deref() else {
                 return;
             };
             if last.mouse_tracking {
@@ -3916,6 +3916,23 @@ fn tick_tab(
                 });
                 extra_panes_to_close.push(ep_idx);
             }
+            SessionStatus::ResourceLimit => {
+                let title = &st.tabs[i].extra_panes[ep_idx].title;
+                let id = {
+                    let mut n = toast_next_id.borrow_mut();
+                    let id = *n;
+                    *n += 1;
+                    id
+                };
+                toast_model.push(ToastEntry {
+                    id,
+                    message: SharedString::from(format!(
+                        "{title}: Terminal resource limit exceeded"
+                    )),
+                    kind: 3,
+                });
+                extra_panes_to_close.push(ep_idx);
+            }
             SessionStatus::Exited(_) => extra_panes_to_close.push(ep_idx),
             _ => {}
         }
@@ -3960,12 +3977,7 @@ fn tick_tab(
     }
 
     let status = st.tabs[i].session.status();
-    let dot = match &status {
-        SessionStatus::Connecting => "connecting",
-        SessionStatus::Connected => "connected",
-        SessionStatus::Failed(_) => "error",
-        SessionStatus::Disconnected | SessionStatus::Exited(_) => "disconnected",
-    };
+    let dot = super::session_status_dot(&status);
     if let Some(mut item) = tab_model.row_data(i)
         && item.status.as_str() != dot
     {
@@ -3987,16 +3999,24 @@ fn tick_tab(
             && st.tabs[i].is_remote
             && matches!(
                 status,
-                SessionStatus::Disconnected | SessionStatus::Failed(_)
+                SessionStatus::Disconnected
+                    | SessionStatus::Failed(_)
+                    | SessionStatus::ResourceLimit
             )
         {
             let msg = match &status {
                 SessionStatus::Failed(r) => {
                     format!("{}: connection failed – {r}", item.title.as_str())
                 }
+                SessionStatus::ResourceLimit => {
+                    format!("{}: Terminal resource limit exceeded", item.title.as_str())
+                }
                 _ => format!("{}: disconnected", item.title.as_str()),
             };
-            let kind: i32 = if matches!(status, SessionStatus::Failed(_)) {
+            let kind: i32 = if matches!(
+                status,
+                SessionStatus::Failed(_) | SessionStatus::ResourceLimit
+            ) {
                 3
             } else {
                 2
@@ -4743,7 +4763,9 @@ pub(super) fn tick(
         }
         if matches!(
             d.session.status(),
-            SessionStatus::Exited(_) | SessionStatus::Failed(_)
+            SessionStatus::Exited(_)
+                | SessionStatus::Failed(_)
+                | SessionStatus::ResourceLimit
         ) {
             detached_to_remove.push(di);
         }
@@ -4828,7 +4850,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
                 };
                 ui.set_frame(img);
                 ui.set_rdp_active(false);
-                publish_scroll_state(tab.last.as_ref(), ui);
+                publish_scroll_state(tab.last.as_deref(), ui);
             }
             Surface::Framebuffer(_) => {
                 ui.set_rdp_frame(tab.last_frame.clone().unwrap_or_default());
@@ -4976,6 +4998,23 @@ mod tests {
         drop(tx);
         assert_eq!(drain_latest(&rx), Some(41));
         assert_eq!(drain_latest(&rx), None);
+    }
+
+    #[test]
+    fn drained_terminal_snapshot_keeps_credit_while_retained_for_rendering() {
+        let budget = cm_core::StreamStagingBudget::with_limit(64);
+        let credit = budget.try_reserve(64).unwrap().commit();
+        let snapshot = cm_core::StagedArc::new(scrub_snap(23, 4, 2), credit);
+        let (tx, rx) = cm_core::latest::latest_channel();
+        tx.publish(snapshot).unwrap();
+
+        let last = Some(drain_latest(&rx).unwrap());
+        assert_eq!(budget.used_bytes(), 64);
+        assert_eq!(last.as_deref().unwrap().scroll_offset, 4);
+        assert_eq!(budget.used_bytes(), 64);
+
+        drop(last);
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     fn scrub_snap(scrollback_len: u32, scroll_offset: u32, rows: u16) -> GridSnapshot {

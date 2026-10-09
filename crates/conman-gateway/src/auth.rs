@@ -711,7 +711,6 @@ impl AuthSessionId {
         getrandom::fill(&mut bytes).map_err(|_| AuthError::RandomUnavailable)?;
         Ok(Self(Uuid::from_bytes(bytes)))
     }
-    #[cfg(test)]
     pub(crate) fn from_uuid(value: Uuid) -> Self {
         Self(value)
     }

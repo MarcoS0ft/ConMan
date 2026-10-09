@@ -1150,6 +1150,7 @@ fn overlay_live_status(state: &State, mut row: ConnRow) -> ConnRow {
                 break; // Nothing outranks "connected" - stop looking.
             }
             SessionStatus::Connecting if best.is_none() => best = Some("connecting"),
+            SessionStatus::ResourceLimit if best.is_none() => best = Some("error"),
             _ => {}
         }
     }

@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 
 use std::path::PathBuf;
 
+use crate::StagedArc;
 use crate::latest::LatestReceiver;
 use crate::terminal::{GridSnapshot, KeyEvent, MouseEvent};
 
@@ -46,6 +47,9 @@ pub enum SessionStatus {
     Disconnected,
     /// The remote/local shell process exited.
     Exited(ExitStatus),
+    /// A bounded terminal resource was exhausted, so complete surfaces can
+    /// no longer be produced.
+    ResourceLimit,
     /// Setup failed; the string is a user-facing reason (never contains secrets).
     Failed(String),
 }
@@ -210,8 +214,16 @@ pub enum SessionInput {
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     Input(SessionInput),
-    ResizeCells { cols: u16, rows: u16 },
-    ResizePixels { width: u32, height: u32 },
+    ResizeCells {
+        cols: u16,
+        rows: u16,
+    },
+    ResizePixels {
+        width: u32,
+        height: u32,
+    },
+    /// Ask a terminal session to publish a fresh complete surface snapshot.
+    RefreshSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +231,7 @@ pub enum SessionCommandKind {
     Input,
     ResizeCells,
     ResizePixels,
+    RefreshSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,7 +308,7 @@ impl SessionCommand {
     pub fn payload_capacity(&self) -> Option<usize> {
         match self {
             Self::Input(input) => input.payload_capacity(),
-            Self::ResizeCells { .. } | Self::ResizePixels { .. } => Some(0),
+            Self::ResizeCells { .. } | Self::ResizePixels { .. } | Self::RefreshSurface => Some(0),
         }
     }
 }
@@ -396,22 +409,22 @@ pub enum RdpCursor {
 
 /// The rendering surface exposed by a [`Session`].
 ///
-/// - `TerminalGrid` — latest terminal cell snapshot (terminal sessions).
+/// - `TerminalGrid` — latest credited terminal cell snapshot (terminal sessions).
 /// - `Framebuffer` — latest decoded RGBA frame (RDP sessions).
 ///
 /// The UI inspects this once on session construction and holds the appropriate
 /// receiver for the tab's lifetime.
 #[allow(clippy::large_enum_variant)]
 pub enum Surface {
-    /// Terminal sessions: receive [`GridSnapshot`]s for glyph-atlas rendering.
-    TerminalGrid(LatestReceiver<GridSnapshot>),
+    /// Terminal sessions: receive credited [`GridSnapshot`]s for glyph-atlas rendering.
+    TerminalGrid(LatestReceiver<StagedArc<GridSnapshot>>),
     /// RDP sessions: receive [`FrameUpdate`]s for `slint::Image` blit.
     Framebuffer(LatestReceiver<FrameUpdate>),
 }
 
 impl Surface {
     /// Return the terminal grid receiver if this is `TerminalGrid`.
-    pub fn as_terminal_grid(&self) -> Option<&LatestReceiver<GridSnapshot>> {
+    pub fn as_terminal_grid(&self) -> Option<&LatestReceiver<StagedArc<GridSnapshot>>> {
         match self {
             Self::TerminalGrid(rx) => Some(rx),
             Self::Framebuffer(_) => None,
@@ -503,7 +516,7 @@ pub struct FailedSession {
 impl FailedSession {
     /// Create a session that always reports `Failed(reason)`.
     pub fn new(reason: impl Into<String>) -> Self {
-        let (tx, rx) = crate::latest::latest_channel::<GridSnapshot>();
+        let (tx, rx) = crate::latest::latest_channel::<StagedArc<GridSnapshot>>();
         drop(tx);
         Self {
             reason: reason.into(),
@@ -533,6 +546,7 @@ impl Session for FailedSession {
             SessionCommand::Input(_) => SessionCommandKind::Input,
             SessionCommand::ResizeCells { .. } => SessionCommandKind::ResizeCells,
             SessionCommand::ResizePixels { .. } => SessionCommandKind::ResizePixels,
+            SessionCommand::RefreshSurface => SessionCommandKind::RefreshSurface,
         };
         AdmissionResult::Unsupported {
             command: kind,

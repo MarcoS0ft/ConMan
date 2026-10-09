@@ -657,7 +657,10 @@ impl Session for RdpSession {
             let _ = h.join();
         }
         if let Ok(mut s) = self.status.lock()
-            && !matches!(*s, SessionStatus::Exited(_) | SessionStatus::Failed(_))
+            && !matches!(
+                *s,
+                SessionStatus::Exited(_) | SessionStatus::Failed(_) | SessionStatus::ResourceLimit
+            )
         {
             *s = SessionStatus::Disconnected;
         }

@@ -129,6 +129,7 @@ const WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const OWNER_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 const WAKE_TURN_BUDGET: usize = 64;
 const MAX_NOTIFICATION_WRITERS: usize = 16;
+const MAX_NATIVE_SESSION_CANCELLATIONS: usize = 8;
 const NOTIFICATION_QUEUE_CAPACITY: usize = 8;
 const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
 const MAX_CANCELLED_PREOPEN_SESSIONS: usize = REQUEST_CREDITS;
@@ -381,6 +382,7 @@ pub(crate) struct BridgeSender {
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
+    native_session_cancellations: Arc<NativeSessionCancellationQueue>,
 }
 
 impl std::fmt::Debug for BridgeSender {
@@ -424,6 +426,68 @@ struct NotificationWriter {
 
 struct NotificationWriters {
     writers: [Option<NotificationWriter>; MAX_NOTIFICATION_WRITERS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeSessionCancellation {
+    owner: SessionOwner,
+    session_id: SessionId,
+    generation: u64,
+    action: NativeSessionRecoveryAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSessionRecoveryAction {
+    Cancel,
+    RefreshSurface,
+}
+
+#[derive(Debug)]
+struct NativeSessionCancellationQueue {
+    entries: Mutex<[Option<NativeSessionCancellation>; MAX_NATIVE_SESSION_CANCELLATIONS]>,
+}
+
+impl NativeSessionCancellationQueue {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new([None; MAX_NATIVE_SESSION_CANCELLATIONS]),
+        }
+    }
+
+    fn request(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+        action: NativeSessionRecoveryAction,
+    ) -> bool {
+        let requested = NativeSessionCancellation {
+            owner,
+            session_id,
+            generation,
+            action,
+        };
+        let mut entries = lock(&self.entries);
+        if let Some(existing) = entries.iter_mut().flatten().find(|entry| {
+            entry.owner == owner && entry.session_id == session_id && entry.generation == generation
+        }) {
+            if action == NativeSessionRecoveryAction::Cancel {
+                existing.action = NativeSessionRecoveryAction::Cancel;
+            }
+            return true;
+        }
+        let Some(slot) = entries.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(requested);
+        true
+    }
+
+    fn take(&self) -> Option<NativeSessionCancellation> {
+        let mut entries = lock(&self.entries);
+        let index = entries.iter().position(Option::is_some)?;
+        entries[index].take()
+    }
 }
 
 impl NotificationWriters {
@@ -498,6 +562,60 @@ impl BridgeSender {
 
     pub(crate) fn session_registry(&self) -> Arc<Mutex<SessionRegistry>> {
         Arc::clone(&self.sessions)
+    }
+
+    /// Queue one exact native session cancellation for the owner thread. The
+    /// queue is bounded by the Core session registry's eight live slots and
+    /// deduplicates repeated timeout/close actions.
+    pub(crate) fn request_session_cancel(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Result<(), SessionCancelRequestError> {
+        if lock(&self.sessions).active_owner_for_core(session_id, generation) != Some(owner) {
+            return Err(SessionCancelRequestError::StaleBinding);
+        }
+        self.request_session_recovery(
+            owner,
+            session_id,
+            generation,
+            NativeSessionRecoveryAction::Cancel,
+        )
+    }
+
+    pub(crate) fn request_session_refresh(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Result<(), SessionCancelRequestError> {
+        self.request_session_recovery(
+            owner,
+            session_id,
+            generation,
+            NativeSessionRecoveryAction::RefreshSurface,
+        )
+    }
+
+    fn request_session_recovery(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+        action: NativeSessionRecoveryAction,
+    ) -> Result<(), SessionCancelRequestError> {
+        if lock(&self.sessions).active_owner_for_core(session_id, generation) != Some(owner) {
+            return Err(SessionCancelRequestError::StaleBinding);
+        }
+        if !self
+            .native_session_cancellations
+            .request(owner, session_id, generation, action)
+        {
+            return Err(SessionCancelRequestError::Capacity);
+        }
+        self.wake.notify_one();
+        Ok(())
     }
 
     pub(crate) fn try_admit(
@@ -657,6 +775,12 @@ impl BridgeSender {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionCancelRequestError {
+    StaleBinding,
+    Capacity,
 }
 
 fn result_reservation_bytes(class: ResultClass) -> Option<usize> {
@@ -1016,6 +1140,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
+    native_session_cancellations: Arc<NativeSessionCancellationQueue>,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
@@ -1083,6 +1208,7 @@ pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
     let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
     let sessions = Arc::new(Mutex::new(SessionRegistry::new()));
     let notification_writers = Arc::new(Mutex::new(NotificationWriters::new()));
+    let native_session_cancellations = Arc::new(NativeSessionCancellationQueue::new());
 
     Ok((
         BridgeSender {
@@ -1099,6 +1225,7 @@ pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
             idempotency: Arc::clone(&idempotency),
             sessions: Arc::clone(&sessions),
             notification_writers: Arc::clone(&notification_writers),
+            native_session_cancellations: Arc::clone(&native_session_cancellations),
         },
         BridgeOwner {
             epoch: gateway_epoch,
@@ -1112,6 +1239,7 @@ pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
             idempotency,
             sessions,
             notification_writers,
+            native_session_cancellations,
             terminal_stream,
             preopen_notifications: std::array::from_fn(|_| None),
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
@@ -1194,6 +1322,31 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     pub(crate) fn process_wake_turn(&mut self) -> usize {
         let mut processed = 0;
         while processed < WAKE_TURN_BUDGET {
+            if let Some(cancellation) = self.native_session_cancellations.take() {
+                processed += 1;
+                if lock(&self.sessions)
+                    .active_owner_for_core(cancellation.session_id, cancellation.generation)
+                    == Some(cancellation.owner)
+                    && lock(&self.notification_writers)
+                        .sender(cancellation.owner)
+                        .is_some()
+                {
+                    match cancellation.action {
+                        NativeSessionRecoveryAction::Cancel => {
+                            let _ = self
+                                .delivery_source
+                                .cancel_session(cancellation.session_id, cancellation.generation);
+                        }
+                        NativeSessionRecoveryAction::RefreshSurface => {
+                            let _ = self.delivery_source.request_surface_resync(
+                                cancellation.session_id,
+                                cancellation.generation,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             if let Ok(request) = self.ingress.try_recv() {
                 processed += 1;
                 self.submit_request(request, &mut BridgePumpReport::default());
@@ -1240,6 +1393,32 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         };
 
         while remaining > 0 {
+            if let Some(cancellation) = self.native_session_cancellations.take() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                if lock(&self.sessions)
+                    .active_owner_for_core(cancellation.session_id, cancellation.generation)
+                    == Some(cancellation.owner)
+                    && lock(&self.notification_writers)
+                        .sender(cancellation.owner)
+                        .is_some()
+                {
+                    match cancellation.action {
+                        NativeSessionRecoveryAction::Cancel => {
+                            let _ = self
+                                .delivery_source
+                                .cancel_session(cancellation.session_id, cancellation.generation);
+                        }
+                        NativeSessionRecoveryAction::RefreshSurface => {
+                            let _ = self.delivery_source.request_surface_resync(
+                                cancellation.session_id,
+                                cancellation.generation,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             if let Ok(request) = self.ingress.try_recv() {
                 remaining -= 1;
                 report.bridge_operations += 1;
@@ -2020,8 +2199,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use cm_app_service::{
-        NativeApplicationDeliverySource, NativeCommandBackend, NativeSessionAllocation,
-        ShutdownProgress,
+        NativeApplicationDeliverySource, NativeBackendEvent, NativeCommandBackend,
+        NativeSessionAllocation, ShutdownProgress,
     };
     use cm_core::application::{
         AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
@@ -2041,11 +2220,218 @@ mod tests {
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn native_session_cancellation_queue_is_bounded_and_deduplicated() {
+        let queue = NativeSessionCancellationQueue::new();
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(1),
+            socket_instance: 2,
+            lease_generation: 3,
+        };
+        for index in 0..MAX_NATIVE_SESSION_CANCELLATIONS {
+            assert!(queue.request(
+                owner,
+                SessionId(index as u64 + 1),
+                7,
+                NativeSessionRecoveryAction::Cancel,
+            ));
+        }
+        assert!(queue.request(
+            owner,
+            SessionId(1),
+            7,
+            NativeSessionRecoveryAction::RefreshSurface,
+        ));
+        assert!(!queue.request(owner, SessionId(99), 7, NativeSessionRecoveryAction::Cancel,));
+        for index in 0..MAX_NATIVE_SESSION_CANCELLATIONS {
+            assert_eq!(
+                queue.take(),
+                Some(NativeSessionCancellation {
+                    owner,
+                    session_id: SessionId(index as u64 + 1),
+                    generation: 7,
+                    action: NativeSessionRecoveryAction::Cancel,
+                })
+            );
+        }
+        assert!(queue.take().is_none());
+        assert!(queue.request(owner, SessionId(99), 7, NativeSessionRecoveryAction::Cancel,));
+    }
+
+    #[test]
+    fn native_session_recovery_admission_requires_exact_owner_binding() {
+        let (sender, _owner) = bridge_channel(44, LocalApplication::new()).unwrap();
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(12),
+            socket_instance: 13,
+            lease_generation: 14,
+        };
+        let stale_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(15),
+            ..owner
+        };
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(16));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&wire_id, SessionId(17), 18, owner)
+            .unwrap();
+
+        assert_eq!(
+            sender.request_session_cancel(stale_owner, SessionId(17), 18),
+            Err(SessionCancelRequestError::StaleBinding)
+        );
+        assert_eq!(
+            sender.request_session_refresh(owner, SessionId(17), 19),
+            Err(SessionCancelRequestError::StaleBinding)
+        );
+        assert_eq!(
+            sender.request_session_refresh(owner, SessionId(17), 18),
+            Ok(())
+        );
+        assert_eq!(
+            sender.native_session_cancellations.take(),
+            Some(NativeSessionCancellation {
+                owner,
+                session_id: SessionId(17),
+                generation: 18,
+                action: NativeSessionRecoveryAction::RefreshSurface,
+            })
+        );
+    }
+
+    #[test]
+    fn owner_thread_drops_recovery_after_binding_is_invalidated() {
+        let application = LocalApplication::new();
+        let observed_cancellations = Rc::clone(&application.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(45, application).unwrap();
+        let owner_id = SessionOwner {
+            auth_session_id: Uuid::from_u128(22),
+            socket_instance: 23,
+            lease_generation: 24,
+        };
+        let _writer = sender.register_notification_writer(owner_id).unwrap();
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(25));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&wire_id, SessionId(26), 27, owner_id)
+            .unwrap();
+        sender
+            .request_session_cancel(owner_id, SessionId(26), 27)
+            .unwrap();
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate(SessionId(26), 27);
+        assert_eq!(
+            sender.request_session_cancel(owner_id, SessionId(26), 27),
+            Err(SessionCancelRequestError::StaleBinding)
+        );
+
+        assert_eq!(owner.process_wake_turn(), 1);
+        assert!(observed_cancellations.borrow().is_empty());
+    }
+
+    #[test]
+    fn owner_pump_drops_recovery_after_binding_is_invalidated() {
+        let application = LocalApplication::new();
+        let observed_cancellations = Rc::clone(&application.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(48, application).unwrap();
+        let owner_id = SessionOwner {
+            auth_session_id: Uuid::from_u128(52),
+            socket_instance: 53,
+            lease_generation: 54,
+        };
+        let _writer = sender.register_notification_writer(owner_id).unwrap();
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(55));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&wire_id, SessionId(56), 57, owner_id)
+            .unwrap();
+        sender
+            .request_session_cancel(owner_id, SessionId(56), 57)
+            .unwrap();
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate(SessionId(56), 57);
+
+        let report = owner.pump_after(PumpReport::default());
+        assert_eq!(report.bridge_operations, 1);
+        assert!(observed_cancellations.borrow().is_empty());
+    }
+
+    #[test]
+    fn owner_thread_dispatches_exact_live_session_recovery_nonblocking() {
+        let application = LocalApplication::new();
+        let observed_cancellations = Rc::clone(&application.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(46, application).unwrap();
+        let owner_id = SessionOwner {
+            auth_session_id: Uuid::from_u128(32),
+            socket_instance: 33,
+            lease_generation: 34,
+        };
+        let _writer = sender.register_notification_writer(owner_id).unwrap();
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(35));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&wire_id, SessionId(36), 37, owner_id)
+            .unwrap();
+        sender
+            .request_session_cancel(owner_id, SessionId(36), 37)
+            .unwrap();
+
+        assert_eq!(owner.process_wake_turn(), 1);
+        assert_eq!(
+            observed_cancellations.borrow().as_slice(),
+            &[(SessionId(36), 37)]
+        );
+    }
+
+    #[test]
+    fn owner_thread_routes_surface_refresh_for_exact_live_binding() {
+        let application = LocalApplication::new();
+        let observed_refreshes = Rc::clone(&application.resynced_sessions);
+        let (sender, mut owner) = bridge_channel(47, application).unwrap();
+        let owner_id = SessionOwner {
+            auth_session_id: Uuid::from_u128(42),
+            socket_instance: 43,
+            lease_generation: 44,
+        };
+        let _writer = sender.register_notification_writer(owner_id).unwrap();
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(45));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&wire_id, SessionId(46), 47, owner_id)
+            .unwrap();
+        sender
+            .request_session_refresh(owner_id, SessionId(46), 47)
+            .unwrap();
+
+        assert_eq!(owner.process_wake_turn(), 1);
+        assert_eq!(
+            observed_refreshes.borrow().as_slice(),
+            &[(SessionId(46), 47)]
+        );
+    }
+
     #[derive(Clone)]
     struct LocalApplication {
         mailbox: Rc<RefCell<ApplicationMailbox>>,
         closed: Rc<Cell<bool>>,
         cancelled_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
+        resynced_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
         retirements: Rc<RefCell<std::collections::VecDeque<SessionRetirement>>>,
     }
 
@@ -2055,6 +2441,7 @@ mod tests {
                 mailbox: Rc::new(RefCell::new(ApplicationMailbox::default())),
                 closed: Rc::new(Cell::new(false)),
                 cancelled_sessions: Rc::new(RefCell::new(Vec::new())),
+                resynced_sessions: Rc::new(RefCell::new(Vec::new())),
                 retirements: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             }
         }
@@ -2116,6 +2503,17 @@ mod tests {
                 .push((session_id, session_generation));
             Err(SessionCancelError::NotFound)
         }
+
+        fn request_surface_resync(
+            &self,
+            session_id: SessionId,
+            session_generation: u64,
+        ) -> Result<(), cm_core::application::SessionResyncError> {
+            self.resynced_sessions
+                .borrow_mut()
+                .push((session_id, session_generation));
+            Err(cm_core::application::SessionResyncError::NotFound)
+        }
     }
 
     struct ObservedApplication {
@@ -2145,6 +2543,15 @@ mod tests {
         ) -> Result<(), SessionCancelError> {
             self.inner.cancel_session(session_id, session_generation)
         }
+
+        fn request_surface_resync(
+            &self,
+            session_id: SessionId,
+            session_generation: u64,
+        ) -> Result<(), cm_core::application::SessionResyncError> {
+            self.inner
+                .request_surface_resync(session_id, session_generation)
+        }
     }
 
     struct ImmediateBackend;
@@ -2162,11 +2569,16 @@ mod tests {
             None
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
 
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -2188,11 +2600,16 @@ mod tests {
             None
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
 
         fn fail_closed_notification_overflow(&mut self) {}
     }
@@ -2218,11 +2635,16 @@ mod tests {
             None
         }
 
-        fn try_recv_notification(&mut self) -> Option<AppNotification> {
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
             None
         }
 
-        fn handle_notification_overflow(&mut self, _overflow: CriticalOverflow) {}
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
 
         fn fail_closed_notification_overflow(&mut self) {}
     }

@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cm_core::SessionCancelHandle;
 use cm_core::SessionNetworkTarget;
 use cm_core::TelnetSettings;
 use cm_core::TerminalOptions;
 use cm_core::latest::{LatestReceiver, latest_channel};
 use cm_core::terminal::{GridSnapshot, TerminalSize};
+use cm_core::{SessionCancelHandle, StreamStagingBudget};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
@@ -87,7 +87,7 @@ enum Outbound {
 struct TelnetTransport {
     out_tx: TokioSender<Outbound>,
     out_credits: OutputCredits,
-    response_limit: Arc<AtomicBool>,
+    resource_limit: Arc<AtomicBool>,
 }
 
 /// TELNET's prioritized engine input: UI controls are always checked before
@@ -166,8 +166,8 @@ impl Transport for TelnetTransport {
         let _ = self.out_tx.blocking_send(Outbound::Resize(size));
     }
 
-    fn response_limit_exceeded(&mut self) {
-        self.response_limit.store(true, Ordering::Release);
+    fn resource_limit_exceeded(&mut self) {
+        self.resource_limit.store(true, Ordering::Release);
     }
 }
 
@@ -178,7 +178,7 @@ pub struct TelnetTerminalSession {
     admission: AdmissionProducer,
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
-    response_limit: Arc<AtomicBool>,
+    resource_limit: Arc<AtomicBool>,
     cancellation: SessionCancelHandle,
     owner_handle: Mutex<Option<JoinHandle<()>>>,
     driver_handle: Mutex<Option<JoinHandle<()>>>,
@@ -197,6 +197,7 @@ impl TelnetTerminalSession {
         target: SessionNetworkTarget,
         size: TerminalSize,
         options: TerminalOptions,
+        terminal_staging: StreamStagingBudget,
     ) -> Result<Self, TelnetError> {
         target
             .validate_for_port(cfg.port)
@@ -204,7 +205,7 @@ impl TelnetTerminalSession {
         let (control_tx, control_rx) = mpsc::sync_channel::<Msg>(CONTROL_QUEUE_CAPACITY);
         let (admission, admission_rx) = admission::channel();
         let (remote, remote_rx) = remote::channel();
-        let (snapshot_tx, snapshot_rx) = latest_channel::<GridSnapshot>();
+        let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
         let out_credits = OutputCredits::new();
@@ -224,7 +225,7 @@ impl TelnetTerminalSession {
         });
         let owner_remote = remote.clone();
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
-        let response_limit = Arc::new(AtomicBool::new(false));
+        let resource_limit = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
 
         let owner_handle = thread::Builder::new()
@@ -233,7 +234,7 @@ impl TelnetTerminalSession {
                 let transport = TelnetTransport {
                     out_tx,
                     out_credits,
-                    response_limit: Arc::clone(&response_limit),
+                    resource_limit: Arc::clone(&resource_limit),
                 };
                 let control = TelnetControlSource {
                     ui_rx: control_rx,
@@ -244,7 +245,14 @@ impl TelnetTerminalSession {
                 let snapshots = snapshot_tx;
                 move || {
                     run_engine_owner(
-                        size, options, transport, &control, &snapshots, &ready_tx, start,
+                        size,
+                        options,
+                        transport,
+                        &control,
+                        &snapshots,
+                        &ready_tx,
+                        start,
+                        &terminal_staging,
                     );
                     owner_remote.close();
                 }
@@ -314,7 +322,7 @@ impl TelnetTerminalSession {
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
-            response_limit,
+            resource_limit,
             cancellation,
             owner_handle: Mutex::new(Some(owner_handle)),
             driver_handle: Mutex::new(Some(driver_handle)),
@@ -323,7 +331,7 @@ impl TelnetTerminalSession {
 }
 
 impl TerminalSession for TelnetTerminalSession {
-    fn snapshots(&self) -> &LatestReceiver<GridSnapshot> {
+    fn snapshots(&self) -> &LatestReceiver<cm_core::StagedArc<GridSnapshot>> {
         match &self.surface {
             Surface::TerminalGrid(receiver) => receiver,
             _ => unreachable!("TelnetTerminalSession always has TerminalGrid surface"),
@@ -363,10 +371,8 @@ impl Session for TelnetTerminalSession {
     }
 
     fn status(&self) -> SessionStatus {
-        if self.response_limit.load(Ordering::Acquire) {
-            return SessionStatus::Failed(
-                "terminal response exceeded 64 KiB feed limit".to_owned(),
-            );
+        if self.resource_limit.load(Ordering::Acquire) {
+            return SessionStatus::ResourceLimit;
         }
         self.status
             .lock()
@@ -392,7 +398,10 @@ impl Session for TelnetTerminalSession {
             let _ = handle.join();
         }
         if let Ok(mut status) = self.status.lock()
-            && !matches!(*status, SessionStatus::Failed(_))
+            && !matches!(
+                *status,
+                SessionStatus::Failed(_) | SessionStatus::ResourceLimit
+            )
         {
             *status = SessionStatus::Disconnected;
         }
@@ -747,7 +756,7 @@ mod tests {
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status: Arc::new(Mutex::new(SessionStatus::Connected)),
-            response_limit: Arc::new(AtomicBool::new(false)),
+            resource_limit: Arc::new(AtomicBool::new(false)),
             cancellation,
             owner_handle: Mutex::new(None),
             driver_handle: Mutex::new(None),
@@ -809,7 +818,7 @@ mod tests {
             let mut transport = TelnetTransport {
                 out_tx,
                 out_credits,
-                response_limit: Arc::new(AtomicBool::new(false)),
+                resource_limit: Arc::new(AtomicBool::new(false)),
             };
             for _ in 0..OUTPUT_QUEUE_ITEMS + 1 {
                 transport.write(b"x");

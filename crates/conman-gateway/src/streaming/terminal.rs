@@ -302,6 +302,32 @@ impl TerminalStreamRegistry {
         })
     }
 
+    /// Exact queued transfers for which this socket owner must send WIRE2
+    /// CANCEL. The caller waits for validated peer CANCEL (or actual socket
+    /// teardown) before settling the transfer permit and releasing its credit.
+    pub(crate) fn pending_cancellations_for_owner(
+        &self,
+        owner: SessionOwner,
+    ) -> Vec<TerminalRecoveryAction> {
+        let mut actions = Vec::with_capacity(MAX_SESSIONS);
+        for slot in self.slots.iter().flatten() {
+            if !slot.key.is_owned_by(owner) {
+                continue;
+            }
+            let Some(pending) = slot.in_flight.as_ref() else {
+                continue;
+            };
+            if !pending.cancel_requested || !pending.queued {
+                continue;
+            }
+            actions.push(TerminalRecoveryAction::CancelTransfer {
+                key: slot.key.clone(),
+                transfer_id: pending.transfer_id.clone(),
+            });
+        }
+        actions
+    }
+
     /// Start the ACK deadline after the notification really reaches the peer.
     pub(crate) fn announcement_sent(
         &mut self,
@@ -529,11 +555,19 @@ impl TerminalStreamRegistry {
         Ok(())
     }
 
-    /// Poll each timed-out session at most once. The gateway executes returned
-    /// transfer/session actions through its real owner ports.
-    pub(crate) fn timeouts(&mut self, now: Instant) -> Vec<TerminalRecoveryAction> {
+    /// Poll timed-out sessions owned by this exact authenticated socket at most
+    /// once. Other owners' deadlines remain untouched for their own socket
+    /// service loop.
+    pub(crate) fn timeouts_for_owner(
+        &mut self,
+        owner: SessionOwner,
+        now: Instant,
+    ) -> Vec<TerminalRecoveryAction> {
         let mut actions = Vec::with_capacity(MAX_SESSIONS * 2);
         for slot in self.slots.iter_mut().flatten() {
+            if !slot.key.is_owned_by(owner) {
+                continue;
+            }
             let Some(pending) = slot.in_flight.as_mut() else {
                 continue;
             };
@@ -1070,7 +1104,7 @@ mod tests {
         let sent_at = Instant::now();
         stream.announcement_sent(&announcement, sent_at).unwrap();
         let held = staging.used_bytes();
-        let actions = stream.timeouts(sent_at + ACK_TIMEOUT);
+        let actions = stream.timeouts_for_owner(owner(&key), sent_at + ACK_TIMEOUT);
         assert!(matches!(
             actions.first(),
             Some(TerminalRecoveryAction::CancelTransfer { .. })
@@ -1115,7 +1149,11 @@ mod tests {
         assert_eq!(stream.transfer_rejected(&key, &transfer_id(1001)), Ok(None));
         assert_eq!(staging.used_bytes(), 0);
         assert_eq!(notifications.retained_records(), 0);
-        assert!(stream.timeouts(Instant::now() + ACK_TIMEOUT).is_empty());
+        assert!(
+            stream
+                .timeouts_for_owner(owner(&key), Instant::now() + ACK_TIMEOUT)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1247,6 +1285,79 @@ mod tests {
     }
 
     #[test]
+    fn timeout_poll_and_cancel_actions_are_scoped_to_exact_socket_owner() {
+        let staging = StreamStagingBudget::with_limit(1024 * 1024);
+        let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let first_key = key(40, 50);
+        let other_key = key(41, 51);
+        let mut stream = TerminalStreamRegistry::new(staging.clone());
+        stream.register(first_key.clone(), SessionId(40)).unwrap();
+        stream.register(other_key.clone(), SessionId(41)).unwrap();
+        for (session_key, session_id, id) in [
+            (&first_key, SessionId(40), transfer_id(4010)),
+            (&other_key, SessionId(41), transfer_id(4110)),
+        ] {
+            stream
+                .enqueue(
+                    session_key,
+                    id.clone(),
+                    staged_delivery(
+                        &notifications,
+                        &staging,
+                        session_id,
+                        session_key.session_generation,
+                    ),
+                )
+                .unwrap();
+            let announcement = stream
+                .next_announcement_for_owner(owner(session_key))
+                .unwrap();
+            stream
+                .announcement_sent(&announcement, Instant::now())
+                .unwrap();
+            stream.take_transfer_payload(session_key, &id).unwrap();
+        }
+
+        let first_owner = owner(&first_key);
+        let other_owner = owner(&other_key);
+        let timeout_at = Instant::now() + ACK_TIMEOUT;
+        let actions = stream.timeouts_for_owner(first_owner, timeout_at);
+        assert_eq!(
+            actions,
+            vec![
+                TerminalRecoveryAction::CancelTransfer {
+                    key: first_key.clone(),
+                    transfer_id: transfer_id(4010),
+                },
+                TerminalRecoveryAction::ResyncSurface {
+                    session_id: SessionId(40),
+                    generation: first_key.session_generation,
+                },
+            ]
+        );
+        assert_eq!(
+            stream.pending_cancellations_for_owner(first_owner),
+            vec![TerminalRecoveryAction::CancelTransfer {
+                key: first_key.clone(),
+                transfer_id: transfer_id(4010),
+            }]
+        );
+        assert!(
+            stream
+                .pending_cancellations_for_owner(other_owner)
+                .is_empty()
+        );
+        assert_eq!(stream.timeouts_for_owner(other_owner, timeout_at).len(), 2);
+        assert_eq!(
+            stream.pending_cancellations_for_owner(other_owner),
+            vec![TerminalRecoveryAction::CancelTransfer {
+                key: other_key,
+                transfer_id: transfer_id(4110),
+            }]
+        );
+    }
+
+    #[test]
     fn validated_peer_cancel_settles_exact_queued_transfer_and_requests_resync() {
         let staging = StreamStagingBudget::with_limit(4 * 1024 * 1024);
         let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
@@ -1332,7 +1443,7 @@ mod tests {
             let announcement = stream.next_announcement_for_owner(owner(&key)).unwrap();
             stream.announcement_sent(&announcement, origin).unwrap();
             let payload = stream.take_transfer_payload(&key, &id).unwrap();
-            let actions = stream.timeouts(origin + ACK_TIMEOUT);
+            let actions = stream.timeouts_for_owner(owner(&key), origin + ACK_TIMEOUT);
             assert_eq!(
                 actions[0],
                 TerminalRecoveryAction::CancelTransfer {

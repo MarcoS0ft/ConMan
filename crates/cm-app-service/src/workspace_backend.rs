@@ -24,7 +24,7 @@ use cm_session::{
 };
 use cm_storage::{SqliteRepository, WorkspaceSnapshotError};
 
-use crate::{BackendInitError, NativeCommandBackend, NativeSessionAllocation};
+use crate::{BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation};
 
 const OUTCOME_CAPACITY: usize = 1_024;
 const OUTCOME_RETENTION: Duration = Duration::from_secs(10 * 60);
@@ -244,28 +244,32 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         }
     }
 
-    fn try_recv_notification(&mut self) -> Option<AppNotification> {
+    fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
         let event = self.actor.try_poll_event()?;
         Some(match event {
             SessionActorEvent::Surface { key, surface } => match surface {
-                SessionActorSurface::Terminal(surface) => AppNotification::TerminalSurface {
+                SessionActorSurface::Terminal(surface) => NativeBackendEvent::TerminalSurface {
                     session_id: key.id,
                     session_generation: key.generation,
-                    surface: Arc::new(surface),
+                    surface,
                 },
-                SessionActorSurface::Framebuffer(frame) => AppNotification::RdpFrame {
+                SessionActorSurface::Framebuffer(frame) => {
+                    NativeBackendEvent::Notification(AppNotification::RdpFrame {
+                        session_id: key.id,
+                        session_generation: key.generation,
+                        frame: Arc::new(frame),
+                    })
+                }
+            },
+            SessionActorEvent::Status { key, status } => {
+                NativeBackendEvent::Notification(AppNotification::SessionChanged {
                     session_id: key.id,
                     session_generation: key.generation,
-                    frame: Arc::new(frame),
-                },
-            },
-            SessionActorEvent::Status { key, status } => AppNotification::SessionChanged {
-                session_id: key.id,
-                session_generation: key.generation,
-                status: status_to_application(status),
-            },
+                    status: status_to_application(status),
+                })
+            }
             SessionActorEvent::Challenge { challenge, .. } => {
-                AppNotification::ChallengeIssued { challenge }
+                NativeBackendEvent::Notification(AppNotification::ChallengeIssued { challenge })
             }
         })
     }
@@ -281,7 +285,10 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         })
     }
 
-    fn handle_notification_overflow(&mut self, overflow: cm_core::application::CriticalOverflow) {
+    fn handle_notification_overflow(
+        &mut self,
+        overflow: cm_core::application::CriticalOverflow,
+    ) -> Option<cm_core::application::CriticalOverflow> {
         let key = SessionKey {
             id: overflow.session_id,
             generation: overflow.generation,
@@ -290,11 +297,24 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             cm_core::application::OverflowAction::CancelChallenge
             | cm_core::application::OverflowAction::CancelSession => {
                 let _ = self.actor.cancel(key);
+                None
             }
-            // The actor consumes only the provider's latest snapshot. It will
-            // publish the next complete snapshot when the provider advances.
-            // Gateway resync remains disabled until the surface codec lands.
-            cm_core::application::OverflowAction::ResyncSurface => {}
+            cm_core::application::OverflowAction::ResyncSurface => {
+                match self.actor.refresh_surface(key) {
+                    cm_core::AdmissionResult::Accepted { .. } => None,
+                    cm_core::AdmissionResult::Full
+                    | cm_core::AdmissionResult::Closed
+                    | cm_core::AdmissionResult::Unsupported { .. }
+                    | cm_core::AdmissionResult::ResourceLimit { .. }
+                    | cm_core::AdmissionResult::SequenceExhausted => {
+                        let _ = self.actor.cancel(key);
+                        Some(cm_core::application::CriticalOverflow {
+                            action: cm_core::application::OverflowAction::CancelSession,
+                            ..overflow
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -1031,6 +1051,7 @@ fn status_to_application(status: SessionStatus) -> cm_core::application::Applica
         SessionStatus::Connected => Status::Connected,
         SessionStatus::Disconnected => Status::Disconnected,
         SessionStatus::Exited(exit) => Status::Exited(exit),
+        SessionStatus::ResourceLimit => Status::Failed(SessionFailureKind::ResourceLimit),
         SessionStatus::Failed(_) => Status::Failed(SessionFailureKind::Setup),
     }
 }
@@ -1385,6 +1406,7 @@ mod tests {
     struct TestSessionProvider {
         calls: Arc<AtomicUsize>,
         fail_ssh: bool,
+        staging: cm_core::StreamStagingBudget,
     }
 
     struct TestSession {
@@ -1418,22 +1440,35 @@ mod tests {
     }
 
     impl TestSession {
-        fn new() -> Self {
+        fn new(staging: cm_core::StreamStagingBudget) -> Self {
             let (sender, receiver) = cm_core::latest::latest_channel();
+            let snapshot = cm_core::GridSnapshot {
+                size: cm_core::TerminalSize { cols: 2, rows: 1 },
+                cells: vec![cm_core::Cell::default(); 2],
+                cursor: cm_core::CursorState {
+                    row: 0,
+                    col: 0,
+                    visible: true,
+                    shape: cm_core::CursorShape::Block,
+                },
+                scrollback_len: 0,
+                scroll_offset: 0,
+                mouse_tracking: false,
+            };
+            let snapshot_bytes = std::mem::size_of::<cm_core::GridSnapshot>()
+                + 2 * std::mem::size_of::<usize>()
+                + snapshot.cells.capacity() * std::mem::size_of::<cm_core::Cell>()
+                + snapshot
+                    .cells
+                    .iter()
+                    .map(|cell| cell.grapheme.capacity())
+                    .sum::<usize>();
+            let credit = staging
+                .try_reserve(snapshot_bytes)
+                .expect("test snapshot fits the explicit staging budget")
+                .commit();
             sender
-                .publish(cm_core::GridSnapshot {
-                    size: cm_core::TerminalSize { cols: 2, rows: 1 },
-                    cells: vec![cm_core::Cell::default(); 2],
-                    cursor: cm_core::CursorState {
-                        row: 0,
-                        col: 0,
-                        visible: true,
-                        shape: cm_core::CursorShape::Block,
-                    },
-                    scrollback_len: 0,
-                    scroll_offset: 0,
-                    mouse_tracking: false,
-                })
+                .publish(cm_core::StagedArc::new(snapshot, credit))
                 .expect("publish test surface");
             Self {
                 surface: cm_core::Surface::TerminalGrid(receiver),
@@ -1470,7 +1505,7 @@ mod tests {
             if self.fail_ssh {
                 return Err(cm_core::SessionSetupError::new("test setup failure"));
             }
-            Ok(Box::new(TestSession::new()))
+            Ok(Box::new(TestSession::new(self.staging.clone())))
         }
 
         fn connect_telnet(
@@ -1522,6 +1557,7 @@ mod tests {
             session_provider: Arc::new(TestSessionProvider {
                 calls,
                 fail_ssh: false,
+                staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
             credentials: Arc::new(TestCredentialStore),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
@@ -1793,6 +1829,7 @@ mod tests {
         let provider = Arc::new(cm_session::SessionProviderImpl::new(
             None,
             cm_session::SessionTrustStorePaths::new(trust, None, key_dir.join("rdp-trust.json")),
+            cm_core::StreamStagingBudget::native_gateway(),
         ));
         let dependencies = WorkspaceBackendDependencies {
             session_provider: provider,
@@ -1826,9 +1863,11 @@ mod tests {
         let mut trust_answered = false;
         let mut connected = false;
         while Instant::now() < deadline && !connected {
-            if let Some(notification) = backend.try_recv_notification() {
-                match notification {
-                    AppNotification::ChallengeIssued { challenge } => {
+            if let Some(event) = backend.try_recv_event() {
+                match event {
+                    NativeBackendEvent::Notification(AppNotification::ChallengeIssued {
+                        challenge,
+                    }) => {
                         assert!(matches!(
                             challenge.kind,
                             cm_core::application::ChallengeKind::SshHost { .. }
@@ -1851,13 +1890,16 @@ mod tests {
                         );
                         trust_answered = true;
                     }
-                    AppNotification::SessionChanged {
+                    NativeBackendEvent::Notification(AppNotification::SessionChanged {
                         status: cm_core::application::ApplicationSessionStatus::Connected,
                         ..
-                    } => {
+                    }) => {
                         connected = true;
                     }
-                    AppNotification::SessionFailed { reason, .. } => {
+                    NativeBackendEvent::Notification(AppNotification::SessionFailed {
+                        reason,
+                        ..
+                    }) => {
                         panic!("real SSH session failed: {reason:?}");
                     }
                     _ => {}
@@ -1905,8 +1947,8 @@ mod tests {
         let mut echo_seen = false;
         let mut echo_offset = None;
         while Instant::now() < echo_deadline && !echo_seen {
-            if let Some(AppNotification::TerminalSurface { surface, .. }) =
-                backend.try_recv_notification()
+            if let Some(NativeBackendEvent::TerminalSurface { surface, .. }) =
+                backend.try_recv_event()
             {
                 let rendered: String = surface
                     .cells
@@ -1945,8 +1987,8 @@ mod tests {
         let resync_deadline = Instant::now() + Duration::from_secs(5);
         let mut refreshed = false;
         while Instant::now() < resync_deadline && !refreshed {
-            if let Some(AppNotification::TerminalSurface { surface, .. }) =
-                backend.try_recv_notification()
+            if let Some(NativeBackendEvent::TerminalSurface { surface, .. }) =
+                backend.try_recv_event()
             {
                 refreshed = surface.scroll_offset == same_viewport
                     && surface
@@ -1987,7 +2029,7 @@ mod tests {
         while Instant::now() < retirement_deadline && !retired {
             retired = backend.try_recv_retired_session() == Some(allocation);
             if !retired {
-                let _ = backend.try_recv_notification();
+                let _ = backend.try_recv_event();
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -3275,6 +3317,7 @@ mod tests {
         dependencies.session_provider = Arc::new(TestSessionProvider {
             calls: Arc::clone(&calls),
             fail_ssh: true,
+            staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
         });
         let mut backend = backend_with_dependencies(repository, config, dependencies);
         let allocation = crate::NativeSessionAllocation {
@@ -3342,8 +3385,8 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(matches!(
-            backend.try_recv_notification(),
-            Some(AppNotification::TerminalSurface {
+            backend.try_recv_event(),
+            Some(NativeBackendEvent::TerminalSurface {
                 session_id: cm_core::SessionId(1),
                 session_generation: 1,
                 surface,
@@ -3443,7 +3486,12 @@ mod tests {
         let reservation = backend.actor.reserve(key).unwrap();
         backend
             .actor
-            .commit(reservation, Box::new(TestSession::new()))
+            .commit(
+                reservation,
+                Box::new(TestSession::new(cm_core::StreamStagingBudget::with_limit(
+                    1024 * 1024,
+                ))),
+            )
             .unwrap();
         backend.sessions[0] = Some(key);
 
@@ -3509,5 +3557,21 @@ mod tests {
         );
         let _ = fs::remove_file(db_path);
         remove_config(&path);
+    }
+
+    #[test]
+    fn terminal_resource_limit_status_projects_to_typed_failure_reason() {
+        assert_eq!(
+            status_to_application(SessionStatus::ResourceLimit),
+            cm_core::application::ApplicationSessionStatus::Failed(
+                cm_core::application::SessionFailureKind::ResourceLimit,
+            )
+        );
+        assert_eq!(
+            status_to_application(SessionStatus::Failed("setup failed".to_owned())),
+            cm_core::application::ApplicationSessionStatus::Failed(
+                cm_core::application::SessionFailureKind::Setup,
+            )
+        );
     }
 }
