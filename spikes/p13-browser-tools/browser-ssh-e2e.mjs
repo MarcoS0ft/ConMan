@@ -1,0 +1,601 @@
+#!/usr/bin/env node
+// Real-browser SSH smoke driver for the integrated P13 package. It performs
+// login and all SSH/terminal input through trusted CDP input and observes the
+// actual WIRE2 terminal snapshot/ACK traffic; it has no fake gateway path.
+import { spawn, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const MAX_CDP_MESSAGE = 32 * 1024 * 1024;
+const MAX_TERMINAL_TRANSFER = 16 * 1024 * 1024;
+const MAX_OBSERVER_BUFFER = 32 * 1024 * 1024;
+const MAX_OBSERVER_SESSIONS = 8;
+const MAX_RETAINED_TRANSFERS_PER_SESSION = 16;
+const MAX_RETAINED_TRANSFERS = MAX_OBSERVER_SESSIONS * MAX_RETAINED_TRANSFERS_PER_SESSION;
+
+function args(argv) {
+  const allowed = new Set(['--base-url', '--out-dir', '--actions-file', '--terminal-marker', '--browser', '--tls-cert']);
+  const values = new Map();
+  for (let i = 0; i < argv.length; i++) {
+    const name = argv[i];
+    if (name === '--help') return { help: true };
+    if (!allowed.has(name) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error(`Invalid argument ${name}`);
+    if (values.has(name)) throw new Error(`Duplicate argument ${name}`);
+    values.set(name, argv[++i]);
+  }
+  for (const name of ['--base-url', '--out-dir', '--actions-file', '--terminal-marker']) {
+    if (!values.has(name)) throw new Error(`Missing required argument ${name}`);
+  }
+  const base = new URL(values.get('--base-url'));
+  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) throw new Error('base URL must be a loopback HTTP(S) URL without credentials/query/fragment');
+  if (base.protocol === 'https:' && !values.has('--tls-cert')) throw new Error('HTTPS requires --tls-cert for exact isolated SPKI pinning');
+  if (base.protocol === 'http:' && values.has('--tls-cert')) throw new Error('--tls-cert is valid only for HTTPS');
+  base.pathname = '/';
+  const marker = values.get('--terminal-marker');
+  if (!/^[A-Z0-9_-]{8,48}$/.test(marker)) throw new Error('terminal marker must be 8..48 uppercase ASCII letters, digits, _ or -');
+  return {
+    base,
+    outDir: path.resolve(values.get('--out-dir')),
+    actionsFile: path.resolve(values.get('--actions-file')),
+    marker,
+    browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser',
+    tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null,
+  };
+}
+
+function help() {
+  return `Usage: node browser-ssh-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --terminal-marker MARKER [--browser PATH]
+
+Reads the gateway password through a hidden terminal prompt or one stdin line.
+The action file contains trusted CDP clicks, text, keys, waits, and screenshots
+for creating/opening a saved SSH profile, host-key acceptance, and the marker
+command. It intentionally does not click the terminal after session open.
+No API call or DOM event is used to open an SSH session.`;
+}
+
+function certPin(cert, hostname) {
+  const flag = /^[0-9.]+$/.test(hostname) || hostname.includes(':') ? '-checkip' : '-checkhost';
+  execFileSync('openssl', ['x509', '-in', cert, flag, hostname, '-noout'], { stdio: 'ignore' });
+  const key = execFileSync('openssl', ['x509', '-in', cert, '-pubkey', '-noout'], { maxBuffer: 65536 });
+  const der = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: key, maxBuffer: 65536 });
+  return createHash('sha256').update(der).digest('base64');
+}
+
+async function password() {
+  if (!process.stdin.isTTY) {
+    const buffers = [];
+    for await (const chunk of process.stdin) buffers.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(buffers);
+    const i = bytes.indexOf(10);
+    const value = bytes.subarray(0, i < 0 ? bytes.length : i).toString('utf8').replace(/\r$/, '');
+    bytes.fill(0);
+    if (!value) throw new Error('Password stdin was empty');
+    return value;
+  }
+  process.stdout.write('Gateway password: ');
+  try { execFileSync('stty', ['-echo'], { stdio: ['inherit', 'ignore', 'ignore'] }); } catch {}
+  try {
+    const parts = [];
+    for await (const chunk of process.stdin) {
+      const b = Buffer.from(chunk); const i = b.indexOf(10); parts.push(b.subarray(0, i < 0 ? b.length : i)); if (i >= 0) break;
+    }
+    return Buffer.concat(parts).toString('utf8').replace(/\r$/, '');
+  } finally {
+    try { execFileSync('stty', ['echo'], { stdio: ['inherit', 'ignore', 'ignore'] }); } catch {}
+    process.stdout.write('\n');
+  }
+}
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws; this.nextId = 0; this.pending = new Map(); this.handlers = new Map(); this.closed = false;
+    ws.addEventListener('message', (event) => {
+      const raw = typeof event.data === 'string' ? event.data : '';
+      if (raw.length > MAX_CDP_MESSAGE) return this.close(new Error('CDP message limit exceeded'));
+      let msg; try { msg = JSON.parse(raw); } catch { return; }
+      if (msg.id) { const p = this.pending.get(msg.id); if (!p) return; this.pending.delete(msg.id); msg.error ? p.reject(new Error(`CDP ${p.method} failed`)) : p.resolve(msg.result); }
+      else if (msg.method) for (const fn of this.handlers.get(msg.method) ?? []) fn(msg.params);
+    });
+    ws.addEventListener('close', () => this.close(new Error('CDP socket closed')));
+  }
+  on(name, fn) { const set = this.handlers.get(name) ?? new Set(); set.add(fn); this.handlers.set(name, set); return () => set.delete(fn); }
+  send(method, params = {}) {
+    if (this.closed) return Promise.reject(new Error('CDP closed'));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject, method }); this.ws.send(JSON.stringify({ id, method, params })); });
+  }
+  close(error = new Error('CDP closed')) { if (this.closed) return; this.closed = true; for (const p of this.pending.values()) p.reject(error); this.pending.clear(); }
+}
+
+async function waitFor(fn, limitMs, description) {
+  const end = Date.now() + limitMs;
+  while (Date.now() < end) { const value = await fn(); if (value) return value; await delay(100); }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function evaluate(cdp, expression) {
+  const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true });
+  if (result.exceptionDetails) throw new Error('Browser evaluation failed');
+  return result.result?.value;
+}
+
+function decodeCmw2(frame) {
+  if (frame.length < 60 || frame.toString('ascii', 0, 4) !== 'CMW2' || frame.readUInt16LE(6) !== 60 || frame.length !== 60 + frame.readUInt32LE(8)) return null;
+  return { kind: frame[4], flag: frame[5], seq: frame.readUInt32LE(12), id: frame.subarray(32, 48).toString('hex'), index: frame.readUInt32LE(48), count: frame.readUInt32LE(52), total: frame.readUInt32LE(56), body: frame.subarray(60) };
+}
+
+function cmtsMarker(bytes, marker) {
+  if (bytes.length < 32 || bytes.toString('ascii', 0, 4) !== 'CMTS' || bytes.readUInt16LE(4) !== 1) return false;
+  const rows = bytes.readUInt16LE(6), cols = bytes.readUInt16LE(8), count = bytes.readUInt32LE(24);
+  const cursorRow = bytes.readUInt16LE(10), cursorCol = bytes.readUInt16LE(12);
+  if (!rows || rows > 256 || !cols || cols > 512 || cursorRow >= rows || cursorCol >= cols || bytes[14] > 2 || (bytes[15] & ~3) !== 0 || bytes.readUInt32LE(20) > bytes.readUInt32LE(16) || count !== rows * cols || bytes.length > MAX_TERMINAL_TRANSFER || bytes.readUInt32LE(28) !== 0) return false;
+  let off = 32, row = '', found = false;
+  for (let i = 0; i < count; i++) {
+    if (off + 14 > bytes.length) return false;
+    const attr = bytes.readUInt16LE(off + 8), width = bytes[off + 10], len = bytes.readUInt16LE(off + 12);
+    if (attr & ~0xff || (width !== 1 && width !== 2) || bytes[off + 11] !== 0) return false;
+    for (const color of [off, off + 4]) {
+      if (bytes[color] > 2 || (bytes[color] === 0 && bytes.subarray(color + 1, color + 4).some((v) => v !== 0)) || (bytes[color] === 1 && bytes.subarray(color + 2, color + 4).some((v) => v !== 0))) return false;
+    }
+    off += 14;
+    if (len > 4096 || off + len > bytes.length) return false;
+    const slice = bytes.subarray(off, off + len), grapheme = slice.toString('utf8');
+    if (!Buffer.from(grapheme, 'utf8').equals(slice)) return false;
+    off += len;
+    row += grapheme;
+    if ((i + 1) % cols === 0) { if (row.trim() === marker) found = true; row = ''; }
+  }
+  return off === bytes.length && found;
+}
+
+export function observeWire() {
+  const partial = new Map();
+  const workspacePartial = new Map();
+  const markerTransfers = new Map();
+  const hostChallengeIds = new Map();
+  const challengeSessions = new Set();
+  const acceptedChallengeSessions = new Set();
+  const openedSessions = new Set();
+  const connectedSessions = new Set();
+  const sessionKeys = new Set();
+  const profileMutationRequests = new Set();
+  const targetOpenRequests = new Set();
+  const terminalTransferSessions = new Map();
+  const markerSnapshotSessions = new Set();
+  const markerAckSessions = new Set();
+  let targetSessionKey = null;
+  let profileConnectionId = null;
+  let observerError = null;
+  const makeSessionKey = (id, generation) => {
+    if (typeof id !== 'string' || !id || !['string', 'number'].includes(typeof generation)
+        || (typeof generation === 'number' && !Number.isSafeInteger(generation))) return null;
+    return `${id}:${String(generation)}`;
+  };
+  const failClosed = (reason) => { observerError ??= reason; };
+  const addSession = (set, key, label) => {
+    if (set.has(key)) return true;
+    if (!sessionKeys.has(key) && sessionKeys.size >= MAX_OBSERVER_SESSIONS) {
+      failClosed('WIRE observer session bound exceeded');
+      return false;
+    }
+    if (set.size >= MAX_OBSERVER_SESSIONS) {
+      failClosed(`WIRE observer ${label} bound exceeded`);
+      return false;
+    }
+    sessionKeys.add(key);
+    set.add(key);
+    return true;
+  };
+  const setProfileConnectionId = (id) => {
+    if (typeof id !== 'string' && !(typeof id === 'number' && Number.isSafeInteger(id))) {
+      failClosed('Profile connection identity was invalid');
+      return;
+    }
+    const normalized = String(id);
+    if (profileConnectionId !== null && profileConnectionId !== normalized) {
+      failClosed('Profile connection identity changed');
+      return;
+    }
+    profileConnectionId = normalized;
+  };
+  const targetHasChallenge = () => targetSessionKey !== null && challengeSessions.has(targetSessionKey);
+  const targetChallengeAccepted = () => targetSessionKey !== null && acceptedChallengeSessions.has(targetSessionKey);
+  const targetConnected = () => targetSessionKey !== null && connectedSessions.has(targetSessionKey);
+  const targetMarkerObserved = () => targetSessionKey !== null && markerSnapshotSessions.has(targetSessionKey);
+  const targetMarkerAcknowledged = () => targetSessionKey !== null && markerAckSessions.has(targetSessionKey);
+  const targetProofReady = () => observerError === null
+    && targetSessionKey !== null
+    && openedSessions.has(targetSessionKey)
+    && targetHasChallenge()
+    && targetChallengeAccepted()
+    && targetConnected()
+    && targetMarkerObserved()
+    && targetMarkerAcknowledged();
+  return {
+    counts: { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 },
+    buffers: 0,
+    get observerError() { return observerError; },
+    get profileConnectionId() { return profileConnectionId; },
+    get targetSessionKey() { return targetSessionKey; },
+    hasTargetChallenge: targetHasChallenge,
+    hasTargetChallengeAccepted: targetChallengeAccepted,
+    hasTargetConnected: targetConnected,
+    hasTargetMarker: targetMarkerObserved,
+    hasTargetMarkerAck: targetMarkerAcknowledged,
+    isProofReady: targetProofReady,
+    failClosed,
+    assertHealthy() { if (observerError) throw new Error(observerError); },
+    push(direction, data, marker) {
+      if (observerError) return;
+      for (const table of [partial, workspacePartial]) {
+        for (const [id, value] of table) {
+          if (Date.now() - value.createdAt > 30000) { this.buffers = Math.max(0, this.buffers - value.bytes); table.delete(id); }
+        }
+      }
+      const frame = Buffer.from(data, 'base64'); const r = decodeCmw2(frame); if (!r) return;
+      if (direction === 'in' && r.kind === 7 && (r.flag === 0 || r.flag === 1)) {
+        if (!r.count || r.count > 64 || r.index >= r.count || r.total > MAX_TERMINAL_TRANSFER || r.flag !== (r.index + 1 === r.count ? 1 : 0) || r.count !== Math.max(1, Math.ceil(r.total / (256 * 1024))) || r.body.length !== (r.index + 1 === r.count ? r.total - (256 * 1024) * (r.count - 1) : 256 * 1024)) return;
+        let p = workspacePartial.get(r.id);
+        if (!p) { if (workspacePartial.size >= 2) { failClosed('WIRE workspace reassembly bound exceeded'); return; } p = { count: r.count, total: r.total, chunks: new Array(r.count), bytes: 0, createdAt: Date.now() }; workspacePartial.set(r.id, p); }
+        if (p.count !== r.count || p.total !== r.total || p.chunks[r.index]) return;
+        p.chunks[r.index] = r.body; p.bytes += r.body.length; this.buffers += r.body.length;
+        if (p.bytes > MAX_TERMINAL_TRANSFER || this.buffers > MAX_OBSERVER_BUFFER) { failClosed('WIRE observer buffer bound exceeded'); workspacePartial.delete(r.id); this.buffers = Math.max(0, this.buffers - p.bytes); return; }
+        if (p.chunks.every(Boolean)) {
+          try {
+            const body = Buffer.concat(p.chunks, p.bytes);
+            if (body.length === p.total) {
+              const json = body.toString('utf8');
+              if (!Buffer.from(json, 'utf8').equals(body)) throw new Error('invalid UTF-8');
+              const dto = JSON.parse(json);
+              if (dto?.workspace && Array.isArray(dto.workspace.connections)) {
+                this.counts.workspaceSnapshots++;
+                const profile = dto.workspace.connections.find((connection) => connection?.name === this.profileName);
+                if (profile) { this.counts.profileSnapshots++; setProfileConnectionId(profile.id); }
+              }
+            }
+          } catch {}
+          this.buffers = Math.max(0, this.buffers - p.bytes);
+          workspacePartial.delete(r.id);
+        }
+      }
+      if (direction === 'in' && r.kind === 8 && (r.flag === 0 || r.flag === 1)) {
+        this.counts.incomingTerminalRecords++;
+        if (!r.count || r.count > 256 || r.index >= r.count || r.total > MAX_TERMINAL_TRANSFER || r.flag !== (r.index + 1 === r.count ? 1 : 0) || r.count !== Math.max(1, Math.ceil(r.total / (64 * 1024))) || r.body.length !== (r.index + 1 === r.count ? r.total - (64 * 1024) * (r.count - 1) : 64 * 1024)) return;
+        let p = partial.get(r.id);
+        if (!p) { if (partial.size >= 2) { failClosed('WIRE terminal reassembly bound exceeded'); return; } p = { count: r.count, total: r.total, chunks: new Array(r.count), bytes: 0, createdAt: Date.now() }; partial.set(r.id, p); }
+        if (p.count !== r.count || p.total !== r.total || p.chunks[r.index]) return;
+        p.chunks[r.index] = r.body; p.bytes += r.body.length; this.buffers += r.body.length;
+        if (p.bytes > MAX_TERMINAL_TRANSFER || this.buffers > MAX_OBSERVER_BUFFER) { failClosed('WIRE observer buffer bound exceeded'); partial.delete(r.id); this.buffers = Math.max(0, this.buffers - p.bytes); return; }
+        if (p.chunks.every(Boolean)) {
+          const joined = Buffer.concat(p.chunks, p.bytes);
+          const binding = terminalTransferSessions.get(r.id);
+          if (joined.length === p.total && binding && binding.sessionKey === targetSessionKey && cmtsMarker(joined, marker)) {
+            const retainedForSession = [...markerTransfers.values()].filter((key) => key === binding.sessionKey).length;
+            if ((markerTransfers.size >= MAX_RETAINED_TRANSFERS || retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION) && !markerTransfers.has(r.id)) failClosed('WIRE marker transfer bound exceeded');
+            else if (markerTransfers.has(r.id) && markerTransfers.get(r.id) !== binding.sessionKey) failClosed('WIRE marker transfer identity changed');
+            else {
+              this.counts.markerSnapshots++;
+              addSession(markerSnapshotSessions, binding.sessionKey, 'marker snapshot session');
+              markerTransfers.set(r.id, binding.sessionKey);
+            }
+          }
+          terminalTransferSessions.delete(r.id);
+          this.buffers = Math.max(0, this.buffers - p.bytes); partial.delete(r.id);
+        }
+      }
+      if (direction === 'out' && r.kind === 8 && r.flag === 4) {
+        this.counts.outgoingTerminalAcks++;
+        const key = markerTransfers.get(r.id);
+        if (key) {
+          markerTransfers.delete(r.id);
+          this.counts.markerSnapshotAcks++;
+          addSession(markerAckSessions, key, 'marker ACK session');
+        }
+      }
+    },
+    pushText(direction, payload) {
+      if (observerError) return;
+      if (typeof payload !== 'string' || payload.length > 1024 * 1024) { failClosed('WIRE control message bound exceeded'); return; }
+      let value; try { value = JSON.parse(payload); } catch { return; }
+      const envelopes = Array.isArray(value) ? value : [value];
+      for (const envelope of envelopes) {
+        if (!envelope || typeof envelope !== 'object') continue;
+        const requestId = typeof envelope.request_id === 'string' ? envelope.request_id : null;
+        if (direction === 'out' && requestId && envelope.command?.type === 'mutate'
+            && envelope.command.operation?.type === 'upsert_connection'
+            && envelope.command.operation.value?.name === this.profileName) {
+          if (profileMutationRequests.size >= MAX_OBSERVER_SESSIONS && !profileMutationRequests.has(requestId)) failClosed('WIRE profile mutation bound exceeded');
+          else profileMutationRequests.add(requestId);
+        }
+        if (direction === 'in' && requestId && profileMutationRequests.has(requestId)
+            && envelope.result?.type === 'mutation_committed'
+            && envelope.result.result?.type === 'connection_id') {
+          profileMutationRequests.delete(requestId);
+          this.counts.profileMutationCommitted++;
+          setProfileConnectionId(envelope.result.result.id);
+        }
+        if (direction === 'out' && requestId && envelope.command?.type === 'open_session'
+            && profileConnectionId !== null && envelope.command.target?.type === 'saved'
+            && String(envelope.command.target.connection_id) === profileConnectionId) {
+          if (targetOpenRequests.size >= MAX_OBSERVER_SESSIONS && !targetOpenRequests.has(requestId)) failClosed('WIRE target open request bound exceeded');
+          else targetOpenRequests.add(requestId);
+        }
+        if (direction === 'in' && requestId && targetOpenRequests.has(requestId)
+            && envelope.result?.type === 'session_opened') {
+          targetOpenRequests.delete(requestId);
+          const opened = envelope.result.value;
+          const key = makeSessionKey(opened?.id, opened?.generation);
+          if (!key || opened.kind !== 'ssh' || !addSession(openedSessions, key, 'opened session')) {
+            if (!observerError) failClosed('Target SSH open result was invalid');
+          } else if (targetSessionKey !== null && targetSessionKey !== key) {
+            failClosed('Multiple sessions opened for the target profile');
+          } else {
+            targetSessionKey = key;
+            this.counts.sessionOpened++;
+          }
+        }
+      }
+      const visit = (item) => {
+        if (!item || typeof item !== 'object' || observerError) return;
+        if (item.type === 'challenge_issued' && item.challenge?.kind?.type === 'ssh_host'
+            && typeof item.challenge.challenge_id === 'string' && typeof item.challenge.session_id === 'string') {
+          const key = makeSessionKey(item.challenge.session_id, item.challenge.session_generation);
+          if (!key) { failClosed('SSH host challenge identity was invalid'); return; }
+          if (hostChallengeIds.size >= MAX_OBSERVER_SESSIONS && !hostChallengeIds.has(item.challenge.challenge_id)) { failClosed('WIRE host challenge bound exceeded'); return; }
+          if (!addSession(challengeSessions, key, 'challenge session')) return;
+          const prior = hostChallengeIds.get(item.challenge.challenge_id);
+          if (prior && prior.sessionKey !== key) { failClosed('Host challenge identity changed'); return; }
+          hostChallengeIds.set(item.challenge.challenge_id, { sessionKey: key, accepted: prior?.accepted ?? false });
+          this.counts.hostKeyChallenges++;
+        }
+        if (direction === 'in' && item.type === 'session_changed' && item.status?.type === 'connected') {
+          const key = makeSessionKey(item.session_id, item.session_generation);
+          if (!key) failClosed('Connected session identity was invalid');
+          else if (addSession(connectedSessions, key, 'connected session')) this.counts.connectedNotifications++;
+        }
+        if (direction === 'in' && item.type === 'terminal_surface' && typeof item.transfer_id === 'string'
+            && typeof item.session_id === 'string') {
+          const key = makeSessionKey(item.session_id, item.session_generation);
+          const id = item.transfer_id.replaceAll('-', '').toLowerCase();
+          if (!key) { failClosed('Terminal surface identity was invalid'); return; }
+          if (key === targetSessionKey && openedSessions.has(key)) {
+            const retainedForSession = [...terminalTransferSessions.values()].filter((binding) => binding.sessionKey === key).length;
+            if ((terminalTransferSessions.size >= MAX_RETAINED_TRANSFERS || retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION) && !terminalTransferSessions.has(id)) { failClosed('WIRE terminal transfer binding bound exceeded'); return; }
+            if (terminalTransferSessions.has(id) && terminalTransferSessions.get(id).sessionKey !== key) { failClosed('WIRE terminal transfer identity changed'); return; }
+            terminalTransferSessions.set(id, { sessionKey: key });
+            this.counts.terminalSurfaceNotifications++;
+          }
+        }
+        if (direction === 'out' && item.type === 'respond_challenge' && item.response?.type === 'accept_ssh_host_key'
+            && typeof item.challenge_id === 'string' && hostChallengeIds.has(item.challenge_id)) {
+          const challenge = hostChallengeIds.get(item.challenge_id);
+          if (!challenge.accepted) {
+            challenge.accepted = true;
+            addSession(acceptedChallengeSessions, challenge.sessionKey, 'accepted challenge session');
+            this.counts.challengeResponses++;
+          }
+        }
+        if (item.type === 'mutation_committed') this.counts.mutationCommitted++;
+        for (const child of Object.values(item)) if (child && typeof child === 'object') visit(child);
+      };
+      for (const envelope of envelopes) visit(envelope);
+    },
+  };
+}
+
+function parseActions(json, marker) {
+  const list = JSON.parse(json);
+  if (!Array.isArray(list) || list.length < 1 || list.length > 128) throw new Error('actions file must have 1..128 steps');
+  const actions = list.map((a) => {
+    if (!a || typeof a !== 'object') throw new Error('invalid action');
+    if (a.type === 'click' && [1, 2].includes(a.clickCount ?? 1) && Number.isFinite(a.x) && Number.isFinite(a.y) && a.x >= 0 && a.y >= 0) return a;
+    if (a.type === 'text' && typeof a.value === 'string' && a.value.length <= 256) return a;
+    if (a.type === 'profile-name') return { type: 'profile-name' };
+    if (a.type === 'command-marker') return { type: 'command-marker' };
+    if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
+    if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) return a;
+    if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) return a;
+    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-marker', 'terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
+    throw new Error('step must be click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
+  });
+  const conditions = actions.filter((a) => a.type === 'wait-for').map((a) => a.condition);
+  for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-marker', 'terminal-ack']) {
+    if (!conditions.includes(condition)) throw new Error(`actions file must wait for ${condition}`);
+  }
+  if (!actions.some((a) => a.type === 'profile-name') || !actions.some((a) => a.type === 'command-marker') || !actions.some((a) => a.type === 'key' && a.key === 'ENTER')) throw new Error('actions file must create a named SSH profile through the UI and send the marker command');
+  if (!actions.some((a) => a.type === 'screenshot' && a.name === 'host-key-challenge') || !actions.some((a) => a.type === 'screenshot' && a.name === 'terminal-marker')) throw new Error('actions file must capture host-key challenge and terminal output screenshots');
+  const connectedWait = actions.findIndex((a) => a.type === 'wait-for' && a.condition === 'session-connected');
+  if (actions.slice(connectedWait + 1).some((a) => a.type === 'click')) throw new Error('Do not click after connection; this flow verifies session-open focus directly');
+  const position = (predicate) => actions.findIndex(predicate);
+  const challengeWait = position((a) => a.type === 'wait-for' && a.condition === 'host-key-challenge');
+  const openedWait = position((a) => a.type === 'wait-for' && a.condition === 'session-opened');
+  const challengeShot = position((a) => a.type === 'screenshot' && a.name === 'host-key-challenge');
+  const acceptedWait = position((a) => a.type === 'wait-for' && a.condition === 'challenge-accepted');
+  const profileName = position((a) => a.type === 'profile-name');
+  const profileCommit = position((a) => a.type === 'wait-for' && a.condition === 'profile-save-committed');
+  const profilePublished = position((a) => a.type === 'wait-for' && a.condition === 'profile-published');
+  const command = position((a) => a.type === 'command-marker');
+  const markerWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-marker');
+  const ackWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-ack');
+  const outputShot = position((a) => a.type === 'screenshot' && a.name === 'terminal-marker');
+  if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < command && command < markerWait && markerWait < ackWait && ackWait < outputShot)) throw new Error('actions file SSH stages are out of order');
+  return actions;
+}
+
+async function click(cdp, x, y, clickCount = 1) {
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: type === 'mouseMoved' ? undefined : clickCount });
+}
+
+async function runActions(cdp, actions, outDir, evidence, wire, marker) {
+  for (const action of actions) {
+    if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1);
+    else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
+    else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
+    else if (action.type === 'command-marker') await cdp.send('Input.insertText', { text: `printf '%s\\n' '${marker}'` });
+    else if (action.type === 'wait') await delay(action.ms);
+    else if (action.type === 'key') {
+      if (action.key === 'CTRL+A') {
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Control', code: 'ControlLeft', modifiers: 2 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft' });
+      } else {
+        const key = { ENTER: 'Enter', TAB: 'Tab', ESCAPE: 'Escape', BACKSPACE: 'Backspace' }[action.key];
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key });
+      }
+    } else if (action.type === 'screenshot') {
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const data = Buffer.from(shot.data, 'base64'); const file = `${action.name}.png`;
+      await writeFile(path.join(outDir, file), data, { mode: 0o600 }); evidence.screenshots[file] = createHash('sha256').update(data).digest('hex');
+    } else if (action.type === 'wait-for') {
+      const condition = {
+        'profile-save-committed': () => wire.counts.profileMutationCommitted > 0,
+        'profile-published': () => wire.counts.profileSnapshots > 0 && wire.profileConnectionId !== null,
+        'session-opened': () => wire.targetSessionKey !== null,
+        'host-key-challenge': () => wire.hasTargetChallenge(),
+        'challenge-accepted': () => wire.hasTargetChallengeAccepted(),
+        'session-connected': () => wire.hasTargetConnected(),
+        'terminal-marker': () => wire.hasTargetMarker(),
+        'terminal-ack': () => wire.hasTargetMarkerAck(),
+      }[action.condition];
+      await waitFor(() => { wire.assertHealthy(); return condition(); }, action.timeoutMs, action.condition);
+    }
+  }
+}
+
+async function stopBrowser(browser) {
+  if (!browser?.pid) return;
+  try { if (process.platform !== 'win32') process.kill(-browser.pid, 'SIGTERM'); else browser.kill('SIGTERM'); } catch {}
+  const exited = browser.exitCode !== null ? Promise.resolve() : new Promise((resolve) => browser.once('exit', resolve));
+  await Promise.race([exited, delay(3000)]);
+}
+
+async function main() {
+  const config = args(process.argv.slice(2)); if (config.help) { console.log(help()); return; }
+  await mkdir(path.dirname(config.outDir), { recursive: true, mode: 0o700 });
+  const outputParent = await realpath(path.dirname(config.outDir));
+  config.outDir = path.join(outputParent, path.basename(config.outDir));
+  if (path.relative(ROOT, config.outDir) === '' || !path.relative(ROOT, config.outDir).startsWith('..')) throw new Error('evidence directory must be outside source tree');
+  await mkdir(config.outDir, { mode: 0o700 });
+  const actions = parseActions(await readFile(config.actionsFile, 'utf8'), config.marker);
+  let secret = await password();
+  const tempBase = process.env.P13_BROWSER_TMPDIR ?? tmpdir(); await mkdir(tempBase, { recursive: true, mode: 0o700 });
+  const resolvedTempBase = await realpath(tempBase);
+  if (path.relative(ROOT, resolvedTempBase) === '' || !path.relative(ROOT, resolvedTempBase).startsWith('..')) throw new Error('browser profile directory must be outside source tree');
+  const profile = await mkdtemp(path.join(resolvedTempBase, 'p13-ssh-browser-'));
+  const server = createServer();
+  let port;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--remote-allow-origins=*', 'about:blank'];
+  if (config.tlsCert) browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${certPin(config.tlsCert, config.base.hostname)}`);
+  const browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
+  const evidence = { result: 'RUNNING', browserVersion: null, baseOrigin: config.base.origin, marker: config.marker, checks: {}, wire: null, screenshots: {}, startedAt: new Date().toISOString() };
+  let ws, cdp; const wire = observeWire();
+  const apiWebsocketRequests = new Set();
+  wire.profileName = config.marker;
+  try { await waitFor(async () => { try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; } }, 12000, 'isolated Chromium DevTools'); }
+  catch (e) { await stopBrowser(browser); await rm(profile, { recursive: true, force: true }); throw e; }
+  try {
+    const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json(); evidence.browserVersion = version.Browser;
+    const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
+    ws = new WebSocket(target.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
+    cdp = new Cdp(ws);
+    cdp.on('Network.webSocketCreated', (p) => {
+      let pathName;
+      try { pathName = new URL(p.url).pathname; } catch { return; }
+      if (pathName !== '/api/v1/ws' || typeof p.requestId !== 'string') return;
+      if (apiWebsocketRequests.size >= MAX_OBSERVER_SESSIONS && !apiWebsocketRequests.has(p.requestId)) {
+        wire.failClosed('CDP WebSocket request bound exceeded');
+        return;
+      }
+      apiWebsocketRequests.add(p.requestId);
+    });
+    cdp.on('Network.webSocketHandshakeResponseReceived', (p) => {
+      if (p.response.status === 101 && apiWebsocketRequests.delete(p.requestId)) wire.counts.wsResponses++;
+      else apiWebsocketRequests.delete(p.requestId);
+    });
+    cdp.on('Network.webSocketClosed', (p) => apiWebsocketRequests.delete(p.requestId));
+    cdp.on('Network.webSocketFrameReceived', (p) => wire.push('in', p.response.payloadData, config.marker));
+    cdp.on('Network.webSocketFrameSent', (p) => wire.push('out', p.response.payloadData, config.marker));
+    cdp.on('Network.webSocketFrameReceived', (p) => wire.pushText('in', p.response.payloadData));
+    cdp.on('Network.webSocketFrameSent', (p) => wire.pushText('out', p.response.payloadData));
+    await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
+    await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Page.navigate', { url: config.base.href });
+    await waitFor(() => evaluate(cdp, `document.querySelector('#gateway-password') && document.querySelector('#login-button')`), 20000, 'visible gateway login form');
+    const passwordRect = await evaluate(cdp, `(()=>{const r=document.querySelector('#gateway-password').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await click(cdp, passwordRect.x, passwordRect.y);
+    await cdp.send('Input.insertText', { text: secret });
+    secret = '';
+    // The login button is a real DOM control; click it through CDP pointer input.
+    const rect = await evaluate(cdp, `(()=>{const r=document.querySelector('#login-button').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await click(cdp, rect.x, rect.y);
+    await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='workspace-ready'`), 45000, 'authenticated, mounted workspace');
+    evidence.checks.loginAndWorkspace = true;
+    evidence.checks.websocket101 = wire.counts.wsResponses > 0;
+    if (!evidence.checks.websocket101) throw new Error('Authenticated WSS 101 was not observed');
+    const metrics = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas');const r=c?.getBoundingClientRect();return {dpr:devicePixelRatio,focused:document.hasFocus(),visible:document.visibilityState==='visible',canvas:c?{width:c.width,height:c.height,cssWidth:r.width,cssHeight:r.height,webgl2:!!c.getContext('webgl2')}:null}})()`);
+    evidence.canvas = metrics;
+    if (!metrics.canvas?.webgl2) throw new Error('Authenticated Slint canvas did not expose WebGL2');
+    const pre = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const preBytes = Buffer.from(pre.data, 'base64'); await writeFile(path.join(config.outDir, 'workspace-before.png'), preBytes, { mode: 0o600 }); evidence.screenshots['workspace-before.png'] = createHash('sha256').update(preBytes).digest('hex');
+    await runActions(cdp, actions, config.outDir, evidence, wire, config.marker);
+    wire.assertHealthy();
+    evidence.checks.profileSaveCommitted = wire.counts.profileMutationCommitted > 0;
+    evidence.checks.profilePublishedInWorkspaceSnapshot = wire.counts.profileSnapshots > 0 && wire.profileConnectionId !== null;
+    evidence.profileCreatedViaTrustedUi = evidence.checks.profileSaveCommitted && evidence.checks.profilePublishedInWorkspaceSnapshot;
+    if (!evidence.profileCreatedViaTrustedUi) throw new Error('SSH profile was not both committed and observed in a fresh workspace snapshot');
+    for (const [key, passed] of Object.entries({
+      sessionOpenedForProfile: wire.targetSessionKey !== null,
+      hostKeyChallenge: wire.hasTargetChallenge(),
+      hostKeyAccepted: wire.hasTargetChallengeAccepted(),
+      sessionConnected: wire.hasTargetConnected(),
+    })) {
+      evidence.checks[key] = passed;
+      if (!passed) throw new Error(`Required SSH stage was not observed: ${key}`);
+    }
+    const terminalSnapshot = await waitFor(() => { wire.assertHealthy(); return wire.hasTargetMarker(); }, 60000, 'SSH terminal snapshot containing the command marker for the opened session');
+    evidence.checks.markerObservedInTerminalSnapshot = !!terminalSnapshot;
+    await waitFor(() => { wire.assertHealthy(); return wire.hasTargetMarkerAck(); }, 15000, 'browser ACK for the terminal snapshot containing the marker');
+    if (!wire.isProofReady()) throw new Error('SSH proof events did not bind to one opened session');
+    evidence.checks.terminalSnapshotAcknowledged = true;
+    await delay(400);
+    const post = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const postBytes = Buffer.from(post.data, 'base64'); await writeFile(path.join(config.outDir, 'terminal-after.png'), postBytes, { mode: 0o600 }); evidence.screenshots['terminal-after.png'] = createHash('sha256').update(postBytes).digest('hex');
+    wire.assertHealthy();
+    evidence.wire = wire.counts; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
+    evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
+    await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+    console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
+  } catch (error) {
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    if (cdp) {
+      try {
+        await evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password');if(p)p.value='';return true})()`);
+        const failed = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+        const failedBytes = Buffer.from(failed.data, 'base64');
+        await writeFile(path.join(config.outDir, 'failure.png'), failedBytes, { mode: 0o600 });
+        evidence.screenshots['failure.png'] = createHash('sha256').update(failedBytes).digest('hex');
+      } catch {}
+    }
+    await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 }).catch(() => {});
+    throw error;
+  } finally {
+    secret = ''; cdp?.close(); ws?.close();
+    await stopBrowser(browser);
+    await rm(profile, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((error) => { console.error(`${error.message}\n\n${help()}`); process.exitCode = 1; });
+}

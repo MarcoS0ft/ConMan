@@ -10,11 +10,13 @@ server snapshot.
 
 ## Prerequisites
 
-- Run from the `browser-live` worktree after the integrated browser package and
-  gateway launch path have been assembled. The gateway must be bound only to a
-  loopback address, with a disposable SQLite database whose schema has been
-  initialized. Use the exact launch command and credentials provisioning from
-  the gateway owner.
+- Run from the shared ConMan checkout after the integrated browser package and
+  gateway launch path have been assembled. Package builds use the existing
+  shared Cargo target directory via the required `--cargo-target-dir` argument;
+  package output, generated files, and temporary files stay in a fresh external
+  output directory. The gateway must be bound only to a loopback address, with
+  a disposable SQLite database whose schema has been initialized. Use the exact
+  launch command and credentials provisioning from the gateway owner.
 - Node.js 22 or newer, Chromium, Python 3 with its standard-library `sqlite3`,
   OpenSSL, and a writable task-owned temporary directory. No npm dependencies
   are used.
@@ -95,3 +97,108 @@ is a transfer-delivery proxy; it does not claim physical display scanout or
 prove secret operations, credential storage, RDP, clipboard, or SSH session
 behavior. A completed run must be paired with its exact server/UI/package
 revisions and a visual review of `workspace-after.png`.
+
+## SSH challenge and terminal smoke
+
+`browser-ssh-e2e.mjs` extends the live browser proof through the actual SSH
+session UI. It logs in through the same visible form, creates a disposable SSH
+profile in the real workspace editor, then opens that profile from the visible
+connection tree using trusted input. The saved profile uses Agent auth; this
+also proves the normal UI open-session path. Use a fresh package and the
+isolated SSH agent/server under the task-owned fixture; the server must accept
+only that fixture key. Do not reuse a user SSH agent, known-hosts file,
+database, or browser profile.
+
+The action sequence is measured from a real screenshot at 1280×800/DPR 1. It
+must create a named SSH profile through the workspace editor with the loopback
+host, fixture port and username, select Agent auth, and save it. Wait for the
+actual mutation commit and a fresh workspace snapshot containing the profile,
+then double-click that visible tree row to open the session. Wait for the actual
+SSH host-key challenge, capture it, and accept it through the visible
+HostKeyDialog. After the actual
+Connected notification, insert the marker command directly without clicking
+the terminal canvas, press Enter, then wait for the command's exact standalone output
+row and its correlated terminal-snapshot ACK. Example shape (coordinates must
+come from the current package's screenshot):
+
+```json
+[
+  {"type":"click","x":0,"y":0},
+  {"type":"click","x":0,"y":0},
+  {"type":"key","key":"CTRL+A"},
+  {"type":"profile-name"},
+  {"type":"click","x":0,"y":0},
+  {"type":"text","value":"127.0.0.1"},
+  {"type":"click","x":0,"y":0},
+  {"type":"key","key":"CTRL+A"},
+  {"type":"text","value":"54181"},
+  {"type":"click","x":0,"y":0},
+  {"type":"text","value":"msaraiva"},
+  {"type":"click","x":0,"y":0},
+  {"type":"click","x":0,"y":0},
+  {"type":"screenshot","name":"ssh-profile"},
+  {"type":"click","x":0,"y":0},
+  {"type":"wait-for","condition":"profile-save-committed","timeoutMs":15000},
+  {"type":"wait-for","condition":"profile-published","timeoutMs":15000},
+  {"type":"screenshot","name":"profile-published"},
+  {"type":"click","x":0,"y":0,"clickCount":2},
+  {"type":"wait-for","condition":"session-opened","timeoutMs":30000},
+  {"type":"wait-for","condition":"host-key-challenge","timeoutMs":30000},
+  {"type":"screenshot","name":"host-key-challenge"},
+  {"type":"click","x":0,"y":0},
+  {"type":"wait-for","condition":"challenge-accepted","timeoutMs":15000},
+  {"type":"wait-for","condition":"session-connected","timeoutMs":30000},
+  {"type":"command-marker"},
+  {"type":"key","key":"ENTER"},
+  {"type":"wait-for","condition":"terminal-marker","timeoutMs":30000},
+  {"type":"wait-for","condition":"terminal-ack","timeoutMs":15000},
+  {"type":"screenshot","name":"terminal-marker"}
+]
+```
+
+The zero coordinates above are placeholders, not a runnable flow. Opening the
+new-profile editor, its Host/Port/Username fields, Agent selection, Save,
+saved-row double-click, and host-key acceptance need screenshot-measured
+trusted clicks. Do not add a terminal focus click: this
+run checks that successful SSH open focuses the real terminal surface. The command marker is supplied with
+`--terminal-marker`; the driver expands it to a `printf` command and checks the
+decoded CMTS snapshot for a row equal to the marker, so the shell's echoed
+command line alone cannot satisfy the check. The observer correlates the
+marker-named saved profile to its `open_session` request and successful
+`SessionOpened` reply. It then requires that exact session UUID and generation
+to have its own SSH host-key challenge, accepted response, Connected state,
+marker-bearing terminal snapshot, and ACK for that same snapshot transfer.
+Events from other sessions cannot satisfy those checks. Observer session state
+is capped at eight distinct session identities and sixteen retained transfers
+per session; exceeding a bound fails the run closed. It records sanitized JSON
+plus private screenshots and excludes challenge payloads. The deliberately
+captured challenge screenshot is private evidence. This proves browser-observed
+transfer presentation acceptance, not physical display scanout.
+
+Observer-only correlation and bound regressions can be run without launching a
+browser or gateway:
+
+```sh
+node --test spikes/p13-browser-tools/browser-ssh-observer.test.mjs
+```
+
+These tests check that cross-session evidence cannot complete proof and that
+observer state overflow fails closed. They are component tests, not live browser
+qualification.
+
+```sh
+P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
+node spikes/p13-browser-tools/browser-ssh-e2e.mjs \
+  --base-url https://localhost:PORT/ \
+  --tls-cert /path/to/task-owned-test-cert.pem \
+  --out-dir /path/to/task-owned/evidence-ssh \
+  --actions-file /path/to/task-owned/ssh-flow.json \
+  --terminal-marker P13SSH20261008
+```
+
+The password uses the same hidden terminal/stdin path as the metadata driver.
+The qualification JSON excludes passwords, SSH key material, authentication
+challenge payloads, cookies, tickets, and transfer bodies. Review the private
+`host-key-challenge.png` and
+`terminal-marker.png` against the exact package and disposable fixture before
+reporting a pass.

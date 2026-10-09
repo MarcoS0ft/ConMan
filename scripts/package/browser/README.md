@@ -22,12 +22,17 @@ python3 scripts/package/browser/build.py \
   --ghostty-source /path/to/clean/pinned-ghostty-checkout \
   --zig /path/to/zig \
   --wasm-bindgen /path/to/wasm-bindgen \
+  --cargo-target-dir /path/to/existing/workspace/target \
   --output /path/to/fresh/external/build-directory
 ```
 
-The output directory's parent must exist. Build artifacts, temporary files,
-the stamp, generated modules and the verified `package` remain there. Failed
-builds leave their output available for diagnosis; a retry uses a fresh directory.
+The Cargo target directory must already exist and may be the checkout's shared
+workspace target directory. Both native and WASM Cargo builds use it, and the
+gateway binary and WASM input are read from that same target. The output
+directory's parent must exist and the output itself must be fresh and external
+to the checkout. Temporary files, the stamp, generated modules and the verified
+`package` remain under the output directory. Failed builds leave their output
+available for diagnosis; a retry uses a fresh output directory.
 Install the pinned parser dependency before building. This command verifies the
 source identity again after compilation and does not make a deployment claim.
 

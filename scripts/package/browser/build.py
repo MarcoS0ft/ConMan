@@ -22,6 +22,9 @@ def build(args: argparse.Namespace) -> None:
         raise stamp.StampError("build output must be outside the source checkout")
     if output.exists() or output.is_symlink():
         raise stamp.StampError("build output must be a fresh directory")
+    target = Path(args.cargo_target_dir).resolve(strict=True)
+    if not target.is_dir():
+        raise stamp.StampError("Cargo target directory must be an existing directory")
     zig = Path(args.zig).resolve(strict=True)
     bindgen = Path(args.wasm_bindgen).resolve(strict=True)
     ghostty = Path(args.ghostty_source).resolve(strict=True)
@@ -29,7 +32,6 @@ def build(args: argparse.Namespace) -> None:
     output.mkdir(mode=0o700)
     stamp_path = output / "browser-build-stamp.json"
     stamp.atomic_write(stamp_path, encoded)
-    target = output / "target"
     temporary = output / "tmp"
     temporary.mkdir(mode=0o700)
     environment = os.environ.copy()
@@ -73,6 +75,11 @@ def main() -> int:
     parser.add_argument("--zig", required=True)
     parser.add_argument("--wasm-bindgen", required=True)
     parser.add_argument("--output", required=True, help="fresh external build directory")
+    parser.add_argument(
+        "--cargo-target-dir",
+        required=True,
+        help="existing Cargo target directory shared with the workspace build cache",
+    )
     args = parser.parse_args()
     try:
         build(args)
