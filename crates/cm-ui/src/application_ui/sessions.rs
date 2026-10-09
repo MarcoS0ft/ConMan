@@ -196,11 +196,17 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.on_close_tab({
         let shared = shared.clone();
         let weak = ui.as_weak();
-        move |row_id| {
-            if row_id != TAB_ROW_ID {
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(row) = usize::try_from(index)
+                .ok()
+                .and_then(|index| ui.get_tabs().row_data(index))
+            else {
+                return;
+            };
+            if row.id != TAB_ROW_ID {
                 return;
             }
-            let Some(ui) = weak.upgrade() else { return };
             let key = shared.borrow().sessions.current.as_ref().map(|v| v.key);
             if let Some(key) = key {
                 if shared.borrow().sessions.pending.values().any(
@@ -2033,7 +2039,6 @@ mod tests {
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);
-
         let key = SessionKey {
             id: SessionId(500),
             generation: 8,
@@ -2135,7 +2140,24 @@ mod tests {
         ui.invoke_kbd_submit();
         assert!(app.0.borrow_mut().take_command().is_none());
 
-        ui.invoke_close_tab(TAB_ROW_ID);
+        ui.invoke_close_tab(1);
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "an out-of-range tab index must not close the active session"
+        );
+        #[cfg(feature = "ui-introspection")]
+        {
+            let close_button = i_slint_backend_testing::ElementHandle::find_by_element_id(
+                &ui,
+                "Tab::close-tab-btn",
+            )
+            .next()
+            .expect("rendered tab close button");
+            assert!(close_button.size().width > 0.0 && close_button.size().height > 0.0);
+            close_button.mock_single_click(slint::platform::PointerEventButton::Left);
+        }
+        #[cfg(not(feature = "ui-introspection"))]
+        ui.invoke_close_tab(0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::CloseSession {
@@ -2399,6 +2421,15 @@ mod tests {
         )));
         let ui = AppWindow::new().expect("AppWindow");
         wire(&ui, &shared);
+        ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
+            title: "Current session".into(),
+            id: TAB_ROW_ID,
+            status: "connected".into(),
+            pane_count: 1,
+            is_home: false,
+            can_duplicate: false,
+        }]))));
+        ui.set_active_tab(0);
 
         let key = SessionKey {
             id: SessionId(u64::MAX),
@@ -2531,7 +2562,7 @@ mod tests {
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SetViewport { .. }
         ));
-        ui.invoke_close_tab(TAB_ROW_ID);
+        ui.invoke_close_tab(0);
         assert!(
             matches!(app.0.borrow_mut().take_command().unwrap().1, AppCommand::CloseSession { session_id, session_generation } if session_id == key.id && session_generation == key.generation)
         );
