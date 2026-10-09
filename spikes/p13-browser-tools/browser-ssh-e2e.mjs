@@ -18,6 +18,9 @@ const MAX_OBSERVER_BUFFER = 32 * 1024 * 1024;
 const MAX_OBSERVER_SESSIONS = 8;
 const MAX_RETAINED_TRANSFERS_PER_SESSION = 16;
 const MAX_RETAINED_TRANSFERS = MAX_OBSERVER_SESSIONS * MAX_RETAINED_TRANSFERS_PER_SESSION;
+const WIRE_COMMAND_KINDS = ['bootstrap', 'list_workspace', 'query_outcome', 'request_control', 'mutate', 'import_preview', 'export_secret_free', 'open_session', 'close_session', 'detach_session', 'attach_session', 'session_input', 'resize_session', 'set_viewport', 'search_terminal', 'clipboard_paste_text', 'respond_challenge'];
+const WIRE_RESULT_KINDS = ['bootstrap', 'workspace', 'import_preview', 'export', 'session_opened', 'session_closed', 'session_detached', 'session_attached', 'session_input_accepted', 'session_resized', 'viewport_set', 'search', 'clipboard_accepted', 'challenge_responded', 'control_transfer_requested', 'mutation_committed', 'mutation_outcome'];
+const WIRE_ERROR_CODES = ['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error'];
 
 function args(argv) {
   const allowed = new Set(['--base-url', '--out-dir', '--actions-file', '--terminal-marker', '--browser', '--tls-cert']);
@@ -172,6 +175,12 @@ export function observeWire() {
   let targetSessionKey = null;
   let profileConnectionId = null;
   let observerError = null;
+  const diagnostics = {
+    outgoingCommandKinds: Object.fromEntries([...WIRE_COMMAND_KINDS, 'other'].map((kind) => [kind, 0])),
+    profileMutationReplyResults: Object.fromEntries([...WIRE_RESULT_KINDS, 'other'].map((kind) => [kind, 0])),
+    profileMutationReplyErrors: Object.fromEntries([...WIRE_ERROR_CODES, 'other'].map((kind) => [kind, 0])),
+  };
+  const countKind = (counts, allowed, value) => { counts[allowed.includes(value) ? value : 'other']++; };
   const makeSessionKey = (id, generation) => {
     if (typeof id !== 'string' || !id || !['string', 'number'].includes(typeof generation)
         || (typeof generation === 'number' && !Number.isSafeInteger(generation))) return null;
@@ -219,6 +228,7 @@ export function observeWire() {
     && targetMarkerAcknowledged();
   return {
     counts: { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 },
+    diagnostics,
     buffers: 0,
     get observerError() { return observerError; },
     get profileConnectionId() { return profileConnectionId; },
@@ -307,18 +317,23 @@ export function observeWire() {
       for (const envelope of envelopes) {
         if (!envelope || typeof envelope !== 'object') continue;
         const requestId = typeof envelope.request_id === 'string' ? envelope.request_id : null;
+        if (direction === 'out' && typeof envelope.command?.type === 'string') {
+          countKind(diagnostics.outgoingCommandKinds, WIRE_COMMAND_KINDS, envelope.command.type);
+        }
         if (direction === 'out' && requestId && envelope.command?.type === 'mutate'
             && envelope.command.operation?.type === 'upsert_connection'
             && envelope.command.operation.value?.name === this.profileName) {
           if (profileMutationRequests.size >= MAX_OBSERVER_SESSIONS && !profileMutationRequests.has(requestId)) failClosed('WIRE profile mutation bound exceeded');
           else profileMutationRequests.add(requestId);
         }
-        if (direction === 'in' && requestId && profileMutationRequests.has(requestId)
-            && envelope.result?.type === 'mutation_committed'
-            && envelope.result.result?.type === 'connection_id') {
-          profileMutationRequests.delete(requestId);
-          this.counts.profileMutationCommitted++;
-          setProfileConnectionId(envelope.result.result.id);
+        if (direction === 'in' && requestId && profileMutationRequests.has(requestId)) {
+          if (typeof envelope.result?.type === 'string') countKind(diagnostics.profileMutationReplyResults, WIRE_RESULT_KINDS, envelope.result.type);
+          if (typeof envelope.error?.code === 'string') countKind(diagnostics.profileMutationReplyErrors, WIRE_ERROR_CODES, envelope.error.code);
+          if (envelope.result?.type === 'mutation_committed' && envelope.result.result?.type === 'connection_id') {
+            profileMutationRequests.delete(requestId);
+            this.counts.profileMutationCommitted++;
+            setProfileConnectionId(envelope.result.result.id);
+          } else if (envelope.result || envelope.error) profileMutationRequests.delete(requestId);
         }
         if (direction === 'out' && requestId && envelope.command?.type === 'open_session'
             && profileConnectionId !== null && envelope.command.target?.type === 'saved'
@@ -428,23 +443,40 @@ function parseActions(json, marker) {
   return actions;
 }
 
-async function click(cdp, x, y, clickCount = 1) {
-  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: type === 'mouseMoved' ? undefined : clickCount });
+async function recordPointerDiagnostic(cdp, evidence, x, y) {
+  const info = await evaluate(cdp, `(()=>{const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return ['canvas','input','textarea','button','div'].includes(tag)?tag:'other'};const type=e=>{if(!e)return 'none';const v=(e.getAttribute('type')||'').toLowerCase();return ['text','password','number','button','submit','search'].includes(v)?v:'other'};const hit=document.elementFromPoint(${Number(x)},${Number(y)});const active=document.activeElement;const c=document.querySelector('#canvas');const r=c?.getBoundingClientRect();const ids=['canvas','gateway-password','login-button'];const id=e=>e&&ids.includes(e.id)?e.id:'other';const states=['login-required','inert-shell','authenticated-loading','workspace-ready','failed','context-lost'];return {hitTag:category(hit),hitId:id(hit),activeTag:category(active),activeType:type(active),canvasRect:r?{x:r.x,y:r.y,width:r.width,height:r.height}:null,canvasInert:c?!!c.inert:null,state:states.includes(document.documentElement.dataset.browserState)?document.documentElement.dataset.browserState:'other'}})()`);
+  const clamp = (v) => Number.isFinite(v) ? Math.max(-10000, Math.min(10000, Math.round(v * 10) / 10)) : null;
+  const rect = info?.canvasRect;
+  evidence.pointerDiagnostics ??= [];
+  evidence.pointerDiagnostics.push({ x: clamp(x), y: clamp(y), hitTag: info?.hitTag, hitId: info?.hitId, activeTag: info?.activeTag, activeType: info?.activeType, canvasRect: rect ? { x: clamp(rect.x), y: clamp(rect.y), width: clamp(rect.width), height: clamp(rect.height) } : null, canvasInert: typeof info?.canvasInert === 'boolean' ? info.canvasInert : null, state: info?.state });
+  if (evidence.pointerDiagnostics.length > 16) evidence.pointerDiagnostics.shift();
+}
+
+async function installEventDiagnostics(cdp) {
+  await evaluate(cdp, `(()=>{if(window.__conmanInputTrace)return true;const events=['pointerdown','pointerup','mousedown','mouseup','focusin','focusout'];const tags=['canvas','input','textarea','button','div'];const ids=['canvas','gateway-password','login-button'];const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return tags.includes(tag)?tag:'other'};const id=e=>e&&ids.includes(e.id)?e.id:'other';const clamp=n=>Number.isFinite(n)?Math.max(-10000,Math.min(10000,Math.round(n*10)/10)):null;const ring=[];window.__conmanInputTrace=ring;for(const type of events)document.addEventListener(type,e=>{const target=e.target;const canvas=document.querySelector('#canvas');ring.push({type,isTrusted:!!e.isTrusted,targetTag:category(target),targetId:id(target),x:clamp(e.clientX),y:clamp(e.clientY),activeTag:category(document.activeElement),canvasFocused:document.activeElement===canvas,documentFocused:document.hasFocus(),visible:document.visibilityState==='visible'});if(ring.length>32)ring.shift()},true);return true})()`);
+}
+
+async function click(cdp, x, y, clickCount = 1, evidence) {
+  if (evidence) await recordPointerDiagnostic(cdp, evidence, x, y);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount });
 }
 
 async function runActions(cdp, actions, outDir, evidence, wire, marker) {
   for (const action of actions) {
-    if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1);
+    if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1, evidence);
     else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
     else if (action.type === 'command-marker') await cdp.send('Input.insertText', { text: `printf '%s\\n' '${marker}'` });
     else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'key') {
       if (action.key === 'CTRL+A') {
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Control', code: 'ControlLeft', modifiers: 2 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft' });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
+        // rawKeyDown avoids synthesizing a printable "a" into Slint's hidden text input.
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
       } else {
         const key = { ENTER: 'Enter', TAB: 'Tab', ESCAPE: 'Escape', BACKSPACE: 'Backspace' }[action.key];
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key });
@@ -531,15 +563,17 @@ async function main() {
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: config.base.href });
-    await waitFor(() => evaluate(cdp, `document.querySelector('#gateway-password') && document.querySelector('#login-button')`), 20000, 'visible gateway login form');
+    await waitFor(() => evaluate(cdp, `(()=>{const root=document.documentElement;const p=document.querySelector('#gateway-password');const b=document.querySelector('#login-button');if(root.dataset.browserState!=='login-required'||!p||!b||p.disabled||b.disabled||p.hidden||b.hidden)return false;const visible=e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0&&r.width>0&&r.height>0};return visible(p)&&visible(b)})()`), 20000, 'visible gateway login form');
     const passwordRect = await evaluate(cdp, `(()=>{const r=document.querySelector('#gateway-password').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-    await click(cdp, passwordRect.x, passwordRect.y);
+    await click(cdp, passwordRect.x, passwordRect.y, 1, evidence);
     await cdp.send('Input.insertText', { text: secret });
     secret = '';
+    await waitFor(() => evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password');return !!p&&p.value.length>0})()`), 3000, 'password input to receive trusted browser text');
     // The login button is a real DOM control; click it through CDP pointer input.
     const rect = await evaluate(cdp, `(()=>{const r=document.querySelector('#login-button').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-    await click(cdp, rect.x, rect.y);
+    await click(cdp, rect.x, rect.y, 1, evidence);
     await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='workspace-ready'`), 45000, 'authenticated, mounted workspace');
+    await installEventDiagnostics(cdp);
     evidence.checks.loginAndWorkspace = true;
     evidence.checks.websocket101 = wire.counts.wsResponses > 0;
     if (!evidence.checks.websocket101) throw new Error('Authenticated WSS 101 was not observed');
@@ -572,14 +606,15 @@ async function main() {
     const post = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     const postBytes = Buffer.from(post.data, 'base64'); await writeFile(path.join(config.outDir, 'terminal-after.png'), postBytes, { mode: 0o600 }); evidence.screenshots['terminal-after.png'] = createHash('sha256').update(postBytes).digest('hex');
     wire.assertHealthy();
-    evidence.wire = wire.counts; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
+    evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
     if (cdp) {
       try {
+        evidence.inputEvents = await evaluate(cdp, `Array.isArray(window.__conmanInputTrace)?window.__conmanInputTrace.slice(-32):[]`);
         await evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password');if(p)p.value='';return true})()`);
         const failed = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
         const failedBytes = Buffer.from(failed.data, 'base64');

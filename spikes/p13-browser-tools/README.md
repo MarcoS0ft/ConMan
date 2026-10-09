@@ -175,6 +175,12 @@ plus private screenshots and excludes challenge payloads. The deliberately
 captured challenge screenshot is private evidence. This proves browser-observed
 transfer presentation acceptance, not physical display scanout.
 
+Login waits for visible, enabled controls in the `login-required` state.
+Failure evidence includes allowlisted command/result/error counts, the last
+sixteen pointer targets, and thirty-two pointer/focus events with their trust flags. These
+diagnostics retain categorized DOM targets and canvas bounds, without field
+values, arbitrary DOM text, or protocol bodies.
+
 Observer-only correlation and bound regressions can be run without launching a
 browser or gateway:
 
