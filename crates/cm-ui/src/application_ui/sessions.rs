@@ -359,6 +359,7 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
     ui.set_overlay_error(false);
     ui.set_overlay_connecting(true);
     ui.set_launchpad_open(false);
+    ui.set_session_identity(connection.name.clone().into());
     ui.set_connecting_kind(format!("{:?}", connection.kind).to_lowercase().into());
     ui.set_session_status("connecting".into());
     let title = connection.name.clone();
@@ -374,6 +375,7 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
     )
     .is_none()
     {
+        ui.set_session_status("error".into());
         ui.set_overlay_connecting(false);
         ui.set_overlay_error(true);
         ui.set_error_reason("Session request was not accepted".into());
@@ -713,6 +715,7 @@ pub(super) fn handle_completion(
         (SessionAction::Open { title, kind }, Ok(AppResult::SessionOpened(session)))
             if session.kind == kind =>
         {
+            let title = SharedString::from(title);
             let renderer =
                 TerminalRenderer::new(14.0, ui.window().scale_factor(), TerminalTheme::dark());
             let key = SessionKey {
@@ -732,7 +735,7 @@ pub(super) fn handle_completion(
             };
             shared.borrow_mut().sessions.current = Some(view);
             ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
-                title: title.into(),
+                title: title.clone(),
                 id: TAB_ROW_ID,
                 status: status_text(session.status).into(),
                 pane_count: 1,
@@ -740,6 +743,7 @@ pub(super) fn handle_completion(
                 can_duplicate: false,
             }]))));
             ui.set_active_tab(0);
+            ui.set_session_identity(title);
             ui.set_session_status(status_text(session.status).into());
             ui.set_overlay_connecting(
                 session.status == cm_core::application::ApplicationSessionStatus::Connecting,
@@ -764,6 +768,7 @@ pub(super) fn handle_completion(
             );
             ui.set_overlay_connecting(false);
             ui.set_overlay_error(true);
+            ui.set_session_status("error".into());
             ui.set_error_reason("Unsupported session type".into());
             ui.set_error_detail(
                 format!(
@@ -776,6 +781,7 @@ pub(super) fn handle_completion(
         (SessionAction::Open { .. }, Err(error)) => {
             ui.set_overlay_connecting(false);
             ui.set_overlay_error(true);
+            ui.set_session_status("error".into());
             ui.set_error_reason("Session could not be opened".into());
             ui.set_error_detail(format!("{error:?}").into());
         }
@@ -1218,6 +1224,7 @@ fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_overlay_error(false);
     ui.set_launchpad_open(true);
     ui.set_session_status("disconnected".into());
+    ui.set_session_identity(SharedString::default());
 }
 
 fn current_key(shared: &SharedUiState) -> Option<SessionKey> {
@@ -1289,6 +1296,15 @@ mod tests {
         fn try_recv(&self) -> Option<AppEvent> {
             self.0.borrow_mut().try_recv()
         }
+    }
+
+    #[cfg(feature = "ui-introspection")]
+    fn rendered_status_label(ui: &AppWindow) -> SharedString {
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(ui, "StatusPill")
+            .next()
+            .expect("rendered StatusPill")
+            .accessible_label()
+            .expect("StatusPill accessible label")
     }
 
     #[derive(Default)]
@@ -1931,6 +1947,12 @@ mod tests {
                 size: INITIAL_SIZE,
             } if id == ConnectionId::new(42)
         ));
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(
+            rendered_status_label(&ui),
+            "Connecting · Qualification SSH"
+        );
 
         let stale_request = app.submit(AppCommand::Bootstrap).unwrap();
         assert!(app.0.borrow_mut().take_command().is_some());
@@ -1942,6 +1964,12 @@ mod tests {
         }));
         assert!(!handle_completion(&ui, &shared, stale_request, &stale_open));
         assert!(shared.borrow().sessions.current.is_none());
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(
+            rendered_status_label(&ui),
+            "Connecting · Qualification SSH"
+        );
 
         let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
             id: SessionId(71),
@@ -1959,6 +1987,57 @@ mod tests {
                 session_generation: 4,
                 surface,
             },
+        );
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(
+            rendered_status_label(&ui),
+            "Connected · Qualification SSH"
+        );
+
+        // An unregistered late Open completion must not replace the active
+        // session's identity. A registered close result for a different
+        // generation must not clear the active label either.
+        let stale_open_request = app.submit(AppCommand::Bootstrap).unwrap();
+        assert!(app.0.borrow_mut().take_command().is_some());
+        assert!(!handle_completion(
+            &ui,
+            &shared,
+            stale_open_request,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(72),
+                generation: 5,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+            })),
+        ));
+        let stale_close_request = app.submit(AppCommand::Bootstrap).unwrap();
+        assert!(app.0.borrow_mut().take_command().is_some());
+        shared.borrow_mut().sessions.pending.insert(
+            stale_close_request,
+            SessionAction::Close(SessionKey {
+                id: SessionId(70),
+                generation: 3,
+            }),
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            stale_close_request,
+            &Ok(AppResult::SessionClosed),
+        ));
+        assert_eq!(
+            current_key(&shared),
+            Some(SessionKey {
+                id: SessionId(71),
+                generation: 4,
+            })
+        );
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(
+            rendered_status_label(&ui),
+            "Connected · Qualification SSH"
         );
         ui.invoke_key_input("x".into(), 0, 0);
         assert!(matches!(
@@ -2012,6 +2091,48 @@ mod tests {
             &Ok(AppResult::ChallengeResponded),
         ));
         assert!(shared.borrow().sessions.challenge.is_none());
+
+        let active_key = current_key(&shared).expect("active SSH session");
+        let close_request = submit_session(
+            &ui,
+            &shared,
+            AppCommand::CloseSession {
+                session_id: active_key.id,
+                session_generation: active_key.generation,
+            },
+            SessionAction::Close(active_key),
+        )
+        .expect("close request accepted");
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::CloseSession { .. }
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_request,
+            &Ok(AppResult::SessionClosed),
+        ));
+        assert_eq!(ui.get_session_identity().as_str(), "");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(rendered_status_label(&ui), "No active session");
+
+        ui.invoke_row_activated(0);
+        let (failed_open_request, _) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("reopen submits SSH request");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            failed_open_request,
+            &Err(AppError::NotFound),
+        ));
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification SSH");
+        assert_eq!(ui.get_session_status().as_str(), "error");
+        #[cfg(feature = "ui-introspection")]
+        assert_eq!(rendered_status_label(&ui), "Failed · Qualification SSH");
     }
 
     #[test]

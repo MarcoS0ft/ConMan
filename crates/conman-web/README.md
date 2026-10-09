@@ -14,9 +14,11 @@ generation and eight total; completion, cancellation, lease change, and
 session retirement clear them. Detach/attach are DTO conversions only, not an
 enabled product capability. Terminal key, mouse, and viewport-scroll events
 map to the frozen input DTO and carry no client sequence; the native admission
-sequence is returned unchanged. Paste, RDP input, clipboard payloads, and
-terminal surfaces remain unavailable until their respective transfer/consumer
-paths are composed. Mapping code does not advertise capabilities.
+sequence is returned unchanged. Terminal surfaces are decoded from bounded
+WIRE2 transfers, presented through the common UI, and acknowledged after
+presentation acceptance. Saved SSH profiles using Agent or PublicKey auth
+are composed by the gateway. Paste, RDP input, and clipboard payloads remain
+unavailable. Mapping code does not advertise capabilities.
 
 The static files are `assets/index.html`, `assets/bootstrap.js`, and
 `assets/bootstrap.css`. The canvas uses viewport-owned CSS dimensions with
