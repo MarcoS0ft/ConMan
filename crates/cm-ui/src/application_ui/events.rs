@@ -1124,6 +1124,74 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ui-introspection")]
+    #[test]
+    fn profile_save_button_pointer_click_submits_workspace_mutation() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::{ComponentHandle, LogicalSize};
+
+        let (ui, app, shared) = setup();
+        let workspace = WorkspaceDto {
+            revision: WorkspaceRevision(1),
+            connections: vec![],
+            groups: vec![],
+            credentials: vec![],
+            credential_folders: vec![],
+        };
+        shared.borrow_mut().workspace = Some(workspace);
+        super::super::workspace::wire_workspace(&ui, &shared);
+
+        // Use the production open path so the editor instance/correlation
+        // state exists before the rendered button is clicked.
+        ui.invoke_new_connection("".into());
+        let mut form = ui.get_profile_form();
+        form.id = "".into();
+        form.name = "Agent profile".into();
+        form.kind = 0;
+        form.host = "127.0.0.1".into();
+        form.port = "54181".into();
+        form.username = "msaraiva".into();
+        form.auth_method = 2;
+        form.selected_cred_idx = 0;
+        form.selected_group_idx = 0;
+        form.cred_mode = 0;
+        ui.set_profile_form(form);
+        ui.window().dispatch_event(WindowEvent::Resized {
+            size: LogicalSize::new(1280.0, 800.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+
+        let save = ElementHandle::find_by_element_id(&ui, "ProfileEditor::profile-save-btn")
+            .next()
+            .expect("visible profile Save button");
+        assert!(save.size().width > 0.0 && save.size().height > 0.0);
+        let position = save.absolute_position();
+        eprintln!(
+            "rendered Save geometry: x={} y={} w={} h={}",
+            position.x,
+            position.y,
+            save.size().width,
+            save.size().height
+        );
+        save.mock_single_click(PointerEventButton::Left);
+
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+        assert!(ui.get_profile_save_pending());
+        let (_, command) = app
+            .mailbox
+            .borrow_mut()
+            .take_command()
+            .expect("pointer click submits an application command");
+        assert!(matches!(
+            command,
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertConnection { .. },
+                ..
+            }
+        ));
+    }
+
     fn submit_action(
         app: &TestApplication,
         state: &super::super::SharedUiState,

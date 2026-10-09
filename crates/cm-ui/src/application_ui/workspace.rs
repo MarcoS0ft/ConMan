@@ -473,7 +473,10 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             return;
         };
         let workspace = state.borrow().workspace.clone();
-        let Some(workspace) = workspace else { return };
+        let Some(workspace) = workspace else {
+            super::push_toast(&ui, &state, "The workspace is still loading.");
+            return;
+        };
         let existing = workspace.connections.iter().find(|conn| conn.id == id);
         let group_id = group_at_index(form.selected_group_idx, &workspace.groups);
         if form.selected_group_idx > 0 && group_id.is_none() {
@@ -1528,6 +1531,65 @@ fn _shared_names_model(items: Vec<String>) -> ModelRc<SharedString> {
 mod tests {
     use super::*;
     use cm_core::LocalSettings;
+    use cm_core::application::{
+        AppCommand, AppEvent, Application, ApplicationMailbox, RequestId, ResultClass, SubmitError,
+    };
+    use slint::Model;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct TestApplication(RefCell<ApplicationMailbox>);
+
+    impl Application for TestApplication {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            let class = if matches!(&command, AppCommand::Bootstrap) {
+                ResultClass::Workspace
+            } else {
+                ResultClass::Standard
+            };
+            let mut mailbox = self.0.borrow_mut();
+            let id = mailbox.accept(command)?;
+            mailbox.reserve_result(id, class)?;
+            Ok(id)
+        }
+
+        fn try_recv(&self) -> Option<AppEvent> {
+            self.0.borrow_mut().try_recv()
+        }
+    }
+
+    #[test]
+    fn profile_save_without_workspace_reports_loading_without_submitting_mutation() {
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow::new");
+        let controller = super::super::attach_application_ui(
+            &ui,
+            super::super::CommonApplicationUiConfig {
+                application: application.clone(),
+                terminal_presentation_observer: Rc::new(
+                    super::super::state::NoopTerminalPresentationObserver,
+                ),
+                stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("bootstrap is accepted");
+        ui.set_profile_form(profile_form());
+
+        // Exercise the registered profile-save callback while the authoritative
+        // workspace has not arrived yet.
+        ui.invoke_profile_save();
+
+        assert_eq!(application.0.borrow().accepted_count(), 1);
+        let toast = controller
+            .state
+            .borrow()
+            .toast_model
+            .row_data(0)
+            .expect("loading feedback toast");
+        assert_eq!(toast.message.as_str(), "The workspace is still loading.");
+    }
 
     fn profile_form() -> ConnProfile {
         ConnProfile {
