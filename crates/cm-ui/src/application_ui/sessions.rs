@@ -151,7 +151,7 @@ enum SessionAction {
     Input(SessionKey),
     Resize(SessionKey, TerminalSize),
     Viewport(SessionKey, u32),
-    Respond(SessionKey, ChallengeId),
+    Respond(SessionKey, ChallengeId, bool),
 }
 
 #[derive(Default, Debug)]
@@ -796,7 +796,10 @@ pub(super) fn handle_completion(
                 &format!("Session close did not complete: {other:?}"),
             );
         }
-        (SessionAction::Respond(key, challenge_id), Ok(AppResult::ChallengeResponded)) => {
+        (
+            SessionAction::Respond(key, challenge_id, refocus_session),
+            Ok(AppResult::ChallengeResponded),
+        ) => {
             if current_key(shared) == Some(key)
                 && shared
                     .borrow()
@@ -806,6 +809,9 @@ pub(super) fn handle_completion(
                     .is_some_and(|c| c.id == challenge_id)
             {
                 clear_challenge(ui, shared);
+                if refocus_session {
+                    ui.invoke_focus_active_session();
+                }
             }
         }
         (SessionAction::Input(key), Err(AppError::StaleSession))
@@ -1136,6 +1142,7 @@ fn respond_challenge(ui: &AppWindow, shared: &SharedUiState, response: Challenge
         (challenge.session, challenge.id)
     };
     let (key, challenge_id) = challenge;
+    let refocus_session = matches!(&response, ChallengeResponse::AcceptSshHostKey);
     if current_key(shared) != Some(key) {
         return;
     }
@@ -1151,7 +1158,7 @@ fn respond_challenge(ui: &AppWindow, shared: &SharedUiState, response: Challenge
             challenge_id,
             response,
         },
-        SessionAction::Respond(key, challenge_id),
+        SessionAction::Respond(key, challenge_id, refocus_session),
     )
     .is_none()
     {
@@ -2004,6 +2011,10 @@ mod tests {
                 response: ChallengeResponse::AcceptSshHostKey,
             } if id == challenge_id
         ));
+        assert!(matches!(
+            shared.borrow().sessions.pending.get(&challenge_request),
+            Some(SessionAction::Respond(_, _, true))
+        ));
         assert!(!ui.get_host_key_open());
         assert!(handle_completion(
             &ui,
@@ -2012,6 +2023,21 @@ mod tests {
             &Ok(AppResult::ChallengeResponded),
         ));
         assert!(shared.borrow().sessions.challenge.is_none());
+
+        // Host-key verification temporarily owns keyboard focus. A trusted
+        // window key event after acceptance must reach the terminal surface
+        // without requiring a pointer click on the canvas.
+        ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: "y".into(),
+        });
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                session_id: SessionId(71),
+                session_generation: 4,
+                input: cm_core::SessionInput::Key(_),
+            }
+        ));
     }
 
     #[test]
