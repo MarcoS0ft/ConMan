@@ -144,6 +144,7 @@ test('observer rejects cross-session challenge and terminal-marker evidence', ()
   assert.equal(wire.hasTargetChallenge(), false);
   assert.equal(wire.hasTargetChallengeAccepted(), false);
   assert.equal(wire.hasTargetConnected(), false);
+  assert.equal(wire.hasTargetTerminalReady(), false);
   assert.equal(wire.hasTargetMarker(), false);
   assert.equal(wire.hasTargetMarkerAck(), false);
   assert.equal(wire.isProofReady(), false);
@@ -186,6 +187,7 @@ test('observer revokes an exact-session proof if a later bound is exceeded', () 
   wire.push('in', cmw2({ kind: 8, flag: 1, id: transferId, body: snapshot, index: 0, count: 1, total: snapshot.length }), MARKER);
   wire.push('out', cmw2({ kind: 8, flag: 4, id: transferId }), MARKER);
   assert.equal(wire.isProofReady(), true);
+  assert.equal(wire.hasTargetTerminalReady(), true);
 
   for (let i = 1; i <= 8; i++) {
     const sessionId = `00000000-0000-4000-8000-${i.toString(16).padStart(12, '0')}`;

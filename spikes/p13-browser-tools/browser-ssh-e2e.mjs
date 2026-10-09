@@ -172,9 +172,12 @@ export function observeWire() {
   const terminalTransferSessions = new Map();
   const markerSnapshotSessions = new Set();
   const markerAckSessions = new Set();
+  const pendingTargetTerminalTransfers = new Set();
   let targetSessionKey = null;
   let profileConnectionId = null;
   let observerError = null;
+  let targetSurfaceSeen = false;
+  let targetTerminalReadyLatched = false;
   const diagnostics = {
     outgoingCommandKinds: Object.fromEntries([...WIRE_COMMAND_KINDS, 'other'].map((kind) => [kind, 0])),
     profileMutationReplyResults: Object.fromEntries([...WIRE_RESULT_KINDS, 'other'].map((kind) => [kind, 0])),
@@ -218,6 +221,8 @@ export function observeWire() {
   const targetConnected = () => targetSessionKey !== null && connectedSessions.has(targetSessionKey);
   const targetMarkerObserved = () => targetSessionKey !== null && markerSnapshotSessions.has(targetSessionKey);
   const targetMarkerAcknowledged = () => targetSessionKey !== null && markerAckSessions.has(targetSessionKey);
+  const targetTerminalReady = () => observerError === null && targetSessionKey !== null
+    && targetSurfaceSeen && targetTerminalReadyLatched;
   const targetProofReady = () => observerError === null
     && targetSessionKey !== null
     && openedSessions.has(targetSessionKey)
@@ -227,7 +232,7 @@ export function observeWire() {
     && targetMarkerObserved()
     && targetMarkerAcknowledged();
   return {
-    counts: { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 },
+    counts: { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, targetTerminalTransfersReassembled: 0, targetTerminalTransfersAcked: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 },
     diagnostics,
     buffers: 0,
     get observerError() { return observerError; },
@@ -236,6 +241,7 @@ export function observeWire() {
     hasTargetChallenge: targetHasChallenge,
     hasTargetChallengeAccepted: targetChallengeAccepted,
     hasTargetConnected: targetConnected,
+    hasTargetTerminalReady: targetTerminalReady,
     hasTargetMarker: targetMarkerObserved,
     hasTargetMarkerAck: targetMarkerAcknowledged,
     isProofReady: targetProofReady,
@@ -295,12 +301,23 @@ export function observeWire() {
               markerTransfers.set(r.id, binding.sessionKey);
             }
           }
+          if (joined.length === p.total && binding?.sessionKey === targetSessionKey && !targetTerminalReadyLatched) {
+            if (pendingTargetTerminalTransfers.size >= MAX_RETAINED_TRANSFERS_PER_SESSION && !pendingTargetTerminalTransfers.has(r.id)) failClosed('WIRE target terminal readiness bound exceeded');
+            else if (!pendingTargetTerminalTransfers.has(r.id)) {
+              pendingTargetTerminalTransfers.add(r.id);
+              this.counts.targetTerminalTransfersReassembled++;
+            }
+          }
           terminalTransferSessions.delete(r.id);
           this.buffers = Math.max(0, this.buffers - p.bytes); partial.delete(r.id);
         }
       }
       if (direction === 'out' && r.kind === 8 && r.flag === 4) {
         this.counts.outgoingTerminalAcks++;
+        if (pendingTargetTerminalTransfers.delete(r.id)) {
+          targetTerminalReadyLatched = true;
+          this.counts.targetTerminalTransfersAcked++;
+        }
         const key = markerTransfers.get(r.id);
         if (key) {
           markerTransfers.delete(r.id);
@@ -384,6 +401,7 @@ export function observeWire() {
             if ((terminalTransferSessions.size >= MAX_RETAINED_TRANSFERS || retainedForSession >= MAX_RETAINED_TRANSFERS_PER_SESSION) && !terminalTransferSessions.has(id)) { failClosed('WIRE terminal transfer binding bound exceeded'); return; }
             if (terminalTransferSessions.has(id) && terminalTransferSessions.get(id).sessionKey !== key) { failClosed('WIRE terminal transfer identity changed'); return; }
             terminalTransferSessions.set(id, { sessionKey: key });
+            targetSurfaceSeen = true;
             this.counts.terminalSurfaceNotifications++;
           }
         }
@@ -416,11 +434,11 @@ function parseActions(json, marker) {
     if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
     if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) return a;
     if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) return a;
-    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-marker', 'terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
+    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
     throw new Error('step must be click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
   });
   const conditions = actions.filter((a) => a.type === 'wait-for').map((a) => a.condition);
-  for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-marker', 'terminal-ack']) {
+  for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack']) {
     if (!conditions.includes(condition)) throw new Error(`actions file must wait for ${condition}`);
   }
   if (!actions.some((a) => a.type === 'profile-name') || !actions.some((a) => a.type === 'command-marker') || !actions.some((a) => a.type === 'key' && a.key === 'ENTER')) throw new Error('actions file must create a named SSH profile through the UI and send the marker command');
@@ -428,6 +446,7 @@ function parseActions(json, marker) {
   const connectedWait = actions.findIndex((a) => a.type === 'wait-for' && a.condition === 'session-connected');
   if (actions.slice(connectedWait + 1).some((a) => a.type === 'click')) throw new Error('Do not click after connection; this flow verifies session-open focus directly');
   const position = (predicate) => actions.findIndex(predicate);
+  const terminalReadyWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-ready');
   const challengeWait = position((a) => a.type === 'wait-for' && a.condition === 'host-key-challenge');
   const openedWait = position((a) => a.type === 'wait-for' && a.condition === 'session-opened');
   const challengeShot = position((a) => a.type === 'screenshot' && a.name === 'host-key-challenge');
@@ -439,7 +458,7 @@ function parseActions(json, marker) {
   const markerWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-marker');
   const ackWait = position((a) => a.type === 'wait-for' && a.condition === 'terminal-ack');
   const outputShot = position((a) => a.type === 'screenshot' && a.name === 'terminal-marker');
-  if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < command && command < markerWait && markerWait < ackWait && ackWait < outputShot)) throw new Error('actions file SSH stages are out of order');
+  if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < markerWait && markerWait < ackWait && ackWait < outputShot)) throw new Error('actions file SSH stages are out of order');
   return actions;
 }
 
@@ -453,7 +472,7 @@ async function recordPointerDiagnostic(cdp, evidence, x, y) {
 }
 
 async function installEventDiagnostics(cdp) {
-  await evaluate(cdp, `(()=>{if(window.__conmanInputTrace)return true;const events=['pointerdown','pointerup','mousedown','mouseup','focusin','focusout'];const tags=['canvas','input','textarea','button','div'];const ids=['canvas','gateway-password','login-button'];const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return tags.includes(tag)?tag:'other'};const id=e=>e&&ids.includes(e.id)?e.id:'other';const clamp=n=>Number.isFinite(n)?Math.max(-10000,Math.min(10000,Math.round(n*10)/10)):null;const ring=[];window.__conmanInputTrace=ring;for(const type of events)document.addEventListener(type,e=>{const target=e.target;const canvas=document.querySelector('#canvas');ring.push({type,isTrusted:!!e.isTrusted,targetTag:category(target),targetId:id(target),x:clamp(e.clientX),y:clamp(e.clientY),activeTag:category(document.activeElement),canvasFocused:document.activeElement===canvas,documentFocused:document.hasFocus(),visible:document.visibilityState==='visible'});if(ring.length>32)ring.shift()},true);return true})()`);
+  await evaluate(cdp, `(()=>{if(window.__conmanInputTrace)return true;const events=['pointerdown','pointerup','mousedown','mouseup','focusin','focusout','keydown','keyup','input','beforeinput'];const tags=['canvas','input','textarea','button','div'];const ids=['canvas','gateway-password','login-button'];const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return tags.includes(tag)?tag:'other'};const id=e=>e&&ids.includes(e.id)?e.id:'other';const clamp=n=>Number.isFinite(n)?Math.max(-10000,Math.min(10000,Math.round(n*10)/10)):null;const ring=[];window.__conmanInputTrace=ring;for(const type of events)document.addEventListener(type,e=>{const target=e.target;const canvas=document.querySelector('#canvas');ring.push({type,isTrusted:!!e.isTrusted,targetTag:category(target),targetId:id(target),x:clamp(e.clientX),y:clamp(e.clientY),activeTag:category(document.activeElement),canvasFocused:document.activeElement===canvas,documentFocused:document.hasFocus(),visible:document.visibilityState==='visible'});if(ring.length>32)ring.shift()},true);return true})()`);
 }
 
 function asciiKeyboardStroke(char) {
@@ -525,6 +544,7 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
         'host-key-challenge': () => wire.hasTargetChallenge(),
         'challenge-accepted': () => wire.hasTargetChallengeAccepted(),
         'session-connected': () => wire.hasTargetConnected(),
+        'terminal-ready': () => wire.hasTargetTerminalReady(),
         'terminal-marker': () => wire.hasTargetMarker(),
         'terminal-ack': () => wire.hasTargetMarkerAck(),
       }[action.condition];

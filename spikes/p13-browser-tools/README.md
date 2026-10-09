@@ -116,11 +116,13 @@ actual mutation commit and a fresh workspace snapshot containing the profile,
 then double-click that visible tree row to open the session. Wait for the actual
 SSH host-key challenge, capture it, and accept it through the visible
 HostKeyDialog. A double-click is sent as two trusted mouse press/release pairs.
-After the actual Connected notification, send the marker command to the focused
-terminal with trusted keyboard down/up events, without clicking the terminal
-canvas, then press Enter. Wait for the command's exact standalone output row
-and its correlated terminal-snapshot ACK. Example shape (coordinates must come
-from the current package's screenshot):
+After the actual Connected notification, wait for `terminal-ready`, which
+requires a terminal surface for the opened SSH session plus one fully
+reassembled terminal transfer and its matching browser ACK. Then send the
+marker command to the focused terminal with trusted keyboard down/up events,
+without clicking the terminal canvas, and press Enter. Wait for the command's
+exact standalone output row and its correlated terminal-snapshot ACK. Example
+shape (coordinates must come from the current package's screenshot):
 
 Failure evidence includes capped counts for fixed Runtime exception categories;
 it never records raw exception text or stacks. A zero count does not rule out
