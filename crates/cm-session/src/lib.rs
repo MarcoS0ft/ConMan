@@ -52,7 +52,7 @@ pub use session::{
 mod rdp;
 pub use rdp::{
     CertDecision, CertInfo, CertSituation, CertStore, CertVerifier, FixedCertVerifier,
-    KnownCertSource, RdpAuthInput, RdpError, RdpSession,
+    KnownCertSource, RdpAuthInput, RdpError, RdpFramebufferLimits, RdpPointerPolicy, RdpSession,
 };
 
 #[cfg(feature = "engine-libghostty")]

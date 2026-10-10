@@ -579,6 +579,8 @@ fn build_config(
         provider_clipboard_root,
         trust_store_paths,
         terminal_staging,
+        cm_session::RdpPointerPolicy::Enabled,
+        cm_session::RdpFramebufferLimits::native_desktop(),
     ));
 
     Ok(AppConfig {

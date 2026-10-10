@@ -410,7 +410,7 @@ pub enum RdpCursor {
 /// The rendering surface exposed by a [`Session`].
 ///
 /// - `TerminalGrid` — latest credited terminal cell snapshot (terminal sessions).
-/// - `Framebuffer` — latest decoded RGBA frame (RDP sessions).
+/// - `Framebuffer` — latest credited decoded RGBA frame (RDP sessions).
 ///
 /// The UI inspects this once on session construction and holds the appropriate
 /// receiver for the tab's lifetime.
@@ -418,8 +418,8 @@ pub enum RdpCursor {
 pub enum Surface {
     /// Terminal sessions: receive credited [`GridSnapshot`]s for glyph-atlas rendering.
     TerminalGrid(LatestReceiver<StagedArc<GridSnapshot>>),
-    /// RDP sessions: receive [`FrameUpdate`]s for `slint::Image` blit.
-    Framebuffer(LatestReceiver<FrameUpdate>),
+    /// RDP sessions: receive credited [`FrameUpdate`]s for `slint::Image` blit.
+    Framebuffer(LatestReceiver<StagedArc<FrameUpdate>>),
 }
 
 impl Surface {
@@ -432,7 +432,7 @@ impl Surface {
     }
 
     /// Return the framebuffer receiver if this is `Framebuffer`.
-    pub fn as_framebuffer(&self) -> Option<&LatestReceiver<FrameUpdate>> {
+    pub fn as_framebuffer(&self) -> Option<&LatestReceiver<StagedArc<FrameUpdate>>> {
         match self {
             Self::Framebuffer(rx) => Some(rx),
             Self::TerminalGrid(_) => None,

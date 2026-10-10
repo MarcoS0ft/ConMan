@@ -109,7 +109,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::admission::AdmittedCommand;
 use crate::admission::{self, AdmissionProducer};
 use cm_core::latest::{LatestSender, latest_channel};
-use cm_core::{RdpSettings, SessionCancelHandle, SessionNetworkTarget};
+use cm_core::{
+    RdpSettings, SessionCancelHandle, SessionNetworkTarget, StagedArc, StagingCredit,
+    StreamStagingBudget,
+};
 
 use crate::session::{
     FrameUpdate, RdpInputEvent, RdpMouseButton, Session, SessionInput, SessionStatus, Surface,
@@ -412,8 +415,57 @@ pub enum RdpError {
     Auth(String),
     #[error("Session error: {0}")]
     Session(String),
+    #[error("RDP framebuffer staging limit exceeded")]
+    ResourceLimit,
     #[error("Thread spawn failed: {0}")]
     Thread(#[source] std::io::Error),
+}
+
+/// Whether this session should request and decode the server's remote cursor.
+/// Browser surfaces that do not display a separate cursor must choose
+/// `Disabled`, which also prevents IronRDP from allocating decoded pointer
+/// bitmaps and software-pointer backbuffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpPointerPolicy {
+    Enabled,
+    Disabled,
+}
+
+impl RdpPointerPolicy {
+    const fn server_pointer_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Per-composition-root cap for requested, server-negotiated, and published
+/// RDP framebuffer dimensions. Browser surfaces are limited to 1080p; the
+/// native desktop client may opt into the 4K cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdpFramebufferLimits {
+    max_width: u16,
+    max_height: u16,
+}
+
+impl RdpFramebufferLimits {
+    #[must_use]
+    pub const fn browser_surface() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+        }
+    }
+
+    #[must_use]
+    pub const fn native_desktop() -> Self {
+        Self {
+            max_width: 3840,
+            max_height: 2160,
+        }
+    }
+
+    const fn permits(self, width: u16, height: u16) -> bool {
+        width > 0 && height > 0 && width <= self.max_width && height <= self.max_height
+    }
 }
 
 /// Maps a `connect_begin` negotiation failure to an [`RdpError`].
@@ -533,6 +585,9 @@ impl RdpSession {
     /// # Errors
     /// Returns [`RdpError`] only for synchronous setup failures (thread spawn).
     /// Protocol/auth/cert failures surface via [`Self::status`].
+    // Keep composition-owned policy inputs explicit at this boundary; grouping
+    // them would obscure which limits and trust choices the caller selected.
+    #[allow(clippy::too_many_arguments)]
     pub fn connect(
         cfg: &RdpSettings,
         target: SessionNetworkTarget,
@@ -541,11 +596,15 @@ impl RdpSession {
         cert_store: Arc<CertStore>,
         endpoint_id: cm_core::SessionEndpointId,
         clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+        stream_staging: StreamStagingBudget,
+        pointer_policy: RdpPointerPolicy,
+        framebuffer_limits: RdpFramebufferLimits,
     ) -> Result<Self, RdpError> {
         target.validate_for_port(cfg.port)?;
+        validate_framebuffer_size(cfg.width, cfg.height, framebuffer_limits)?;
         let cursor = Arc::new(CursorMailbox::default());
         let driver_cursor = Arc::clone(&cursor);
-        let (frame_tx, frame_rx) = latest_channel::<FrameUpdate>();
+        let (frame_tx, frame_rx) = latest_channel::<StagedArc<FrameUpdate>>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<RdpCmd>();
         let (admission, admission_rx) = admission::channel();
         let cancel_admission = admission.clone();
@@ -604,6 +663,9 @@ impl RdpSession {
                         clipboard_events: driver_clipboard_events,
                         endpoint_id,
                         clipboard_root,
+                        stream_staging,
+                        pointer_policy,
+                        framebuffer_limits,
                     },
                 ));
                 driver_admission.close();
@@ -691,6 +753,53 @@ fn set_status(status: &Arc<Mutex<SessionStatus>>, new: SessionStatus) {
     }
 }
 
+fn framebuffer_storage_bytes(
+    width: u16,
+    height: u16,
+    limits: RdpFramebufferLimits,
+) -> Result<usize, RdpError> {
+    if !limits.permits(width, height) {
+        return Err(RdpError::ResourceLimit);
+    }
+    usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(RdpError::ResourceLimit)
+}
+
+fn validate_framebuffer_size(
+    width: u16,
+    height: u16,
+    limits: RdpFramebufferLimits,
+) -> Result<usize, RdpError> {
+    framebuffer_storage_bytes(width, height, limits)
+}
+
+/// Reserve before IronRDP allocates its framebuffer. `DecodedImage` currently
+/// exposes its initialized data length but not the Vec capacity or pointer
+/// backbuffer capacity; this ledger covers the checked framebuffer bytes and
+/// inline image state, while pointer decoder allocations remain a separately
+/// documented dependency limitation.
+fn budgeted_decoded_image(
+    width: u16,
+    height: u16,
+    budget: &StreamStagingBudget,
+    limits: RdpFramebufferLimits,
+) -> Result<(DecodedImage, StagingCredit), RdpError> {
+    let pixel_bytes = framebuffer_storage_bytes(width, height, limits)?;
+    let reserved_bytes = std::mem::size_of::<DecodedImage>()
+        .checked_add(pixel_bytes)
+        .ok_or(RdpError::ResourceLimit)?;
+    let reservation = budget
+        .try_reserve(reserved_bytes)
+        .map_err(|_| RdpError::ResourceLimit)?;
+    let image = DecodedImage::new(PixelFormat::RgbA32, width, height);
+    if image.data().len() != pixel_bytes {
+        return Err(RdpError::ResourceLimit);
+    }
+    Ok((image, reservation.commit()))
+}
+
 // Async driver
 
 /// Groups the runtime handles passed to the async driver so `drive_inner` stays
@@ -699,13 +808,16 @@ struct DriveCtx {
     target: SessionNetworkTarget,
     verifier: Arc<dyn CertVerifier>,
     cert_store: Arc<CertStore>,
-    frame_tx: LatestSender<FrameUpdate>,
+    frame_tx: LatestSender<StagedArc<FrameUpdate>>,
     cursor: Arc<CursorMailbox>,
     cmd_rx: UnboundedReceiver<RdpCmd>,
     status: Arc<Mutex<SessionStatus>>,
     clipboard_events: Arc<ClipboardEventMailbox>,
     endpoint_id: cm_core::SessionEndpointId,
     clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+    stream_staging: StreamStagingBudget,
+    pointer_policy: RdpPointerPolicy,
+    framebuffer_limits: RdpFramebufferLimits,
 }
 
 /// The [`ironrdp_async::NetworkClient`] ConMan gives CredSSP for its
@@ -786,13 +898,21 @@ async fn drive(cfg: RdpSettings, auth: RdpAuthInput, ctx: DriveCtx) {
     let status = ctx.status.clone();
     match drive_inner(&cfg, auth, ctx).await {
         Ok(()) => {}
+        Err(RdpError::ResourceLimit) => {
+            set_status(&status, SessionStatus::ResourceLimit);
+        }
         Err(e) => {
             // B12: catch-all so no `RdpError` variant is ever silent -
             // every failure that reaches here (Connect/Tls/Protocol/Session/
             // CertRejected/etc.) gets one WARN line before the status flips
             // to Failed, even though the ErrorOverlay also shows `e`.
             tracing::warn!(host = %cfg.host, error = %e, "rdp: session loop error");
-            set_status(&status, SessionStatus::Failed(e.to_string()));
+            let resource_limited = status
+                .lock()
+                .is_ok_and(|current| *current == SessionStatus::ResourceLimit);
+            if !resource_limited {
+                set_status(&status, SessionStatus::Failed(e.to_string()));
+            }
         }
     }
 }
@@ -895,7 +1015,7 @@ async fn drive_inner(
         license_cache: None,
         timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo::default(),
         compression_type: None,
-        enable_server_pointer: true,
+        enable_server_pointer: ctx.pointer_policy.server_pointer_enabled(),
         pointer_software_rendering: false,
         multitransport_flags: None,
     };
@@ -1130,6 +1250,12 @@ async fn drive_inner(
     };
 
     let desktop_size = connection_result.desktop_size;
+    validate_framebuffer_size(
+        desktop_size.width,
+        desktop_size.height,
+        ctx.framebuffer_limits,
+    )
+    .map_err(|_| RdpError::ResourceLimit)?;
 
     // 8. Enter active stage (connected).
     set_status(&ctx.status, SessionStatus::Connected);
@@ -1142,16 +1268,24 @@ async fn drive_inner(
     );
 
     let mut active_stage = ActiveStage::new(connection_result);
-    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+    let (mut image, mut image_credit) = budgeted_decoded_image(
+        desktop_size.width,
+        desktop_size.height,
+        &ctx.stream_staging,
+        ctx.framebuffer_limits,
+    )?;
     let mut input_db = InputDatabase::new();
 
     active_loop(
         &mut framed,
         &mut active_stage,
         &mut image,
+        &mut image_credit,
         &mut input_db,
         &mut ctx.cmd_rx,
         &ctx.frame_tx,
+        &ctx.stream_staging,
+        ctx.framebuffer_limits,
         &ctx.cursor,
         &ctx.status,
         t0,
@@ -1346,9 +1480,12 @@ async fn active_loop<S>(
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
+    image_credit: &mut StagingCredit,
     input_db: &mut InputDatabase,
     cmd_rx: &mut UnboundedReceiver<RdpCmd>,
-    frame_tx: &LatestSender<FrameUpdate>,
+    frame_tx: &LatestSender<StagedArc<FrameUpdate>>,
+    stream_staging: &StreamStagingBudget,
+    framebuffer_limits: RdpFramebufferLimits,
     cursor: &CursorMailbox,
     status: &Arc<Mutex<SessionStatus>>,
     // §5.1 B9: connect-start Instant (from `drive_inner`), used to log
@@ -1417,6 +1554,8 @@ where
                     &mut first_frame_logged,
                     t0,
                     frame_tx,
+                    stream_staging,
+                    framebuffer_limits,
                     cursor,
                     status,
                 )
@@ -1435,10 +1574,13 @@ where
                             framed,
                             active_stage,
                             image,
+                            image_credit,
                             &mut image_has_content,
                             &mut first_frame_logged,
                             t0,
                             frame_tx,
+                            stream_staging,
+                            framebuffer_limits,
                             cursor,
                             status,
                         )
@@ -1507,7 +1649,9 @@ async fn process_active_stage_pdu<S>(
     image_has_content: &mut bool,
     first_frame_logged: &mut bool,
     t0: std::time::Instant,
-    frame_tx: &LatestSender<FrameUpdate>,
+    frame_tx: &LatestSender<StagedArc<FrameUpdate>>,
+    stream_staging: &StreamStagingBudget,
+    framebuffer_limits: RdpFramebufferLimits,
     cursor: &CursorMailbox,
     status: &Arc<Mutex<SessionStatus>>,
 ) -> Result<PduOutcome, String>
@@ -1586,7 +1730,7 @@ where
                     "rdp: first frame rendered"
                 );
             }
-            publish_frame(image, frame_tx);
+            publish_frame(image, frame_tx, stream_staging, framebuffer_limits, status)?;
         }
     }
 
@@ -2074,10 +2218,13 @@ async fn reactivate_session<S>(
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
+    image_credit: &mut StagingCredit,
     image_has_content: &mut bool,
     first_frame_logged: &mut bool,
     t0: std::time::Instant,
-    frame_tx: &LatestSender<FrameUpdate>,
+    frame_tx: &LatestSender<StagedArc<FrameUpdate>>,
+    stream_staging: &StreamStagingBudget,
+    framebuffer_limits: RdpFramebufferLimits,
     cursor: &CursorMailbox,
     status: &Arc<Mutex<SessionStatus>>,
 ) -> Result<ReactivationOutcome, String>
@@ -2102,6 +2249,8 @@ where
             first_frame_logged,
             t0,
             frame_tx,
+            stream_staging,
+            framebuffer_limits,
             cursor,
             status,
         )
@@ -2162,8 +2311,18 @@ where
             // §6: framebuffer realloc. A reactivation legitimately starts
             // blank again - reuse the existing `image_has_content` guard so
             // the first new-size frame publishes once real content arrives.
-            *image =
-                DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+            let (next_image, next_credit) = budgeted_decoded_image(
+                desktop_size.width,
+                desktop_size.height,
+                stream_staging,
+                framebuffer_limits,
+            )
+            .map_err(|error| {
+                set_status(status, SessionStatus::ResourceLimit);
+                error.to_string()
+            })?;
+            *image = next_image;
+            *image_credit = next_credit;
             *image_has_content = false;
 
             tracing::info!(
@@ -2249,13 +2408,53 @@ fn rdp_event_to_operation(event: RdpInputEvent) -> InputOperation {
 /// Copy the current [`DecodedImage`] framebuffer into a [`FrameUpdate`] and
 /// send it to the replaceable latest slot. A closed UI receiver does not stop
 /// the RDP driver or change its session status.
-fn publish_frame(image: &DecodedImage, tx: &LatestSender<FrameUpdate>) {
-    let update = FrameUpdate {
-        width: image.width(),
-        height: image.height(),
-        rgba: image.data().to_vec(),
-    };
+fn publish_frame(
+    image: &DecodedImage,
+    tx: &LatestSender<StagedArc<FrameUpdate>>,
+    budget: &StreamStagingBudget,
+    framebuffer_limits: RdpFramebufferLimits,
+    status: &Arc<Mutex<SessionStatus>>,
+) -> Result<(), String> {
+    validate_framebuffer_size(image.width(), image.height(), framebuffer_limits).map_err(|_| {
+        set_status(status, SessionStatus::ResourceLimit);
+        "RDP framebuffer exceeds configured dimension limit".to_owned()
+    })?;
+    let source = image.data();
+    let inline_bytes = std::mem::size_of::<FrameUpdate>()
+        .checked_add(2 * std::mem::size_of::<usize>())
+        .ok_or_else(|| "RDP frame staging size overflow".to_owned())?;
+    let requested = inline_bytes
+        .checked_add(source.len())
+        .ok_or_else(|| "RDP frame staging size overflow".to_owned())?;
+    let mut reservation = budget.try_reserve(requested).map_err(|_| {
+        set_status(status, SessionStatus::ResourceLimit);
+        "RDP frame staging budget exhausted".to_owned()
+    })?;
+
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(source.len()).map_err(|_| {
+        set_status(status, SessionStatus::ResourceLimit);
+        "RDP frame allocation failed".to_owned()
+    })?;
+    rgba.extend_from_slice(source);
+    let actual = inline_bytes
+        .checked_add(rgba.capacity())
+        .ok_or_else(|| "RDP frame staging size overflow".to_owned())?;
+    reservation.reconcile(actual).map_err(|_| {
+        set_status(status, SessionStatus::ResourceLimit);
+        "RDP frame staging budget exhausted".to_owned()
+    })?;
+    let credit = reservation.commit();
+    let update = StagedArc::new(
+        FrameUpdate {
+            width: image.width(),
+            height: image.height(),
+            rgba,
+        },
+        credit,
+    );
     let _ = tx.publish(update);
+    Ok(())
 }
 
 // Unit tests
@@ -2277,6 +2476,14 @@ fn distinct_rgb_count(rgba: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_policy_controls_ironrdp_pointer_decoding() {
+        // IronRDP's FastPathProcessor::process_pointer_update returns before
+        // DecodedPointer decoding/caching when enable_server_pointer is false.
+        assert!(RdpPointerPolicy::Enabled.server_pointer_enabled());
+        assert!(!RdpPointerPolicy::Disabled.server_pointer_enabled());
+    }
     use cm_core::latest::latest_channel;
     use std::sync::atomic::{AtomicBool, Ordering};
     // Only used to build `RdpAuthInput` values in these tests — the
@@ -2395,18 +2602,146 @@ mod tests {
         let (tx, rx) = latest_channel();
         drop(rx);
         let image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
-        let status = SessionStatus::Connected;
+        let budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let status = Arc::new(Mutex::new(SessionStatus::Connected));
         let mut driver_progress = 0;
 
         // This is the production publication seam used by the active driver.
         // A closed UI surface must not panic or be mistaken for transport loss.
-        publish_frame(&image, &tx);
+        publish_frame(
+            &image,
+            &tx,
+            &budget,
+            RdpFramebufferLimits::native_desktop(),
+            &status,
+        )
+        .unwrap();
         driver_progress += 1;
-        publish_frame(&image, &tx);
+        publish_frame(
+            &image,
+            &tx,
+            &budget,
+            RdpFramebufferLimits::native_desktop(),
+            &status,
+        )
+        .unwrap();
         driver_progress += 1;
 
         assert_eq!(driver_progress, 2);
-        assert_eq!(status, SessionStatus::Connected);
+        assert_eq!(*status.lock().unwrap(), SessionStatus::Connected);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn published_frame_retains_actual_capacity_credit_until_latest_value_drops() {
+        let (tx, rx) = latest_channel();
+        let image = DecodedImage::new(PixelFormat::RgbA32, 3, 2);
+        let budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let status = Arc::new(Mutex::new(SessionStatus::Connected));
+        publish_frame(
+            &image,
+            &tx,
+            &budget,
+            RdpFramebufferLimits::native_desktop(),
+            &status,
+        )
+        .unwrap();
+        let staged = rx.try_recv_latest().unwrap().unwrap();
+        let actual = std::mem::size_of::<FrameUpdate>()
+            + 2 * std::mem::size_of::<usize>()
+            + staged.rgba.capacity();
+        assert_eq!(staged.credit().bytes(), actual);
+        assert_eq!(budget.used_bytes(), actual);
+        drop(staged);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn frame_credit_rejection_happens_before_rgba_copy_and_sets_resource_status() {
+        let (tx, rx) = latest_channel();
+        let image = DecodedImage::new(PixelFormat::RgbA32, 3, 2);
+        let required = std::mem::size_of::<FrameUpdate>()
+            + 2 * std::mem::size_of::<usize>()
+            + image.data().len();
+        let budget = StreamStagingBudget::with_limit(required - 1);
+        let status = Arc::new(Mutex::new(SessionStatus::Connected));
+        assert!(
+            publish_frame(
+                &image,
+                &tx,
+                &budget,
+                RdpFramebufferLimits::native_desktop(),
+                &status,
+            )
+            .is_err()
+        );
+        assert_eq!(*status.lock().unwrap(), SessionStatus::ResourceLimit);
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(rx.try_recv_latest().unwrap().is_none());
+    }
+
+    #[test]
+    fn framebuffer_dimension_limits_are_checked_before_image_allocation() {
+        let browser = RdpFramebufferLimits::browser_surface();
+        let native = RdpFramebufferLimits::native_desktop();
+        assert!(validate_framebuffer_size(1920, 1080, browser).is_ok());
+        assert!(validate_framebuffer_size(3840, 2160, native).is_ok());
+        assert!(matches!(
+            validate_framebuffer_size(1921, 1080, browser),
+            Err(RdpError::ResourceLimit)
+        ));
+        assert!(matches!(
+            validate_framebuffer_size(3840, 2160, browser),
+            Err(RdpError::ResourceLimit)
+        ));
+        assert!(matches!(
+            validate_framebuffer_size(0, 1, native),
+            Err(RdpError::ResourceLimit)
+        ));
+    }
+
+    #[test]
+    fn negotiated_oversize_is_rejected_before_reserve_and_normal_size_is_accepted() {
+        let browser = RdpFramebufferLimits::browser_surface();
+        let budget = StreamStagingBudget::with_limit(128 * 1024 * 1024);
+        assert!(matches!(
+            budgeted_decoded_image(1921, 1080, &budget, browser),
+            Err(RdpError::ResourceLimit)
+        ));
+        assert_eq!(budget.used_bytes(), 0);
+
+        let pixel_bytes = 2 * 2 * 4;
+        let expected = std::mem::size_of::<DecodedImage>() + pixel_bytes;
+        let budget = StreamStagingBudget::with_limit(expected);
+        let (image, credit) = budgeted_decoded_image(2, 2, &budget, browser).unwrap();
+        assert_eq!(image.data().len(), pixel_bytes);
+        assert_eq!(credit.bytes(), expected);
+        assert_eq!(budget.used_bytes(), expected);
+        drop(image);
+        drop(credit);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn decoded_framebuffer_reserves_before_allocating_and_releases_on_drop() {
+        let browser = RdpFramebufferLimits::browser_surface();
+        let pixel_bytes = 2 * 2 * 4;
+        let expected = std::mem::size_of::<DecodedImage>() + pixel_bytes;
+        let too_small = StreamStagingBudget::with_limit(expected - 1);
+        assert!(matches!(
+            budgeted_decoded_image(2, 2, &too_small, browser),
+            Err(RdpError::ResourceLimit)
+        ));
+        assert_eq!(too_small.used_bytes(), 0);
+
+        let budget = StreamStagingBudget::with_limit(expected);
+        let (image, credit) = budgeted_decoded_image(2, 2, &budget, browser).unwrap();
+        assert_eq!(image.data().len(), pixel_bytes);
+        assert_eq!(credit.bytes(), expected);
+        assert_eq!(budget.used_bytes(), expected);
+        drop(image);
+        drop(credit);
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
@@ -3281,6 +3616,9 @@ mod tests {
             CertStore::new(),
             cm_core::SessionEndpointId(1),
             None,
+            StreamStagingBudget::native_gateway(),
+            RdpPointerPolicy::Enabled,
+            RdpFramebufferLimits::native_desktop(),
         )
         .expect("spawn rdp session (connect failure is async)");
 
@@ -3311,6 +3649,9 @@ mod tests {
             CertStore::new(),
             cm_core::SessionEndpointId(1),
             None,
+            StreamStagingBudget::native_gateway(),
+            RdpPointerPolicy::Enabled,
+            RdpFramebufferLimits::native_desktop(),
         )
         .expect("spawn rdp session");
 
@@ -3349,6 +3690,9 @@ mod tests {
             CertStore::new(),
             cm_core::SessionEndpointId(1),
             None,
+            StreamStagingBudget::native_gateway(),
+            RdpPointerPolicy::Enabled,
+            RdpFramebufferLimits::native_desktop(),
         )
         .expect("spawn rdp session");
 
@@ -3522,6 +3866,9 @@ mod tests {
                 store,
                 cm_core::SessionEndpointId(1),
                 None,
+                StreamStagingBudget::native_gateway(),
+                RdpPointerPolicy::Enabled,
+                RdpFramebufferLimits::native_desktop(),
             )
             .map_err(|e| format!("session construction failed: {e}"))?;
 
@@ -3721,7 +4068,7 @@ mod tests {
         });
 
         let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut post_resize_frame: Option<FrameUpdate> = None;
+        let mut post_resize_frame: Option<StagedArc<FrameUpdate>> = None;
         while std::time::Instant::now() < resize_deadline {
             if let Some(f) = recv_latest_timeout(rx, std::time::Duration::from_millis(500)) {
                 let reactivated = (f.width, f.height) == (resize_w, resize_h);

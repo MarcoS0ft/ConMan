@@ -696,6 +696,25 @@ impl NotificationBudget {
         )
     }
 
+    /// Adopts the provider's shared credit for this exact immutable RDP frame.
+    /// The source allocation stays charged until the final frame owner drops.
+    pub fn prepare_staged_frame(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+        frame: StagedArc<FrameUpdate>,
+    ) -> Result<NotificationDelivery, NotificationError> {
+        let (frame, credit) = frame.into_parts();
+        self.prepare_with_source_credit(
+            AppNotification::RdpFrame {
+                session_id,
+                session_generation,
+                frame,
+            },
+            Some(credit),
+        )
+    }
+
     fn prepare_with_source_credit(
         &self,
         notification: AppNotification,
@@ -2347,6 +2366,64 @@ fn notification_cost(
 mod tests {
     use super::*;
     use crate::{Cell, CellAttrs, Color, CredentialRef, CursorShape, CursorState, TerminalSize};
+
+    #[test]
+    fn staged_frame_adopts_exact_credit_and_retains_it_with_the_delivery_owner() {
+        let frame = FrameUpdate {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        };
+        let backing = size_of::<FrameUpdate>() + 2 * size_of::<usize>() + frame.rgba.capacity();
+        let path = StreamStagingBudget::with_limit(backing + 4096);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let staged = StagedArc::new(frame, path.try_reserve(backing).unwrap().commit());
+        let delivery = budget
+            .prepare_staged_frame(SessionId(8), 3, staged)
+            .unwrap();
+        let (inline, _) = notification_cost(delivery.notification()).unwrap();
+        assert_eq!(path.used_bytes(), backing + inline);
+        let owner = delivery.staging_credit().unwrap().clone();
+        assert_eq!(owner.bytes(), backing);
+        drop(delivery);
+        assert_eq!(path.used_bytes(), backing);
+        drop(owner);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_frame_rejects_underfunded_or_foreign_source_credit() {
+        for foreign in [false, true] {
+            let frame = FrameUpdate {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            };
+            let backing = size_of::<FrameUpdate>() + 2 * size_of::<usize>() + frame.rgba.capacity();
+            let path = StreamStagingBudget::with_limit(backing + 4096);
+            let source = if foreign {
+                StreamStagingBudget::with_limit(backing + 4096)
+            } else {
+                path.clone()
+            };
+            let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+            let bytes = if foreign { backing } else { backing - 1 };
+            let staged = StagedArc::new(frame, source.try_reserve(bytes).unwrap().commit());
+            assert_eq!(
+                budget
+                    .prepare_staged_frame(SessionId(8), 3, staged)
+                    .unwrap_err(),
+                NotificationError::CriticalOverflow(CriticalOverflow {
+                    session_id: SessionId(8),
+                    generation: 3,
+                    action: OverflowAction::ResyncSurface
+                })
+            );
+            assert_eq!(source.used_bytes(), 0);
+            assert_eq!(path.used_bytes(), 0);
+            assert_eq!(budget.retained_records(), 0);
+        }
+    }
 
     #[test]
     fn staged_surface_adopts_source_credit_without_charging_backing_twice() {

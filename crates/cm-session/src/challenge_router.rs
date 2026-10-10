@@ -1,9 +1,9 @@
-//! Bounded SSH challenge handoff between the session driver and its owner.
+//! Bounded SSH and RDP certificate challenge handoff between a session driver
+//! and its owner.
 //!
-//! A russh verifier/keyboard handler is synchronous, so the SSH driver thread
-//! may wait for the owner to publish a challenge and deliver one response.
-//! The owner itself only polls [`SessionChallengeRouter::try_take_pending`]
-//! and never blocks on this bridge.
+//! Synchronous driver verifiers may wait for the owner to publish a challenge
+//! and deliver one response. The owner itself only polls
+//! [`SessionChallengeRouter::try_take_pending`] and never blocks on this bridge.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -14,6 +14,7 @@ use cm_core::Secret;
 use cm_core::application::{
     AppCommand, ChallengeDto, ChallengeId, ChallengeKind, ChallengeResponse, SessionId,
 };
+use cm_core::rdp::{CertDecision, CertInfo, CertSituation, CertVerifier};
 use cm_core::ssh::{
     HostKeyDecision, HostKeyInfo, HostKeyVerifier, KbdInteractiveChallenge, KbdInteractiveHandler,
 };
@@ -94,11 +95,13 @@ enum ChallengeOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedResponse {
     HostKey,
+    RdpCertificate,
     KeyboardInteractive(usize),
 }
 
 enum DriverReply {
     HostKey(HostKeyDecision),
+    RdpCertificate(CertDecision),
     KeyboardInteractive(Option<Vec<Secret>>),
 }
 
@@ -196,6 +199,13 @@ impl SessionChallengeRouter {
     #[must_use]
     pub fn host_key_verifier(&self) -> Arc<dyn HostKeyVerifier> {
         Arc::new(HostKeyVerifierAdapter(Arc::clone(&self.inner)))
+    }
+
+    /// Build a certificate verifier whose unknown/mismatched decisions are
+    /// routed through this session generation's one-shot C1 challenge.
+    #[must_use]
+    pub fn rdp_cert_verifier(&self) -> Arc<dyn CertVerifier> {
+        Arc::new(RdpCertificateVerifierAdapter(Arc::clone(&self.inner)))
     }
 
     #[must_use]
@@ -315,6 +325,13 @@ impl SessionChallengeRouter {
             }
             (ExpectedResponse::HostKey, ChallengeResponse::Cancel) => {
                 DriverReply::HostKey(HostKeyDecision::Reject)
+            }
+            (ExpectedResponse::RdpCertificate, ChallengeResponse::AcceptRdpCertificate) => {
+                DriverReply::RdpCertificate(CertDecision::AcceptAndRemember)
+            }
+            (ExpectedResponse::RdpCertificate, ChallengeResponse::RejectRdpCertificate)
+            | (ExpectedResponse::RdpCertificate, ChallengeResponse::Cancel) => {
+                DriverReply::RdpCertificate(CertDecision::Reject)
             }
             (
                 ExpectedResponse::KeyboardInteractive(count),
@@ -586,6 +603,7 @@ fn record(state: &mut State, id: ChallengeId, outcome: ChallengeOutcome) {
 fn default_reply(expected: ExpectedResponse) -> DriverReply {
     match expected {
         ExpectedResponse::HostKey => DriverReply::HostKey(HostKeyDecision::Reject),
+        ExpectedResponse::RdpCertificate => DriverReply::RdpCertificate(CertDecision::Reject),
         ExpectedResponse::KeyboardInteractive(_) => DriverReply::KeyboardInteractive(None),
     }
 }
@@ -635,6 +653,52 @@ impl HostKeyVerifier for HostKeyVerifierAdapter {
         ) {
             Some(DriverReply::HostKey(decision)) => decision,
             _ => HostKeyDecision::Reject,
+        }
+    }
+}
+
+struct RdpCertificateVerifierAdapter(Arc<Inner>);
+
+impl CertVerifier for RdpCertificateVerifierAdapter {
+    fn decide(&self, info: &CertInfo) -> CertDecision {
+        if info.host.len() > MAX_HOST_BYTES
+            || info.host.capacity() > MAX_HOST_BYTES
+            || info.fingerprint.len() > MAX_FINGERPRINT_BYTES
+            || info.fingerprint.capacity() > MAX_FINGERPRINT_BYTES
+        {
+            return CertDecision::Reject;
+        }
+        let mut host = String::new();
+        if host.try_reserve_exact(info.host.len()).is_err() {
+            return CertDecision::Reject;
+        }
+        host.push_str(&info.host);
+        if host.capacity() > MAX_HOST_BYTES {
+            return CertDecision::Reject;
+        }
+        let mut fingerprint = String::new();
+        if fingerprint
+            .try_reserve_exact(info.fingerprint.len())
+            .is_err()
+        {
+            return CertDecision::Reject;
+        }
+        fingerprint.push_str(&info.fingerprint);
+        if fingerprint.capacity() > MAX_FINGERPRINT_BYTES {
+            return CertDecision::Reject;
+        }
+        let changed = matches!(info.situation, CertSituation::Mismatch { .. });
+        match SessionChallengeRouter::request(
+            &self.0,
+            ChallengeKind::RdpCertificate {
+                host,
+                fingerprint,
+                changed,
+            },
+            ExpectedResponse::RdpCertificate,
+        ) {
+            Some(DriverReply::RdpCertificate(decision)) => decision,
+            _ => CertDecision::Reject,
         }
     }
 }
@@ -774,6 +838,16 @@ mod tests {
         }
     }
 
+    fn certificate_info(situation: CertSituation) -> CertInfo {
+        CertInfo {
+            host: "rdp.example.invalid".into(),
+            port: 3389,
+            fingerprint: "SHA256:0123456789abcdef".into(),
+            subject: "CN=rdp.example.invalid".into(),
+            situation,
+        }
+    }
+
     fn respond(
         router: &SessionChallengeRouter,
         challenge: &ChallengeDto,
@@ -806,6 +880,100 @@ mod tests {
             respond(&router, &challenge, ChallengeResponse::AcceptSshHostKey),
             Err(ChallengeRouterError::ChallengeAlreadyAnswered)
         );
+    }
+
+    #[test]
+    fn rdp_certificate_first_use_accepts_only_after_exact_generation_response() {
+        let (router, _) = router();
+        let verifier = router.rdp_cert_verifier();
+        let info = certificate_info(CertSituation::Unknown);
+        let driver = thread::spawn(move || verifier.decide(&info));
+        let challenge = wait_for_challenge(&router);
+        assert_eq!(challenge.session_id, SessionId(9));
+        assert_eq!(challenge.session_generation, 3);
+        assert!(matches!(
+            &challenge.kind,
+            ChallengeKind::RdpCertificate { host, fingerprint, changed }
+                if host == "rdp.example.invalid"
+                    && fingerprint == "SHA256:0123456789abcdef"
+                    && !changed
+        ));
+        assert_eq!(
+            router.respond(AppCommand::RespondChallenge {
+                session_id: challenge.session_id,
+                session_generation: challenge.session_generation + 1,
+                challenge_id: challenge.challenge_id,
+                response: ChallengeResponse::AcceptRdpCertificate,
+            }),
+            Err(ChallengeRouterError::StaleSession)
+        );
+        assert_eq!(
+            respond(&router, &challenge, ChallengeResponse::AcceptRdpCertificate),
+            Ok(())
+        );
+        assert_eq!(driver.join().unwrap(), CertDecision::AcceptAndRemember);
+        assert_eq!(
+            respond(&router, &challenge, ChallengeResponse::AcceptRdpCertificate),
+            Err(ChallengeRouterError::ChallengeAlreadyAnswered)
+        );
+    }
+
+    #[test]
+    fn rdp_certificate_mismatch_reject_and_cancel_fail_closed() {
+        let (router, _) = router();
+        let verifier = router.rdp_cert_verifier();
+        let info = certificate_info(CertSituation::Mismatch {
+            stored_fingerprint: "SHA256:previous".into(),
+            source: cm_core::rdp::KnownCertSource::ConManStore,
+        });
+        let driver = thread::spawn(move || verifier.decide(&info));
+        let challenge = wait_for_challenge(&router);
+        assert!(matches!(
+            &challenge.kind,
+            ChallengeKind::RdpCertificate { changed: true, .. }
+        ));
+        assert_eq!(
+            respond(&router, &challenge, ChallengeResponse::RejectRdpCertificate),
+            Ok(())
+        );
+        assert_eq!(driver.join().unwrap(), CertDecision::Reject);
+        assert_eq!(
+            respond(&router, &challenge, ChallengeResponse::Cancel),
+            Err(ChallengeRouterError::ChallengeAlreadyAnswered)
+        );
+
+        let verifier = router.rdp_cert_verifier();
+        let info = certificate_info(CertSituation::Unknown);
+        let driver = thread::spawn(move || verifier.decide(&info));
+        let challenge = wait_for_challenge(&router);
+        assert_eq!(router.close(), Some(challenge.challenge_id));
+        assert_eq!(driver.join().unwrap(), CertDecision::Reject);
+    }
+
+    #[test]
+    fn expired_rdp_certificate_response_is_rejected_and_cannot_be_replayed() {
+        let (router, clock) = router();
+        let verifier = router.rdp_cert_verifier();
+        let info = certificate_info(CertSituation::Unknown);
+        let driver = thread::spawn(move || verifier.decide(&info));
+        let challenge = wait_for_challenge(&router);
+        clock.0.store(SESSION_CHALLENGE_TTL_MS, Ordering::SeqCst);
+        assert_eq!(router.expire_due(), Some(challenge.challenge_id));
+        assert_eq!(driver.join().unwrap(), CertDecision::Reject);
+        assert_eq!(
+            respond(&router, &challenge, ChallengeResponse::AcceptRdpCertificate),
+            Err(ChallengeRouterError::ChallengeExpired)
+        );
+    }
+
+    #[test]
+    fn oversized_rdp_certificate_metadata_fails_closed_before_issue() {
+        let (router, _) = router();
+        let verifier = router.rdp_cert_verifier();
+        let mut info = certificate_info(CertSituation::Unknown);
+        info.fingerprint = "f".repeat(MAX_FINGERPRINT_BYTES + 1);
+        assert_eq!(verifier.decide(&info), CertDecision::Reject);
+        assert!(router.try_take_pending().is_none());
     }
 
     #[test]

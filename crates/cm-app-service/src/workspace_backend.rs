@@ -1,5 +1,5 @@
 //! Prepared native workspace backend for bounded profile/preferences access
-//! and the currently supported saved-SSH session subset.
+//! and the currently supported saved SSH/RDP session subset.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ const OUTCOME_RETENTION: Duration = Duration::from_secs(10 * 60);
 const MAX_TERMINAL_COLS: u16 = 512;
 const MAX_TERMINAL_ROWS: u16 = 256;
 const MAX_TERMINAL_CELLS: usize = 131_072;
+const MAX_RDP_WIDTH: u16 = 1920;
+const MAX_RDP_HEIGHT: u16 = 1080;
 
 struct RetainedOutcome {
     request_id: RequestId,
@@ -44,6 +46,7 @@ struct WorkspaceCommandBackend {
     dependencies: WorkspaceBackendDependencies,
     actor: SessionActor,
     sessions: [Option<SessionKey>; cm_session::MAX_SESSION_ACTOR_SLOTS],
+    rdp_session: Option<SessionKey>,
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
     outcomes: VecDeque<RetainedOutcome>,
@@ -115,6 +118,7 @@ impl WorkspaceCommandBackend {
                 Arc::clone(&dependencies.challenge_clock),
             ),
             sessions: [None; cm_session::MAX_SESSION_ACTOR_SLOTS],
+            rdp_session: None,
             dependencies,
             preferences,
             revision: WorkspaceRevision(0),
@@ -256,13 +260,11 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                     session_generation: key.generation,
                     surface,
                 },
-                SessionActorSurface::Framebuffer(frame) => {
-                    NativeBackendEvent::Notification(AppNotification::RdpFrame {
-                        session_id: key.id,
-                        session_generation: key.generation,
-                        frame: Arc::new(frame),
-                    })
-                }
+                SessionActorSurface::Framebuffer(frame) => NativeBackendEvent::RdpFrame {
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    frame,
+                },
             },
             SessionActorEvent::Status { key, status } => {
                 NativeBackendEvent::Notification(AppNotification::SessionChanged {
@@ -281,6 +283,9 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         let key = self.actor.try_recv_retired_session()?;
         if let Some(slot) = self.sessions.iter_mut().find(|slot| **slot == Some(key)) {
             *slot = None;
+        }
+        if self.rdp_session == Some(key) {
+            self.rdp_session = None;
         }
         Some(NativeSessionAllocation {
             session_id: key.id,
@@ -335,7 +340,6 @@ impl WorkspaceCommandBackend {
         target: SessionTarget,
         size: cm_core::TerminalSize,
     ) -> Result<AppResult, AppError> {
-        validate_terminal_size(size.cols, size.rows)?;
         let connection_id = match target {
             SessionTarget::Saved(connection_id) => connection_id,
             SessionTarget::QuickConnect(connection) => {
@@ -352,6 +356,10 @@ impl WorkspaceCommandBackend {
             .iter()
             .find(|connection| connection.id == connection_id)
             .ok_or(AppError::NotFound)?;
+        if connection.kind == ConnectionKind::Rdp {
+            return self.open_rdp_session(allocation, connection, &snapshot);
+        }
+        validate_terminal_size(size.cols, size.rows)?;
         if connection.kind != ConnectionKind::Ssh {
             return Err(AppError::CapabilityUnavailable {
                 capability: capability_for_kind(connection.kind),
@@ -437,6 +445,133 @@ impl WorkspaceCommandBackend {
                     id: key.id,
                     generation: key.generation,
                     kind: ConnectionKind::Ssh,
+                    status,
+                }))
+            }
+            Err(error) => {
+                let session = error.session;
+                session.cancel_handle().cancel();
+                session.shutdown();
+                let _ = self.actor.abort(reservation);
+                Err(map_actor_error(error.reason))
+            }
+        }
+    }
+
+    fn open_rdp_session(
+        &mut self,
+        allocation: NativeSessionAllocation,
+        connection: &Connection,
+        snapshot: &WorkspaceDto,
+    ) -> Result<AppResult, AppError> {
+        if self.rdp_session.is_some() {
+            return Err(AppError::ResourceLimit);
+        }
+        let ConnectionSettings::Rdp(settings) = &connection.settings else {
+            return Err(AppError::PersistenceFailed);
+        };
+        if settings.width == 0
+            || settings.height == 0
+            || settings.width > MAX_RDP_WIDTH
+            || settings.height > MAX_RDP_HEIGHT
+        {
+            return Err(AppError::Validation {
+                field: AppField::Settings,
+            });
+        }
+
+        if let Some(credential_id) =
+            cm_core::resolve_effective_credential(connection, &snapshot.groups)
+            && snapshot
+                .credentials
+                .iter()
+                .find(|credential| credential.id == credential_id)
+                .is_none_or(|credential| credential.kind != CredentialKind::Password)
+        {
+            return Err(AppError::Validation {
+                field: AppField::Credential,
+            });
+        }
+
+        // Resolve and validate the destination before opening the secret store.
+        let authorized = self
+            .dependencies
+            .destination_authorizer
+            .resolve(ConnectionKind::Rdp, &settings.host, settings.port)
+            .map_err(map_destination_error)?;
+        let target = authorized.into_network_target();
+        target
+            .validate_for_port(settings.port)
+            .map_err(map_destination_error)?;
+
+        let auth = cm_core::resolve_connection_auth(
+            connection,
+            &snapshot.groups,
+            &snapshot.credentials,
+            self.dependencies.credentials.as_ref(),
+            CredentialPurpose::Password,
+        )
+        .map_err(|_| AppError::SecretStoreUnavailable)?;
+        if auth.username.is_empty() {
+            return Err(AppError::Validation {
+                field: AppField::Username,
+            });
+        }
+        let password = auth.secret.ok_or(AppError::Validation {
+            field: AppField::Credential,
+        })?;
+        if password.expose().is_empty() {
+            return Err(AppError::Validation {
+                field: AppField::Credential,
+            });
+        }
+
+        let key = SessionKey {
+            id: allocation.session_id,
+            generation: allocation.generation,
+        };
+        let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+        let verifier = match self.actor.challenge_router(reservation) {
+            Ok(router) => router.rdp_cert_verifier(),
+            Err(error) => {
+                let _ = self.actor.abort(reservation);
+                return Err(map_actor_error(error));
+            }
+        };
+        let auth = cm_core::rdp::RdpAuthInput {
+            username: auth.username,
+            password,
+            domain: auth.domain,
+        };
+        let session = match self.dependencies.session_provider.connect_rdp(
+            settings,
+            target,
+            auth,
+            verifier,
+            cm_core::SessionEndpointId(allocation.session_id.0),
+        ) {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = self.actor.abort(reservation);
+                return Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Setup,
+                });
+            }
+        };
+        let status = status_to_application(session.status());
+        match self.actor.commit(reservation, session) {
+            Ok(()) => {
+                let slot = self
+                    .sessions
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .expect("service and actor share the fixed eight-session bound");
+                *slot = Some(key);
+                self.rdp_session = Some(key);
+                Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Rdp,
                     status,
                 }))
             }
@@ -615,7 +750,7 @@ impl WorkspaceCommandBackend {
     }
 
     fn bootstrap(&self) -> Result<cm_core::application::BootstrapDto, AppError> {
-        let capabilities = vec![Capability::Ssh];
+        let capabilities = vec![Capability::Ssh, Capability::Rdp];
         let sessions = Vec::new();
         let workspace = self.load_workspace(WorkspaceResultOverhead::Bootstrap {
             capabilities: &capabilities,
@@ -630,10 +765,10 @@ impl WorkspaceCommandBackend {
             sessions,
             limits: cm_core::application::EffectiveLimits {
                 max_sessions: cm_session::MAX_SESSION_ACTOR_SLOTS as u8,
-                max_rdp_sessions: 0,
-                max_rdp_width: 0,
-                max_rdp_height: 0,
-                max_rdp_aggregate_pixels: 0,
+                max_rdp_sessions: 1,
+                max_rdp_width: MAX_RDP_WIDTH,
+                max_rdp_height: MAX_RDP_HEIGHT,
+                max_rdp_aggregate_pixels: u64::from(MAX_RDP_WIDTH) * u64::from(MAX_RDP_HEIGHT),
                 max_terminal_cols: MAX_TERMINAL_COLS,
                 max_terminal_rows: MAX_TERMINAL_ROWS,
                 max_terminal_history_bytes: if self.preferences.scrollback_limit == 0 {
@@ -1381,7 +1516,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use cm_core::application::{ApplicationMailbox, SecretChange, UnknownOutcomeReason};
     use cm_core::{
@@ -1411,8 +1546,19 @@ mod tests {
         Arc::new(TextConfigStore::new(path))
     }
 
-    #[derive(Debug)]
-    struct TestCredentialStore;
+    struct TestCredentialStore {
+        password: Option<Vec<u8>>,
+        password_purpose_requested: Option<Arc<AtomicBool>>,
+    }
+
+    impl std::fmt::Debug for TestCredentialStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("TestCredentialStore")
+                .field("password", &self.password.as_ref().map(|_| "<test secret>"))
+                .finish()
+        }
+    }
 
     impl cm_core::CredentialStore for TestCredentialStore {
         fn store(
@@ -1425,8 +1571,17 @@ mod tests {
 
         fn get(
             &self,
-            _key: &cm_core::CredentialRef,
+            key: &cm_core::CredentialRef,
         ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            if key.purpose_str() == Some(CredentialPurpose::Password.as_str()) {
+                if let Some(requested) = &self.password_purpose_requested {
+                    requested.store(true, Ordering::Relaxed);
+                }
+                return Ok(self
+                    .password
+                    .as_ref()
+                    .map(|password| cm_core::Secret::new(password.clone())));
+            }
             Ok(None)
         }
 
@@ -1438,6 +1593,8 @@ mod tests {
     #[derive(Debug)]
     struct TestSessionProvider {
         calls: Arc<AtomicUsize>,
+        rdp_calls: Arc<AtomicUsize>,
+        rdp_parameters_valid: Arc<AtomicBool>,
         fail_ssh: bool,
         staging: cm_core::StreamStagingBudget,
     }
@@ -1509,6 +1666,15 @@ mod tests {
                 admitted: AtomicU64::new(0),
             }
         }
+
+        fn new_rdp() -> Self {
+            let (_, receiver) = cm_core::latest::latest_channel();
+            Self {
+                surface: cm_core::Surface::Framebuffer(receiver),
+                cancel: cm_core::SessionCancelHandle::new(|| {}),
+                admitted: AtomicU64::new(0),
+            }
+        }
     }
 
     impl cm_core::SessionProvider for TestSessionProvider {
@@ -1553,13 +1719,24 @@ mod tests {
 
         fn connect_rdp(
             &self,
-            _: &cm_core::RdpSettings,
-            _: cm_core::SessionNetworkTarget,
-            _: cm_core::rdp::RdpAuthInput,
+            settings: &cm_core::RdpSettings,
+            target: cm_core::SessionNetworkTarget,
+            auth: cm_core::rdp::RdpAuthInput,
             _: Arc<dyn cm_core::rdp::CertVerifier>,
-            _: cm_core::SessionEndpointId,
+            endpoint_id: cm_core::SessionEndpointId,
         ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
-            unreachable!("workspace backend tests do not open RDP")
+            self.rdp_calls.fetch_add(1, Ordering::Relaxed);
+            let valid = settings.host == "rdp-target.example.invalid"
+                && settings.port == 3389
+                && settings.width == 1920
+                && settings.height == 1080
+                && matches!(target, cm_core::SessionNetworkTarget::ApprovedAddresses(_))
+                && auth.username == "rdp-user"
+                && auth.domain.as_deref() == Some("LAB")
+                && auth.password.expose() == b"test-only-rdp-password"
+                && endpoint_id.0 == 77;
+            self.rdp_parameters_valid.store(valid, Ordering::Relaxed);
+            Ok(Box::new(TestSession::new_rdp()))
         }
     }
 
@@ -1589,13 +1766,84 @@ mod tests {
         WorkspaceBackendDependencies {
             session_provider: Arc::new(TestSessionProvider {
                 calls,
+                rdp_calls: Arc::new(AtomicUsize::new(0)),
+                rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
                 fail_ssh: false,
                 staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
-            credentials: Arc::new(TestCredentialStore),
+            credentials: Arc::new(TestCredentialStore {
+                password: None,
+                password_purpose_requested: None,
+            }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
             challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
         }
+    }
+
+    fn rdp_test_backend(
+        deny_destination: bool,
+        password: Option<Vec<u8>>,
+        username: Option<&str>,
+        has_secret: bool,
+    ) -> (
+        WorkspaceCommandBackend,
+        ConnectionId,
+        PathBuf,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("saved RDP", None);
+        connection.kind = ConnectionKind::Rdp;
+        connection.settings = ConnectionSettings::Rdp(RdpSettings {
+            host: "rdp-target.example.invalid".to_owned(),
+            port: 3389,
+            domain: None,
+            username: None,
+            width: 1920,
+            height: 1080,
+            color_depth: 32,
+        });
+        connection.credential_source = Some(CredentialSource::Inline {
+            username: username.unwrap_or_default().to_owned(),
+            domain: Some("LAB".to_owned()),
+            has_secret,
+        });
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rdp_calls = Arc::new(AtomicUsize::new(0));
+        let rdp_parameters_valid = Arc::new(AtomicBool::new(false));
+        let password_purpose_requested = Arc::new(AtomicBool::new(false));
+        let dependencies = WorkspaceBackendDependencies {
+            session_provider: Arc::new(TestSessionProvider {
+                calls: Arc::clone(&calls),
+                rdp_calls: Arc::clone(&rdp_calls),
+                rdp_parameters_valid: Arc::clone(&rdp_parameters_valid),
+                fail_ssh: false,
+                staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+            }),
+            credentials: Arc::new(TestCredentialStore {
+                password,
+                password_purpose_requested: Some(Arc::clone(&password_purpose_requested)),
+            }),
+            destination_authorizer: Arc::new(TestDestinationAuthorizer {
+                deny: deny_destination,
+            }),
+            challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
+        };
+        let backend = backend_with_dependencies(repository, config, dependencies);
+        (
+            backend,
+            connection_id,
+            path,
+            rdp_calls,
+            rdp_parameters_valid,
+            password_purpose_requested,
+        )
     }
 
     fn backend_with(
@@ -1863,6 +2111,8 @@ mod tests {
             None,
             cm_session::SessionTrustStorePaths::new(trust, None, key_dir.join("rdp-trust.json")),
             cm_core::StreamStagingBudget::native_gateway(),
+            cm_session::RdpPointerPolicy::Disabled,
+            cm_session::RdpFramebufferLimits::browser_surface(),
         ));
         let dependencies = WorkspaceBackendDependencies {
             session_provider: provider,
@@ -2110,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_and_list_use_the_real_bounded_snapshot_and_only_advertise_ssh() {
+    fn bootstrap_and_list_advertise_the_bounded_ssh_and_rdp_profile() {
         let (mut backend, path, _) = backend();
         let ids = request_ids(2);
         let bootstrap = backend
@@ -2124,9 +2374,13 @@ mod tests {
             bootstrap.control,
             ApplicationControl::ControlledByThisApplication
         );
-        assert_eq!(bootstrap.capabilities, [Capability::Ssh]);
+        assert_eq!(bootstrap.capabilities, [Capability::Ssh, Capability::Rdp]);
         assert!(bootstrap.sessions.is_empty());
         assert_eq!(bootstrap.limits.max_sessions, 8);
+        assert_eq!(bootstrap.limits.max_rdp_sessions, 1);
+        assert_eq!(bootstrap.limits.max_rdp_width, 1920);
+        assert_eq!(bootstrap.limits.max_rdp_height, 1080);
+        assert_eq!(bootstrap.limits.max_rdp_aggregate_pixels, 2_073_600);
         assert_eq!(bootstrap.limits.max_terminal_cols, MAX_TERMINAL_COLS);
         assert_eq!(bootstrap.limits.max_terminal_rows, MAX_TERMINAL_ROWS);
         assert_eq!(
@@ -2147,6 +2401,171 @@ mod tests {
         };
         assert_eq!(workspace.revision, WorkspaceRevision(0));
         assert!(workspace.connections.is_empty());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn saved_rdp_dispatches_authorized_fixed_resolution_with_transient_password() {
+        let (mut backend, connection_id, path, rdp_calls, rdp_valid, password_requested) =
+            rdp_test_backend(
+                false,
+                Some(b"test-only-rdp-password".to_vec()),
+                Some("rdp-user"),
+                true,
+            );
+        let ids = request_ids(2);
+        let opened = backend.execute(
+            ids[0],
+            Some(crate::NativeSessionAllocation {
+                session_id: cm_core::SessionId(77),
+                generation: 1,
+            }),
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                // RDP uses the saved pixel resolution; terminal cell size is
+                // intentionally irrelevant to this provider dispatch.
+                size: cm_core::TerminalSize { cols: 0, rows: 0 },
+            },
+        );
+        assert!(matches!(
+            opened,
+            Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: cm_core::SessionId(77),
+                generation: 1,
+                kind: ConnectionKind::Rdp,
+                ..
+            }))
+        ));
+        assert_eq!(rdp_calls.load(Ordering::Relaxed), 1);
+        assert!(rdp_valid.load(Ordering::Relaxed));
+        assert!(password_requested.load(Ordering::Relaxed));
+        assert_eq!(
+            backend.rdp_session,
+            Some(SessionKey {
+                id: cm_core::SessionId(77),
+                generation: 1,
+            })
+        );
+
+        assert_eq!(
+            backend.execute(
+                ids[1],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(78),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::ResourceLimit),
+            "the backend enforces the one-RDP-session limit before dispatch"
+        );
+        assert_eq!(rdp_calls.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::CloseSession {
+                    session_id: cm_core::SessionId(77),
+                    session_generation: 1,
+                },
+            ),
+            Ok(AppResult::SessionClosed)
+        );
+        let retirement_deadline = Instant::now() + Duration::from_secs(2);
+        let mut retired = None;
+        while Instant::now() < retirement_deadline {
+            retired = backend.try_recv_retired_session();
+            if retired.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            retired,
+            Some(crate::NativeSessionAllocation {
+                session_id: cm_core::SessionId(77),
+                generation: 1,
+            })
+        );
+        assert_eq!(backend.rdp_session, None);
+        remove_config(&path);
+    }
+
+    #[test]
+    fn saved_rdp_refuses_missing_username_or_password_before_provider_dispatch() {
+        let (mut username_backend, username_id, username_path, username_calls, _, _) =
+            rdp_test_backend(false, Some(b"test-only-rdp-password".to_vec()), None, true);
+        assert_eq!(
+            username_backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(79),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(username_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::Validation {
+                field: AppField::Username,
+            })
+        );
+        assert_eq!(username_calls.load(Ordering::Relaxed), 0);
+        remove_config(&username_path);
+
+        let (mut password_backend, password_id, password_path, password_calls, _, _) =
+            rdp_test_backend(false, None, Some("rdp-user"), false);
+        assert_eq!(
+            password_backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(80),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(password_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::Validation {
+                field: AppField::Credential,
+            })
+        );
+        assert_eq!(password_calls.load(Ordering::Relaxed), 0);
+        remove_config(&password_path);
+    }
+
+    #[test]
+    fn saved_rdp_rejects_destination_before_secret_resolution_or_provider_dispatch() {
+        let (mut backend, connection_id, path, rdp_calls, _, password_requested) = rdp_test_backend(
+            true,
+            Some(b"test-only-rdp-password".to_vec()),
+            Some("rdp-user"),
+            true,
+        );
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(81),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+            ),
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::DestinationDenied,
+            })
+        );
+        assert_eq!(rdp_calls.load(Ordering::Relaxed), 0);
+        assert!(!password_requested.load(Ordering::Relaxed));
         remove_config(&path);
     }
 
@@ -3335,6 +3754,13 @@ mod tests {
                     Err(AppError::SessionFailed {
                         reason: cm_core::application::SessionFailureKind::Authentication,
                     })
+                } else if kind == ConnectionKind::Rdp {
+                    // The shared fixture denies destinations. RDP now reaches
+                    // the same policy gate as every provider path before it
+                    // tries to resolve the intentionally missing credentials.
+                    Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::DestinationDenied,
+                    })
                 } else {
                     Err(unavailable(expected_capability))
                 }
@@ -3514,6 +3940,8 @@ mod tests {
         let mut dependencies = test_dependencies(false, Arc::clone(&calls));
         dependencies.session_provider = Arc::new(TestSessionProvider {
             calls: Arc::clone(&calls),
+            rdp_calls: Arc::new(AtomicUsize::new(0)),
+            rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
             fail_ssh: true,
             staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
         });

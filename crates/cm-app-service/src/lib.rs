@@ -22,7 +22,7 @@ use cm_core::application::{
     NotificationDelivery, NotificationError, RequestId, ResultClass, SessionCancelError,
     SessionResyncError, SessionRetirement, SubmitError,
 };
-use cm_core::{GridSnapshot, StagedArc, StreamStagingBudget};
+use cm_core::{FrameUpdate, GridSnapshot, StagedArc, StreamStagingBudget};
 use cm_platform::WorkspaceGuard;
 
 mod workspace_backend;
@@ -83,6 +83,11 @@ pub enum NativeBackendEvent {
         session_id: SessionId,
         session_generation: u64,
         surface: StagedArc<GridSnapshot>,
+    },
+    RdpFrame {
+        session_id: SessionId,
+        session_generation: u64,
+        frame: StagedArc<FrameUpdate>,
     },
 }
 
@@ -1141,6 +1146,13 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
                     session_generation,
                     surface,
                 ),
+                NativeBackendEvent::RdpFrame {
+                    session_id,
+                    session_generation,
+                    frame,
+                } => {
+                    notification_budget.prepare_staged_frame(session_id, session_generation, frame)
+                }
             };
             match prepared {
                 Ok(delivery) => match notification_tx.try_send(delivery) {
@@ -1474,6 +1486,77 @@ mod tests {
         );
         replies.send(OpenReply::Fail).unwrap();
         let _ = wait_for_completion(&mut service, next);
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_frame_handoff_preserves_the_source_arc_and_credit() {
+        let workspace = TempDir::new();
+        let path = StreamStagingBudget::with_limit(4096);
+        let frame = FrameUpdate {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        };
+        let backing = std::mem::size_of::<FrameUpdate>()
+            + 2 * std::mem::size_of::<usize>()
+            + frame.rgba.capacity();
+        let staged = StagedArc::new(frame, path.try_reserve(backing).unwrap().commit());
+        let (expected, expected_credit) = staged.clone().into_parts();
+        let notifications = vec![NativeBackendEvent::RdpFrame {
+            session_id: SessionId(12),
+            session_generation: 4,
+            frame: staged,
+        }]
+        .into();
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            path.clone(),
+            move || {
+                Ok(SurfaceNotificationBackend {
+                    notifications,
+                    overflow_calls: None,
+                })
+            },
+        )
+        .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(12))
+            .unwrap();
+        let source = service.delivery_source();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let receipt = loop {
+            service.pump();
+            if let Some(ApplicationDeliveryEvent::Notification(delivery)) =
+                source.try_recv_delivery()
+            {
+                break delivery;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RDP source reaches the C1 mailbox"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(
+            matches!(receipt.notification(), AppNotification::RdpFrame { session_id: SessionId(12), session_generation: 4, frame } if Arc::ptr_eq(frame, &expected))
+        );
+        assert_eq!(receipt.staging_credit().unwrap().bytes(), backing);
+        assert!(receipt.staging_credit().unwrap().belongs_to(&path));
+        assert_eq!(
+            path.used_bytes(),
+            backing + std::mem::size_of::<AppNotification>()
+        );
+        drop(receipt);
+        assert_eq!(path.used_bytes(), backing);
+        drop(expected);
+        drop(expected_credit);
+        assert_eq!(path.used_bytes(), 0);
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
         service.finish_shutdown().unwrap();

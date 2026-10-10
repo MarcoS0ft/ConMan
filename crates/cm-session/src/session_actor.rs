@@ -67,7 +67,7 @@ impl SessionReservation {
 #[derive(Debug)]
 pub enum SessionActorSurface {
     Terminal(StagedArc<GridSnapshot>),
-    Framebuffer(FrameUpdate),
+    Framebuffer(StagedArc<FrameUpdate>),
 }
 
 #[derive(Debug)]
@@ -527,6 +527,7 @@ mod tests {
 
     use cm_core::application::ChallengeId;
     use cm_core::latest::latest_channel;
+    use cm_core::rdp::{CertDecision, CertInfo, CertSituation, KnownCertSource};
     use cm_core::session::{SessionCancelHandle, SessionCommandKind, SessionInput};
     use cm_core::ssh::{HostKeyDecision, HostKeyInfo, HostKeySituation};
     use cm_core::terminal::{Cell, CursorShape, CursorState, GridSnapshot, TerminalSize};
@@ -814,6 +815,83 @@ mod tests {
         wait_reaped(&mut actor, key);
         assert!(stopped.load(Ordering::Acquire));
         assert_eq!(actor.occupied_slots(), 0);
+    }
+
+    #[test]
+    fn actor_routes_rdp_certificate_decision_for_exact_session_generation() {
+        let mut actor = actor();
+        let session_key = key(13, 7);
+        let reservation = actor.reserve(session_key).unwrap();
+        let verifier = actor
+            .challenge_router(reservation)
+            .unwrap()
+            .rdp_cert_verifier();
+        let (session, _, _, _, _) = FakeSession::new();
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let callback = thread::spawn(move || {
+            result_tx
+                .send(verifier.decide(&CertInfo {
+                    host: "rdp.example.test".into(),
+                    port: 3389,
+                    fingerprint: "SHA256:actor-test".into(),
+                    subject: "CN=rdp.example.test".into(),
+                    situation: CertSituation::Mismatch {
+                        stored_fingerprint: "SHA256:previous".into(),
+                        source: KnownCertSource::ConManStore,
+                    },
+                }))
+                .unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let challenge = loop {
+            if let Some(SessionActorEvent::Challenge { key, challenge }) = actor.try_poll_event() {
+                assert_eq!(key, session_key);
+                break challenge;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RDP certificate challenge was not exposed by actor"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(challenge.session_id, session_key.id);
+        assert_eq!(challenge.session_generation, session_key.generation);
+        assert!(matches!(
+            &challenge.kind,
+            cm_core::application::ChallengeKind::RdpCertificate {
+                host,
+                fingerprint,
+                changed: true,
+            } if host == "rdp.example.test" && fingerprint == "SHA256:actor-test"
+        ));
+
+        assert_eq!(
+            actor.respond_challenge(cm_core::application::AppCommand::RespondChallenge {
+                session_id: session_key.id,
+                session_generation: session_key.generation - 1,
+                challenge_id: challenge.challenge_id,
+                response: cm_core::application::ChallengeResponse::AcceptRdpCertificate,
+            }),
+            Err(ChallengeRouterError::StaleSession)
+        );
+        actor
+            .respond_challenge(cm_core::application::AppCommand::RespondChallenge {
+                session_id: session_key.id,
+                session_generation: session_key.generation,
+                challenge_id: challenge.challenge_id,
+                response: cm_core::application::ChallengeResponse::AcceptRdpCertificate,
+            })
+            .unwrap();
+        assert_eq!(
+            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CertDecision::AcceptAndRemember
+        );
+        callback.join().unwrap();
+        actor.cancel(session_key).unwrap();
+        wait_reaped(&mut actor, session_key);
     }
 
     #[test]
