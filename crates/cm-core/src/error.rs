@@ -41,6 +41,8 @@ pub enum AppConfigError {
 pub enum CredentialError {
     #[error("credential not found")]
     NotFound,
+    #[error("credential requires reconciliation")]
+    Degraded,
     #[error("keychain backend error: {0}")]
     Backend(String),
 }

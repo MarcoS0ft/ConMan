@@ -608,6 +608,13 @@ impl TransferPayload {
         self.bytes.as_slice()
     }
 
+    /// Moves the zeroizing allocation and its opaque owner into Core without
+    /// copying the payload. The owner must be retained for the allocation's
+    /// full lifetime.
+    pub fn into_secret_parts(self) -> (Zeroizing<Vec<u8>>, Option<Box<dyn Send + Sync + 'static>>) {
+        (self.bytes, self._retention)
+    }
+
     fn capacity(&self) -> usize {
         self.bytes.capacity()
     }
@@ -713,6 +720,45 @@ impl ValidatedCompletedTransfer {
     pub fn as_bytes(&self) -> &[u8] {
         self.transfer.bytes.as_bytes()
     }
+
+    /// Consume a validated, request-bound password upload and move its bytes,
+    /// reservation, and socket handoff lease across the Core boundary.
+    pub fn into_secret_payload(self) -> Result<TransferPayload, TransferError> {
+        if self.transfer.context.direction != TransferDirection::BrowserToGateway
+            || self.transfer.kind != TransferKindDto::SecretPassword
+            || self.transfer.consumer != TransferConsumer::SecretPassword
+            || self.transfer.request_id.is_none()
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+
+        let CompletedTransfer {
+            bytes,
+            _reservation,
+            _handoff,
+            handoff_validity,
+            ..
+        } = self.transfer;
+        if !handoff_validity.load(Ordering::Acquire) {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let TransferPayload { bytes, _retention } = bytes;
+        let retention = Box::new(SecretHandoffRetention {
+            _payload_retention: _retention,
+            _reservation,
+            _handoff,
+        });
+        Ok(TransferPayload {
+            bytes,
+            _retention: Some(retention),
+        })
+    }
+}
+
+struct SecretHandoffRetention {
+    _payload_retention: Option<Box<dyn Send + Sync + 'static>>,
+    _reservation: TransferReservation,
+    _handoff: HandoffLease,
 }
 
 impl fmt::Debug for ValidatedCompletedTransfer {

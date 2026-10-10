@@ -204,6 +204,11 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
                 Ok(())
             }
         }
+        NotificationDto::SecretUploadReady { kind, .. }
+            if *kind != crate::TransferKindDto::SecretPassword =>
+        {
+            Err(ProtocolError::InvalidRequest)
+        }
         NotificationDto::ChallengeIssued { challenge } => {
             if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
                 return Err(ProtocolError::InvalidRequest);

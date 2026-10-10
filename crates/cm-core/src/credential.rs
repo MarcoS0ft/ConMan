@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ids::{CredentialFolderId, CredentialId};
 
@@ -164,21 +164,38 @@ impl CredentialRef {
 /// The backing bytes are zeroized on drop, and `Debug`/`Display` redact the
 /// contents — `Debug` is **never** derived, to avoid leaking the secret into
 /// logs or error messages.
-#[derive(Clone)]
 pub struct Secret {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
+    _retention: Option<Box<dyn Send + Sync + 'static>>,
 }
 
 impl Secret {
     /// Wraps raw secret bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        Self {
+            bytes: Zeroizing::new(bytes),
+            _retention: None,
+        }
+    }
+
+    /// Takes zeroizing bytes and an opaque owner that must remain alive for
+    /// exactly as long as these bytes. Used to carry transfer-budget credits
+    /// across the protocol-to-Core handoff without copying the allocation.
+    pub fn new_with_retention(
+        bytes: Zeroizing<Vec<u8>>,
+        retention: Option<Box<dyn Send + Sync + 'static>>,
+    ) -> Self {
+        Self {
+            bytes,
+            _retention: retention,
+        }
     }
 
     /// Wraps a secret string, zeroizing the source `String`.
     pub fn from_string(mut value: String) -> Self {
         let secret = Self {
-            bytes: value.as_bytes().to_vec(),
+            bytes: Zeroizing::new(value.as_bytes().to_vec()),
+            _retention: None,
         };
         value.zeroize();
         secret
@@ -186,18 +203,30 @@ impl Secret {
 
     /// Borrows the raw secret bytes. Use sparingly and never log the result.
     pub fn expose(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 
     /// Allocated backing capacity for exhaustive in-crate queue accounting.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.bytes.capacity()
     }
+
+    /// Moves the zeroizing allocation and its optional opaque retention owner
+    /// into another single-owner transport boundary without copying bytes.
+    pub fn into_transfer_parts(
+        self,
+    ) -> (Zeroizing<Vec<u8>>, Option<Box<dyn Send + Sync + 'static>>) {
+        (self.bytes, self._retention)
+    }
 }
 
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
+/// Cloning retains the established independent-owner semantics: the clone
+/// owns an independent byte allocation and does not inherit transfer-credit
+/// retention. Request/handoff code must move, never clone, a transferred
+/// secret; application queue accounting charges any explicit clone normally.
+impl Clone for Secret {
+    fn clone(&self) -> Self {
+        Self::new(self.expose().to_vec())
     }
 }
 
@@ -210,5 +239,45 @@ impl fmt::Debug for Secret {
 impl fmt::Display for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+#[cfg(test)]
+mod secret_ownership_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::Secret;
+
+    struct DropSignal(Arc<AtomicUsize>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn secret_moves_bytes_and_retention_without_copy_and_clone_is_independent() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let bytes = zeroize::Zeroizing::new(b"secret-value".to_vec());
+        let original_ptr = bytes.as_ptr();
+        let secret = Secret::new_with_retention(bytes, Some(Box::new(DropSignal(dropped.clone()))));
+        assert_eq!(secret.expose().as_ptr(), original_ptr);
+        assert_eq!(secret.to_string(), "<redacted>");
+        assert!(!format!("{secret:?}").contains("secret-value"));
+
+        let clone = secret.clone();
+        assert_eq!(clone.expose(), secret.expose());
+        assert_ne!(clone.expose().as_ptr(), secret.expose().as_ptr());
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        let (moved_bytes, retention) = secret.into_transfer_parts();
+        assert_eq!(moved_bytes.as_ptr(), original_ptr);
+        drop(retention);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        drop(clone);
     }
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BuildId, CanonicalUuid, DecimalI64, DecimalU64, RequiredNullable,
+    BuildId, CanonicalUuid, DecimalI64, DecimalU64, RequiredNullable, TransferKindDto,
     command::{
         ConnectionDto, CredentialDto, CredentialFolderDto, EffectiveLimitsDto,
         GatewayPreferencesDto, GroupDto,
@@ -204,6 +204,11 @@ pub enum NotificationDto {
         session_generation: DecimalU64,
         revision: DecimalU64,
         transfer_id: CanonicalUuid,
+    },
+    SecretUploadReady {
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        kind: TransferKindDto,
     },
 }
 

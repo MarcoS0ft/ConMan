@@ -724,11 +724,22 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
     let completed = registry.acknowledge_received(socket, id, 2).unwrap();
     let completed = registry.validate_completed(completed, None).unwrap();
     assert_eq!(completed.as_bytes(), b"pw");
+    let allocation = completed.as_bytes().as_ptr();
+    assert_eq!(completed.request_id(), Some(&uuid(100_012)));
     let diagnostics = format!("{completed:?}");
     assert!(!diagnostics.contains("pw"));
     assert!(diagnostics.contains("redacted"));
-    drop(completed);
+    let payload = completed.into_secret_payload().unwrap();
+    assert_eq!(payload.as_bytes().as_ptr(), allocation);
+    assert_eq!(registry.usage().reserved_transfer_bytes, 2);
+    assert_eq!(registry.usage().pending_handoffs, 1);
+    let (bytes, retention) = payload.into_secret_parts();
+    assert_eq!(bytes.as_ptr(), allocation);
+    assert_eq!(bytes.as_slice(), b"pw");
+    assert!(retention.is_some());
+    drop(retention);
     assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    assert_eq!(registry.usage().pending_handoffs, 0);
 }
 
 #[test]
