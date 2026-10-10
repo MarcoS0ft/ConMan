@@ -112,10 +112,14 @@ export function takeGatewayPassword(secrets) {
   return password;
 }
 
-export function keyboardFocusAllowed({ key, profileEditActive, profileSaved, profileSelectAllUsed, documentFocused, visibility, activeTag, activeType, activeInputInCanvas, canvasFocused }) {
+export function isSlintImeInput({ activeTag, activeType, previousSiblingIsCanvas, inputAutocapitalize, inputPosition, inputZIndex, inputOpacity, inputVisibility }) {
+  return activeTag === 'input' && activeType === null && previousSiblingIsCanvas === true && inputAutocapitalize === 'none' && inputPosition === 'absolute' && inputZIndex === '-1' && inputOpacity === '0' && inputVisibility === 'visible';
+}
+
+export function keyboardFocusAllowed({ key, profileEditActive, profileSaved, profileSelectAllUsed, documentFocused, visibility, canvasFocused, ...focus }) {
   if (!documentFocused || visibility !== 'visible') return false;
   if (key === 'CTRL+A' && profileEditActive && !profileSaved && !profileSelectAllUsed) {
-    return activeTag === 'input' && activeType !== 'password' && activeInputInCanvas;
+    return isSlintImeInput(focus);
   }
   return canvasFocused;
 }
@@ -211,7 +215,10 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       try { await cdp.send('Input.insertText', { text: password }); }
       finally { password = ''; }
     } else if (a.type === 'key') {
-      const focus = await evaluate(cdp, `(()=>{const e=document.activeElement,c=document.querySelector('#canvas'),r=e?.getBoundingClientRect(),b=c?.getBoundingClientRect(),s=e?getComputedStyle(e):null;return {documentFocused:document.hasFocus(),visibility:document.visibilityState,activeTag:e?.tagName?.toLowerCase()??null,activeType:e?.getAttribute?.('type')??null,activeInputInCanvas:!!e&&!!c&&e.tagName==='INPUT'&&!!r&&!!b&&r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&r.left>=b.left&&r.top>=b.top&&r.right<=b.right&&r.bottom<=b.bottom,canvasFocused:!!c&&document.activeElement===c}})()`);
+      const focus = await evaluate(cdp, `(()=>{const e=document.activeElement,c=document.querySelector('#canvas'),s=e?getComputedStyle(e):null;return {documentFocused:document.hasFocus(),visibility:document.visibilityState,activeTag:e?.tagName?.toLowerCase()??null,activeType:e?.getAttribute?.('type')??null,activeIdPresent:!!e?.id,previousSiblingIsCanvas:e?.previousElementSibling===c,inputAutocapitalize:e?.getAttribute?.('autocapitalize')??null,inputPosition:s?.position??null,inputZIndex:s?.zIndex??null,inputOpacity:s?.opacity??null,inputVisibility:s?.visibility??null,canvasFocused:!!c&&document.activeElement===c}})()`);
+      focus.slintImeInput = isSlintImeInput(focus);
+      evidence.keyboardFocus ??= [];
+      if (evidence.keyboardFocus.length < 32) evidence.keyboardFocus.push({ key: a.key, documentFocused: focus.documentFocused, visibility: focus.visibility, activeTag: focus.activeTag, activeType: focus.activeType, activeIdPresent: focus.activeIdPresent, previousSiblingIsCanvas: focus.previousSiblingIsCanvas, inputAutocapitalize: focus.inputAutocapitalize, inputPosition: focus.inputPosition, inputZIndex: focus.inputZIndex, inputOpacity: focus.inputOpacity, inputVisibility: focus.inputVisibility, slintImeInput: focus.slintImeInput, canvasFocused: focus.canvasFocused });
       if (!keyboardFocusAllowed({ key: a.key, ...focus, profileEditActive, profileSaved: profileSaved || observer.profileCommitted, profileSelectAllUsed })) {
         throw new Error(a.key === 'CTRL+A' && profileEditActive ? 'Profile editor select-all requires the visible focused non-password input within the application canvas' : 'RDP keyboard action requires the visible application canvas to have focus');
       }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, keyboardFocusAllowed, parseArgs, takeGatewayPassword, waitFor } from './browser-rdp-e2e.mjs';
+import { actionsFrom, isSlintImeInput, keyboardFocusAllowed, parseArgs, takeGatewayPassword, waitFor } from './browser-rdp-e2e.mjs';
 
 function flow() {
   return [
@@ -57,18 +57,33 @@ test('driver requires explicit preseeded profile and credential IDs', () => {
 });
 
 test('profile editor permits only pre-save select-all on a visible focused non-password input', () => {
-  const editor = { key: 'CTRL+A', profileEditActive: true, profileSaved: false, profileSelectAllUsed: false, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, activeInputInCanvas: true, canvasFocused: false };
+  const editor = { key: 'CTRL+A', profileEditActive: true, profileSaved: false, profileSelectAllUsed: false, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, previousSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible', canvasFocused: false };
   assert.equal(keyboardFocusAllowed(editor), true);
   assert.equal(keyboardFocusAllowed({ ...editor, activeType: 'password' }), false);
-  assert.equal(keyboardFocusAllowed({ ...editor, activeInputInCanvas: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, previousSiblingIsCanvas: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, inputAutocapitalize: 'sentences' }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, inputPosition: 'static' }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, inputZIndex: '0' }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, inputOpacity: '1' }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, inputVisibility: 'hidden' }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, profileSaved: true }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, profileSelectAllUsed: true }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, documentFocused: false }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, visibility: 'hidden' }), false);
 });
 
+test('Slint IME identity requires the pinned hidden input relationship and style signature', () => {
+  const signature = { activeTag: 'input', activeType: null, previousSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible' };
+  assert.equal(isSlintImeInput(signature), true);
+  assert.equal(isSlintImeInput({ ...signature, activeType: 'password' }), false);
+  assert.equal(isSlintImeInput({ ...signature, previousSiblingIsCanvas: false }), false);
+  assert.equal(isSlintImeInput({ ...signature, inputPosition: 'fixed' }), false);
+  assert.equal(isSlintImeInput({ ...signature, inputZIndex: 'auto' }), false);
+  assert.equal(isSlintImeInput({ ...signature, inputOpacity: '1' }), false);
+});
+
 test('RDP keyboard actions remain restricted to the visible focused canvas', () => {
-  const rdp = { key: 'ENTER', profileEditActive: false, profileSaved: true, profileSelectAllUsed: true, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, activeInputInCanvas: true, canvasFocused: false };
+  const rdp = { key: 'ENTER', profileEditActive: false, profileSaved: true, profileSelectAllUsed: true, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, slintImeInput: true, canvasFocused: false };
   assert.equal(keyboardFocusAllowed(rdp), false);
   assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true }), true);
   assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true, documentFocused: false }), false);
