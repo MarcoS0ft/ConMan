@@ -372,6 +372,7 @@ struct Shared {
     by_idempotency: HashMap<RequestId, CanonicalUuid>,
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+    close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
     challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
     terminal_surfaces: HashMap<CanonicalUuid, PendingTerminalSurface>,
@@ -433,6 +434,23 @@ impl BrowserApplication {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let close_only_session_ids = session_ids
+            .iter()
+            .filter_map(|(wire_id, (local_id, generation))| {
+                bootstrap
+                    .sessions
+                    .iter()
+                    .any(|session| {
+                        session.id == *local_id
+                            && session.generation == *generation
+                            && matches!(
+                                session.status,
+                                cm_core::ApplicationSessionStatus::Failed(_)
+                            )
+                    })
+                    .then_some(wire_id.clone())
+            })
+            .collect();
         Rc::new(Self {
             shared: RefCell::new(Shared {
                 mailbox: ApplicationMailbox::default(),
@@ -440,6 +458,7 @@ impl BrowserApplication {
                 by_idempotency: HashMap::with_capacity(MAX_PENDING),
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 session_ids,
+                close_only_session_ids,
                 rdp_session_ids,
                 challenge_ids: HashMap::new(),
                 terminal_surfaces: HashMap::new(),
@@ -1541,6 +1560,7 @@ impl BrowserApplication {
                 shared
                     .session_ids
                     .insert(value.id.clone(), (local_id, value.generation.0));
+                shared.close_only_session_ids.remove(&value.id);
                 if value.kind == cm_web_protocol::SessionKindDto::Rdp {
                     shared.rdp_session_ids.insert(value.id.clone());
                 }
@@ -1574,6 +1594,7 @@ impl BrowserApplication {
                 shared
                     .session_ids
                     .insert(value.id.clone(), (local_id, value.generation.0));
+                shared.close_only_session_ids.remove(&value.id);
                 if value.kind == cm_web_protocol::SessionKindDto::Rdp {
                     shared.rdp_session_ids.insert(value.id);
                 } else {
@@ -1595,6 +1616,7 @@ impl BrowserApplication {
                         .is_some_and(|(_, current)| *current == generation)
                     {
                         shared.session_ids.remove(&wire_id);
+                        shared.close_only_session_ids.remove(&wire_id);
                         shared.rdp_session_ids.remove(&wire_id);
                         retain_rdp_baseline_for_retirement(&mut shared, &wire_id);
                         shared.rdp_dimensions.remove(&wire_id);
@@ -1671,6 +1693,11 @@ impl BrowserApplication {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 let status = application_mapping::session_status(status);
+                if matches!(status, cm_core::ApplicationSessionStatus::Failed(_)) {
+                    shared.close_only_session_ids.insert(session_id.clone());
+                } else {
+                    shared.close_only_session_ids.remove(&session_id);
+                }
                 let _ = shared
                     .mailbox
                     .enqueue_notification(AppNotification::SessionChanged {
@@ -1684,7 +1711,12 @@ impl BrowserApplication {
                         | cm_core::ApplicationSessionStatus::Exited(_)
                         | cm_core::ApplicationSessionStatus::Failed(_)
                 ) {
-                    shared.session_ids.remove(&session_id);
+                    // Failed sessions remain addressable until the UI sends
+                    // CloseSession. The gateway still owns the failed resource
+                    // and needs that exact wire ID/generation to release it.
+                    if !matches!(status, cm_core::ApplicationSessionStatus::Failed(_)) {
+                        shared.session_ids.remove(&session_id);
+                    }
                     shared.rdp_session_ids.remove(&session_id);
                     retain_rdp_baseline_for_retirement(&mut shared, &session_id);
                     shared.rdp_dimensions.remove(&session_id);
@@ -1712,7 +1744,9 @@ impl BrowserApplication {
                         session_generation: generation,
                         reason: application_mapping::session_failure(reason),
                     });
-                shared.session_ids.remove(&session_id);
+                // The failed tab may still be explicitly closed by the user,
+                // so retain its wire session mapping until CloseSession replies.
+                shared.close_only_session_ids.insert(session_id.clone());
                 shared.rdp_session_ids.remove(&session_id);
                 retain_rdp_baseline_for_retirement(&mut shared, &session_id);
                 shared.rdp_dimensions.remove(&session_id);
@@ -1998,6 +2032,7 @@ impl BrowserApplication {
             revision,
             original_idempotency,
             session_ids,
+            close_only_session_ids,
             rdp_session_ids,
             challenge_ids,
             control,
@@ -2009,6 +2044,7 @@ impl BrowserApplication {
                 shared.workspace_revision,
                 shared.by_idempotency.clone(),
                 shared.session_ids.clone(),
+                shared.close_only_session_ids.clone(),
                 shared.rdp_session_ids.clone(),
                 shared.challenge_ids.clone(),
                 shared.control,
@@ -2066,6 +2102,14 @@ impl BrowserApplication {
                 return;
             }
         };
+        if !matches!(command, CommandDto::CloseSession {})
+            && session_id
+                .as_ref()
+                .is_some_and(|session_id| close_only_session_ids.contains(session_id))
+        {
+            self.finish_request(id, Err(AppError::StaleSession));
+            return;
+        }
         if matches!(command, CommandDto::Mutate { .. })
             && control != ApplicationControl::ControlledByThisApplication
         {
@@ -3332,6 +3376,98 @@ mod tests {
             ),
             Err(AppError::StaleSession)
         ));
+    }
+
+    #[test]
+    fn failed_session_keeps_closeable_wire_mapping_until_close_reply() {
+        let wire = idempotency_id();
+        let epoch = idempotency_id();
+        let fixture = test_rdp_application(wire.clone(), epoch.clone());
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch,
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::SessionChanged {
+                    session_id: wire.clone(),
+                    session_generation: DecimalU64(4),
+                    status: cm_web_protocol::SessionStatusDto::Failed {
+                        reason: cm_web_protocol::SessionFailureKindDto::Setup,
+                    },
+                },
+            })
+            .unwrap();
+
+        assert_eq!(
+            fixture.app.shared.borrow().session_ids.get(&wire),
+            Some(&(cm_core::SessionId(7), 4))
+        );
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .close_only_session_ids
+                .contains(&wire)
+        );
+        assert!(!fixture.app.shared.borrow().rdp_session_ids.contains(&wire));
+
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Notification(
+                AppNotification::SessionChanged { .. }
+            ))
+        ));
+        let resize_request = fixture
+            .app
+            .submit(AppCommand::ResizeSession {
+                session_id: cm_core::SessionId(7),
+                session_generation: 4,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        assert!(fixture.transport.sent_text.borrow().is_empty());
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                request_id,
+                result: Err(AppError::StaleSession),
+            }) if request_id == resize_request
+        ));
+
+        fixture
+            .app
+            .submit(AppCommand::CloseSession {
+                session_id: cm_core::SessionId(7),
+                session_generation: 4,
+            })
+            .unwrap();
+        let sent = fixture.transport.sent_text.borrow();
+        let envelope: CommandEnvelope = serde_json::from_slice(sent.last().unwrap()).unwrap();
+        assert_eq!(envelope.session_id.0, Some(wire.clone()));
+        assert_eq!(envelope.session_generation.0, Some(DecimalU64(4)));
+        assert!(matches!(envelope.command, CommandDto::CloseSession {}));
+
+        fixture
+            .app
+            .receive_reply(ReplyEnvelope {
+                request_id: envelope.request_id,
+                gateway_epoch: envelope.gateway_epoch,
+                lease_generation: envelope.lease_generation,
+                result: RequiredNullable(Some(ResultDto::SessionClosed {})),
+                error: RequiredNullable(None),
+            })
+            .unwrap();
+        assert!(!fixture.app.shared.borrow().session_ids.contains_key(&wire));
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .close_only_session_ids
+                .is_empty()
+        );
     }
 
     #[test]
