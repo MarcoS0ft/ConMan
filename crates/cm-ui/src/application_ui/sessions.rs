@@ -2073,6 +2073,47 @@ mod tests {
         assert_eq!(geometry.0.borrow().len(), 1);
     }
 
+    #[test]
+    fn mounted_rdp_surface_reports_its_initial_content_box_before_first_frame() {
+        use slint::LogicalSize;
+
+        let presentation = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(presentation);
+        let geometry = Rc::new(RecordingRdpGeometryObserver::default());
+        {
+            let mut state = shared.borrow_mut();
+            state.rdp_geometry_observer = Some(geometry.clone());
+            state.control = Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        // The mount-time timer samples after the conditional surface has a
+        // layout rectangle, rather than requiring a later user resize.
+        ui.show().expect("AppWindow is shown by the testing backend");
+        ui.window().set_size(LogicalSize::new(1280.0, 800.0));
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(901), 77);
+        if let Some(view) = shared.borrow_mut().sessions.current.as_mut() {
+            view.status = "connecting".into();
+            assert!(!view.surface_valid);
+        }
+        // First let the shown AppWindow instantiate the `rdp-active` Slint
+        // conditional; only then advance past RdpSurface's one-shot mount
+        // timer. A single tick before instantiation misses that timer.
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::ZERO);
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(2));
+
+        let observations = geometry.0.borrow();
+        let (_, _, width, height) = observations
+            .iter()
+            .find(|(id, generation, _, _)| *id == key.id && *generation == key.generation)
+            .copied()
+            .expect("mounted RdpSurface reports initial geometry");
+        assert!(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0);
+        assert!(
+            width < 1280.0 && height < 800.0,
+            "geometry must be the RdpSurface content box, not the whole AppWindow: {width}x{height}"
+        );
+    }
+
     #[cfg(feature = "ui-introspection")]
     fn rendered_status_label(ui: &AppWindow) -> SharedString {
         i_slint_backend_testing::ElementHandle::find_by_element_type_name(ui, "StatusPill")

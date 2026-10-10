@@ -34,10 +34,14 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Browser RDP pixel resize from the active pane's size and display scale, gated
   by DisplayControl readiness and bounded to 1920 × 1080. Resize acceptance
   confirms command admission; acknowledged native frames confirm the actual
-  dimensions. Live Chromium resize qualification remains pending.
+  dimensions. Chromium passed pane-size and display-scale changes, visible
+  keyboard/pointer input afterward, and fresh reopen. Initial sizing on session
+  open remains under qualification.
 
 ### Fixed
 
+- Report the browser RDP pane's initial geometry after mounting, before the
+  first frame, so opening a session can adapt without a user viewport change.
 - Preserve password input purpose in the browser's hidden Slint input, and
   clear that input when its field loses focus.
 - Allow new browser password credentials through the shared editor and align

@@ -411,6 +411,10 @@ component RdpSurface inherits Rectangle {
     in property <string> session-id: "";
     in property <string> session-generation: "";
     in property <int> geometry-refresh: 0;
+    property <string> reported-session-id: "";
+    property <string> reported-session-generation: "";
+    property <length> reported-width: 0px;
+    property <length> reported-height: 0px;
     clip: true;
     property <float> desktop-scale: min(self.width / (max(1, frame.width) * 1px), self.height / (max(1, frame.height) * 1px));
     property <length> desktop-x: (self.width - frame.width * desktop-scale * 1px) / 2;
@@ -431,6 +435,31 @@ component RdpSurface inherits Rectangle {
     callback resized(length /* w */, length /* h */);
     callback geometry-changed(string /* session id */, string /* session generation */, length /* css width */, length /* css height */);
     in property <int> focus-request: 0;
+
+    function report-geometry(force: bool) {
+        if (self.width > 0px && self.height > 0px
+            && (force || root.session-id != root.reported-session-id
+                || root.session-generation != root.reported-session-generation
+                || self.width != root.reported-width || self.height != root.reported-height)) {
+            root.reported-session-id = root.session-id;
+            root.reported-session-generation = root.session-generation;
+            root.reported-width = self.width;
+            root.reported-height = self.height;
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
+
+    // `init` runs before layout has assigned the conditional surface its
+    // final rectangle. Sample once after that first layout; changed handlers
+    // below cover later content-box, key, and authority changes.
+    initial-geometry-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            initial-geometry-timer.stop();
+            root.report-geometry(false);
+        }
+    }
 
     pure function mods(c: bool, a: bool, s: bool, m: bool) -> int {
         (c ? 1 : 0) + (a ? 2 : 0) + (s ? 4 : 0) + (m ? 8 : 0)
@@ -479,6 +508,7 @@ component RdpSurface inherits Rectangle {
     background: Theme.color-terminal-canvas-bg;
     forward-focus: rdp-fs;
     init => {
+        initial-geometry-timer.start();
         if (root.focus-request > 0) {
             rdp-fs.focus();
         }
@@ -570,30 +600,20 @@ component RdpSurface inherits Rectangle {
 
     changed width => {
         root.resized(self.width, self.height);
-        if (self.width > 0px && self.height > 0px) {
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
-        }
+        root.report-geometry(false);
     }
     changed height => {
         root.resized(self.width, self.height);
-        if (self.width > 0px && self.height > 0px) {
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
-        }
+        root.report-geometry(false);
     }
     changed session-id => {
-        if (self.width > 0px && self.height > 0px) {
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
-        }
+        root.report-geometry(false);
     }
     changed session-generation => {
-        if (self.width > 0px && self.height > 0px) {
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
-        }
+        root.report-geometry(false);
     }
     changed geometry-refresh => {
-        if (self.width > 0px && self.height > 0px) {
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
-        }
+        root.report-geometry(true);
     }
 }
 
