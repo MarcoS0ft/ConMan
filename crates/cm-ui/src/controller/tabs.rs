@@ -480,6 +480,7 @@ fn spawn_local_tab(
     ui.set_overlay_connecting(false);
     ui.set_overlay_error(false);
     ui.set_rdp_active(false);
+    ui.set_rdp_frame(slint::Image::default());
     ui.set_session_insecure(false);
     if is_empty {
         ui.set_launchpad_open(true);
@@ -700,6 +701,11 @@ pub(super) fn close_tab(
         sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
     }
     let tab = st.tabs.remove(idx);
+    let retired_pane_frames = tab
+        .extra_panes
+        .iter()
+        .filter_map(|pane| pane.last_frame.clone())
+        .collect::<Vec<_>>();
     // Closing a tab terminates every session in it. Keeping a session alive
     // is an explicit action handled by the separate Detach command. A session
     // still `Connecting` is torn down off the UI thread because its driver
@@ -725,6 +731,8 @@ pub(super) fn close_tab(
         // home tab ("explicitly emptied") instead of quitting the app -
         // `open_empty_tab` persists its own snapshot (empty tab list).
         open_empty_tab(state, tab_model, ui);
+        panes::rebuild_pane_cells(state);
+        drop(retired_pane_frames);
         return;
     }
     if st.active >= idx && st.active > 0 {
@@ -752,6 +760,7 @@ pub(super) fn close_tab(
     );
     sessions::render_active(&mut st, ui);
     drop(st);
+    drop(retired_pane_frames);
     panes::refresh_broadcast_label(state, ui);
     startup::persist_session_tabs(state);
 }

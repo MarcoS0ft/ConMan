@@ -70,14 +70,14 @@ impl ScriptedSession {
 
     fn new_rdp(
         status: Arc<Mutex<SessionStatus>>,
-        rdp_outputs: Arc<Mutex<Vec<LatestSender<FrameUpdate>>>>,
+        rdp_outputs: Arc<Mutex<Vec<LatestSender<StagedArc<FrameUpdate>>>>>,
         cursors: &Mutex<Vec<SharedCursor>>,
         session_id: usize,
         shared: ScriptedSessionShared,
     ) -> Self {
         let cursor = Arc::new(Mutex::new((RdpCursor::Default, false)));
         cursors.lock().unwrap().push(cursor.clone());
-        let (tx, rx) = latest_channel::<FrameUpdate>();
+        let (tx, rx) = latest_channel::<StagedArc<FrameUpdate>>();
         rdp_outputs
             .lock()
             .expect("ScriptedSession RDP output mutex poisoned")
@@ -173,7 +173,7 @@ pub(crate) struct MockSessionProvider {
     shutdowns: Arc<AtomicUsize>,
     terminal_outputs: Arc<Mutex<Vec<LatestSender<StagedArc<GridSnapshot>>>>>,
     terminal_staging: StreamStagingBudget,
-    rdp_outputs: Arc<Mutex<Vec<LatestSender<FrameUpdate>>>>,
+    rdp_outputs: Arc<Mutex<Vec<LatestSender<StagedArc<FrameUpdate>>>>>,
     cursors: Mutex<Vec<SharedCursor>>,
     next_session_id: AtomicUsize,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
@@ -357,16 +357,22 @@ impl MockSessionProvider {
     }
 
     pub(crate) fn publish_rdp_frame(&self, rdp_index: usize, width: u16, height: u16) {
+        let frame = FrameUpdate {
+            width,
+            height,
+            rgba: vec![0; usize::from(width) * usize::from(height) * 4],
+        };
+        let credit = self
+            .terminal_staging
+            .try_reserve(frame.rgba.len())
+            .expect("RDP fixture frame must fit the explicit test budget")
+            .commit();
         self.rdp_outputs
             .lock()
             .expect("MockSessionProvider RDP output mutex poisoned")
             .get(rdp_index)
             .expect("scripted RDP session index")
-            .publish(FrameUpdate {
-                width,
-                height,
-                rgba: vec![0; usize::from(width) * usize::from(height) * 4],
-            })
+            .publish(StagedArc::new(frame, credit))
             .expect("scripted RDP receiver must remain live");
     }
 

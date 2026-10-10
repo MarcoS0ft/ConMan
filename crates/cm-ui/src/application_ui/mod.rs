@@ -8,7 +8,7 @@ use cm_core::application::{
     AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SessionId,
     SubmitError,
 };
-use cm_core::{StreamStagingBudget, terminal::GridSnapshot};
+use cm_core::{FrameUpdate, StreamStagingBudget, terminal::GridSnapshot};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
@@ -36,12 +36,35 @@ pub trait TerminalPresentationObserver {
     fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>);
 }
 
+/// Receives an RDP frame after the complete decoded image is assigned to the
+/// Slint window. This acknowledges UI publication only; it says nothing about
+/// GPU scanout or physical display.
+pub trait RdpPresentationObserver {
+    fn presented(&self, session_id: SessionId, generation: u64, frame: &Arc<FrameUpdate>);
+
+    /// Release the observer's retained frame when the UI has replaced or
+    /// rejected it. The exact Arc is transferred so an adapter can reject a
+    /// stale retirement without releasing a newer frame.
+    fn retired(&self, session_id: SessionId, generation: u64, frame: Arc<FrameUpdate>);
+}
+
+/// Observer used by native compositions that do not need transfer acknowledgements.
+#[derive(Debug, Default)]
+pub struct NoopRdpPresentationObserver;
+
+impl RdpPresentationObserver for NoopRdpPresentationObserver {
+    fn presented(&self, _session_id: SessionId, _generation: u64, _frame: &Arc<FrameUpdate>) {}
+
+    fn retired(&self, _session_id: SessionId, _generation: u64, _frame: Arc<FrameUpdate>) {}
+}
+
 /// Platform-neutral inputs for common workspace and preference UI.
 #[derive(Clone)]
 pub struct CommonApplicationUiConfig {
     pub application: Rc<dyn Application>,
     pub terminal_presentation_observer: Rc<dyn TerminalPresentationObserver>,
-    /// Shared accounting ledger for decoded and rendered terminal stream data.
+    pub rdp_presentation_observer: Rc<dyn RdpPresentationObserver>,
+    /// Shared accounting ledger for decoded and rendered terminal and RDP images.
     pub stream_staging_budget: StreamStagingBudget,
     pub build_identity: BuildIdentity,
 }
@@ -119,6 +142,7 @@ pub fn attach_application_ui(
         config.terminal_presentation_observer.clone(),
         config.stream_staging_budget.clone(),
     )));
+    state.borrow_mut().rdp_presentation_observer = config.rdp_presentation_observer.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
@@ -328,6 +352,7 @@ mod tests {
             CommonApplicationUiConfig {
                 application: app.clone(),
                 terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
+                rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
                 stream_staging_budget: StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: BuildIdentity::default(),
             },

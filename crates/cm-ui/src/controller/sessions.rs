@@ -3545,13 +3545,13 @@ pub(super) fn reconnect_rdp_tab(
                 settings,
                 auth_source,
             };
-            {
+            let retired_frame = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
                     tab.endpoint_id = endpoint_id;
                     tab.session = new_session;
                     tab.connect_info = Some(ConnectInfo::Rdp(ci));
-                    tab.last_frame = None;
+                    let retired_frame = tab.last_frame.take();
                     // #3: keep the cached identity/kind (select_tab
                     // re-pushes these on every switch) in step with a
                     // reconnect, same as the fresh-connect path.
@@ -3563,8 +3563,11 @@ pub(super) fn reconnect_rdp_tab(
                     // original one (that would report a stale, way-too-long
                     // "perceived_ms" spanning the whole prior session).
                     tab.connect_started = std::time::Instant::now();
+                    retired_frame
+                } else {
+                    None
                 }
-            }
+            };
             if let Some(mut item) = tab_model.row_data(tab_idx) {
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
@@ -3590,6 +3593,10 @@ pub(super) fn reconnect_rdp_tab(
             // here, right when the reconnect is committed to, closes that
             // window immediately rather than waiting for the next tick.
             ui.set_rdp_frame(Image::default());
+            // The root image may be replaced while pane-cells still retain
+            // an RDP image from the previous presentation.
+            panes::rebuild_pane_cells(state);
+            drop(retired_frame);
             ui.set_rdp_cursor(crate::RemoteCursor::default());
         }
         Err(e) => {
@@ -3824,6 +3831,7 @@ fn tick_tab(
         panes_updated = true;
     }
 
+    let mut retired_pane_frames = Vec::new();
     // Drain the latest update for this tab's primary surface.
     match st.tabs[i].session.surface() {
         Surface::TerminalGrid(rx) => {
@@ -3845,13 +3853,22 @@ fn tick_tab(
         Surface::Framebuffer(rx) => {
             if let Some(frame) = drain_latest(rx) {
                 let img = frame_to_image(&frame);
+                let (width, height) = (frame.width, frame.height);
                 if i == active {
                     ui.set_rdp_frame(img.clone());
                     panes_updated = true;
                 }
-                st.tabs[i].last_frame = Some(img);
-                st.tabs[i].rdp_w = frame.width;
-                st.tabs[i].rdp_h = frame.height;
+                let retired = st.tabs[i].last_frame.replace(PresentedRdpFrame {
+                    image: img,
+                    _source: frame,
+                });
+                if i == active
+                    && let Some(retired) = retired
+                {
+                    retired_pane_frames.push(retired);
+                }
+                st.tabs[i].rdp_w = width;
+                st.tabs[i].rdp_h = height;
             }
         }
     }
@@ -3886,9 +3903,21 @@ fn tick_tab(
             Surface::Framebuffer(rx) => {
                 if let Some(frame) = drain_latest(rx) {
                     let img = frame_to_image(&frame);
-                    st.tabs[i].extra_panes[ep_idx].last_frame = Some(img);
-                    st.tabs[i].extra_panes[ep_idx].rdp_w = frame.width;
-                    st.tabs[i].extra_panes[ep_idx].rdp_h = frame.height;
+                    let (width, height) = (frame.width, frame.height);
+                    let retired =
+                        st.tabs[i].extra_panes[ep_idx]
+                            .last_frame
+                            .replace(PresentedRdpFrame {
+                                image: img,
+                                _source: frame,
+                            });
+                    if i == active
+                        && let Some(retired) = retired
+                    {
+                        retired_pane_frames.push(retired);
+                    }
+                    st.tabs[i].extra_panes[ep_idx].rdp_w = width;
+                    st.tabs[i].extra_panes[ep_idx].rdp_h = height;
                     if i == active {
                         panes_updated = true;
                     }
@@ -3940,6 +3969,9 @@ fn tick_tab(
     // Collapse exited extra panes (process in reverse order to keep indices valid).
     for &ep_idx in extra_panes_to_close.iter().rev() {
         let ep = st.tabs[i].extra_panes.remove(ep_idx);
+        if let Some(frame) = ep.last_frame.clone() {
+            retired_pane_frames.push(frame);
+        }
         ep.session.shutdown();
         // Close the corresponding pane slot in the group tracker.
         // pane index = ep_idx + 1 (extra_panes are panes 1+).
@@ -3948,7 +3980,10 @@ fn tick_tab(
         st.tabs[i].pane_group.close_focused();
         panes_updated = true;
     }
-    if i == active && panes_updated && st.tabs[i].pane_group.count() > 1 {
+    if i == active
+        && panes_updated
+        && (st.tabs[i].pane_group.count() > 1 || !extra_panes_to_close.is_empty())
+    {
         panes::rebuild_pane_cells_for_state(st);
     }
     if !extra_panes_to_close.is_empty() {
@@ -3975,6 +4010,9 @@ fn tick_tab(
             );
         }
     }
+    // Keep each removed source credit until the pane model no longer
+    // references its copied Slint image.
+    drop(retired_pane_frames);
 
     let status = st.tabs[i].session.status();
     let dot = super::session_status_dot(&status);
@@ -4763,9 +4801,7 @@ pub(super) fn tick(
         }
         if matches!(
             d.session.status(),
-            SessionStatus::Exited(_)
-                | SessionStatus::Failed(_)
-                | SessionStatus::ResourceLimit
+            SessionStatus::Exited(_) | SessionStatus::Failed(_) | SessionStatus::ResourceLimit
         ) {
             detached_to_remove.push(di);
         }
@@ -4850,10 +4886,16 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
                 };
                 ui.set_frame(img);
                 ui.set_rdp_active(false);
+                ui.set_rdp_frame(Image::default());
                 publish_scroll_state(tab.last.as_deref(), ui);
             }
             Surface::Framebuffer(_) => {
-                ui.set_rdp_frame(tab.last_frame.clone().unwrap_or_default());
+                ui.set_rdp_frame(
+                    tab.last_frame
+                        .as_ref()
+                        .map(|frame| frame.image.clone())
+                        .unwrap_or_default(),
+                );
                 ui.set_rdp_cursor(cursor_to_ui(tab.session.rdp_cursor()));
                 ui.set_rdp_active(true);
                 // RDP has no scrollback viewport — hide the terminal overlay.

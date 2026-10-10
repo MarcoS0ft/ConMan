@@ -1603,6 +1603,7 @@ mod tests {
                 terminal_presentation_observer: Rc::new(
                     super::super::state::NoopTerminalPresentationObserver,
                 ),
+                rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
                 stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: crate::BuildIdentity::default(),
             },

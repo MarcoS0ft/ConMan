@@ -4,24 +4,31 @@
 //! is the only C1 queue; WebSocket callbacks only parse, validate, and enqueue
 //! bounded mailbox events. The shared UI root owns the sole 16 ms poll.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    io::Cursor,
+    rc::Rc,
+    sync::Arc,
+};
 
-use cm_core::GridSnapshot;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppField, AppNotification, AppResult, Application,
     ApplicationControl, ApplicationFailureKind, ApplicationMailbox, Capability, ChallengeId,
     MutationOutcome, MutationResult, RequestId, SessionId, SubmitError, WorkspaceMutation,
     WorkspaceRevision,
 };
+use cm_core::{FrameUpdate, GridSnapshot, RdpInputEvent, RdpMouseButton};
 use cm_core::{StagingCredit, StagingReservation, StreamStagingBudget};
 use cm_web_protocol::{
     AppFieldDto, ApplicationFailureKindDto, CanonicalUuid, CommandDto, CommandEnvelope,
     CredentialDto, CredentialFolderDto, CredentialRefDto, CredentialSecretIntentDto, DecimalI64,
     DecimalU64, ErrorDetailsDto, GroupDto, InlineSecretIntentDto, MutationOutcomeDto,
-    MutationResultDto, NotificationDto, NotificationEnvelope, ReplyEnvelope, RequiredNullable,
-    ResultDto, SecretChangeDto, TransferConsumer, TransferDirection, TransferKindDto,
-    TransferPermit, TransferRegistry, TransferSessionBinding, TransferSocketId,
-    WorkspaceMutationDto, parse_notification, parse_reply, parse_strict, serialize_control,
+    MutationResultDto, NotificationDto, NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto,
+    RdpResyncReasonDto, ReplyEnvelope, RequiredNullable, ResultDto, SecretChangeDto,
+    TransferConsumer, TransferDirection, TransferKindDto, TransferPermit, TransferRegistry,
+    TransferSessionBinding, TransferSocketId, WorkspaceMutationDto, parse_notification,
+    parse_reply, parse_strict, serialize_control,
 };
 
 use crate::application_mapping;
@@ -34,6 +41,11 @@ const MAX_ACTIVE_CHALLENGES: usize = 8;
 const PENDING_TERMINAL_OWNER_BYTES: usize = std::mem::size_of::<PendingTerminalSurface>();
 pub(crate) const PRESENTED_TERMINAL_OWNER_BYTES: usize =
     std::mem::size_of::<PresentedTerminalSurface>();
+const PENDING_RDP_OWNER_BYTES: usize = std::mem::size_of::<PendingRdpSurface>();
+const PRESENTED_RDP_OWNER_BYTES: usize = std::mem::size_of::<PresentedRdpBaseline>();
+const RDP_TILE_SCRATCH_BYTES: usize = 64 * 64 * 4;
+const MAX_RDP_DECODER_WORKING_BYTES: usize = 64 * 1024;
+const RDP_PRESENTATION_TIMEOUT_MS: u64 = 5_000;
 
 /// Minimal synchronous transport surface. Browser methods are invoked on the
 /// JS event-loop thread; test transports can capture exact JSON bytes.
@@ -90,6 +102,261 @@ struct PresentedTerminalSurface {
     _decoded_credit: StagingCredit,
 }
 
+#[derive(Debug)]
+struct PendingRdpSurface {
+    local_session_id: SessionId,
+    wire_session_id: CanonicalUuid,
+    generation: u64,
+    frame_epoch: u64,
+    frame_sequence: u64,
+    base_sequence: Option<u64>,
+    created_ms: u64,
+    frame: Option<Arc<FrameUpdate>>,
+    raw_reservation: Option<StagingReservation>,
+    raw_credit: Option<StagingCredit>,
+    frame_credit: Option<StagingCredit>,
+}
+
+struct PresentedRdpBaseline {
+    local_session_id: SessionId,
+    generation: u64,
+    frame_epoch: u64,
+    frame_sequence: u64,
+    frame: Arc<FrameUpdate>,
+    _frame_credit: StagingCredit,
+}
+
+struct RetiredRdpFrame {
+    local_session_id: SessionId,
+    generation: u64,
+    frame: Arc<FrameUpdate>,
+    _frame_credit: StagingCredit,
+}
+
+#[derive(Clone)]
+struct PendingRdpResync {
+    session_id: CanonicalUuid,
+    session_generation: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct RdpFrameAnnouncement {
+    wire_session_id: CanonicalUuid,
+    generation: u64,
+    frame_epoch: u64,
+    frame_sequence: u64,
+    base_sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RdpHeaderError {
+    AnnouncementMismatch,
+    BaselineMismatch,
+}
+
+pub(crate) fn validate_rdp_frame_header(
+    header: cm_web_protocol::RdpFrameHeader,
+    announcement: &RdpFrameAnnouncement,
+    baseline: Option<(u64, u64, Arc<FrameUpdate>)>,
+    expected_dimensions: Option<(u16, u16)>,
+) -> Result<(), RdpHeaderError> {
+    if header.stream_epoch != announcement.frame_epoch
+        || header.frame_sequence != announcement.frame_sequence
+        || header.base_sequence != announcement.base_sequence
+    {
+        return Err(RdpHeaderError::AnnouncementMismatch);
+    }
+    if expected_dimensions
+        .is_some_and(|(width, height)| header.width != width || header.height != height)
+    {
+        return Err(RdpHeaderError::BaselineMismatch);
+    }
+    if let Some(base_sequence) = header.base_sequence {
+        let Some((baseline_epoch, acknowledged_sequence, frame)) = baseline else {
+            return Err(RdpHeaderError::BaselineMismatch);
+        };
+        if header.stream_epoch != baseline_epoch
+            || header.frame_sequence <= acknowledged_sequence
+            || base_sequence != acknowledged_sequence
+            || header.width != frame.width
+            || header.height != frame.height
+        {
+            return Err(RdpHeaderError::BaselineMismatch);
+        }
+    } else if baseline.is_some_and(|(epoch, sequence, _)| {
+        header.stream_epoch < epoch || header.frame_sequence <= sequence
+    }) {
+        return Err(RdpHeaderError::BaselineMismatch);
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_rdp_frame(
+    bytes: &[u8],
+    announcement: &RdpFrameAnnouncement,
+    baseline: Option<(u64, u64, Arc<FrameUpdate>)>,
+    expected_dimensions: Option<(u16, u16)>,
+) -> Result<FrameUpdate, RdpDecodeError> {
+    let parsed = cm_web_protocol::parse_rdp_frame(bytes).map_err(|_| RdpDecodeError::Malformed)?;
+    let header = parsed.header();
+    validate_rdp_frame_header(header, announcement, baseline.clone(), expected_dimensions)
+        .map_err(RdpDecodeError::Header)?;
+
+    let frame_bytes = usize::from(header.width)
+        .checked_mul(usize::from(header.height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(RdpDecodeError::Malformed)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(frame_bytes)
+        .map_err(|_| RdpDecodeError::Allocation)?;
+    if let Some(base_sequence) = header.base_sequence {
+        let (_, acknowledged_sequence, frame) =
+            baseline.ok_or(RdpDecodeError::Header(RdpHeaderError::BaselineMismatch))?;
+        if base_sequence != acknowledged_sequence || frame.rgba.len() != frame_bytes {
+            return Err(RdpDecodeError::Header(RdpHeaderError::BaselineMismatch));
+        }
+        rgba.extend_from_slice(&frame.rgba);
+    } else {
+        rgba.resize(frame_bytes, 0);
+    }
+
+    for rectangle in parsed.rectangles() {
+        let decoded = decode_rdp_png_tile(rectangle.png, rectangle.width, rectangle.height)?;
+        let row_bytes = usize::from(rectangle.width)
+            .checked_mul(4)
+            .ok_or(RdpDecodeError::Malformed)?;
+        for row in 0..usize::from(rectangle.height) {
+            let y = usize::from(rectangle.y)
+                .checked_add(row)
+                .ok_or(RdpDecodeError::Malformed)?;
+            let x = usize::from(rectangle.x);
+            let destination = y
+                .checked_mul(usize::from(header.width))
+                .and_then(|pixel| pixel.checked_add(x))
+                .and_then(|pixel| pixel.checked_mul(4))
+                .ok_or(RdpDecodeError::Malformed)?;
+            let source = row
+                .checked_mul(row_bytes)
+                .ok_or(RdpDecodeError::Malformed)?;
+            let destination_end = destination
+                .checked_add(row_bytes)
+                .ok_or(RdpDecodeError::Malformed)?;
+            let source_end = source
+                .checked_add(row_bytes)
+                .ok_or(RdpDecodeError::Malformed)?;
+            let target = rgba
+                .get_mut(destination..destination_end)
+                .ok_or(RdpDecodeError::Malformed)?;
+            let pixels = decoded
+                .get(source..source_end)
+                .ok_or(RdpDecodeError::Malformed)?;
+            target.copy_from_slice(pixels);
+        }
+    }
+    Ok(FrameUpdate {
+        width: header.width,
+        height: header.height,
+        rgba,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RdpDecodeError {
+    Malformed,
+    Header(RdpHeaderError),
+    Allocation,
+}
+
+fn decode_rdp_png_tile(bytes: &[u8], width: u16, height: u16) -> Result<Vec<u8>, RdpDecodeError> {
+    if !png_has_exact_end(bytes) {
+        return Err(RdpDecodeError::Malformed);
+    }
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = decoder;
+    decoder.set_transformations(png::Transformations::IDENTITY);
+    decoder.set_limits(png::Limits {
+        bytes: MAX_RDP_DECODER_WORKING_BYTES,
+    });
+    let mut reader = decoder.read_info().map_err(|_| RdpDecodeError::Malformed)?;
+    let info = reader.info();
+    if info.width != u32::from(width)
+        || info.height != u32::from(height)
+        || info.color_type != png::ColorType::Rgba
+        || info.bit_depth != png::BitDepth::Eight
+        || info.frame_control.is_some()
+    {
+        return Err(RdpDecodeError::Malformed);
+    }
+    let output_bytes = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(RdpDecodeError::Malformed)?;
+    if reader.output_buffer_size() != Some(output_bytes) || output_bytes > RDP_TILE_SCRATCH_BYTES {
+        return Err(RdpDecodeError::Malformed);
+    }
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(output_bytes)
+        .map_err(|_| RdpDecodeError::Allocation)?;
+    rgba.resize(output_bytes, 0);
+    let output = reader
+        .next_frame(&mut rgba)
+        .map_err(|_| RdpDecodeError::Malformed)?;
+    if output.width != u32::from(width)
+        || output.height != u32::from(height)
+        || output.color_type != png::ColorType::Rgba
+        || output.bit_depth != png::BitDepth::Eight
+        || output.buffer_size() != output_bytes
+    {
+        return Err(RdpDecodeError::Malformed);
+    }
+    reader.finish().map_err(|_| RdpDecodeError::Malformed)?;
+    Ok(rgba)
+}
+
+fn png_has_exact_end(bytes: &[u8]) -> bool {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if !bytes.starts_with(SIGNATURE) {
+        return false;
+    }
+    let mut offset = SIGNATURE.len();
+    let mut saw_idat = false;
+    let mut idat_ended = false;
+    loop {
+        let Some(header_end) = offset.checked_add(8) else {
+            return false;
+        };
+        let Some(header) = bytes.get(offset..header_end) else {
+            return false;
+        };
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let Some(chunk_end) = header_end
+            .checked_add(length)
+            .and_then(|end| end.checked_add(4))
+        else {
+            return false;
+        };
+        if chunk_end > bytes.len() {
+            return false;
+        }
+        let kind = &header[4..8];
+        if matches!(kind, b"acTL" | b"fcTL" | b"fdAT") {
+            return false;
+        }
+        if kind == b"IDAT" {
+            if idat_ended {
+                return false;
+            }
+            saw_idat = true;
+        } else if saw_idat {
+            idat_ended = true;
+        }
+        if kind == b"IEND" {
+            return length == 0 && saw_idat && chunk_end == bytes.len();
+        }
+        offset = chunk_end;
+    }
+}
+
 struct MappedCommand {
     command: CommandDto,
     expected_revision: Option<DecimalU64>,
@@ -105,10 +372,17 @@ struct Shared {
     by_idempotency: HashMap<RequestId, CanonicalUuid>,
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+    rdp_session_ids: HashSet<CanonicalUuid>,
     challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
     terminal_surfaces: HashMap<CanonicalUuid, PendingTerminalSurface>,
     presented_terminal_surfaces: HashMap<CanonicalUuid, PresentedTerminalSurface>,
     last_surface_sequence: HashMap<CanonicalUuid, (u64, u64)>,
+    rdp_surfaces: HashMap<CanonicalUuid, PendingRdpSurface>,
+    rdp_baselines: HashMap<CanonicalUuid, PresentedRdpBaseline>,
+    retired_rdp_baselines: HashMap<usize, PresentedRdpBaseline>,
+    retired_rdp_candidates: HashMap<usize, RetiredRdpFrame>,
+    rdp_dimensions: HashMap<CanonicalUuid, (u64, u16, u16)>,
+    rdp_resync_requests: HashMap<CanonicalUuid, PendingRdpResync>,
     stream_budget: StreamStagingBudget,
     next_challenge_id: u64,
     next_session_id: u64,
@@ -145,6 +419,7 @@ impl BrowserApplication {
     pub(crate) fn new(
         bootstrap: cm_core::application::BootstrapDto,
         session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+        rdp_session_ids: HashSet<CanonicalUuid>,
         gateway_epoch: CanonicalUuid,
         lease_generation: u64,
         transport: Rc<dyn BrowserTransport>,
@@ -165,10 +440,17 @@ impl BrowserApplication {
                 by_idempotency: HashMap::with_capacity(MAX_PENDING),
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 session_ids,
+                rdp_session_ids,
                 challenge_ids: HashMap::new(),
                 terminal_surfaces: HashMap::new(),
                 presented_terminal_surfaces: HashMap::new(),
                 last_surface_sequence: HashMap::new(),
+                rdp_surfaces: HashMap::new(),
+                rdp_baselines: HashMap::new(),
+                retired_rdp_baselines: HashMap::new(),
+                retired_rdp_candidates: HashMap::new(),
+                rdp_dimensions: HashMap::new(),
+                rdp_resync_requests: HashMap::new(),
                 stream_budget,
                 next_challenge_id: 1,
                 next_session_id,
@@ -287,6 +569,135 @@ impl BrowserApplication {
             .map_err(|_| WireAdapterError::InvalidTransfer)
     }
 
+    pub(crate) fn reserve_rdp_payload(
+        &self,
+        transfer_id: &CanonicalUuid,
+        declared_bytes: usize,
+    ) -> Result<(), WireAdapterError> {
+        if declared_bytes > cm_web_protocol::MAX_RDP_FRAME_BYTES {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        let mut shared = self.shared.borrow_mut();
+        let budget = shared.stream_budget.clone();
+        let pending = shared
+            .rdp_surfaces
+            .get_mut(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.raw_reservation.is_none() {
+            let charge = declared_bytes
+                .checked_add(PENDING_RDP_OWNER_BYTES)
+                .ok_or(WireAdapterError::InvalidTransfer)?;
+            pending.raw_reservation = Some(
+                budget
+                    .try_reserve(charge)
+                    .map_err(|_| WireAdapterError::InvalidTransfer)?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_rdp_decode(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> Result<StagingReservation, WireAdapterError> {
+        if width == 0
+            || height == 0
+            || width > cm_web_protocol::MAX_RDP_WIDTH
+            || height > cm_web_protocol::MAX_RDP_HEIGHT
+        {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        let frame_bytes = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        let frame_owner = std::mem::size_of::<FrameUpdate>()
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .and_then(|bytes| bytes.checked_add(frame_bytes))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        let maximum = frame_owner
+            .checked_add(RDP_TILE_SCRATCH_BYTES)
+            .and_then(|bytes| bytes.checked_add(MAX_RDP_DECODER_WORKING_BYTES))
+            .and_then(|bytes| bytes.checked_add(PRESENTED_RDP_OWNER_BYTES))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        self.shared
+            .borrow()
+            .stream_budget
+            .try_reserve(maximum)
+            .map_err(|_| WireAdapterError::InvalidTransfer)
+    }
+
+    pub(crate) fn rdp_surface_binding(
+        &self,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<(TransferSessionBinding, RdpFrameAnnouncement), WireAdapterError> {
+        let shared = self.shared.borrow();
+        let pending = shared
+            .rdp_surfaces
+            .get(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.frame.is_some()
+            || shared
+                .session_ids
+                .get(&pending.wire_session_id)
+                .is_none_or(|(_, generation)| *generation != pending.generation)
+            || !shared.rdp_session_ids.contains(&pending.wire_session_id)
+        {
+            return Err(WireAdapterError::StaleConnection);
+        }
+        Ok((
+            TransferSessionBinding {
+                session_id: pending.wire_session_id.clone(),
+                generation: pending.generation,
+            },
+            RdpFrameAnnouncement {
+                wire_session_id: pending.wire_session_id.clone(),
+                generation: pending.generation,
+                frame_epoch: pending.frame_epoch,
+                frame_sequence: pending.frame_sequence,
+                base_sequence: pending.base_sequence,
+            },
+        ))
+    }
+
+    pub(crate) fn rdp_baseline(
+        &self,
+        wire_session_id: &CanonicalUuid,
+    ) -> Option<(u64, u64, Arc<FrameUpdate>)> {
+        let shared = self.shared.borrow();
+        shared
+            .rdp_baselines
+            .get(wire_session_id)
+            .filter(|baseline| {
+                shared
+                    .session_ids
+                    .get(wire_session_id)
+                    .is_some_and(|(_, generation)| *generation == baseline.generation)
+                    && shared.rdp_session_ids.contains(wire_session_id)
+            })
+            .map(|baseline| {
+                (
+                    baseline.frame_epoch,
+                    baseline.frame_sequence,
+                    baseline.frame.clone(),
+                )
+            })
+    }
+
+    pub(crate) fn rdp_dimensions(
+        &self,
+        wire_session_id: &CanonicalUuid,
+        generation: u64,
+    ) -> Option<(u16, u16)> {
+        self.shared
+            .borrow()
+            .rdp_dimensions
+            .get(wire_session_id)
+            .filter(|(active_generation, _, _)| *active_generation == generation)
+            .map(|(_, width, height)| (*width, *height))
+    }
+
     pub(crate) fn complete_terminal_surface(
         &self,
         transfer_id: &CanonicalUuid,
@@ -352,6 +763,440 @@ impl BrowserApplication {
         );
         pending.decoded_credit = Some(decoded_credit);
         Ok(())
+    }
+
+    pub(crate) fn complete_rdp_surface(
+        &self,
+        transfer_id: &CanonicalUuid,
+        frame: Arc<FrameUpdate>,
+        raw_capacity: usize,
+        mut decoded_reservation: StagingReservation,
+    ) -> Result<(), WireAdapterError> {
+        let mut shared = self.shared.borrow_mut();
+        let (local_session_id, generation, wire_session_id) = {
+            let pending = shared
+                .rdp_surfaces
+                .get(transfer_id)
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            if pending.frame.is_some()
+                || shared
+                    .session_ids
+                    .get(&pending.wire_session_id)
+                    .is_none_or(|(_, current)| *current != pending.generation)
+                || !shared.rdp_session_ids.contains(&pending.wire_session_id)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            if shared
+                .rdp_dimensions
+                .get(&pending.wire_session_id)
+                .is_some_and(|(active_generation, width, height)| {
+                    *active_generation == pending.generation
+                        && (*width != frame.width || *height != frame.height)
+                })
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            (
+                pending.local_session_id,
+                pending.generation,
+                pending.wire_session_id.clone(),
+            )
+        };
+        let frame_allocation = std::mem::size_of::<FrameUpdate>()
+            .checked_add(2 * std::mem::size_of::<usize>())
+            .and_then(|bytes| bytes.checked_add(frame.rgba.capacity()))
+            .and_then(|bytes| bytes.checked_add(PRESENTED_RDP_OWNER_BYTES))
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        decoded_reservation
+            .reconcile(frame_allocation)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let frame_credit = decoded_reservation.commit();
+
+        let pending = shared
+            .rdp_surfaces
+            .get_mut(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        pending
+            .raw_reservation
+            .as_mut()
+            .ok_or(WireAdapterError::InvalidTransfer)?
+            .reconcile(
+                raw_capacity
+                    .checked_add(PENDING_RDP_OWNER_BYTES)
+                    .ok_or(WireAdapterError::InvalidTransfer)?,
+            )
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let notification = AppNotification::RdpFrame {
+            session_id: local_session_id,
+            session_generation: generation,
+            frame: frame.clone(),
+        };
+        shared
+            .mailbox
+            .enqueue_notification(notification)
+            .map_err(|_| WireAdapterError::MailboxFailure)?;
+        shared
+            .rdp_dimensions
+            .insert(wire_session_id, (generation, frame.width, frame.height));
+        let pending = shared
+            .rdp_surfaces
+            .get_mut(transfer_id)
+            .expect("checked pending RDP surface");
+        pending.frame = Some(frame);
+        pending.created_ms = self.transport.now_ms();
+        pending.raw_credit = Some(
+            pending
+                .raw_reservation
+                .take()
+                .expect("raw reservation checked")
+                .commit(),
+        );
+        pending.frame_credit = Some(frame_credit);
+        Ok(())
+    }
+
+    fn acknowledge_presented_rdp_surface(
+        &self,
+        local_session_id: SessionId,
+        generation: u64,
+        presented: &Arc<FrameUpdate>,
+    ) -> Result<(), WireAdapterError> {
+        let (transfer_id, wire_session_id, frame_epoch, frame_sequence, frame_credit) = {
+            let shared = self.shared.borrow();
+            let Some((transfer_id, pending)) = shared.rdp_surfaces.iter().find(|(_, pending)| {
+                pending.local_session_id == local_session_id
+                    && pending.generation == generation
+                    && pending
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| Arc::ptr_eq(frame, presented))
+            }) else {
+                return Ok(());
+            };
+            if shared
+                .session_ids
+                .get(&pending.wire_session_id)
+                .is_none_or(|(_, current)| *current != generation)
+                || !shared.rdp_session_ids.contains(&pending.wire_session_id)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            (
+                transfer_id.clone(),
+                pending.wire_session_id.clone(),
+                pending.frame_epoch,
+                pending.frame_sequence,
+                pending
+                    .frame_credit
+                    .as_ref()
+                    .ok_or(WireAdapterError::InvalidTransfer)?
+                    .clone(),
+            )
+        };
+        let binding = TransferSessionBinding {
+            session_id: wire_session_id.clone(),
+            generation,
+        };
+        let (epoch, lease) = {
+            let shared = self.shared.borrow();
+            (shared.gateway_epoch.clone(), shared.lease_generation)
+        };
+        let now_ms = self.transport.now_ms();
+        self.transfers
+            .borrow()
+            .inspect_rdp_surface(
+                self.socket,
+                &transfer_id,
+                &epoch,
+                lease,
+                &binding,
+                now_ms,
+                |_, _| (),
+            )
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+
+        let mut transfers = self.transfers.borrow_mut();
+        let ack = transfers
+            .prepare_ack(self.socket, transfer_id.clone(), self.transport.now_ms())
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        if !self
+            .transport
+            .send_binary(transfers.outbound_record_bytes(&ack))
+        {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        let sent_now_ms = self.transport.now_ms();
+        transfers
+            .outbound_record_sent(ack, sent_now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let completed = transfers
+            .acknowledge_received(self.socket, transfer_id.clone(), sent_now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let validated = transfers
+            .validate_completed(completed, Some(&binding))
+            .map_err(|_| WireAdapterError::StaleConnection)?;
+        if validated.transfer_id() != &transfer_id
+            || validated.kind() != TransferKindDto::RdpFrame
+            || validated.consumer() != TransferConsumer::RdpSurface
+            || validated.request_id().is_some()
+        {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        drop(validated);
+        drop(transfers);
+
+        let mut shared = self.shared.borrow_mut();
+        let pending = shared
+            .rdp_surfaces
+            .remove(&transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.frame_epoch != frame_epoch || pending.frame_sequence != frame_sequence {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        let frame = pending.frame.ok_or(WireAdapterError::InvalidTransfer)?;
+        if let Some(previous) = shared.rdp_baselines.remove(&wire_session_id) {
+            let previous_ptr = Arc::as_ptr(&previous.frame) as usize;
+            shared.retired_rdp_baselines.insert(previous_ptr, previous);
+        }
+        shared.rdp_baselines.insert(
+            wire_session_id,
+            PresentedRdpBaseline {
+                local_session_id,
+                generation,
+                frame_epoch,
+                frame_sequence,
+                frame,
+                _frame_credit: frame_credit,
+            },
+        );
+        Ok(())
+    }
+
+    fn retire_presented_rdp_surface(
+        &self,
+        local_session_id: SessionId,
+        generation: u64,
+        retired: Arc<FrameUpdate>,
+    ) {
+        let pointer = Arc::as_ptr(&retired) as usize;
+        let mut shared = self.shared.borrow_mut();
+        let wire_session = shared
+            .rdp_baselines
+            .iter()
+            .find(|(_, baseline)| {
+                baseline.local_session_id == local_session_id
+                    && baseline.generation == generation
+                    && Arc::ptr_eq(&baseline.frame, &retired)
+            })
+            .map(|(session, _)| session.clone());
+        if let Some(wire_session) = wire_session {
+            shared.rdp_baselines.remove(&wire_session);
+            return;
+        }
+        if shared
+            .retired_rdp_baselines
+            .get(&pointer)
+            .is_some_and(|baseline| {
+                baseline.local_session_id == local_session_id
+                    && baseline.generation == generation
+                    && Arc::ptr_eq(&baseline.frame, &retired)
+            })
+        {
+            shared.retired_rdp_baselines.remove(&pointer);
+            return;
+        }
+        if shared
+            .retired_rdp_candidates
+            .get(&pointer)
+            .is_some_and(|candidate| {
+                candidate.local_session_id == local_session_id
+                    && candidate.generation == generation
+                    && Arc::ptr_eq(&candidate.frame, &retired)
+            })
+        {
+            shared.retired_rdp_candidates.remove(&pointer);
+        }
+    }
+
+    pub(crate) fn close_rdp_transfers(&self) {
+        let _ = self
+            .transfers
+            .borrow_mut()
+            .close_connection(self.socket, self.transport.now_ms());
+        let mut shared = self.shared.borrow_mut();
+        let transfers = shared.rdp_surfaces.keys().cloned().collect::<Vec<_>>();
+        for transfer_id in transfers {
+            retain_pending_rdp_for_retirement(&mut shared, &transfer_id);
+        }
+        shared.rdp_resync_requests.clear();
+    }
+
+    fn retire_rdp_surfaces_for_session(
+        &self,
+        shared: &mut Shared,
+        wire_session_id: &CanonicalUuid,
+    ) {
+        let transfers = shared
+            .rdp_surfaces
+            .iter()
+            .filter_map(|(transfer_id, pending)| {
+                (&pending.wire_session_id == wire_session_id).then_some(transfer_id.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut connection_closed = false;
+        for transfer_id in transfers {
+            let mut registry = self.transfers.borrow_mut();
+            if let Ok(cancel) = registry.prepare_cancel(
+                self.socket,
+                transfer_id.clone(),
+                TransferDirection::BrowserToGateway,
+            ) {
+                if self
+                    .transport
+                    .send_binary(registry.outbound_record_bytes(&cancel))
+                {
+                    if registry
+                        .outbound_record_sent(cancel, self.transport.now_ms())
+                        .is_err()
+                    {
+                        self.transport.close();
+                        let _ = registry.close_connection(self.socket, self.transport.now_ms());
+                        connection_closed = true;
+                    }
+                } else {
+                    let _ = registry.outbound_record_failed(cancel, self.transport.now_ms());
+                    self.transport.close();
+                    let _ = registry.close_connection(self.socket, self.transport.now_ms());
+                    connection_closed = true;
+                }
+            }
+            retain_pending_rdp_for_retirement(shared, &transfer_id);
+        }
+        if connection_closed {
+            let remaining = shared.rdp_surfaces.keys().cloned().collect::<Vec<_>>();
+            for transfer_id in remaining {
+                retain_pending_rdp_for_retirement(shared, &transfer_id);
+            }
+            shared.rdp_resync_requests.clear();
+            return;
+        }
+        shared
+            .rdp_resync_requests
+            .retain(|_, pending| &pending.session_id != wire_session_id);
+    }
+
+    pub(crate) fn reject_rdp_surface(
+        &self,
+        transfer_id: &CanonicalUuid,
+        reason: RdpResyncReasonDto,
+    ) -> Result<(), WireAdapterError> {
+        let announcement = {
+            let shared = self.shared.borrow();
+            let pending = shared
+                .rdp_surfaces
+                .get(transfer_id)
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            RdpFrameAnnouncement {
+                wire_session_id: pending.wire_session_id.clone(),
+                generation: pending.generation,
+                frame_epoch: pending.frame_epoch,
+                frame_sequence: pending.frame_sequence,
+                base_sequence: pending.base_sequence,
+            }
+        };
+        let mut transfers = self.transfers.borrow_mut();
+        let cancel = transfers
+            .prepare_cancel(
+                self.socket,
+                transfer_id.clone(),
+                TransferDirection::BrowserToGateway,
+            )
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        if !self
+            .transport
+            .send_binary(transfers.outbound_record_bytes(&cancel))
+        {
+            let _ = transfers.outbound_record_failed(cancel, self.transport.now_ms());
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        transfers
+            .outbound_record_sent(cancel, self.transport.now_ms())
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        drop(transfers);
+        retain_pending_rdp_for_retirement(&mut self.shared.borrow_mut(), transfer_id);
+        self.send_rdp_resync(announcement, reason)
+    }
+
+    pub(crate) fn cancel_rdp_surface(&self, transfer_id: &CanonicalUuid) {
+        retain_pending_rdp_for_retirement(&mut self.shared.borrow_mut(), transfer_id);
+    }
+
+    fn send_rdp_resync(
+        &self,
+        announcement: RdpFrameAnnouncement,
+        reason: RdpResyncReasonDto,
+    ) -> Result<(), WireAdapterError> {
+        let request_id = (0..4)
+            .find_map(|_| {
+                let id = self.transport.random_uuid()?;
+                let shared = self.shared.borrow();
+                (!shared.by_wire_id.contains_key(&id)
+                    && !shared.rdp_resync_requests.contains_key(&id))
+                .then_some(id)
+            })
+            .ok_or(WireAdapterError::MailboxFailure)?;
+        let envelope = {
+            let shared = self.shared.borrow();
+            CommandEnvelope {
+                request_id: request_id.clone(),
+                gateway_epoch: shared.gateway_epoch.clone(),
+                lease_generation: DecimalU64(shared.lease_generation),
+                session_id: RequiredNullable(Some(announcement.wire_session_id.clone())),
+                session_generation: RequiredNullable(Some(DecimalU64(announcement.generation))),
+                expected_revision: RequiredNullable(None),
+                idempotency_id: RequiredNullable(None),
+                command: CommandDto::ResyncRdpFrame {
+                    frame_epoch: DecimalU64(announcement.frame_epoch),
+                    frame_sequence: DecimalU64(announcement.frame_sequence),
+                    reason,
+                },
+            }
+        };
+        let bytes = serialize_control(&envelope).map_err(|_| WireAdapterError::InvalidTransfer)?;
+        self.shared.borrow_mut().rdp_resync_requests.insert(
+            request_id.clone(),
+            PendingRdpResync {
+                session_id: announcement.wire_session_id,
+                session_generation: announcement.generation,
+            },
+        );
+        if !self.transport.ready() || !self.transport.send_text(&bytes) {
+            self.shared
+                .borrow_mut()
+                .rdp_resync_requests
+                .remove(&request_id);
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expire_rdp_presentations(&self, now_ms: u64) -> Result<bool, WireAdapterError> {
+        let expired =
+            self.shared
+                .borrow()
+                .rdp_surfaces
+                .iter()
+                .find_map(|(transfer_id, pending)| {
+                    (pending.frame.is_some()
+                        && now_ms.saturating_sub(pending.created_ms) >= RDP_PRESENTATION_TIMEOUT_MS)
+                        .then_some(transfer_id.clone())
+                });
+        let Some(transfer_id) = expired else {
+            return Ok(false);
+        };
+        self.reject_rdp_surface(&transfer_id, RdpResyncReasonDto::PresentationTimeout)?;
+        Ok(true)
     }
 
     pub(crate) fn cancel_terminal_surface(&self, transfer_id: &CanonicalUuid) {
@@ -551,6 +1396,33 @@ impl BrowserApplication {
         reply
             .validate()
             .map_err(|_| WireAdapterError::InvalidControlMessage)?;
+        let rdp_resync = self
+            .shared
+            .borrow_mut()
+            .rdp_resync_requests
+            .remove(&reply.request_id);
+        if let Some(resync) = rdp_resync {
+            let shared = self.shared.borrow();
+            if reply.gateway_epoch != shared.gateway_epoch
+                || reply.lease_generation.0 != shared.lease_generation
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            if shared
+                .session_ids
+                .get(&resync.session_id)
+                .is_none_or(|(_, generation)| *generation != resync.session_generation)
+                || !shared.rdp_session_ids.contains(&resync.session_id)
+            {
+                return Ok(());
+            }
+            if reply.error.0.is_some()
+                || matches!(reply.result.0, Some(ResultDto::RdpFrameResync { .. }))
+            {
+                return Ok(());
+            }
+            return Err(WireAdapterError::InvalidControlMessage);
+        }
         let pending = {
             let shared = self.shared.borrow();
             if reply.gateway_epoch != shared.gateway_epoch {
@@ -668,7 +1540,10 @@ impl BrowserApplication {
                 }
                 shared
                     .session_ids
-                    .insert(value.id, (local_id, value.generation.0));
+                    .insert(value.id.clone(), (local_id, value.generation.0));
+                if value.kind == cm_web_protocol::SessionKindDto::Rdp {
+                    shared.rdp_session_ids.insert(value.id.clone());
+                }
                 Ok(Ok(AppResult::SessionOpened(session)))
             }
             ResultDto::SessionAttached { value } => {
@@ -692,10 +1567,21 @@ impl BrowserApplication {
                             wire_session != &value.id || *generation == value.generation.0
                         });
                     retire_terminal_surfaces(&mut shared, &value.id);
+                    self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
+                    retain_rdp_baseline_for_retirement(&mut shared, &value.id);
+                    shared.rdp_dimensions.remove(&value.id);
                 }
                 shared
                     .session_ids
-                    .insert(value.id, (local_id, value.generation.0));
+                    .insert(value.id.clone(), (local_id, value.generation.0));
+                if value.kind == cm_web_protocol::SessionKindDto::Rdp {
+                    shared.rdp_session_ids.insert(value.id);
+                } else {
+                    shared.rdp_session_ids.remove(&value.id);
+                    self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
+                    retain_rdp_baseline_for_retirement(&mut shared, &value.id);
+                    shared.rdp_dimensions.remove(&value.id);
+                }
                 Ok(Ok(AppResult::SessionAttached(session)))
             }
             ResultDto::SessionClosed {} => {
@@ -709,12 +1595,16 @@ impl BrowserApplication {
                         .is_some_and(|(_, current)| *current == generation)
                     {
                         shared.session_ids.remove(&wire_id);
+                        shared.rdp_session_ids.remove(&wire_id);
+                        retain_rdp_baseline_for_retirement(&mut shared, &wire_id);
+                        shared.rdp_dimensions.remove(&wire_id);
                         shared
                             .challenge_ids
                             .retain(|_, (_, session, active_generation)| {
                                 session != &wire_id || *active_generation != generation
                             });
                         retire_terminal_surfaces(&mut shared, &wire_id);
+                        self.retire_rdp_surfaces_for_session(&mut shared, &wire_id);
                     }
                 }
                 Ok(Ok(AppResult::SessionClosed))
@@ -728,6 +1618,7 @@ impl BrowserApplication {
             ResultDto::SessionResized { cols, rows } => {
                 Ok(Ok(AppResult::SessionResized { cols, rows }))
             }
+            ResultDto::RdpFrameResync { .. } => Err(WireAdapterError::InvalidControlMessage),
             ResultDto::ViewportSet {} => Ok(Ok(AppResult::ViewportSet)),
             ResultDto::ChallengeResponded {} => {
                 let wire_id = pending
@@ -794,10 +1685,14 @@ impl BrowserApplication {
                         | cm_core::ApplicationSessionStatus::Failed(_)
                 ) {
                     shared.session_ids.remove(&session_id);
+                    shared.rdp_session_ids.remove(&session_id);
+                    retain_rdp_baseline_for_retirement(&mut shared, &session_id);
+                    shared.rdp_dimensions.remove(&session_id);
                     shared
                         .challenge_ids
                         .retain(|_, (_, wire_session, _)| wire_session != &session_id);
                     retire_terminal_surfaces(&mut shared, &session_id);
+                    self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
                 }
             }
             NotificationDto::SessionFailed {
@@ -818,10 +1713,14 @@ impl BrowserApplication {
                         reason: application_mapping::session_failure(reason),
                     });
                 shared.session_ids.remove(&session_id);
+                shared.rdp_session_ids.remove(&session_id);
+                retain_rdp_baseline_for_retirement(&mut shared, &session_id);
+                shared.rdp_dimensions.remove(&session_id);
                 shared
                     .challenge_ids
                     .retain(|_, (_, wire_session, _)| wire_session != &session_id);
                 retire_terminal_surfaces(&mut shared, &session_id);
+                self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
             }
             NotificationDto::TerminalSurface {
                 session_id,
@@ -876,6 +1775,67 @@ impl BrowserApplication {
                         raw_reservation: None,
                         raw_credit: None,
                         decoded_credit: None,
+                    },
+                );
+            }
+            NotificationDto::RdpFrame {
+                session_id,
+                session_generation,
+                frame_epoch,
+                frame_sequence,
+                base_sequence,
+                transfer_id,
+            } => {
+                let (local_session_id, generation) =
+                    session_binding(&shared.session_ids, &session_id)
+                        .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != session_generation.0
+                    || frame_epoch.0 == 0
+                    || frame_sequence.0 == 0
+                    || base_sequence
+                        .0
+                        .is_some_and(|base| base.0 == 0 || base.0 >= frame_sequence.0)
+                    || !shared.rdp_session_ids.contains(&session_id)
+                    || shared.rdp_surfaces.contains_key(&transfer_id)
+                    || shared.rdp_surfaces.values().any(|pending| {
+                        pending.wire_session_id == session_id && pending.generation == generation
+                    })
+                    || shared.rdp_resync_requests.values().any(|pending| {
+                        pending.session_id == session_id && pending.session_generation == generation
+                    })
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let permit = TransferPermit {
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::RdpFrame,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::RdpSurface,
+                    request_id: None,
+                    lease_generation: shared.lease_generation,
+                    session: Some(TransferSessionBinding {
+                        session_id: session_id.clone(),
+                        generation,
+                    }),
+                };
+                self.transfers
+                    .borrow_mut()
+                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .map_err(|_| WireAdapterError::InvalidTransfer)?;
+                shared.rdp_surfaces.insert(
+                    transfer_id,
+                    PendingRdpSurface {
+                        local_session_id,
+                        wire_session_id: session_id,
+                        generation,
+                        frame_epoch: frame_epoch.0,
+                        frame_sequence: frame_sequence.0,
+                        base_sequence: base_sequence.0.map(|base| base.0),
+                        created_ms: self.transport.now_ms(),
+                        frame: None,
+                        raw_reservation: None,
+                        raw_credit: None,
+                        frame_credit: None,
                     },
                 );
             }
@@ -962,6 +1922,14 @@ impl BrowserApplication {
                     for session_id in affected_sessions {
                         retire_terminal_surfaces(&mut shared, &session_id);
                     }
+                    let affected_rdp_sessions = shared
+                        .rdp_surfaces
+                        .values()
+                        .map(|pending| pending.wire_session_id.clone())
+                        .collect::<Vec<_>>();
+                    for session_id in affected_rdp_sessions {
+                        self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
+                    }
                 }
                 let _ = shared
                     .mailbox
@@ -1024,7 +1992,16 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
-        let (epoch, lease, revision, original_idempotency, session_ids, challenge_ids, control) = {
+        let (
+            epoch,
+            lease,
+            revision,
+            original_idempotency,
+            session_ids,
+            rdp_session_ids,
+            challenge_ids,
+            control,
+        ) = {
             let shared = self.shared.borrow();
             (
                 shared.gateway_epoch.clone(),
@@ -1032,10 +2009,30 @@ impl BrowserApplication {
                 shared.workspace_revision,
                 shared.by_idempotency.clone(),
                 shared.session_ids.clone(),
+                shared.rdp_session_ids.clone(),
                 shared.challenge_ids.clone(),
                 shared.control,
             )
         };
+        if let AppCommand::SessionInput {
+            session_id,
+            input: cm_core::SessionInput::Rdp(_),
+            ..
+        } = &command
+        {
+            let is_rdp = session_ids.iter().any(|(wire_id, (local_id, _))| {
+                local_id == session_id && rdp_session_ids.contains(wire_id)
+            });
+            if !is_rdp {
+                self.finish_request(
+                    id,
+                    Err(AppError::CapabilityUnavailable {
+                        capability: Capability::Rdp,
+                    }),
+                );
+                return;
+            }
+        }
         let command_kind = matches!(command, AppCommand::Mutate { .. });
         let wire_id = match self.transport.random_uuid() {
             Some(value) => value,
@@ -1182,6 +2179,22 @@ impl cm_ui::TerminalPresentationObserver for BrowserApplication {
 
     fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>) {
         self.retire_presented_terminal_surface(session_id, generation, snapshot);
+    }
+}
+
+impl cm_ui::RdpPresentationObserver for BrowserApplication {
+    fn presented(&self, session_id: SessionId, generation: u64, frame: &Arc<FrameUpdate>) {
+        if self
+            .acknowledge_presented_rdp_surface(session_id, generation, frame)
+            .is_err()
+        {
+            self.transport.close();
+            self.close_rdp_transfers();
+        }
+    }
+
+    fn retired(&self, session_id: SessionId, generation: u64, frame: Arc<FrameUpdate>) {
+        self.retire_presented_rdp_surface(session_id, generation, frame);
     }
 }
 
@@ -1421,8 +2434,8 @@ fn wire_command(
         AppCommand::ClipboardPasteText { .. } => Err(AppError::CapabilityUnavailable {
             capability: Capability::TextClipboard,
         }),
-        // Input bytes and rendered surfaces still require the browser terminal
-        // codec and transfer consumer; WIRE DTO presence alone is insufficient.
+        // Rendered surfaces require their browser decoder and presentation ACK
+        // consumer; WIRE DTO presence alone is insufficient.
         AppCommand::SessionInput {
             session_id: local,
             session_generation: generation,
@@ -1506,10 +2519,45 @@ fn wire_command(
                         capability: Capability::GatewayTerminal,
                     });
                 }
-                cm_core::SessionInput::Rdp(_) => {
-                    return Err(AppError::CapabilityUnavailable {
-                        capability: Capability::Rdp,
-                    });
+                cm_core::SessionInput::Rdp(events) => {
+                    let events = events
+                        .into_iter()
+                        .map(|event| match event {
+                            RdpInputEvent::KeyDown { scancode, extended } => {
+                                RdpInputEventDto::KeyDown { scancode, extended }
+                            }
+                            RdpInputEvent::KeyUp { scancode, extended } => {
+                                RdpInputEventDto::KeyUp { scancode, extended }
+                            }
+                            RdpInputEvent::MouseMove { x, y } => {
+                                RdpInputEventDto::MouseMove { x, y }
+                            }
+                            RdpInputEvent::MouseDown { button, x, y } => {
+                                RdpInputEventDto::MouseDown {
+                                    button: rdp_mouse_button_to_wire(button),
+                                    x,
+                                    y,
+                                }
+                            }
+                            RdpInputEvent::MouseUp { button, x, y } => RdpInputEventDto::MouseUp {
+                                button: rdp_mouse_button_to_wire(button),
+                                x,
+                                y,
+                            },
+                            RdpInputEvent::Scroll {
+                                delta,
+                                vertical,
+                                x,
+                                y,
+                            } => RdpInputEventDto::Scroll {
+                                delta,
+                                vertical,
+                                x,
+                                y,
+                            },
+                        })
+                        .collect();
+                    cm_web_protocol::SessionInputDto::Rdp { events }
                 }
                 cm_core::SessionInput::RdpClipboard(_) => {
                     return Err(AppError::CapabilityUnavailable {
@@ -1526,6 +2574,16 @@ fn wire_command(
                 challenge_id: None,
             })
         }
+    }
+}
+
+fn rdp_mouse_button_to_wire(button: RdpMouseButton) -> RdpMouseButtonDto {
+    match button {
+        RdpMouseButton::Left => RdpMouseButtonDto::Left,
+        RdpMouseButton::Middle => RdpMouseButtonDto::Middle,
+        RdpMouseButton::Right => RdpMouseButtonDto::Right,
+        RdpMouseButton::X1 => RdpMouseButtonDto::X1,
+        RdpMouseButton::X2 => RdpMouseButtonDto::X2,
     }
 }
 
@@ -1546,6 +2604,31 @@ fn retire_terminal_surfaces(shared: &mut Shared, wire_session_id: &CanonicalUuid
         pending.snapshot.is_some()
     });
     shared.last_surface_sequence.remove(wire_session_id);
+}
+
+fn retain_pending_rdp_for_retirement(shared: &mut Shared, transfer_id: &CanonicalUuid) {
+    let Some(mut pending) = shared.rdp_surfaces.remove(transfer_id) else {
+        return;
+    };
+    if let (Some(frame), Some(frame_credit)) = (pending.frame.take(), pending.frame_credit.take()) {
+        let pointer = Arc::as_ptr(&frame) as usize;
+        shared.retired_rdp_candidates.insert(
+            pointer,
+            RetiredRdpFrame {
+                local_session_id: pending.local_session_id,
+                generation: pending.generation,
+                frame,
+                _frame_credit: frame_credit,
+            },
+        );
+    }
+}
+
+fn retain_rdp_baseline_for_retirement(shared: &mut Shared, wire_session_id: &CanonicalUuid) {
+    if let Some(baseline) = shared.rdp_baselines.remove(wire_session_id) {
+        let pointer = Arc::as_ptr(&baseline.frame) as usize;
+        shared.retired_rdp_baselines.insert(pointer, baseline);
+    }
 }
 
 fn allocate_session_id(shared: &mut Shared) -> Result<SessionId, WireAdapterError> {
@@ -1900,30 +2983,49 @@ fn workspace_transfer_matches(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+    use std::{
+        cell::RefCell,
+        collections::{HashMap, HashSet},
+        rc::Rc,
+        sync::Arc,
+    };
 
-    use cm_core::StreamStagingBudget;
     use cm_core::application::{
         AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
         ApplicationMailbox, RequestId, WorkspaceRevision,
     };
-    use cm_ui::TerminalPresentationObserver;
+    use cm_core::{FrameUpdate, RdpInputEvent, StreamStagingBudget};
+    use cm_ui::{RdpPresentationObserver, TerminalPresentationObserver};
     use cm_web_protocol::{
         BinaryRecordHeader, BinaryRecordType, CanonicalUuid, ChallengeDto as WireChallenge,
         ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CommandEnvelope,
         CredentialRefDto, DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto,
-        NotificationEnvelope, ReplyEnvelope, RequiredNullable, ResultDto, RetryHint,
-        SecretOwnerDto, SecretPurposeDto, TransferConsumer, TransferDirection, TransferEndpoint,
-        TransferKindDto, TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext,
-        WireErrorCode, encode_binary_record_header, parse_binary_record,
+        NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto, ReplyEnvelope, RequiredNullable,
+        ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto, TransferConsumer,
+        TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit, TransferProgress,
+        TransferRegistry, TransferSocketContext, WireErrorCode, encode_binary_record_header,
+        parse_binary_record,
     };
 
     use super::{
         BrowserApplication, BrowserTransport, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
         PRESENTED_TERMINAL_OWNER_BYTES, PendingKind, PendingRequest, PendingWorkspace,
-        TransferSocketId, WireAdapterError, map_error, secret_ref_id, wire_command,
+        RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError, decode_rdp_frame,
+        decode_rdp_png_tile, map_error, secret_ref_id, validate_rdp_frame_header, wire_command,
         workspace_transfer_matches,
     };
+
+    fn rdp_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        bytes
+    }
 
     fn idempotency_id() -> CanonicalUuid {
         serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap()
@@ -1933,6 +3035,119 @@ mod tests {
         ApplicationMailbox::default()
             .accept(AppCommand::Bootstrap)
             .unwrap()
+    }
+
+    fn rdp_announcement(
+        epoch: u64,
+        sequence: u64,
+        base_sequence: Option<u64>,
+    ) -> RdpFrameAnnouncement {
+        RdpFrameAnnouncement {
+            wire_session_id: idempotency_id(),
+            generation: 3,
+            frame_epoch: epoch,
+            frame_sequence: sequence,
+            base_sequence,
+        }
+    }
+
+    #[test]
+    fn rdp_keyframes_require_a_non_stale_epoch_and_globally_new_sequence() {
+        let frame = Arc::new(FrameUpdate {
+            width: 16,
+            height: 16,
+            rgba: vec![0; 16 * 16 * 4],
+        });
+        let baseline = Some((4, 20, frame));
+        let header = |epoch, sequence| cm_web_protocol::RdpFrameHeader {
+            stream_epoch: epoch,
+            frame_sequence: sequence,
+            base_sequence: None,
+            width: 16,
+            height: 16,
+        };
+
+        assert_eq!(
+            validate_rdp_frame_header(
+                header(3, 21),
+                &rdp_announcement(3, 21, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Err(RdpHeaderError::BaselineMismatch),
+            "an older stream epoch cannot replace a presented frame"
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                header(5, 19),
+                &rdp_announcement(5, 19, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Err(RdpHeaderError::BaselineMismatch),
+            "a new stream epoch still cannot replay an older frame sequence"
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                header(4, 21),
+                &rdp_announcement(4, 21, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                header(5, 21),
+                &rdp_announcement(5, 21, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Ok(())
+        );
+        let changed_dimensions = cm_web_protocol::RdpFrameHeader {
+            width: 32,
+            height: 16,
+            ..header(5, 22)
+        };
+        assert_eq!(
+            validate_rdp_frame_header(
+                changed_dimensions,
+                &rdp_announcement(5, 22, None),
+                None,
+                Some((16, 16)),
+            ),
+            Err(RdpHeaderError::BaselineMismatch),
+            "a keyframe cannot change dimensions after baseline reset"
+        );
+    }
+
+    #[test]
+    fn rdp_png_decode_checks_rgba_and_rejects_trailing_bytes() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        }
+        assert_eq!(
+            decode_rdp_png_tile(&bytes, 2, 1).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let mut bad_crc = bytes.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 1;
+        assert_eq!(
+            decode_rdp_png_tile(&bad_crc, 2, 1),
+            Err(super::RdpDecodeError::Malformed)
+        );
+        bytes.extend_from_slice(b"trailing");
+        assert_eq!(
+            decode_rdp_png_tile(&bytes, 2, 1),
+            Err(super::RdpDecodeError::Malformed)
+        );
     }
 
     #[test]
@@ -2268,7 +3483,7 @@ mod tests {
     }
 
     #[test]
-    fn session_input_rejects_unknown_and_stale_sessions_and_unavailable_consumers() {
+    fn session_input_rejects_unknown_and_stale_sessions_and_maps_rdp_events() {
         use cm_core::{Key, KeyEvent, KeyModifiers, SessionInput};
 
         let wire = idempotency_id();
@@ -2304,12 +3519,54 @@ mod tests {
                 capability: cm_core::application::Capability::GatewayTerminal,
             })
         ));
-        assert!(matches!(
-            map(local, 4, SessionInput::Rdp(Vec::new())),
-            Err(AppError::CapabilityUnavailable {
-                capability: cm_core::application::Capability::Rdp,
-            })
-        ));
+        let rdp = map(
+            local,
+            4,
+            SessionInput::Rdp(vec![
+                RdpInputEvent::KeyDown {
+                    scancode: 0x1d,
+                    extended: true,
+                },
+                RdpInputEvent::MouseDown {
+                    button: cm_core::RdpMouseButton::X2,
+                    x: 640,
+                    y: 480,
+                },
+                RdpInputEvent::Scroll {
+                    delta: -120,
+                    vertical: false,
+                    x: 12,
+                    y: 34,
+                },
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            rdp.command,
+            CommandDto::SessionInput {
+                input: cm_web_protocol::SessionInputDto::Rdp {
+                    events: vec![
+                        RdpInputEventDto::KeyDown {
+                            scancode: 0x1d,
+                            extended: true,
+                        },
+                        RdpInputEventDto::MouseDown {
+                            button: RdpMouseButtonDto::X2,
+                            x: 640,
+                            y: 480,
+                        },
+                        RdpInputEventDto::Scroll {
+                            delta: -120,
+                            vertical: false,
+                            x: 12,
+                            y: 34,
+                        },
+                    ],
+                },
+            }
+        );
+        assert_eq!(rdp.session_id, Some(idempotency_id()));
+        assert_eq!(rdp.session_generation, Some(4));
         assert!(matches!(
             map(
                 local,
@@ -2415,6 +3672,18 @@ mod tests {
     }
 
     fn test_application(session_wire: CanonicalUuid, epoch: CanonicalUuid) -> TestApplication {
+        test_application_with_rdp(session_wire, epoch, false)
+    }
+
+    fn test_rdp_application(session_wire: CanonicalUuid, epoch: CanonicalUuid) -> TestApplication {
+        test_application_with_rdp(session_wire, epoch, true)
+    }
+
+    fn test_application_with_rdp(
+        session_wire: CanonicalUuid,
+        epoch: CanonicalUuid,
+        is_rdp: bool,
+    ) -> TestApplication {
         let mut transfers = TransferRegistry::new();
         let socket = transfers
             .open_connection(TransferSocketContext {
@@ -2423,7 +3692,12 @@ mod tests {
                 lease_generation: 3,
             })
             .unwrap();
-        let sessions = HashMap::from([(session_wire, (cm_core::SessionId(7), 4))]);
+        let sessions = HashMap::from([(session_wire.clone(), (cm_core::SessionId(7), 4))]);
+        let rdp_session_ids = if is_rdp {
+            HashSet::from([session_wire])
+        } else {
+            HashSet::new()
+        };
         let transfers = Rc::new(RefCell::new(transfers));
         let transport = Rc::new(TestTransport::default());
         let budget = StreamStagingBudget::with_limit(128 * 1024 * 1024);
@@ -2468,6 +3742,7 @@ mod tests {
                 },
             },
             sessions,
+            rdp_session_ids,
             epoch,
             3,
             transport.clone(),
@@ -2481,6 +3756,276 @@ mod tests {
             transfers,
             socket,
             budget,
+        }
+    }
+
+    #[test]
+    fn queued_rdp_frame_credit_survives_retirement_until_exact_arc_callback() {
+        let fixture = test_rdp_application(idempotency_id(), idempotency_id());
+        let transfer_id: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000012\"").unwrap();
+        fixture.app.shared.borrow_mut().rdp_surfaces.insert(
+            transfer_id.clone(),
+            super::PendingRdpSurface {
+                local_session_id: cm_core::SessionId(7),
+                wire_session_id: idempotency_id(),
+                generation: 4,
+                frame_epoch: 1,
+                frame_sequence: 1,
+                base_sequence: None,
+                created_ms: 0,
+                frame: None,
+                raw_reservation: None,
+                raw_credit: None,
+                frame_credit: None,
+            },
+        );
+        fixture.app.reserve_rdp_payload(&transfer_id, 16).unwrap();
+        let frame = Arc::new(FrameUpdate {
+            width: 2,
+            height: 2,
+            rgba: vec![42; 16],
+        });
+        fixture
+            .app
+            .complete_rdp_surface(
+                &transfer_id,
+                frame,
+                16,
+                fixture.app.reserve_rdp_decode(2, 2).unwrap(),
+            )
+            .unwrap();
+        let dimensions = fixture.app.rdp_dimensions(&idempotency_id(), 4);
+        assert_eq!(dimensions, Some((2, 2)));
+        let queued = fixture.app.try_recv().expect("C1 frame queued");
+        let queued_frame = match queued {
+            AppEvent::Notification(AppNotification::RdpFrame { frame, .. }) => frame,
+            other => panic!("unexpected queued event: {other:?}"),
+        };
+        let before_retire = fixture.budget.used_bytes();
+
+        fixture.app.close_rdp_transfers();
+        let after_retire = fixture.budget.used_bytes();
+        assert!(after_retire > 0, "queued frame credit must remain owned");
+        assert_eq!(
+            fixture.app.rdp_dimensions(&idempotency_id(), 4),
+            Some((2, 2)),
+            "stream dimensions remain frozen after transfer retirement"
+        );
+
+        fixture.app.retire_presented_rdp_surface(
+            cm_core::SessionId(7),
+            4,
+            Arc::new(FrameUpdate {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            }),
+        );
+        assert_eq!(fixture.budget.used_bytes(), after_retire);
+        fixture
+            .app
+            .retire_presented_rdp_surface(cm_core::SessionId(8), 4, queued_frame.clone());
+        fixture
+            .app
+            .retire_presented_rdp_surface(cm_core::SessionId(7), 5, queued_frame.clone());
+        assert_eq!(
+            fixture.budget.used_bytes(),
+            after_retire,
+            "wrong session identity cannot release the candidate credit"
+        );
+        fixture
+            .app
+            .retire_presented_rdp_surface(cm_core::SessionId(7), 4, queued_frame);
+        assert!(fixture.budget.used_bytes() < after_retire);
+        assert_eq!(fixture.budget.used_bytes(), 0);
+        assert_eq!(
+            fixture.app.rdp_dimensions(&idempotency_id(), 4),
+            Some((2, 2))
+        );
+        assert!(before_retire >= after_retire);
+    }
+
+    #[test]
+    fn rdp_keyframe_and_delta_ack_only_after_exact_frame_presentation() {
+        let session = idempotency_id();
+        let epoch = idempotency_id();
+        let fixture = test_rdp_application(session.clone(), epoch.clone());
+        let mut previous = None;
+        for (index, (sequence, base_sequence, pixels)) in
+            [(1, None, vec![11; 16]), (2, Some(1), vec![22; 16])]
+                .into_iter()
+                .enumerate()
+        {
+            let transfer_id: CanonicalUuid = serde_json::from_str(&format!(
+                "\"00000000-0000-4000-8000-0000000000{}\"",
+                20 + index
+            ))
+            .unwrap();
+            fixture
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: epoch.clone(),
+                    lease_generation: DecimalU64(3),
+                    notification: NotificationDto::RdpFrame {
+                        session_id: session.clone(),
+                        session_generation: DecimalU64(4),
+                        frame_epoch: DecimalU64(1),
+                        frame_sequence: DecimalU64(sequence),
+                        base_sequence: RequiredNullable(base_sequence.map(DecimalU64)),
+                        transfer_id: transfer_id.clone(),
+                    },
+                })
+                .unwrap();
+            let png = rdp_png(2, 2, &pixels);
+            let payload = cm_web_protocol::encode_rdp_frame(
+                cm_web_protocol::RdpFrameHeader {
+                    stream_epoch: 1,
+                    frame_sequence: sequence,
+                    base_sequence,
+                    width: 2,
+                    height: 2,
+                },
+                &[cm_web_protocol::RdpPngTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    png: &png,
+                }],
+            )
+            .unwrap();
+            fixture
+                .app
+                .reserve_rdp_payload(&transfer_id, payload.len())
+                .unwrap();
+            let header = BinaryRecordHeader {
+                kind: TransferKindDto::RdpFrame,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: index as u32,
+                gateway_epoch: epoch.clone(),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: payload.len() as u32,
+            };
+            let mut record =
+                encode_binary_record_header(&header, &payload, TransferDirection::GatewayToBrowser)
+                    .unwrap()
+                    .to_vec();
+            record.extend_from_slice(&payload);
+            assert_eq!(
+                fixture.transfers.borrow_mut().receive_binary(
+                    fixture.socket,
+                    TransferDirection::GatewayToBrowser,
+                    &mut record,
+                    1,
+                ),
+                Ok(TransferProgress::AckRequired)
+            );
+            let (binding, announcement) = fixture.app.rdp_surface_binding(&transfer_id).unwrap();
+            let baseline = fixture.app.rdp_baseline(&session);
+            let expected_dimensions = fixture.app.rdp_dimensions(&session, 4);
+            let parsed_header = fixture
+                .transfers
+                .borrow()
+                .inspect_rdp_surface(
+                    fixture.socket,
+                    &transfer_id,
+                    &epoch,
+                    3,
+                    &binding,
+                    2,
+                    |bytes, _| cm_web_protocol::parse_rdp_frame(bytes).unwrap().header(),
+                )
+                .unwrap();
+            validate_rdp_frame_header(
+                parsed_header,
+                &announcement,
+                baseline.clone(),
+                expected_dimensions,
+            )
+            .unwrap();
+            let reservation = fixture
+                .app
+                .reserve_rdp_decode(parsed_header.width, parsed_header.height)
+                .unwrap();
+            let (frame, raw_capacity) = fixture
+                .transfers
+                .borrow()
+                .inspect_rdp_surface(
+                    fixture.socket,
+                    &transfer_id,
+                    &epoch,
+                    3,
+                    &binding,
+                    2,
+                    |bytes, capacity| {
+                        (
+                            decode_rdp_frame(bytes, &announcement, baseline, expected_dimensions)
+                                .unwrap(),
+                            capacity,
+                        )
+                    },
+                )
+                .unwrap();
+            let frame = Arc::new(frame);
+            fixture
+                .app
+                .complete_rdp_surface(&transfer_id, frame.clone(), raw_capacity, reservation)
+                .unwrap();
+            let queued = fixture.app.try_recv().expect("C1 RDP frame queued");
+            assert!(matches!(
+                queued,
+                AppEvent::Notification(AppNotification::RdpFrame { .. })
+            ));
+            RdpPresentationObserver::presented(
+                fixture.app.as_ref(),
+                cm_core::SessionId(7),
+                4,
+                &Arc::new(FrameUpdate {
+                    width: 2,
+                    height: 2,
+                    rgba: pixels.clone(),
+                }),
+            );
+            assert!(fixture.transport.sent_binary.borrow().len() == index);
+            RdpPresentationObserver::presented(
+                fixture.app.as_ref(),
+                cm_core::SessionId(7),
+                4,
+                &frame,
+            );
+            assert_eq!(fixture.transport.sent_binary.borrow().len(), index + 1);
+            assert!(
+                fixture.budget.used_bytes() > 0,
+                "presented baseline remains charged"
+            );
+            assert_eq!(
+                parse_binary_record(
+                    fixture.transport.sent_binary.borrow().last().unwrap(),
+                    TransferDirection::BrowserToGateway,
+                )
+                .unwrap()
+                .header
+                .record_type,
+                BinaryRecordType::Ack
+            );
+            if let Some(old) = previous.replace(frame.clone()) {
+                RdpPresentationObserver::retired(
+                    fixture.app.as_ref(),
+                    cm_core::SessionId(7),
+                    4,
+                    old,
+                );
+            }
+            assert_eq!(
+                fixture
+                    .app
+                    .rdp_baseline(&session)
+                    .map(|(epoch, seq, _)| (epoch, seq)),
+                Some((1, sequence))
+            );
         }
     }
 
@@ -2722,12 +4267,25 @@ mod tests {
             })) if *surface == source
         ));
         let nonidentical = Arc::new(source.clone());
-        fixture
-            .app
-            .presented(cm_core::SessionId(7), 4, &nonidentical);
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &nonidentical,
+        );
         assert!(fixture.transport.sent_binary.borrow().is_empty());
-        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
-        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &snapshot,
+        );
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &snapshot,
+        );
         assert_eq!(
             fixture.budget.used_bytes(),
             decoded_capacity + PRESENTED_TERMINAL_OWNER_BYTES
@@ -2749,7 +4307,12 @@ mod tests {
                 .presented_terminal_surfaces
                 .contains_key(&session)
         );
-        fixture.app.retired(cm_core::SessionId(7), 4, snapshot);
+        TerminalPresentationObserver::retired(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            snapshot,
+        );
         assert_eq!(fixture.budget.used_bytes(), 0);
     }
 
@@ -2921,7 +4484,12 @@ mod tests {
                 decode_reservation.commit(),
             )
             .unwrap();
-        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &snapshot,
+        );
         assert_eq!(fixture.transport.sent_binary.borrow().len(), 1);
         assert_eq!(
             parse_binary_record(

@@ -9,8 +9,8 @@ use std::{alloc::Layout, collections::HashMap, rc::Rc, sync::Arc};
 use web_time::{Duration as LocalDuration, Instant as LocalInstant};
 
 use cm_core::{
-    ConnectionId, ConnectionKind, Secret, StagingCredit, StreamStagingBudget,
-    StreamStagingBudgetError,
+    ConnectionId, ConnectionKind, FrameUpdate, RdpInputEvent, Secret, StagingCredit,
+    StreamStagingBudget, StreamStagingBudgetError,
     application::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
         ChallengeResponse, RequestId, SessionId, SessionTarget,
@@ -29,6 +29,8 @@ const TAB_ROW_ID: i32 = 1;
 const INITIAL_SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 const MAX_TERMINAL_COLS: u16 = 512;
 const MAX_TERMINAL_ROWS: u16 = 256;
+const MAX_RDP_FRAME_WIDTH: u16 = 1920;
+const MAX_RDP_FRAME_HEIGHT: u16 = 1080;
 
 #[repr(C)]
 struct SharedVectorHeaderLayout {
@@ -46,10 +48,13 @@ struct SessionKey {
 #[derive(Debug)]
 struct SessionView {
     key: SessionKey,
+    kind: ConnectionKind,
     status: String,
     renderer: TerminalRenderer,
     latest: Option<Arc<GridSnapshot>>,
     frame: Option<PresentedFrame>,
+    rdp_frame: Option<RdpPresentedFrame>,
+    rdp_surface_size: (f32, f32),
     // While pending, identifies the most recently submitted resize intent.
     latest_resize_request: Option<RequestId>,
     // Monotonic request watermark for the grid last accepted by the service.
@@ -58,6 +63,12 @@ struct SessionView {
     target_pixels: (u32, u32),
     requested_viewport: u32,
     surface_valid: bool,
+}
+
+#[derive(Debug)]
+struct RdpPresentedFrame {
+    source: Arc<FrameUpdate>,
+    rendered: PresentedFrame,
 }
 
 #[derive(Debug)]
@@ -140,12 +151,55 @@ fn render_reserved_frame(
     })
 }
 
+fn render_rdp_frame(
+    frame: &FrameUpdate,
+    budget: &StreamStagingBudget,
+) -> Result<PresentedFrame, FrameRenderError> {
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > MAX_RDP_FRAME_WIDTH
+        || frame.height > MAX_RDP_FRAME_HEIGHT
+    {
+        return Err(FrameRenderError::InvalidDimensions);
+    }
+    let width = u32::from(frame.width);
+    let height = u32::from(frame.height);
+    let expected_len = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(FrameRenderError::InvalidDimensions)?;
+    if frame.rgba.len() != expected_len {
+        return Err(FrameRenderError::InvalidDimensions);
+    }
+    render_reserved_frame(budget, (width, height), || {
+        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+        for (dst, src) in pixels
+            .make_mut_bytes()
+            .chunks_exact_mut(4)
+            .zip(frame.rgba.chunks_exact(4))
+        {
+            dst[..3].copy_from_slice(&src[..3]);
+            dst[3] = 0xff;
+        }
+        pixels
+    })
+}
+
 #[derive(Debug)]
 struct ChallengeState {
     id: ChallengeId,
     session: SessionKey,
     deadline: LocalInstant,
+    kind: ChallengeUiKind,
     response_submitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeUiKind {
+    SshHost,
+    RdpCertificate,
+    KeyboardInteractive,
 }
 
 #[derive(Debug)]
@@ -237,7 +291,11 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 .sessions
                 .current
                 .as_ref()
-                .filter(|view| view.status == "connected" && view.surface_valid)
+                .filter(|view| {
+                    view.kind != ConnectionKind::Rdp
+                        && view.status == "connected"
+                        && view.surface_valid
+                })
                 .map(|view| view.key);
             let Some(key) = key else { return };
             for event in crate::input::map_key(text.as_str(), special, mods) {
@@ -269,14 +327,16 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |button, kind, x, y, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if let Some((key, coords)) = rdp_input_target(&shared) {
+                let events = crate::input::map_rdp_mouse(button, kind, x, y, &coords);
+                submit_rdp_events_for_key(&ui, &shared, key, events);
+                return;
+            }
             let mapped = {
                 let state = shared.borrow();
-                let Some(view) = state
-                    .sessions
-                    .current
-                    .as_ref()
-                    .filter(|v| v.status == "connected" && v.surface_valid)
-                else {
+                let Some(view) = state.sessions.current.as_ref().filter(|v| {
+                    v.kind != ConnectionKind::Rdp && v.status == "connected" && v.surface_valid
+                }) else {
                     return;
                 };
                 let scale = ui.window().scale_factor();
@@ -332,7 +392,122 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         }
     });
 
+    wire_rdp_inputs(ui, shared);
+
     wire_challenge_callbacks(ui, shared);
+}
+
+fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_rdp_key_down({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |text, special, mods| {
+            let Some(ui) = weak.upgrade() else { return };
+            let events = crate::input::map_rdp_key_down(text.as_str(), special, mods);
+            submit_rdp_events(&ui, &shared, events);
+        }
+    });
+    ui.on_rdp_key_up({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |text, special, mods| {
+            let Some(ui) = weak.upgrade() else { return };
+            let events = crate::input::map_rdp_key_up(text.as_str(), special, mods);
+            submit_rdp_events(&ui, &shared, events);
+        }
+    });
+    ui.on_rdp_release_keys({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_rdp_events(&ui, &shared, crate::input::rdp_modifier_key_ups().into());
+        }
+    });
+    ui.on_rdp_scroll({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |x, y, _dx, dy| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((key, coords)) = rdp_input_target(&shared) else {
+                return;
+            };
+            let events = crate::input::map_rdp_scroll(dy, x, y, &coords);
+            submit_rdp_events_for_key(&ui, &shared, key, events);
+        }
+    });
+}
+
+fn rdp_input_target(shared: &SharedUiState) -> Option<(SessionKey, crate::input::RdpCoords)> {
+    let state = shared.borrow();
+    if state.control != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+    {
+        return None;
+    }
+    let view = state.sessions.current.as_ref().filter(|view| {
+        view.kind == ConnectionKind::Rdp
+            && view.status == "connected"
+            && view.surface_valid
+            && view.rdp_frame.is_some()
+    })?;
+    let frame = &view.rdp_frame.as_ref()?.source;
+    Some((
+        view.key,
+        crate::input::RdpCoords {
+            surface_w: view.rdp_surface_size.0,
+            surface_h: view.rdp_surface_size.1,
+            rdp_w: frame.width,
+            rdp_h: frame.height,
+        },
+    ))
+}
+
+fn submit_rdp_events(ui: &AppWindow, shared: &SharedUiState, events: Vec<RdpInputEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let key = {
+        let state = shared.borrow();
+        if state.control
+            != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+        {
+            return;
+        }
+        state
+            .sessions
+            .current
+            .as_ref()
+            .filter(|view| {
+                view.kind == ConnectionKind::Rdp
+                    && view.status == "connected"
+                    && view.surface_valid
+                    && view.rdp_frame.is_some()
+            })
+            .map(|view| view.key)
+    };
+    let Some(key) = key else { return };
+    submit_rdp_events_for_key(ui, shared, key, events);
+}
+
+fn submit_rdp_events_for_key(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    events: Vec<RdpInputEvent>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    submit_session(
+        ui,
+        shared,
+        AppCommand::SessionInput {
+            session_id: key.id,
+            session_generation: key.generation,
+            input: cm_core::SessionInput::Rdp(events),
+        },
+        SessionAction::Input(key),
+    );
 }
 
 fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionId) {
@@ -343,14 +518,6 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
         .and_then(|w| w.connections.iter().find(|connection| connection.id == id))
         .cloned();
     let Some(connection) = connection else { return };
-    if connection.kind == ConnectionKind::Rdp {
-        super::push_toast(
-            ui,
-            shared,
-            "RDP presentation is not available in this terminal view.",
-        );
-        return;
-    }
     if shared.borrow().sessions.current.is_some()
         || shared
             .borrow()
@@ -362,7 +529,7 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
         super::push_toast(
             ui,
             shared,
-            "Wait for the active terminal request before opening another.",
+            "Wait for the active session request before opening another.",
         );
         return;
     }
@@ -477,7 +644,7 @@ fn publish_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, frame:
 }
 
 fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Option<u32> {
-    let (snapshot, previous_frame, offset) = {
+    let (snapshot, previous_frame, previous_rdp_frame, offset) = {
         let mut state = shared.borrow_mut();
         let view = state
             .sessions
@@ -488,11 +655,22 @@ fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Op
         (
             view.latest.take(),
             view.frame.take(),
+            view.rdp_frame.take(),
             view.requested_viewport,
         )
     };
     ui.set_frame(Image::default());
+    ui.set_rdp_frame(Image::default());
+    ui.set_rdp_active(false);
     drop(previous_frame);
+    if let Some(previous_rdp_frame) = previous_rdp_frame {
+        let RdpPresentedFrame { source, rendered } = previous_rdp_frame;
+        drop(rendered);
+        shared
+            .borrow()
+            .rdp_presentation_observer
+            .retired(key.id, key.generation, source);
+    }
     if let Some(snapshot) = snapshot {
         shared
             .borrow()
@@ -528,7 +706,7 @@ fn present_terminal_surface(
             .sessions
             .current
             .as_mut()
-            .filter(|view| view.key == key)
+            .filter(|view| view.key == key && view.kind != ConnectionKind::Rdp)
         else {
             drop(state);
             shared.borrow().terminal_presentation_observer.retired(
@@ -591,7 +769,133 @@ fn present_terminal_surface(
         .presented(key.id, key.generation, surface);
 }
 
+fn present_rdp_frame(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    source: &Arc<FrameUpdate>,
+) {
+    let budget = {
+        let state = shared.borrow();
+        let Some(view) = state
+            .sessions
+            .current
+            .as_ref()
+            .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
+        else {
+            drop(state);
+            shared.borrow().rdp_presentation_observer.retired(
+                key.id,
+                key.generation,
+                source.clone(),
+            );
+            return;
+        };
+        if view.status == "error" {
+            drop(state);
+            shared.borrow().rdp_presentation_observer.retired(
+                key.id,
+                key.generation,
+                source.clone(),
+            );
+            return;
+        }
+        if view
+            .rdp_frame
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.source, source))
+        {
+            return;
+        }
+        state.stream_staging_budget.clone()
+    };
+    let rendered = match render_rdp_frame(source, &budget) {
+        Ok(frame) => frame,
+        Err(error) => {
+            fail_rdp_render_preserving_frame(
+                ui,
+                shared,
+                key,
+                &format!("RDP frame could not be presented: {error:?}"),
+            );
+            shared.borrow().rdp_presentation_observer.retired(
+                key.id,
+                key.generation,
+                source.clone(),
+            );
+            return;
+        }
+    };
+    let image = rendered.image.clone();
+    let previous = {
+        let mut state = shared.borrow_mut();
+        let Some(view) = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
+        else {
+            drop(state);
+            drop(rendered);
+            shared.borrow().rdp_presentation_observer.retired(
+                key.id,
+                key.generation,
+                source.clone(),
+            );
+            return;
+        };
+        if view
+            .rdp_frame
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.source, source))
+        {
+            drop(state);
+            drop(rendered);
+            return;
+        }
+        view.rdp_frame.replace(RdpPresentedFrame {
+            source: source.clone(),
+            rendered,
+        })
+    };
+    ui.set_rdp_frame(image);
+    ui.set_rdp_active(true);
+    if let Some(view) = shared
+        .borrow_mut()
+        .sessions
+        .current
+        .as_mut()
+        .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
+    {
+        view.surface_valid = true;
+    }
+    if let Some(previous) = previous {
+        let RdpPresentedFrame { source, rendered } = previous;
+        drop(rendered);
+        shared
+            .borrow()
+            .rdp_presentation_observer
+            .retired(key.id, key.generation, source);
+    }
+    shared
+        .borrow()
+        .rdp_presentation_observer
+        .presented(key.id, key.generation, source);
+}
+
 fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, height: f32) {
+    if ui.get_rdp_active() {
+        if let Some(view) = shared
+            .borrow_mut()
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.kind == ConnectionKind::Rdp)
+        {
+            view.rdp_surface_size = (width, height);
+        }
+        return;
+    }
     let scale = ui.window().scale_factor();
     let mut state = shared.borrow_mut();
     let budget = state.stream_staging_budget.clone();
@@ -704,6 +1008,55 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
     }
 }
 
+fn fail_rdp_render_preserving_frame(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    detail: &str,
+) {
+    let matched_challenge = {
+        let mut state = shared.borrow_mut();
+        let Some(view) = state
+            .sessions
+            .current
+            .as_mut()
+            .filter(|view| view.key == key)
+        else {
+            return;
+        };
+        view.status = "error".to_owned();
+        view.surface_valid = false;
+        state
+            .sessions
+            .challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.session == key)
+    };
+    if let Some(mut tab) = ui.get_tabs().row_data(0) {
+        tab.status = "error".into();
+        ui.get_tabs().set_row_data(0, tab);
+    }
+    ui.set_session_status("error".into());
+    // Keep the last valid image and its credit visible until the close result
+    // retires it. A failed replacement must never blank a good frame.
+    ui.set_overlay_connecting(false);
+    ui.set_overlay_error(true);
+    ui.set_error_reason("RDP frame unavailable".into());
+    ui.set_error_detail(detail.into());
+    if matched_challenge {
+        clear_challenge(ui, shared);
+    }
+    submit_session(
+        ui,
+        shared,
+        AppCommand::CloseSession {
+            session_id: key.id,
+            session_generation: key.generation,
+        },
+        SessionAction::Close(key),
+    );
+}
+
 fn set_viewport(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, offset: u32) {
     submit_viewport(ui, shared, key, offset, false);
 }
@@ -763,6 +1116,7 @@ pub(super) fn handle_completion(
             };
             let view = SessionView {
                 key,
+                kind: session.kind,
                 status: status_text(session.status).to_owned(),
                 renderer,
                 size: INITIAL_SIZE,
@@ -770,6 +1124,8 @@ pub(super) fn handle_completion(
                 requested_viewport: 0,
                 latest: None,
                 frame: None,
+                rdp_frame: None,
+                rdp_surface_size: (0.0, 0.0),
                 latest_resize_request: None,
                 last_accepted_resize_request: None,
                 surface_valid: false,
@@ -792,6 +1148,8 @@ pub(super) fn handle_completion(
             ui.set_overlay_error(false);
             ui.set_launchpad_open(false);
             ui.set_frame(Image::default());
+            ui.set_rdp_frame(Image::default());
+            ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
             ui.invoke_focus_active_session();
         }
         (SessionAction::Open { .. }, Ok(AppResult::SessionOpened(session))) => {
@@ -967,6 +1325,18 @@ pub(super) fn handle_notification(
             present_terminal_surface(ui, shared, key, surface);
             true
         }
+        AppNotification::RdpFrame {
+            session_id,
+            session_generation,
+            frame,
+        } => {
+            let key = SessionKey {
+                id: *session_id,
+                generation: *session_generation,
+            };
+            present_rdp_frame(ui, shared, key, frame);
+            true
+        }
         AppNotification::SurfaceResyncRequired {
             session_id,
             session_generation,
@@ -1077,6 +1447,19 @@ fn show_challenge(
     if dto.remaining_ms == 0 || dto.remaining_ms > cm_core::application::MAX_CHALLENGE_TTL_MS {
         return;
     }
+    let ui_kind = match &dto.kind {
+        ChallengeKind::SshHost { .. } => ChallengeUiKind::SshHost,
+        ChallengeKind::RdpCertificate { .. } => ChallengeUiKind::RdpCertificate,
+        ChallengeKind::KeyboardInteractive(_) => ChallengeUiKind::KeyboardInteractive,
+        _ => {
+            super::push_toast(
+                ui,
+                shared,
+                "This authentication challenge is not supported by the terminal presenter.",
+            );
+            return;
+        }
+    };
     shared.borrow_mut().sessions.challenge = Some(ChallengeState {
         id: dto.challenge_id,
         session: SessionKey {
@@ -1084,6 +1467,7 @@ fn show_challenge(
             generation: dto.session_generation,
         },
         deadline: LocalInstant::now() + LocalDuration::from_millis(u64::from(dto.remaining_ms)),
+        kind: ui_kind,
         response_submitted: false,
     });
     match &dto.kind {
@@ -1113,14 +1497,21 @@ fn show_challenge(
             ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::from(rows))));
             ui.set_kbd_open(true);
         }
-        _ => {
-            clear_challenge(ui, shared);
-            super::push_toast(
-                ui,
-                shared,
-                "This authentication challenge is not supported by the terminal presenter.",
-            );
+        ChallengeKind::RdpCertificate {
+            host,
+            fingerprint,
+            changed,
+        } => {
+            ui.set_cert_dialog_host(host.as_str().into());
+            // The frozen challenge DTO exposes the peer host and fingerprint,
+            // not a parsed subject field. Keep the subject display factual.
+            ui.set_cert_dialog_subject("Not provided by the challenge".into());
+            ui.set_cert_dialog_fingerprint(fingerprint.as_str().into());
+            ui.set_cert_dialog_stored_fp(SharedString::default());
+            ui.set_cert_dialog_mismatch(*changed);
+            ui.set_cert_dialog_open(true);
         }
+        _ => unreachable!("unsupported challenge kinds return before presentation"),
     }
 }
 
@@ -1130,7 +1521,12 @@ fn wire_challenge_callbacks(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
-                respond_challenge(&ui, &shared, ChallengeResponse::AcceptSshHostKey);
+                respond_challenge(
+                    &ui,
+                    &shared,
+                    ChallengeUiKind::SshHost,
+                    ChallengeResponse::AcceptSshHostKey,
+                );
             }
         }
     });
@@ -1139,7 +1535,40 @@ fn wire_challenge_callbacks(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
-                respond_challenge(&ui, &shared, ChallengeResponse::RejectSshHostKey);
+                respond_challenge(
+                    &ui,
+                    &shared,
+                    ChallengeUiKind::SshHost,
+                    ChallengeResponse::RejectSshHostKey,
+                );
+            }
+        }
+    });
+    ui.on_cert_accept({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                respond_challenge(
+                    &ui,
+                    &shared,
+                    ChallengeUiKind::RdpCertificate,
+                    ChallengeResponse::AcceptRdpCertificate,
+                );
+            }
+        }
+    });
+    ui.on_cert_reject({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                respond_challenge(
+                    &ui,
+                    &shared,
+                    ChallengeUiKind::RdpCertificate,
+                    ChallengeResponse::RejectRdpCertificate,
+                );
             }
         }
     });
@@ -1178,6 +1607,7 @@ fn wire_challenge_callbacks(ui: &AppWindow, shared: &SharedUiState) {
             respond_challenge(
                 &ui,
                 &shared,
+                ChallengeUiKind::KeyboardInteractive,
                 ChallengeResponse::KeyboardInteractive(answers),
             );
         }
@@ -1187,13 +1617,23 @@ fn wire_challenge_callbacks(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
-                respond_challenge(&ui, &shared, ChallengeResponse::Cancel);
+                respond_challenge(
+                    &ui,
+                    &shared,
+                    ChallengeUiKind::KeyboardInteractive,
+                    ChallengeResponse::Cancel,
+                );
             }
         }
     });
 }
 
-fn respond_challenge(ui: &AppWindow, shared: &SharedUiState, response: ChallengeResponse) {
+fn respond_challenge(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    expected_kind: ChallengeUiKind,
+    response: ChallengeResponse,
+) {
     if !challenge_live(ui, shared) {
         return;
     }
@@ -1202,7 +1642,7 @@ fn respond_challenge(ui: &AppWindow, shared: &SharedUiState, response: Challenge
         let Some(challenge) = state.sessions.challenge.as_mut() else {
             return;
         };
-        if challenge.response_submitted {
+        if challenge.response_submitted || challenge.kind != expected_kind {
             return;
         }
         challenge.response_submitted = true;
@@ -1213,6 +1653,7 @@ fn respond_challenge(ui: &AppWindow, shared: &SharedUiState, response: Challenge
         return;
     }
     ui.set_host_key_open(false);
+    ui.set_cert_dialog_open(false);
     ui.set_kbd_open(false);
     ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::<KbdPromptRow>::default())));
     if submit_session(
@@ -1270,6 +1711,11 @@ fn clear_challenge(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_host_key_host(SharedString::default());
     ui.set_host_key_fingerprint(SharedString::default());
     ui.set_host_key_stored_fp(SharedString::default());
+    ui.set_cert_dialog_open(false);
+    ui.set_cert_dialog_host(SharedString::default());
+    ui.set_cert_dialog_subject(SharedString::default());
+    ui.set_cert_dialog_fingerprint(SharedString::default());
+    ui.set_cert_dialog_stored_fp(SharedString::default());
 }
 
 fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
@@ -1321,6 +1767,7 @@ fn session_failure_detail(reason: cm_core::application::SessionFailureKind) -> S
 mod tests {
     use super::*;
     use cm_core::{
+        FrameUpdate,
         application::{AppEvent, Application, ApplicationMailbox, ResultClass, SubmitError},
         ssh::{KbdInteractiveChallenge, KbdInteractivePrompt},
         terminal::{Cell, Color, CursorShape, CursorState},
@@ -1363,6 +1810,95 @@ mod tests {
         fn try_recv(&self) -> Option<AppEvent> {
             self.0.borrow_mut().try_recv()
         }
+    }
+
+    fn rdp_test_ui(
+        observer: Rc<RecordingRdpPresentationObserver>,
+    ) -> (AppWindow, Rc<TestApplication>, SharedUiState) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApplication::default());
+        let toast = Rc::new(VecModel::from(Vec::<crate::ToastEntry>::new()));
+        let shared = Rc::new(RefCell::new(crate::application_ui::state::UiState::new(
+            app.clone(),
+            toast,
+            Rc::new(crate::application_ui::state::NoopTerminalPresentationObserver),
+            StreamStagingBudget::with_limit(64 * 1024 * 1024),
+        )));
+        shared.borrow_mut().rdp_presentation_observer = observer.clone();
+        let ui = AppWindow::new().expect("AppWindow");
+        *observer.window.borrow_mut() = Some(ui.as_weak());
+        wire(&ui, &shared);
+        (ui, app, shared)
+    }
+
+    fn open_test_rdp_session(
+        ui: &AppWindow,
+        app: &TestApplication,
+        shared: &SharedUiState,
+        id: SessionId,
+        generation: u64,
+    ) -> SessionKey {
+        let connection = cm_core::Connection::new(
+            ConnectionId::new(420),
+            None,
+            "Qualification RDP".into(),
+            ConnectionKind::Rdp,
+            cm_core::ConnectionSettings::Rdp(cm_core::RdpSettings {
+                host: "127.0.0.1".into(),
+                port: 3389,
+                domain: None,
+                username: Some("tester".into()),
+                width: MAX_RDP_FRAME_WIDTH,
+                height: MAX_RDP_FRAME_HEIGHT,
+                color_depth: 32,
+            }),
+            None,
+            0,
+            0,
+            0,
+        )
+        .expect("valid RDP connection");
+        shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            revision: cm_core::application::WorkspaceRevision(1),
+            connections: vec![connection],
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        });
+        ui.set_connections(ModelRc::from(Rc::new(VecModel::from(vec![
+            crate::ConnRow {
+                id: "420".into(),
+                label: "Qualification RDP".into(),
+                host: "tester@127.0.0.1:3389".into(),
+                kind: "RDP".into(),
+                status: "".into(),
+                is_group: false,
+                expanded: false,
+                selected: false,
+                depth: 0,
+            },
+        ]))));
+        ui.invoke_row_activated(0);
+        let (request, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("RDP row submits OpenSession");
+        assert!(matches!(
+            command,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                ..
+            } if connection_id == ConnectionId::new(420)
+        ));
+        let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+            id,
+            generation,
+            kind: ConnectionKind::Rdp,
+            status: cm_core::application::ApplicationSessionStatus::Connected,
+        }));
+        assert!(handle_completion(ui, shared, request, &opened));
+        SessionKey { id, generation }
     }
 
     #[cfg(feature = "ui-introspection")]
@@ -1416,6 +1952,539 @@ mod tests {
                 .borrow_mut()
                 .push((session_id, generation, snapshot, frame_size));
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingRdpPresentationObserver {
+        window: RefCell<Option<slint::Weak<AppWindow>>>,
+        presented: RefCell<Vec<RecordedRdpFrame>>,
+        retired: RefCell<Vec<RecordedRdpFrame>>,
+        order: RefCell<Vec<&'static str>>,
+    }
+
+    struct RecordedRdpFrame {
+        session_id: SessionId,
+        generation: u64,
+        frame: Arc<FrameUpdate>,
+        ui_size: Option<(u32, u32)>,
+        active: bool,
+    }
+
+    impl RecordingRdpPresentationObserver {
+        fn capture(
+            &self,
+            session_id: SessionId,
+            generation: u64,
+            frame: Arc<FrameUpdate>,
+        ) -> RecordedRdpFrame {
+            let ui = self.window.borrow().as_ref().and_then(slint::Weak::upgrade);
+            let (ui_size, active) = ui.map_or((None, false), |ui| {
+                let size = ui.get_rdp_frame().size();
+                (Some((size.width, size.height)), ui.get_rdp_active())
+            });
+            RecordedRdpFrame {
+                session_id,
+                generation,
+                frame,
+                ui_size,
+                active,
+            }
+        }
+    }
+
+    impl super::super::RdpPresentationObserver for RecordingRdpPresentationObserver {
+        fn presented(&self, session_id: SessionId, generation: u64, frame: &Arc<FrameUpdate>) {
+            self.order.borrow_mut().push("presented");
+            self.presented
+                .borrow_mut()
+                .push(self.capture(session_id, generation, frame.clone()));
+        }
+
+        fn retired(&self, session_id: SessionId, generation: u64, frame: Arc<FrameUpdate>) {
+            self.order.borrow_mut().push("retired");
+            self.retired
+                .borrow_mut()
+                .push(self.capture(session_id, generation, frame));
+        }
+    }
+
+    fn rdp_frame(width: u16, height: u16, rgba: Vec<u8>) -> Arc<FrameUpdate> {
+        Arc::new(FrameUpdate {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    #[test]
+    fn rdp_session_presents_complete_frames_before_ack_and_routes_bounded_input() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer.clone());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(421), 9);
+        assert!(ui.get_rdp_active());
+        assert_eq!(ui.get_session_identity().as_str(), "Qualification RDP");
+        assert_eq!(ui.get_connecting_kind().as_str(), "rdp");
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Qualification RDP"
+        );
+
+        // RDP uses the saved fixed desktop dimensions; resizing the surface
+        // only updates input-coordinate mapping and submits no terminal resize.
+        ui.invoke_surface_resized(640.0, 480.0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        let first = rdp_frame(
+            2,
+            2,
+            vec![
+                0x10, 0x20, 0x30, 0x00, 0x10, 0x20, 0x30, 0x00, 0x10, 0x20, 0x30, 0x00, 0x10, 0x20,
+                0x30, 0x00,
+            ],
+        );
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: first.clone(),
+            },
+        );
+        assert_eq!(ui.get_rdp_frame().size(), [2, 2].into());
+        assert!(ui.get_rdp_active());
+        assert_eq!(observer.presented.borrow().len(), 1);
+        assert!(observer.retired.borrow().is_empty());
+        {
+            let presented = observer.presented.borrow();
+            let first_presentation = &presented[0];
+            assert_eq!(
+                (first_presentation.session_id, first_presentation.generation),
+                (key.id, key.generation)
+            );
+            assert!(Arc::ptr_eq(&first_presentation.frame, &first));
+            assert_eq!(first_presentation.ui_size, Some((2, 2)));
+            assert!(
+                first_presentation.active,
+                "presented callback follows image assignment"
+            );
+        }
+
+        ui.invoke_rdp_key_down("a".into(), 0, 0);
+        let (_, command) = app.0.borrow_mut().take_command().expect("RDP key-down");
+        assert!(matches!(
+            command,
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Rdp(events),
+            } if session_id == key.id
+                && session_generation == key.generation
+                && matches!(events.as_slice(), [RdpInputEvent::KeyDown { scancode: 0x1e, extended: false }])
+        ));
+        ui.invoke_rdp_key_up("a".into(), 0, 0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if matches!(events.as_slice(), [RdpInputEvent::KeyUp { scancode: 0x1e, extended: false }])
+        ));
+        ui.invoke_pointer(1, 1, 320.0, 240.0, 0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if events.len() == 2
+        ));
+        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if events.len() == 1
+        ));
+
+        let second = rdp_frame(
+            3,
+            1,
+            vec![
+                0x40, 0x50, 0x60, 0xff, 0x40, 0x50, 0x60, 0xff, 0x40, 0x50, 0x60, 0xff,
+            ],
+        );
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: second.clone(),
+            },
+        );
+        assert_eq!(ui.get_rdp_frame().size(), [3, 1].into());
+        assert_eq!(
+            *observer.order.borrow(),
+            ["presented", "retired", "presented"]
+        );
+        {
+            let retired = observer.retired.borrow();
+            assert!(Arc::ptr_eq(&retired[0].frame, &first));
+            assert_eq!(retired[0].ui_size, Some((3, 1)));
+        }
+        let presented = observer.presented.borrow();
+        assert!(Arc::ptr_eq(&presented[1].frame, &second));
+        drop(presented);
+
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        ui.invoke_rdp_key_down("b".into(), 0, 0);
+        ui.invoke_pointer(1, 1, 320.0, 240.0, 0);
+        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        ui.invoke_close_tab(0);
+        let (close_request, close_command) = app.0.borrow_mut().take_command().unwrap();
+        assert!(
+            matches!(close_command, AppCommand::CloseSession { session_id, .. } if session_id == key.id)
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_request,
+            &Ok(AppResult::SessionClosed),
+        ));
+        assert!(!ui.get_rdp_active());
+        assert_eq!(ui.get_rdp_frame().size(), [0, 0].into());
+        assert_eq!(observer.order.borrow().last(), Some(&"retired"));
+        let last_retired = observer.retired.borrow();
+        assert!(Arc::ptr_eq(&last_retired[1].frame, &second));
+        assert_eq!(last_retired[1].ui_size, Some((0, 0)));
+    }
+
+    #[test]
+    fn stale_or_malformed_rdp_frames_are_retired_without_presentation() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer.clone());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(422), 10);
+        let stale = rdp_frame(1, 1, vec![1, 2, 3, 4]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation + 1,
+                frame: stale.clone(),
+            },
+        );
+        assert!(observer.presented.borrow().is_empty());
+        assert_eq!(observer.retired.borrow().len(), 1);
+        assert!(Arc::ptr_eq(&observer.retired.borrow()[0].frame, &stale));
+        assert!(
+            ui.get_rdp_active(),
+            "stale generation leaves current session intact"
+        );
+
+        let malformed = rdp_frame(2, 2, vec![1, 2, 3, 4]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: malformed.clone(),
+            },
+        );
+        assert!(observer.presented.borrow().is_empty());
+        assert_eq!(observer.retired.borrow().len(), 2);
+        assert!(Arc::ptr_eq(&observer.retired.borrow()[1].frame, &malformed));
+        assert!(
+            ui.get_rdp_active(),
+            "failed RDP keeps its presentation target until close"
+        );
+        assert_eq!(ui.get_rdp_frame().size(), [0, 0].into());
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == key.id && session_generation == key.generation
+        ));
+    }
+
+    #[test]
+    fn overbudget_rdp_replacement_keeps_last_image_and_retires_unpublished_frame() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer.clone());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(425), 13);
+        let frame_charge = shared_pixel_buffer_allocation_bytes(2, 2).unwrap();
+        let budget = StreamStagingBudget::with_limit(frame_charge);
+        shared.borrow_mut().stream_staging_budget = budget.clone();
+
+        let good = rdp_frame(2, 2, vec![0x10; 16]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: good.clone(),
+            },
+        );
+        assert_eq!(budget.used_bytes(), frame_charge);
+        assert_eq!(ui.get_rdp_frame().size(), [2, 2].into());
+        assert_eq!(observer.presented.borrow().len(), 1);
+
+        let replacement = rdp_frame(2, 2, vec![0x20; 16]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: replacement.clone(),
+            },
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            frame_charge,
+            "failed replacement preserves exactly the prior image charge"
+        );
+        assert_eq!(ui.get_rdp_frame().size(), [2, 2].into());
+        assert_eq!(
+            observer.presented.borrow().len(),
+            1,
+            "rejected frame is never published"
+        );
+        assert_eq!(observer.retired.borrow().len(), 1);
+        assert!(Arc::ptr_eq(
+            &observer.retired.borrow()[0].frame,
+            &replacement
+        ));
+        let (close_id, close_command) = app.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            close_command,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == key.id && session_generation == key.generation
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_id,
+            &Ok(AppResult::SessionClosed),
+        ));
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "closing releases the last image credit"
+        );
+    }
+
+    #[cfg(feature = "ui-introspection")]
+    #[test]
+    fn rdp_certificate_dialog_rejects_then_accepts_exact_session_generation() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::LogicalSize;
+        use slint::platform::PointerEventButton;
+
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        // The testing backend's default 800x600 window can clip modal
+        // controls from ElementHandle traversal. Give the actual rendered
+        // window enough room before driving the Reject/Accept pointer clicks.
+        ui.window().set_size(LogicalSize::new(1600.0, 1200.0));
+        let first_key = open_test_rdp_session(&ui, &app, &shared, SessionId(423), 11);
+        let rejected_id = ChallengeId(903);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id: rejected_id,
+                    session_id: first_key.id,
+                    session_generation: first_key.generation,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::RdpCertificate {
+                        host: "rdp.example.test:3389".into(),
+                        fingerprint: "sha256:presented-first-use".into(),
+                        changed: false,
+                    },
+                },
+            },
+        );
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(1));
+        assert!(ui.get_cert_dialog_open());
+        assert!(!ui.get_cert_dialog_mismatch());
+        assert_eq!(
+            ui.get_cert_dialog_fingerprint().as_str(),
+            "sha256:presented-first-use"
+        );
+        let reject = ElementHandle::find_by_element_id(&ui, "CertDialog::cert-reject-unknown-btn")
+            .next()
+            .expect("visible RDP certificate Reject button");
+        assert!(reject.size().width > 0.0 && reject.size().height > 0.0);
+        reject.mock_single_click(PointerEventButton::Left);
+        let (reject_request, reject_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("RDP certificate Reject click submits a response");
+        assert!(matches!(
+            reject_command,
+            AppCommand::RespondChallenge {
+                session_id,
+                session_generation,
+                challenge_id,
+                response: ChallengeResponse::RejectRdpCertificate,
+            } if session_id == first_key.id
+                && session_generation == first_key.generation
+                && challenge_id == rejected_id
+        ));
+        assert!(!ui.get_cert_dialog_open());
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            reject_request,
+            &Ok(AppResult::ChallengeResponded),
+        ));
+
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionFailed {
+                session_id: first_key.id,
+                session_generation: first_key.generation,
+                reason: cm_core::application::SessionFailureKind::TrustRejected,
+            },
+        );
+        ui.invoke_close_tab(0);
+        let (close_request, close_command) = app.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            close_command,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == first_key.id && session_generation == first_key.generation
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_request,
+            &Ok(AppResult::SessionClosed),
+        ));
+
+        let accepted_key = open_test_rdp_session(&ui, &app, &shared, SessionId(424), 12);
+        // An old-generation certificate challenge cannot replace a fresh tab's
+        // dialog and the shared decision callback cannot turn into an accept.
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id: ChallengeId(904),
+                    session_id: first_key.id,
+                    session_generation: first_key.generation,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::RdpCertificate {
+                        host: "stale.example.test:3389".into(),
+                        fingerprint: "sha256:stale".into(),
+                        changed: true,
+                    },
+                },
+            },
+        );
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(1));
+        assert!(!ui.get_cert_dialog_open());
+        ui.invoke_cert_accept();
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        let expired_id = ChallengeId(905);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id: expired_id,
+                    session_id: accepted_key.id,
+                    session_generation: accepted_key.generation,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::RdpCertificate {
+                        host: "rdp.example.test:3389".into(),
+                        fingerprint: "sha256:expired".into(),
+                        changed: false,
+                    },
+                },
+            },
+        );
+        shared
+            .borrow_mut()
+            .sessions
+            .challenge
+            .as_mut()
+            .unwrap()
+            .deadline = LocalInstant::now() - LocalDuration::from_millis(1);
+        let accept = ElementHandle::find_by_element_id(&ui, "CertDialog::cert-accept-remember-btn")
+            .next()
+            .expect("visible RDP certificate Accept button");
+        accept.mock_single_click(PointerEventButton::Left);
+        assert!(!ui.get_cert_dialog_open());
+        assert!(shared.borrow().sessions.challenge.is_none());
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "expired challenge is never accepted"
+        );
+
+        let accepted_id = ChallengeId(906);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id: accepted_id,
+                    session_id: accepted_key.id,
+                    session_generation: accepted_key.generation,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::RdpCertificate {
+                        host: "rdp.example.test:3389".into(),
+                        fingerprint: "sha256:changed-certificate".into(),
+                        changed: true,
+                    },
+                },
+            },
+        );
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(1));
+        assert!(ui.get_cert_dialog_open());
+        assert!(
+            ui.get_cert_dialog_mismatch(),
+            "changed certificates show the warning state"
+        );
+        assert_eq!(
+            ui.get_cert_dialog_fingerprint().as_str(),
+            "sha256:changed-certificate"
+        );
+        let replace = ElementHandle::find_by_element_id(&ui, "CertDialog::cert-accept-replace-btn")
+            .next()
+            .expect("visible RDP certificate Accept & replace button");
+        replace.mock_single_click(PointerEventButton::Left);
+        let (_, accept_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("RDP certificate Accept click submits a response");
+        assert!(matches!(
+            accept_command,
+            AppCommand::RespondChallenge {
+                session_id,
+                session_generation,
+                challenge_id,
+                response: ChallengeResponse::AcceptRdpCertificate,
+            } if session_id == accepted_key.id
+                && session_generation == accepted_key.generation
+                && challenge_id == accepted_id
+        ));
     }
 
     fn snapshot(text: &str) -> Arc<GridSnapshot> {
@@ -1503,10 +2572,13 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connecting".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -1568,10 +2640,13 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connecting".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -1633,10 +2708,13 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connected".into(),
             renderer,
             latest: Some(source.clone()),
             frame: Some(old_frame),
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: source.size,
@@ -1693,10 +2771,13 @@ mod tests {
         let accepted_pixels = checked_natural_pixel_size(&renderer, source.size).unwrap();
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connected".into(),
             renderer,
             latest: Some(source.clone()),
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: source.size,
@@ -1882,12 +2963,15 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             // A complete surface may arrive while the lifecycle event is
             // still Connecting; it is presentable and must release its ACK.
             status: "connecting".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -2045,10 +3129,13 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connected".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -2437,10 +3524,13 @@ mod tests {
         };
         shared.borrow_mut().sessions.current = Some(SessionView {
             key,
+            kind: ConnectionKind::Ssh,
             status: "connected".into(),
             renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
             latest: None,
             frame: None,
+            rdp_frame: None,
+            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,

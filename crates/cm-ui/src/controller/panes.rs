@@ -376,7 +376,13 @@ fn build_pane_cells(
                     };
                     (img, false)
                 }
-                Surface::Framebuffer(_) => (tab.last_frame.clone().unwrap_or_default(), true),
+                Surface::Framebuffer(_) => (
+                    tab.last_frame
+                        .as_ref()
+                        .map(|frame| frame.image.clone())
+                        .unwrap_or_default(),
+                    true,
+                ),
             }
         } else {
             let ep_idx = rect.pane - 1;
@@ -418,9 +424,13 @@ fn build_pane_cells(
                             };
                             (img, false)
                         }
-                        Surface::Framebuffer(_) => {
-                            (ep.last_frame.clone().unwrap_or_default(), true)
-                        }
+                        Surface::Framebuffer(_) => (
+                            ep.last_frame
+                                .as_ref()
+                                .map(|frame| frame.image.clone())
+                                .unwrap_or_default(),
+                            true,
+                        ),
                     }
                 }
                 None => (Image::default(), false),
@@ -1598,15 +1608,16 @@ pub(super) fn do_close_pane(
             .unwrap_or_else(|| format!("{label} [pane {}]", focused_id + 1));
         (closed_session, closed_label, new_layout, new_focused, label)
     };
+    let retired_frame = closed_session
+        .as_ref()
+        .and_then(|pane| pane.last_frame.clone());
 
     if let Some(ep) = closed_session {
         let mut st = state.borrow_mut();
         if detach
             && !matches!(
                 ep.session.status(),
-                SessionStatus::Exited(_)
-                    | SessionStatus::Failed(_)
-                    | SessionStatus::ResourceLimit
+                SessionStatus::Exited(_) | SessionStatus::Failed(_) | SessionStatus::ResourceLimit
             )
         {
             st.detached.push(DetachedEntry {
@@ -1659,6 +1670,9 @@ pub(super) fn do_close_pane(
     // Re-render the newly focused pane.
     let mut st = state.borrow_mut();
     sessions::render_active(&mut st, ui);
+    drop(st);
+    // The pane model and root image have now been replaced or cleared.
+    drop(retired_frame);
 }
 
 /// Reattach a previously detached session to a new tab.
@@ -1830,7 +1844,8 @@ mod tests {
         /// `is_rdp` cell without needing a reachable RDP host (see the
         /// RDP-in-pane behavior without a reachable host.
         fn new_rdp() -> Self {
-            let (_tx, rx) = cm_core::latest::latest_channel::<cm_session::FrameUpdate>();
+            let (_tx, rx) =
+                cm_core::latest::latest_channel::<cm_core::StagedArc<cm_session::FrameUpdate>>();
             Self {
                 surface: Surface::Framebuffer(rx),
                 cancellation: cm_core::SessionCancelHandle::new(|| {}),
@@ -2000,9 +2015,24 @@ mod tests {
         // This is verifiable without a reachable RDP host.
         let (mut tab, _sinks) = test_tab(2);
         let rdp_session = RecordingSession::new_rdp();
-        let rdp_frame = Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(4, 4));
+        let source = cm_core::StagedArc::new(
+            cm_session::FrameUpdate {
+                width: 4,
+                height: 4,
+                rgba: vec![0; 4 * 4 * 4],
+            },
+            cm_core::StreamStagingBudget::with_limit(4 * 4 * 4)
+                .try_reserve(4 * 4 * 4)
+                .unwrap()
+                .commit(),
+        );
+        let rdp_frame = super::super::PresentedRdpFrame {
+            image: sessions::frame_to_image(&source),
+            _source: source,
+        };
+        let expected_frame_size = rdp_frame.image.size();
         tab.extra_panes[0].session = Box::new(rdp_session);
-        tab.extra_panes[0].last_frame = Some(rdp_frame.clone());
+        tab.extra_panes[0].last_frame = Some(rdp_frame);
         tab.extra_panes[0].rdp_w = 4;
         tab.extra_panes[0].rdp_h = 4;
 
@@ -2015,7 +2045,7 @@ mod tests {
             rdp_cell.is_rdp,
             "extra pane with a Framebuffer surface must report is_rdp"
         );
-        assert_eq!(rdp_cell.frame.size(), rdp_frame.size());
+        assert_eq!(rdp_cell.frame.size(), expected_frame_size);
     }
 
     #[test]

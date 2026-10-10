@@ -55,8 +55,8 @@ mod generated_ui {
 // cm-platform or tests. `Theme` is internal and not re-exported here;
 // appearance is driven via the alias properties on `AppWindow` instead.
 pub use application_ui::{
-    ApplicationUiController, CommonApplicationUiConfig, TerminalPresentationObserver,
-    UiAttachError, attach_application_ui,
+    ApplicationUiController, CommonApplicationUiConfig, NoopRdpPresentationObserver,
+    RdpPresentationObserver, TerminalPresentationObserver, UiAttachError, attach_application_ui,
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, RecentItem, RemoteCursor,

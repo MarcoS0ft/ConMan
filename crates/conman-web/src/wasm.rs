@@ -13,9 +13,9 @@ use cm_core::{StreamStagingBudget, application::Application};
 use cm_ui::{AppWindow, BuildIdentity, CommonApplicationUiConfig, attach_application_ui};
 use cm_web_protocol::{
     AuthenticatedDto, BinaryRecordHeader, BinaryRecordType, CanonicalUuid, NotificationDto,
-    TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit,
-    TransferProgress, TransferRegistry, TransferSocketContext, TransferSocketId,
-    parse_authenticated, parse_binary_record, parse_notification, parse_strict,
+    RdpResyncReasonDto, TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto,
+    TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext, TransferSocketId,
+    parse_authenticated, parse_binary_record, parse_notification, parse_rdp_frame, parse_strict,
 };
 use slint::{ComponentHandle, Timer, TimerMode};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
@@ -104,6 +104,20 @@ thread_local! {
 
 fn js_error(message: &str) -> JsValue {
     JsValue::from_str(message)
+}
+
+fn reject_rdp_or_close(
+    app: &BrowserApplication,
+    transfer_id: &CanonicalUuid,
+    reason: RdpResyncReasonDto,
+    transport: &dyn BrowserTransport,
+) -> Result<(), JsValue> {
+    if app.reject_rdp_surface(transfer_id, reason).is_err() {
+        app.close_rdp_transfers();
+        transport.close();
+        return Err(js_error("The RDP surface could not be recovered."));
+    }
+    Ok(())
 }
 
 #[wasm_bindgen]
@@ -199,6 +213,11 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         } else {
             None
         };
+        let rdp_app = if header.kind == TransferKindDto::RdpFrame {
+            runtime.application.clone()
+        } else {
+            None
+        };
         if let Some(app) = terminal_app.as_ref()
             && matches!(header.record_type, BinaryRecordType::Data { .. })
             && header.chunk_index == 0
@@ -209,6 +228,17 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             app.close_terminal_transfers();
             transport.close();
             return Err(js_error("The terminal stream budget is exhausted."));
+        }
+        if let Some(app) = rdp_app.as_ref()
+            && matches!(header.record_type, BinaryRecordType::Data { .. })
+            && header.chunk_index == 0
+            && app
+                .reserve_rdp_payload(&header.transfer_id, header.total_bytes as usize)
+                .is_err()
+        {
+            app.close_rdp_transfers();
+            transport.close();
+            return Err(js_error("The RDP stream budget is exhausted."));
         }
         let progress_result = runtime.transfers.borrow_mut().receive_binary(
             runtime.socket,
@@ -222,6 +252,10 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 if let Some(app) = terminal_app.as_ref() {
                     app.close_terminal_transfers();
                 }
+                if let Some(app) = rdp_app.as_ref() {
+                    app.close_rdp_transfers();
+                    transport.close();
+                }
                 return Err(js_error("The gateway transfer could not be accepted."));
             }
         };
@@ -230,7 +264,125 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         {
             app.cancel_terminal_surface(&header.transfer_id);
         }
+        if progress == TransferProgress::Cancelled
+            && let Some(app) = rdp_app.as_ref()
+        {
+            app.cancel_rdp_surface(&header.transfer_id);
+        }
         if progress == TransferProgress::AckRequired {
+            if header.kind == TransferKindDto::RdpFrame {
+                let app = runtime
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| js_error("An RDP surface arrived before the workspace."))?;
+                let (session, announcement) =
+                    app.rdp_surface_binding(&header.transfer_id).map_err(|_| {
+                        app.close_rdp_transfers();
+                        transport.close();
+                        js_error("The RDP surface binding is stale.")
+                    })?;
+                let baseline = app.rdp_baseline(&session.session_id);
+                let expected_dimensions =
+                    app.rdp_dimensions(&session.session_id, session.generation);
+                let epoch = runtime.current_epoch.clone();
+                let lease = runtime.current_lease;
+                let inspected = runtime.transfers.borrow().inspect_rdp_surface(
+                    runtime.socket,
+                    &header.transfer_id,
+                    &epoch,
+                    lease,
+                    &session,
+                    now,
+                    |payload, _| parse_rdp_frame(payload).map(|frame| frame.header()),
+                );
+                let parsed_header = match inspected {
+                    Ok(Ok(header)) => header,
+                    _ => {
+                        reject_rdp_or_close(
+                            app,
+                            &header.transfer_id,
+                            RdpResyncReasonDto::DecodeFailure,
+                            transport.as_ref(),
+                        )?;
+                        return Ok(false);
+                    }
+                };
+                if let Err(error) = crate::browser_application::validate_rdp_frame_header(
+                    parsed_header,
+                    &announcement,
+                    baseline.clone(),
+                    expected_dimensions,
+                ) {
+                    let reason = match error {
+                        crate::browser_application::RdpHeaderError::BaselineMismatch => {
+                            RdpResyncReasonDto::BaselineMismatch
+                        }
+                        crate::browser_application::RdpHeaderError::AnnouncementMismatch => {
+                            RdpResyncReasonDto::DecodeFailure
+                        }
+                    };
+                    reject_rdp_or_close(app, &header.transfer_id, reason, transport.as_ref())?;
+                    return Ok(false);
+                }
+                let decode_reservation =
+                    match app.reserve_rdp_decode(parsed_header.width, parsed_header.height) {
+                        Ok(reservation) => reservation,
+                        Err(_) => {
+                            app.close_rdp_transfers();
+                            transport.close();
+                            return Err(js_error("The RDP decode budget is exhausted."));
+                        }
+                    };
+                let decoded = runtime.transfers.borrow().inspect_rdp_surface(
+                    runtime.socket,
+                    &header.transfer_id,
+                    &epoch,
+                    lease,
+                    &session,
+                    transport.now_ms(),
+                    |payload, capacity| {
+                        crate::browser_application::decode_rdp_frame(
+                            payload,
+                            &announcement,
+                            baseline,
+                            expected_dimensions,
+                        )
+                        .map(|frame| (frame, capacity))
+                    },
+                );
+                let (frame, raw_capacity) = match decoded {
+                    Ok(Ok(decoded)) => decoded,
+                    Ok(Err(error)) => {
+                        let reason = match error {
+                            crate::browser_application::RdpDecodeError::Header(
+                                crate::browser_application::RdpHeaderError::BaselineMismatch,
+                            ) => RdpResyncReasonDto::BaselineMismatch,
+                            _ => RdpResyncReasonDto::DecodeFailure,
+                        };
+                        reject_rdp_or_close(app, &header.transfer_id, reason, transport.as_ref())?;
+                        return Ok(false);
+                    }
+                    Err(_) => {
+                        app.close_rdp_transfers();
+                        transport.close();
+                        return Err(js_error("The RDP surface is not valid for this session."));
+                    }
+                };
+                if app
+                    .complete_rdp_surface(
+                        &header.transfer_id,
+                        Arc::new(frame),
+                        raw_capacity,
+                        decode_reservation,
+                    )
+                    .is_err()
+                {
+                    app.close_rdp_transfers();
+                    transport.close();
+                    return Err(js_error("The RDP surface could not be presented."));
+                }
+                return Ok(true);
+            }
             if header.kind == TransferKindDto::TerminalSnapshot {
                 let app = runtime
                     .application
@@ -358,9 +510,18 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     .zip(session_ids)
                     .map(|(wire, (id, session))| (id, (session, wire.generation.0)))
                     .collect::<HashMap<_, _>>();
+                let rdp_session_ids = runtime
+                    .authenticated
+                    .bootstrap
+                    .sessions
+                    .iter()
+                    .filter(|session| session.kind == cm_web_protocol::SessionKindDto::Rdp)
+                    .map(|session| session.id.clone())
+                    .collect();
                 let app = BrowserApplication::new(
                     bootstrap,
                     session_ids,
+                    rdp_session_ids,
                     runtime.authenticated.bootstrap.gateway_epoch.clone(),
                     runtime.authenticated.bootstrap.lease_generation.0,
                     transport,
@@ -381,6 +542,8 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                         application: app.clone() as Rc<dyn Application>,
                         terminal_presentation_observer: app.clone()
                             as Rc<dyn cm_ui::TerminalPresentationObserver>,
+                        rdp_presentation_observer: app.clone()
+                            as Rc<dyn cm_ui::RdpPresentationObserver>,
                         stream_staging_budget: runtime.stream_budget.clone(),
                         build_identity: BuildIdentity {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -401,7 +564,12 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             if !expired.is_empty() {
                                 if let Some(app) = runtime.application.as_ref() {
                                     app.close_terminal_transfers();
+                                    app.close_rdp_transfers();
                                 }
+                                web_sys_close_socket();
+                            } else if runtime.application.as_ref().is_some_and(|app| {
+                                app.expire_rdp_presentations(JsTransport.now_ms()).is_err()
+                            }) {
                                 web_sys_close_socket();
                             }
                         }

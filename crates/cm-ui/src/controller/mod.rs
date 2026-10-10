@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use cm_core::terminal::{GridSnapshot, TerminalSize};
 use cm_core::{
-    AdmissionResult, AppStateService, LocalSettings, RdpSettings, SessionCommand, SessionInput,
-    SessionProvider, SettingsService, SshSettings, StagedArc, TelnetSettings,
+    AdmissionResult, AppStateService, FrameUpdate, LocalSettings, RdpSettings, SessionCommand,
+    SessionInput, SessionProvider, SettingsService, SshSettings, StagedArc, TelnetSettings,
 };
 use cm_session::{
     CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SessionStatus, SshAuthInput,
@@ -35,6 +35,14 @@ use crate::selection::PaneSelectionState;
 use crate::terminal_renderer::{TerminalFontSystem, TerminalRenderer, TerminalTheme};
 use crate::tree::ConnectionTree;
 use crate::{AppConfig, AppWindow, ConnRow, CredRow, PaletteAction, TabItem, ToastEntry};
+
+#[derive(Clone)]
+struct PresentedRdpFrame {
+    image: Image,
+    // Retain the decoded allocation's staging credit for every cached/UI
+    // alias of this presentation. The Slint image itself owns a pixel copy.
+    _source: StagedArc<FrameUpdate>,
+}
 
 pub(super) fn session_status_dot(status: &SessionStatus) -> &'static str {
     match status {
@@ -195,7 +203,7 @@ struct ExtraPaneState {
     /// `session.surface` is `Surface::Framebuffer` instead of
     /// `Surface::TerminalGrid`; mirrors the primary pane's
     /// `Tab::last_frame`/`rdp_w`/`rdp_h` fields. `None`/`0` for terminal panes.
-    last_frame: Option<Image>,
+    last_frame: Option<PresentedRdpFrame>,
     rdp_w: u16,
     rdp_h: u16,
     /// Reconnect metadata for this pane. Connect-in-split only opens saved
@@ -313,7 +321,7 @@ struct Tab {
     cols: u16,
     rows: u16,
     // RDP tabs (0 / None when terminal):
-    last_frame: Option<Image>,
+    last_frame: Option<PresentedRdpFrame>,
     rdp_w: u16,
     rdp_h: u16,
     // Common:
@@ -1121,5 +1129,4 @@ mod toast_tests {
         assert_eq!(toast.message.as_str(), "Keychain access denied");
         assert_eq!(*next.borrow(), 8);
     }
-
 }

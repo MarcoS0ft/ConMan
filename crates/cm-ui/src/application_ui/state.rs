@@ -95,6 +95,7 @@ pub(crate) struct WorkspaceReorderPlan {
 pub(crate) struct UiState {
     pub application: Rc<dyn Application>,
     pub terminal_presentation_observer: Rc<dyn super::TerminalPresentationObserver>,
+    pub rdp_presentation_observer: Rc<dyn super::RdpPresentationObserver>,
     pub stream_staging_budget: cm_core::StreamStagingBudget,
     pub toast_model: Rc<VecModel<ToastEntry>>,
     pub toast_next_id: i32,
@@ -137,6 +138,7 @@ impl UiState {
         Self {
             application,
             terminal_presentation_observer,
+            rdp_presentation_observer: Rc::new(super::NoopRdpPresentationObserver),
             stream_staging_budget,
             toast_model,
             toast_next_id: 1,
