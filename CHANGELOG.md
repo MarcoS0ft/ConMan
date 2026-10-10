@@ -31,6 +31,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   RDP resizing, clipboard redirection, and SSH-key credential editing remain
   unavailable; Chromium qualification of the credential workflow is pending.
 
+### Fixed
+
+- Preserve password input purpose in the browser's hidden Slint input, and
+  clear that input when its field loses focus.
+
 ## [0.2.0] - 2026-10-07
 
 ### Added

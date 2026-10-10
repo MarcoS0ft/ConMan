@@ -51,6 +51,8 @@ codegen-units = 1
 # pre-release RustCrypto versions aligned with russh. CredSSP remains enabled
 # for RDP Network Level Authentication.
 [patch.crates-io]
+# Preserve password input purpose in Slint's WebAssembly DOM input helper.
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
 ironrdp-async = { path = "vendor/ironrdp-async" }
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
