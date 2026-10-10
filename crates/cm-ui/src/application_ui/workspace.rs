@@ -55,6 +55,20 @@ pub(super) fn install_workspace_models(ui: &crate::AppWindow, workspace: &Worksp
 }
 
 pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    ui.on_select_panel(move |index| {
+        if (0..=2).contains(&index)
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_active_panel(index);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_toggle_sidebar(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_sidebar_collapsed(!ui.get_sidebar_collapsed());
+        }
+    });
     wire_request_workspace_control(ui, shared);
     wire_editor_tracking(ui, shared);
     wire_new_connection(ui, shared);

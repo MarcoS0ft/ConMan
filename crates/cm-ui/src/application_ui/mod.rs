@@ -400,4 +400,23 @@ mod tests {
         controller.poll();
         assert_eq!(controller.state.borrow().toast_next_id, 66);
     }
+
+    #[test]
+    fn shared_panel_navigation_and_sidebar_controls_are_wired() {
+        let (_app, window, _controller) = attach_for_test();
+        assert_eq!(window.get_active_panel(), 0);
+
+        window.invoke_select_panel(1);
+        assert_eq!(window.get_active_panel(), 1);
+
+        window.invoke_select_panel(2);
+        assert_eq!(window.get_active_panel(), 2);
+
+        window.invoke_select_panel(3);
+        assert_eq!(window.get_active_panel(), 2);
+
+        assert!(!window.get_sidebar_collapsed());
+        window.invoke_toggle_sidebar();
+        assert!(window.get_sidebar_collapsed());
+    }
 }
