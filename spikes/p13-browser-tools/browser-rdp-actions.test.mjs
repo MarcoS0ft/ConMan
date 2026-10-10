@@ -57,10 +57,10 @@ test('driver requires explicit preseeded profile and credential IDs', () => {
 });
 
 test('profile editor permits only pre-save select-all on a visible focused non-password input', () => {
-  const editor = { key: 'CTRL+A', profileEditActive: true, profileSaved: false, profileSelectAllUsed: false, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, previousSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible', canvasFocused: false };
+  const editor = { key: 'CTRL+A', profileEditActive: true, profileSaved: false, profileSelectAllUsed: false, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, nextSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible', canvasFocused: false };
   assert.equal(keyboardFocusAllowed(editor), true);
   assert.equal(keyboardFocusAllowed({ ...editor, activeType: 'password' }), false);
-  assert.equal(keyboardFocusAllowed({ ...editor, previousSiblingIsCanvas: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, nextSiblingIsCanvas: false }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, inputAutocapitalize: 'sentences' }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, inputPosition: 'static' }), false);
   assert.equal(keyboardFocusAllowed({ ...editor, inputZIndex: '0' }), false);
@@ -73,10 +73,10 @@ test('profile editor permits only pre-save select-all on a visible focused non-p
 });
 
 test('Slint IME identity requires the pinned hidden input relationship and style signature', () => {
-  const signature = { activeTag: 'input', activeType: null, previousSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible' };
+  const signature = { activeTag: 'input', activeType: null, nextSiblingIsCanvas: true, inputAutocapitalize: 'none', inputPosition: 'absolute', inputZIndex: '-1', inputOpacity: '0', inputVisibility: 'visible' };
   assert.equal(isSlintImeInput(signature), true);
   assert.equal(isSlintImeInput({ ...signature, activeType: 'password' }), false);
-  assert.equal(isSlintImeInput({ ...signature, previousSiblingIsCanvas: false }), false);
+  assert.equal(isSlintImeInput({ ...signature, nextSiblingIsCanvas: false }), false);
   assert.equal(isSlintImeInput({ ...signature, inputPosition: 'fixed' }), false);
   assert.equal(isSlintImeInput({ ...signature, inputZIndex: 'auto' }), false);
   assert.equal(isSlintImeInput({ ...signature, inputOpacity: '1' }), false);
