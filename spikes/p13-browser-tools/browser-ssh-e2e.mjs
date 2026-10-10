@@ -18,12 +18,13 @@ const MAX_OBSERVER_BUFFER = 32 * 1024 * 1024;
 const MAX_OBSERVER_SESSIONS = 8;
 const MAX_RETAINED_TRANSFERS_PER_SESSION = 16;
 const MAX_RETAINED_TRANSFERS = MAX_OBSERVER_SESSIONS * MAX_RETAINED_TRANSFERS_PER_SESSION;
+const MAX_OBSERVED_API_WEBSOCKETS = 8;
 const WIRE_COMMAND_KINDS = ['bootstrap', 'list_workspace', 'query_outcome', 'request_control', 'mutate', 'import_preview', 'export_secret_free', 'open_session', 'close_session', 'detach_session', 'attach_session', 'session_input', 'resize_session', 'set_viewport', 'search_terminal', 'clipboard_paste_text', 'respond_challenge'];
 const WIRE_RESULT_KINDS = ['bootstrap', 'workspace', 'import_preview', 'export', 'session_opened', 'session_closed', 'session_detached', 'session_attached', 'session_input_accepted', 'session_resized', 'viewport_set', 'search', 'clipboard_accepted', 'challenge_responded', 'control_transfer_requested', 'mutation_committed', 'mutation_outcome'];
 const WIRE_ERROR_CODES = ['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error'];
 
 function args(argv) {
-  const allowed = new Set(['--base-url', '--out-dir', '--actions-file', '--terminal-marker', '--browser', '--tls-cert']);
+  const allowed = new Set(['--flow', '--base-url', '--out-dir', '--actions-file', '--terminal-marker', '--browser', '--tls-cert']);
   const values = new Map();
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i];
@@ -32,9 +33,10 @@ function args(argv) {
     if (values.has(name)) throw new Error(`Duplicate argument ${name}`);
     values.set(name, argv[++i]);
   }
-  for (const name of ['--base-url', '--out-dir', '--actions-file', '--terminal-marker']) {
+  for (const name of ['--flow', '--base-url', '--out-dir', '--actions-file', '--terminal-marker']) {
     if (!values.has(name)) throw new Error(`Missing required argument ${name}`);
   }
+  if (!['ssh-lifecycle', 'ssh-recovery'].includes(values.get('--flow'))) throw new Error('--flow must be ssh-lifecycle or ssh-recovery');
   const base = new URL(values.get('--base-url'));
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) throw new Error('base URL must be a loopback HTTP(S) URL without credentials/query/fragment');
   if (base.protocol === 'https:' && !values.has('--tls-cert')) throw new Error('HTTPS requires --tls-cert for exact isolated SPKI pinning');
@@ -43,6 +45,7 @@ function args(argv) {
   const marker = values.get('--terminal-marker');
   if (!/^[A-Z0-9_-]{8,48}$/.test(marker)) throw new Error('terminal marker must be 8..48 uppercase ASCII letters, digits, _ or -');
   return {
+    flow: values.get('--flow'),
     base,
     outDir: path.resolve(values.get('--out-dir')),
     actionsFile: path.resolve(values.get('--actions-file')),
@@ -53,7 +56,7 @@ function args(argv) {
 }
 
 function help() {
-  return `Usage: node browser-ssh-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --terminal-marker MARKER [--browser PATH]
+  return `Usage: node browser-ssh-e2e.mjs --flow ssh-lifecycle|ssh-recovery --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --terminal-marker MARKER [--browser PATH]
 
 Reads the gateway password through a hidden terminal prompt or one stdin line.
 The action file contains trusted CDP clicks, text, keys, waits, and screenshots
@@ -68,6 +71,106 @@ function certPin(cert, hostname) {
   const key = execFileSync('openssl', ['x509', '-in', cert, '-pubkey', '-noout'], { maxBuffer: 65536 });
   const der = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: key, maxBuffer: 65536 });
   return createHash('sha256').update(der).digest('base64');
+}
+
+export function webSocketOrigin(base) {
+  const socket = new URL(base);
+  if (socket.protocol === 'https:') socket.protocol = 'wss:';
+  else if (socket.protocol === 'http:') socket.protocol = 'ws:';
+  else throw new Error('Browser gateway URL must use HTTP or HTTPS');
+  return socket.origin;
+}
+
+export function createWebSocketTransportGate(expectedOrigin) {
+  const origin = new URL(expectedOrigin).origin;
+  const apiRequests = new Set();
+  const observedRequests = new Set();
+  const postReloadRequests = new Set();
+  const closedRequests = new Set();
+  const droppedFrames = { nonActive: 0 };
+  let activeRequestId = null;
+  let reconnectFrom = null;
+  let reconnectExpected = false;
+  let reloadAuthorized = false;
+  let gateError = null;
+  const fail = (message) => { gateError ??= message; };
+  return {
+    get activeRequestId() { return activeRequestId; },
+    get reconnectFrom() { return reconnectFrom; },
+    get gateError() { return gateError; },
+    get reconnectReady() { return gateError === null && reconnectFrom !== null && activeRequestId !== null && activeRequestId !== reconnectFrom && closedRequests.has(reconnectFrom) && !reconnectExpected; },
+    get evidence() { return { initialRequestId: this.initialRequestId ?? null, reconnectFrom, activeRequestId, oldTransportClosed: reconnectFrom !== null && closedRequests.has(reconnectFrom), reconnectReady: this.reconnectReady, droppedNonActiveFrames: droppedFrames.nonActive }; },
+    initialRequestId: null,
+    observeCreated(requestId, url) {
+      let parsed;
+      try { parsed = new URL(url); } catch { return false; }
+      if (parsed.origin !== origin || parsed.pathname !== '/api/v1/ws' || typeof requestId !== 'string' || !requestId) return false;
+      if (!apiRequests.has(requestId) && apiRequests.size >= MAX_OBSERVED_API_WEBSOCKETS) { fail('CDP API WebSocket bound exceeded'); return false; }
+      if (!observedRequests.has(requestId) && observedRequests.size >= MAX_OBSERVED_API_WEBSOCKETS) { fail('CDP observed WebSocket bound exceeded'); return false; }
+      apiRequests.add(requestId);
+      observedRequests.add(requestId);
+      if (reconnectExpected && reloadAuthorized) postReloadRequests.add(requestId);
+      return true;
+    },
+    observeHandshake(requestId, status) {
+      if (!apiRequests.has(requestId)) return 'unrelated';
+      apiRequests.delete(requestId);
+      if (status !== 101) return 'rejected';
+      if (reconnectExpected) {
+        if (!reloadAuthorized || !postReloadRequests.has(requestId)) {
+          fail('Recovery WebSocket was created before the trusted reload action');
+          return 'invalid';
+        }
+        if (!reconnectFrom || !closedRequests.has(reconnectFrom) || reconnectFrom === requestId) {
+          fail('Recovery WebSocket did not follow closure of a different prior transport');
+          return 'invalid';
+        }
+        postReloadRequests.delete(requestId);
+        activeRequestId = requestId;
+        reconnectExpected = false;
+        return 'reconnected';
+      }
+      if (activeRequestId !== null || this.initialRequestId !== null) {
+        fail('Unexpected additional authenticated API WebSocket');
+        return 'invalid';
+      }
+      activeRequestId = requestId;
+      this.initialRequestId = requestId;
+      return 'initial';
+    },
+    observeClosed(requestId) {
+      if (!observedRequests.has(requestId)) return;
+      apiRequests.delete(requestId);
+      if (closedRequests.size >= MAX_OBSERVED_API_WEBSOCKETS && !closedRequests.has(requestId)) { fail('CDP closed WebSocket bound exceeded'); return; }
+      closedRequests.add(requestId);
+      if (activeRequestId === requestId) activeRequestId = null;
+    },
+    isClosed(requestId) { return closedRequests.has(requestId); },
+    expectReconnect() {
+      if (gateError || reconnectExpected || reconnectFrom !== null || activeRequestId === null) {
+        fail('A transport recovery was requested from an invalid WebSocket state');
+        return false;
+      }
+      reconnectFrom = activeRequestId;
+      reconnectExpected = true;
+      return true;
+    },
+    authorizeReload() {
+      if (gateError || !reconnectExpected || reloadAuthorized || !reconnectFrom || !closedRequests.has(reconnectFrom)) {
+        fail('Trusted reload was not preceded by closure of the active WebSocket');
+        return false;
+      }
+      reloadAuthorized = true;
+      return true;
+    },
+    acceptsFrame(requestId) {
+      if (gateError) return false;
+      if (requestId === activeRequestId) return true;
+      if (droppedFrames.nonActive < 1000000) droppedFrames.nonActive++;
+      return false;
+    },
+    assertHealthy() { if (gateError) throw new Error(gateError); },
+  };
 }
 
 async function password() {
@@ -607,7 +710,7 @@ export function observeWire() {
   };
 }
 
-function parseActions(json, marker) {
+function parseActions(json, marker, flow) {
   const list = JSON.parse(json);
   if (!Array.isArray(list) || list.length < 1 || list.length > 128) throw new Error('actions file must have 1..128 steps');
   const actions = list.map((a) => {
@@ -616,13 +719,13 @@ function parseActions(json, marker) {
     if (a.type === 'text' && typeof a.value === 'string' && a.value.length <= 256) return a;
     if (a.type === 'profile-name') return { type: 'profile-name' };
     if (a.type === 'command-marker') return { type: 'command-marker' };
-    if (a.type === 'reopened-command-marker' || a.type === 'terminal-size-report' || a.type === 'terminal-history-fill') return { type: a.type };
+    if (['reopened-command-marker', 'terminal-size-report', 'terminal-history-fill', 'recovery-password', 'recovery-login', 'recovery-command-marker', 'network-offline', 'network-online', 'reload-application'].includes(a.type)) return { type: a.type };
     if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
     if (a.type === 'resize-viewport' && Number.isInteger(a.width) && a.width >= 640 && a.width <= 2560 && Number.isInteger(a.height) && a.height >= 480 && a.height <= 1600) return a;
     if (a.type === 'wheel' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && Number.isInteger(a.deltaY) && a.deltaY !== 0 && Math.abs(a.deltaY) <= 2000) return a;
     if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) return a;
     if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) return a;
-    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
+    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack', 'transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
     throw new Error('step must be click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
   });
   const conditions = actions.filter((a) => a.type === 'wait-for').map((a) => a.condition);
@@ -673,6 +776,33 @@ function parseActions(json, marker) {
   const reopenedShot = position((a) => a.type === 'screenshot' && a.name === 'reopened-marker');
   if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < firstEnter && firstEnter < markerWait && markerWait < ackWait && ackWait < outputShot && outputShot < resizeAction && resizeAction < sessionResized && sessionResized < sizeReport && sizeReport < sizeEnter && sizeEnter < resizeProof && resizeProof < resizeShot && resizeShot < historyFill && historyFill < historyEnter && historyEnter < historyProduced && historyProduced < wheel && wheel < historyVisible && historyVisible < historyShot && historyShot < closeClick && closeClick < sessionClosed && sessionClosed < closeShot && closeShot < reopenClick && reopenClick < reopened && reopened < reopenedConnectedAt && reopenedConnectedAt < reopenedReadyAt && reopenedReadyAt < reopenedCommand && reopenedCommand < reopenedEnter && reopenedEnter < reopenedMarkerAt && reopenedMarkerAt < reopenedAckAt && reopenedAckAt < reopenedShot)) throw new Error('actions file SSH lifecycle stages are out of order');
   if (actions.slice(connectedWait + 1, historyShot + 1).some((a) => a.type === 'click')) throw new Error('Do not click between initial session focus and the terminal history scroll');
+  const recoveryActions = actions.filter((a) => ['network-offline', 'network-online', 'reload-application', 'recovery-password', 'recovery-login', 'recovery-command-marker'].includes(a.type));
+  const recoveryConditions = ['transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'];
+  if (flow === 'ssh-recovery') {
+    if (recoveryActions.length !== 6 || recoveryConditions.some((condition) => !conditions.includes(condition))) throw new Error('ssh-recovery flow must include the complete transport reload and fresh-session recovery stages');
+    const recoveryOffline = position((a) => a.type === 'network-offline');
+    const disconnected = position((a) => a.type === 'wait-for' && a.condition === 'transport-disconnected');
+    const online = position((a) => a.type === 'network-online');
+    const disconnectedShot = position((a) => a.type === 'screenshot' && a.name === 'transport-disconnected');
+    const loginVisible = position((a) => a.type === 'wait-for' && a.condition === 'login-form-visible');
+    const reloadAction = position((a) => a.type === 'reload-application');
+    const recoveryPassword = position((a) => a.type === 'recovery-password');
+    const recoveryLogin = position((a) => a.type === 'recovery-login');
+    const workspaceReloaded = position((a) => a.type === 'wait-for' && a.condition === 'workspace-reloaded');
+    const recoveryWorkspaceShot = position((a) => a.type === 'screenshot' && a.name === 'recovery-workspace');
+    const recoveryOpenClick = actions.findIndex((a, i) => i > recoveryWorkspaceShot && a.type === 'click' && (a.clickCount ?? 1) === 2);
+    const recoveryOpened = position((a) => a.type === 'wait-for' && a.condition === 'recovery-session-opened');
+    const recoveryConnected = position((a) => a.type === 'wait-for' && a.condition === 'recovery-connected');
+    const recoveryReady = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-ready');
+    const recoveryCommand = position((a) => a.type === 'recovery-command-marker');
+    const recoveryEnter = enterAfter(recoveryCommand);
+    const recoveryMarker = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-marker');
+    const recoveryAck = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-ack');
+    const recoveryShot = position((a) => a.type === 'screenshot' && a.name === 'recovery-marker');
+    if (!(recoveryOffline > reopenedShot && recoveryOffline < disconnected && disconnected < disconnectedShot && disconnectedShot < online && online < reloadAction && reloadAction < loginVisible && loginVisible < recoveryPassword && recoveryPassword < recoveryLogin && recoveryLogin < workspaceReloaded && workspaceReloaded < recoveryWorkspaceShot && recoveryWorkspaceShot < recoveryOpenClick && recoveryOpenClick < recoveryOpened && recoveryOpened < recoveryConnected && recoveryConnected < recoveryReady && recoveryReady < recoveryCommand && recoveryCommand < recoveryEnter && recoveryEnter < recoveryMarker && recoveryMarker < recoveryAck && recoveryAck < recoveryShot)) throw new Error('actions file transport-recovery stages are out of order');
+  } else if (recoveryActions.length || recoveryConditions.some((condition) => conditions.includes(condition))) {
+    throw new Error('ssh-lifecycle flow must not contain transport-recovery actions');
+  }
   return actions;
 }
 
@@ -717,6 +847,10 @@ async function dispatchTrustedAscii(cdp, value) {
   }
 }
 
+function recoveryMarker(marker) {
+  return `P13R_${createHash('sha256').update(marker).digest('hex').slice(0, 24).toUpperCase()}`;
+}
+
 async function click(cdp, x, y, clickCount = 1, evidence) {
   if (evidence) await recordPointerDiagnostic(cdp, evidence, x, y);
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
@@ -729,17 +863,41 @@ async function click(cdp, x, y, clickCount = 1, evidence) {
   }
 }
 
-async function runActions(cdp, actions, outDir, evidence, wire, marker) {
+async function runActions(cdp, actions, outDir, evidence, wire, marker, options = {}) {
+  const recoveryValue = recoveryMarker(marker);
   for (const action of actions) {
     if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1, evidence);
     else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
     else if (action.type === 'command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
     else if (action.type === 'reopened-command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
+    else if (action.type === 'recovery-command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${recoveryValue}'`);
     else if (action.type === 'terminal-size-report') await dispatchTrustedAscii(cdp, `stty size; printf '%s\\n' '${marker}'`);
     else if (action.type === 'terminal-history-fill') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'; /usr/bin/seq -f 'P13_HISTORY_%03g' 1 128; printf '%s\\n' 'P13_HISTORY_COMPLETE'`);
     else if (action.type === 'resize-viewport') await cdp.send('Emulation.setDeviceMetricsOverride', { width: action.width, height: action.height, deviceScaleFactor: 1, mobile: false });
     else if (action.type === 'wheel') await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: action.x, y: action.y, deltaX: 0, deltaY: action.deltaY });
+    else if (action.type === 'network-offline') {
+      if (!options.transportGate?.expectReconnect()) throw new Error('Could not bind recovery to the current authenticated WebSocket');
+      await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+    } else if (action.type === 'network-online') {
+      await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    } else if (action.type === 'reload-application') {
+      const point = await evaluate(cdp, `(()=>{const e=document.querySelector('#reload-button');if(document.documentElement.dataset.browserState!=='disconnected'||!e||e.hidden||e.disabled)return null;const r=e.getBoundingClientRect();if(!r.width||!r.height)return null;return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+      if (!point) throw new Error('Visible Reload control was unavailable after transport loss');
+      if (!options.transportGate?.authorizeReload()) throw new Error('Reload was not authorized by the closed authenticated transport');
+      await click(cdp, point.x, point.y, 1, evidence);
+    } else if (action.type === 'recovery-password') {
+      const point = await evaluate(cdp, `(()=>{const e=document.querySelector('#gateway-password');if(!e||e.hidden||e.disabled||document.documentElement.dataset.browserState!=='login-required')return null;const r=e.getBoundingClientRect();if(!r.width||!r.height)return null;return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+      if (!point || !options.secretRef?.value) throw new Error('Visible recovery login or process-held password was unavailable');
+      await click(cdp, point.x, point.y, 1, evidence);
+      await cdp.send('Input.insertText', { text: options.secretRef.value });
+      options.secretRef.value = '';
+      await waitFor(() => evaluate(cdp, `(()=>{const e=document.querySelector('#gateway-password');return !!e&&e.value.length>0})()`), 3000, 'recovery password input to receive trusted browser text');
+    } else if (action.type === 'recovery-login') {
+      const point = await evaluate(cdp, `(()=>{const e=document.querySelector('#login-button');if(!e||e.hidden||e.disabled||document.documentElement.dataset.browserState!=='login-required')return null;const r=e.getBoundingClientRect();if(!r.width||!r.height)return null;return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+      if (!point) throw new Error('Visible recovery login button was unavailable');
+      await click(cdp, point.x, point.y, 1, evidence);
+    }
     else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'key') {
       if (action.key === 'CTRL+A') {
@@ -778,8 +936,25 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker) {
         'reopened-terminal-ready': () => wire.hasReopenedTerminalReady(),
         'reopened-terminal-marker': () => wire.hasReopenedMarker(),
         'reopened-terminal-ack': () => wire.hasReopenedMarkerAck(),
+        'transport-disconnected': () => options.transportGate?.reconnectFrom !== null && options.transportGate?.isClosed(options.transportGate.reconnectFrom)
+          && evaluate(cdp, `document.documentElement.dataset.browserState==='disconnected'`),
+        'login-form-visible': () => evaluate(cdp, `(()=>{const root=document.documentElement,p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');if(root.dataset.browserState!=='login-required'||!p||!b||p.disabled||b.disabled||p.hidden||b.hidden)return false;const v=e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0};return v(p)&&v(b)})()`),
+        'workspace-reloaded': () => evaluate(cdp, `document.documentElement.dataset.browserState==='workspace-ready'`)
+          .then((ready) => ready && options.transportGate?.reconnectReady === true && options.getRecoveryWire()?.counts.wsResponses === 1),
+        'recovery-session-opened': () => { const recovery = options.getRecoveryWire?.(); return !!recovery && recovery.targetSessionKey !== null; },
+        'recovery-connected': () => options.getRecoveryWire()?.hasTargetConnected() === true,
+        'recovery-terminal-ready': () => options.getRecoveryWire()?.hasTargetTerminalReady() === true,
+        'recovery-terminal-marker': () => options.getRecoveryWire()?.hasTargetMarker() === true,
+        'recovery-terminal-ack': () => options.getRecoveryWire()?.hasTargetMarkerAck() === true,
       }[action.condition];
-      await waitFor(() => { wire.assertHealthy(); return condition(); }, action.timeoutMs, action.condition);
+      await waitFor(() => {
+        wire.assertHealthy();
+        options.transportGate?.assertHealthy();
+        const recovery = options.getRecoveryWire?.();
+        if (recovery) recovery.assertHealthy();
+        return condition();
+      }, action.timeoutMs, action.condition);
+      if (action.condition === 'workspace-reloaded') await installEventDiagnostics(cdp);
     }
   }
 }
@@ -798,8 +973,8 @@ async function main() {
   config.outDir = path.join(outputParent, path.basename(config.outDir));
   if (path.relative(ROOT, config.outDir) === '' || !path.relative(ROOT, config.outDir).startsWith('..')) throw new Error('evidence directory must be outside source tree');
   await mkdir(config.outDir, { mode: 0o700 });
-  const actions = parseActions(await readFile(config.actionsFile, 'utf8'), config.marker);
-  let secret = await password();
+  const actions = parseActions(await readFile(config.actionsFile, 'utf8'), config.marker, config.flow);
+  const secretRef = { value: await password() };
   const tempBase = process.env.P13_BROWSER_TMPDIR ?? tmpdir(); await mkdir(tempBase, { recursive: true, mode: 0o700 });
   const resolvedTempBase = await realpath(tempBase);
   if (path.relative(ROOT, resolvedTempBase) === '' || !path.relative(ROOT, resolvedTempBase).startsWith('..')) throw new Error('browser profile directory must be outside source tree');
@@ -814,7 +989,10 @@ async function main() {
   const browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
   const evidence = { result: 'RUNNING', browserVersion: null, baseOrigin: config.base.origin, marker: config.marker, checks: {}, wire: null, screenshots: {}, startedAt: new Date().toISOString() };
   let ws, cdp; const wire = observeWire();
-  const apiWebsocketRequests = new Set();
+  const transportGate = createWebSocketTransportGate(webSocketOrigin(config.base));
+  let activeWire = wire;
+  let activeMarker = config.marker;
+  let recoveryWire = null;
   const runtimeExceptions = { wasmUnreachableOrTimeUnsupported: 0, other: 0 };
   wire.profileName = config.marker;
   try { await waitFor(async () => { try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; } }, 12000, 'isolated Chromium DevTools'); }
@@ -824,25 +1002,29 @@ async function main() {
     const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
     ws = new WebSocket(target.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
     cdp = new Cdp(ws);
-    cdp.on('Network.webSocketCreated', (p) => {
-      let pathName;
-      try { pathName = new URL(p.url).pathname; } catch { return; }
-      if (pathName !== '/api/v1/ws' || typeof p.requestId !== 'string') return;
-      if (apiWebsocketRequests.size >= MAX_OBSERVER_SESSIONS && !apiWebsocketRequests.has(p.requestId)) {
-        wire.failClosed('CDP WebSocket request bound exceeded');
-        return;
-      }
-      apiWebsocketRequests.add(p.requestId);
-    });
+    cdp.on('Network.webSocketCreated', (p) => transportGate.observeCreated(p.requestId, p.url));
     cdp.on('Network.webSocketHandshakeResponseReceived', (p) => {
-      if (p.response.status === 101 && apiWebsocketRequests.delete(p.requestId)) wire.counts.wsResponses++;
-      else apiWebsocketRequests.delete(p.requestId);
+      const phase = transportGate.observeHandshake(p.requestId, p.response.status);
+      if (phase === 'initial') wire.counts.wsResponses++;
+      else if (phase === 'reconnected') {
+        recoveryWire = observeWire();
+        recoveryWire.profileName = config.marker;
+        recoveryWire.counts.wsResponses++;
+        activeWire = recoveryWire;
+        activeMarker = recoveryMarker(config.marker);
+      }
     });
-    cdp.on('Network.webSocketClosed', (p) => apiWebsocketRequests.delete(p.requestId));
-    cdp.on('Network.webSocketFrameReceived', (p) => wire.push('in', p.response.payloadData, config.marker));
-    cdp.on('Network.webSocketFrameSent', (p) => wire.push('out', p.response.payloadData, config.marker));
-    cdp.on('Network.webSocketFrameReceived', (p) => wire.pushText('in', p.response.payloadData));
-    cdp.on('Network.webSocketFrameSent', (p) => wire.pushText('out', p.response.payloadData));
+    cdp.on('Network.webSocketClosed', (p) => transportGate.observeClosed(p.requestId));
+    cdp.on('Network.webSocketFrameReceived', (p) => {
+      if (!transportGate.acceptsFrame(p.requestId)) return;
+      if (p.response.opcode === 2) activeWire.push('in', p.response.payloadData, activeMarker);
+      else if (p.response.opcode === 1) activeWire.pushText('in', p.response.payloadData);
+    });
+    cdp.on('Network.webSocketFrameSent', (p) => {
+      if (!transportGate.acceptsFrame(p.requestId)) return;
+      if (p.response.opcode === 2) activeWire.push('out', p.response.payloadData, activeMarker);
+      else if (p.response.opcode === 1) activeWire.pushText('out', p.response.payloadData);
+    });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
     cdp.on('Runtime.exceptionThrown', (event) => {
       const details = event?.exceptionDetails;
@@ -858,8 +1040,8 @@ async function main() {
     await waitFor(() => evaluate(cdp, `(()=>{const root=document.documentElement;const p=document.querySelector('#gateway-password');const b=document.querySelector('#login-button');if(root.dataset.browserState!=='login-required'||!p||!b||p.disabled||b.disabled||p.hidden||b.hidden)return false;const visible=e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0&&r.width>0&&r.height>0};return visible(p)&&visible(b)})()`), 20000, 'visible gateway login form');
     const passwordRect = await evaluate(cdp, `(()=>{const r=document.querySelector('#gateway-password').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     await click(cdp, passwordRect.x, passwordRect.y, 1, evidence);
-    await cdp.send('Input.insertText', { text: secret });
-    secret = '';
+    await cdp.send('Input.insertText', { text: secretRef.value });
+    if (config.flow === 'ssh-lifecycle') secretRef.value = '';
     await waitFor(() => evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password');return !!p&&p.value.length>0})()`), 3000, 'password input to receive trusted browser text');
     // The login button is a real DOM control; click it through CDP pointer input.
     const rect = await evaluate(cdp, `(()=>{const r=document.querySelector('#login-button').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
@@ -874,8 +1056,13 @@ async function main() {
     if (!metrics.canvas?.webgl2) throw new Error('Authenticated Slint canvas did not expose WebGL2');
     const pre = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     const preBytes = Buffer.from(pre.data, 'base64'); await writeFile(path.join(config.outDir, 'workspace-before.png'), preBytes, { mode: 0o600 }); evidence.screenshots['workspace-before.png'] = createHash('sha256').update(preBytes).digest('hex');
-    await runActions(cdp, actions, config.outDir, evidence, wire, config.marker);
+    await runActions(cdp, actions, config.outDir, evidence, wire, config.marker, {
+      transportGate,
+      secretRef,
+      getRecoveryWire: () => recoveryWire,
+    });
     wire.assertHealthy();
+    transportGate.assertHealthy();
     evidence.sessionLifecycle = wire.lifecycleEvidence();
     for (const [check, passed] of Object.entries({
       resizeResultMatchedSnapshotAndStty: wire.hasTargetResizeProof(),
@@ -908,16 +1095,52 @@ async function main() {
     await waitFor(() => { wire.assertHealthy(); return wire.hasTargetMarkerAck(); }, 15000, 'browser ACK for the terminal snapshot containing the marker');
     if (!wire.isProofReady()) throw new Error('SSH proof events did not bind to one opened session');
     evidence.checks.terminalSnapshotAcknowledged = true;
+    if (config.flow === 'ssh-recovery') {
+      const expectedRecoveryMarker = recoveryMarker(config.marker);
+      if (!recoveryWire) throw new Error('No fresh authenticated browser transport was observed after reload');
+      recoveryWire.assertHealthy();
+      if (!transportGate.reconnectReady) throw new Error('The replacement authenticated WebSocket was not bound to the closed prior transport');
+      const freshIdentity = recoveryWire.targetSessionKey !== null && recoveryWire.targetSessionKey !== wire.reopenedSessionKey;
+      const recoveryChecks = {
+        oldTransportClosed: transportGate.isClosed(transportGate.reconnectFrom),
+        newAuthenticatedWebSocket101: recoveryWire.counts.wsResponses === 1,
+        freshSessionIdentityAfterTransportLoss: freshIdentity,
+        freshSessionConnected: recoveryWire.hasTargetConnected(),
+        freshSessionTerminalReady: recoveryWire.hasTargetTerminalReady(),
+        uniqueRecoveryMarkerObserved: recoveryWire.hasTargetMarker(),
+        uniqueRecoveryMarkerAcknowledged: recoveryWire.hasTargetMarkerAck(),
+      };
+      for (const [check, passed] of Object.entries(recoveryChecks)) {
+        evidence.checks[check] = passed;
+        if (!passed) throw new Error(`Required browser transport recovery stage was not observed: ${check}`);
+      }
+      evidence.recovery = {
+        marker: expectedRecoveryMarker,
+        sessionKey: recoveryWire.targetSessionKey,
+        previousSessionKey: wire.reopenedSessionKey,
+        transport: transportGate.evidence,
+        wire: recoveryWire.counts,
+        wireDiagnostics: recoveryWire.diagnostics,
+      };
+    }
     await delay(400);
     const post = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     const postBytes = Buffer.from(post.data, 'base64'); await writeFile(path.join(config.outDir, 'terminal-after.png'), postBytes, { mode: 0o600 }); evidence.screenshots['terminal-after.png'] = createHash('sha256').update(postBytes).digest('hex');
     wire.assertHealthy();
-    evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
+    if (config.flow === 'ssh-recovery') {
+      transportGate.assertHealthy();
+      recoveryWire.assertHealthy();
+      if (!transportGate.reconnectReady || !recoveryWire.hasTargetConnected() || !recoveryWire.hasTargetTerminalReady()
+          || !recoveryWire.hasTargetMarker() || !recoveryWire.hasTargetMarkerAck()) {
+        throw new Error('Browser transport or exact-session recovery proof was lost before qualification completed');
+      }
+    }
+    evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.transport = transportGate.evidence; evidence.runtimeExceptions = runtimeExceptions; evidence.checks = { ...evidence.checks, sshMarkerRenderedAndAcknowledged: true };
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.runtimeExceptions = runtimeExceptions; evidence.sessionLifecycle = wire.lifecycleEvidence(); evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.transport = transportGate.evidence; if (recoveryWire) evidence.recovery = { marker: recoveryMarker(config.marker), sessionKey: recoveryWire.targetSessionKey, wire: recoveryWire.counts, wireDiagnostics: recoveryWire.diagnostics }; evidence.runtimeExceptions = runtimeExceptions; evidence.sessionLifecycle = wire.lifecycleEvidence(); evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
     if (cdp) {
       try {
         evidence.inputEvents = await evaluate(cdp, `Array.isArray(window.__conmanInputTrace)?window.__conmanInputTrace.slice(-32):[]`);
@@ -931,7 +1154,7 @@ async function main() {
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 }).catch(() => {});
     throw error;
   } finally {
-    secret = ''; cdp?.close(); ws?.close();
+    secretRef.value = ''; cdp?.close(); ws?.close();
     await stopBrowser(browser);
     await rm(profile, { recursive: true, force: true });
   }

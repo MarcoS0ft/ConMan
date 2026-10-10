@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { observeWire } from './browser-ssh-e2e.mjs';
+import { createWebSocketTransportGate, observeWire, webSocketOrigin } from './browser-ssh-e2e.mjs';
 
 const MARKER = 'P13MARKER';
 const EPOCH = '49d2f963-2bc2-4b47-95f0-7dce77e973f0';
@@ -310,4 +310,69 @@ test('lifecycle proof binds resize, viewport, close, and reopened marker to exac
   })));
   assert.equal(wire.observerError, 'Terminal surface arrived after the exact session was closed');
   assert.equal(wire.hasReopenedTerminalReady(), false);
+});
+
+test('transport recovery gate selects exact-origin WSS and prevents old transport evidence from satisfying recovery', () => {
+  assert.equal(webSocketOrigin('https://localhost:5443/path'), 'wss://localhost:5443');
+  assert.equal(webSocketOrigin('http://127.0.0.1:5443/'), 'ws://127.0.0.1:5443');
+  const gate = createWebSocketTransportGate('wss://localhost:5443');
+  assert.equal(gate.observeCreated('old-socket', 'wss://localhost:5443/api/v1/ws'), true);
+  assert.equal(gate.observeHandshake('old-socket', 101), 'initial');
+  assert.equal(gate.acceptsFrame('old-socket'), true);
+
+  assert.equal(gate.expectReconnect(), true);
+  gate.observeClosed('old-socket');
+  assert.equal(gate.activeRequestId, null);
+  assert.equal(gate.observeCreated('foreign-socket', 'wss://other.example/api/v1/ws'), false);
+  assert.equal(gate.observeHandshake('foreign-socket', 101), 'unrelated');
+  assert.equal(gate.authorizeReload(), true);
+  assert.equal(gate.observeCreated('new-socket', 'wss://localhost:5443/api/v1/ws'), true);
+  assert.equal(gate.observeHandshake('new-socket', 101), 'reconnected');
+  assert.equal(gate.reconnectReady, true);
+
+  const recoveryWire = observeWire();
+  setupSavedTarget(recoveryWire);
+  const routeConnected = (requestId) => {
+    const payload = JSON.stringify(notificationEnvelope({ type: 'session_changed', session_id: SESSION_A, session_generation: '1', status: { type: 'connected' } }));
+    if (gate.acceptsFrame(requestId)) recoveryWire.pushText('in', payload);
+  };
+  routeConnected('old-socket');
+  assert.equal(recoveryWire.hasTargetConnected(), false);
+  routeConnected('new-socket');
+  assert.equal(recoveryWire.hasTargetConnected(), true);
+  assert.equal(gate.evidence.oldTransportClosed, true);
+  assert.equal(gate.evidence.reconnectReady, true);
+  assert.equal(gate.evidence.droppedNonActiveFrames, 1);
+  assert.equal(gate.gateError, null);
+});
+
+test('transport gate rejects a replacement handshake that predates the trusted reload', () => {
+  const gate = createWebSocketTransportGate('wss://localhost:5443');
+  gate.observeCreated('old-socket', 'wss://localhost:5443/api/v1/ws');
+  assert.equal(gate.observeHandshake('old-socket', 101), 'initial');
+  gate.expectReconnect();
+  gate.observeClosed('old-socket');
+  gate.observeCreated('premature-socket', 'wss://localhost:5443/api/v1/ws');
+  assert.equal(gate.observeHandshake('premature-socket', 101), 'invalid');
+  assert.match(gate.gateError, /trusted reload/);
+  assert.equal(gate.reconnectReady, false);
+});
+
+test('transport gate revokes recovery when its single replacement closes and rejects a third handshake', () => {
+  const gate = createWebSocketTransportGate('wss://localhost:5443');
+  gate.observeCreated('old-socket', 'wss://localhost:5443/api/v1/ws');
+  assert.equal(gate.observeHandshake('old-socket', 101), 'initial');
+  gate.expectReconnect();
+  gate.observeClosed('old-socket');
+  gate.authorizeReload();
+  gate.observeCreated('replacement-socket', 'wss://localhost:5443/api/v1/ws');
+  assert.equal(gate.observeHandshake('replacement-socket', 101), 'reconnected');
+  assert.equal(gate.reconnectReady, true);
+  gate.observeClosed('replacement-socket');
+  assert.equal(gate.reconnectReady, false);
+  gate.observeCreated('third-socket', 'wss://localhost:5443/api/v1/ws');
+  assert.equal(gate.observeHandshake('third-socket', 101), 'invalid');
+  assert.match(gate.gateError, /additional authenticated API WebSocket/);
+  assert.equal(gate.acceptsFrame('third-socket'), false);
+  assert.equal(gate.reconnectReady, false);
 });

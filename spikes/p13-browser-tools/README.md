@@ -235,6 +235,7 @@ qualification.
 ```sh
 P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
 node spikes/p13-browser-tools/browser-ssh-e2e.mjs \
+  --flow ssh-lifecycle \
   --base-url https://localhost:PORT/ \
   --tls-cert /path/to/task-owned-test-cert.pem \
   --out-dir /path/to/task-owned/evidence-ssh \
@@ -248,3 +249,58 @@ challenge payloads, cookies, tickets, and transfer bodies. Review the private
 `host-key-challenge.png` and
 `terminal-marker.png` against the exact package and disposable fixture before
 reporting a pass.
+
+## Browser transport recovery
+
+Use `--flow ssh-recovery` with an action file that contains the complete
+`ssh-lifecycle` sequence above and appends these recovery actions after the
+`reopened-marker` screenshot:
+
+```json
+[
+  {"type":"network-offline"},
+  {"type":"wait-for","condition":"transport-disconnected","timeoutMs":30000},
+  {"type":"screenshot","name":"transport-disconnected"},
+  {"type":"network-online"},
+  {"type":"reload-application"},
+  {"type":"wait-for","condition":"login-form-visible","timeoutMs":20000},
+  {"type":"recovery-password"},
+  {"type":"recovery-login"},
+  {"type":"wait-for","condition":"workspace-reloaded","timeoutMs":45000},
+  {"type":"screenshot","name":"recovery-workspace"},
+  {"type":"click","x":0,"y":0,"clickCount":2},
+  {"type":"wait-for","condition":"recovery-session-opened","timeoutMs":30000},
+  {"type":"wait-for","condition":"recovery-connected","timeoutMs":30000},
+  {"type":"wait-for","condition":"recovery-terminal-ready","timeoutMs":30000},
+  {"type":"recovery-command-marker"},
+  {"type":"key","key":"ENTER"},
+  {"type":"wait-for","condition":"recovery-terminal-marker","timeoutMs":30000},
+  {"type":"wait-for","condition":"recovery-terminal-ack","timeoutMs":15000},
+  {"type":"screenshot","name":"recovery-marker"}
+]
+```
+
+The click coordinates for the saved SSH row must be measured from
+`recovery-workspace.png`. `network-offline` uses Chromium's CDP network
+emulation and requires the original authenticated WebSocket to close and the
+page to show its disconnected state. `reload-application` clicks the visible
+Reload control through trusted pointer input. The runner retains the entered
+password only in process memory until `recovery-password` places it in the
+visible login form through CDP trusted text input; it is then cleared. The
+browser process and isolated user-data profile remain the same across reload.
+
+The replacement WSS must be a new CDP WebSocket request ID created after the
+trusted Reload action, on the exact loopback gateway origin, and receive HTTP
+101. Frames from any other request ID are discarded before either WIRE observer
+sees them. The recovery marker is derived uniquely from `--terminal-marker`;
+the recovery proof requires the fresh saved-profile session identity, Connected
+status, terminal-ready transfer, that marker in a CMTS snapshot, and its matching
+ACK on the replacement transport. Gateway sessions are socket-owner-bound, so
+the flow opens a fresh SSH session after reauthentication; it does not claim
+same-session reattachment. If Chromium's offline emulation does not close the
+old socket in the current fixture, the flow fails at `transport-disconnected`.
+
+Run the lifecycle-only acceptance mode with `--flow ssh-lifecycle`; run the
+reload/re-auth recovery extension with `--flow ssh-recovery` and the appended
+steps. Component observer tests validate correlation and rejection rules but
+do not establish live transport recovery.
