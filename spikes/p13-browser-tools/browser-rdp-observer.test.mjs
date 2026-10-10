@@ -10,8 +10,8 @@ const connectionId = '73';
 const credentialId = '74';
 
 function uuidBytes(value) { return Buffer.from(value.replaceAll('-', ''), 'hex'); }
-function png(width = 64, height = 64) {
-  const bytes = Buffer.alloc(33); Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
+function png(width = 64, height = 64, length = 33) {
+  const bytes = Buffer.alloc(length); Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
   bytes.writeUInt32BE(13, 8); bytes.write('IHDR', 12, 'ascii'); bytes.writeUInt32BE(width, 16); bytes.writeUInt32BE(height, 20); bytes[24] = 8; bytes[25] = 6; return bytes;
 }
 function cmrf({ frame = 1n, base = 0n, streamEpoch = 7n } = {}) {
@@ -21,8 +21,30 @@ function cmrf({ frame = 1n, base = 0n, streamEpoch = 7n } = {}) {
   rect[0] = 1; rect.writeUInt16LE(64, 6); rect.writeUInt16LE(64, 8); rect.writeUInt32LE(image.length, 10); image.copy(rect, 14); rect.copy(out, 48);
   end[0] = 0xff; end.writeUInt16LE(1, 4); end.writeUInt32LE(image.length, 8); end.copy(out, 48 + rect.length); return out;
 }
-function record({ kind = 9, flag = 1, sequence = 0, id = transferId, body = cmrf() } = {}) {
-  const bytes = Buffer.alloc(60 + body.length); bytes.write('CMW2', 0); bytes[4] = kind; bytes[5] = flag; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(body.length, 8); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); bytes.writeUInt32LE(0, 48); bytes.writeUInt32LE(1, 52); bytes.writeUInt32LE(body.length, 56); body.copy(bytes, 60); return bytes;
+function record({ kind = 9, flag = 1, sequence = 0, id = transferId, body = cmrf(), chunkIndex = 0, chunkCount = 1, totalBytes = body.length } = {}) {
+  const bytes = Buffer.alloc(60 + body.length); bytes.write('CMW2', 0); bytes[4] = kind; bytes[5] = flag; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(body.length, 8); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); bytes.writeUInt32LE(chunkIndex, 48); bytes.writeUInt32LE(chunkCount, 52); bytes.writeUInt32LE(totalBytes, 56); body.copy(bytes, 60); return bytes;
+}
+function chunkRecords({ kind, body, id, firstSequence = 2, chunkMax }) {
+  const count = Math.ceil(body.length / chunkMax);
+  return Array.from({ length: count }, (_, index) => {
+    const payload = body.subarray(index * chunkMax, Math.min(body.length, (index + 1) * chunkMax));
+    return record({ kind, id, sequence: firstSequence + index, flag: index + 1 === count ? 1 : 0, chunkIndex: index, chunkCount: count, totalBytes: body.length, body: payload });
+  });
+}
+function largeCmrf() {
+  const width = 1920, height = 1080, cols = 30, rows = 17, count = cols * rows;
+  const tiles = [];
+  let pngBytes = 0;
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const tileWidth = Math.min(64, width - x * 64), tileHeight = Math.min(64, height - y * 64);
+    const image = png(tileWidth, tileHeight, 160);
+    const tile = Buffer.alloc(14 + image.length); tile[0] = 1;
+    tile.writeUInt16LE(x * 64, 2); tile.writeUInt16LE(y * 64, 4); tile.writeUInt16LE(tileWidth, 6); tile.writeUInt16LE(tileHeight, 8); tile.writeUInt32LE(image.length, 10); image.copy(tile, 14);
+    tiles.push(tile); pngBytes += image.length;
+  }
+  const end = Buffer.alloc(12); end[0] = 0xff; end.writeUInt16LE(count, 4); end.writeUInt32LE(pngBytes, 8);
+  const header = Buffer.alloc(48); header.write('CMRF'); header.writeUInt16LE(1, 4); header.writeUInt16LE(48, 6); header.writeBigUInt64LE(7n, 12); header.writeBigUInt64LE(1n, 20); header.writeUInt16LE(width, 36); header.writeUInt16LE(height, 38); header.writeUInt16LE(count, 40); header.writeUInt32LE(pngBytes, 44);
+  return Buffer.concat([header, ...tiles, end]);
 }
 function ackRecord({ kind = 9, sequence = 0, id = transferId } = {}) {
   const bytes = Buffer.alloc(60); bytes.write('CMW2'); bytes[4] = kind; bytes[5] = 4; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); return bytes;
@@ -133,6 +155,100 @@ test('CMRF parser requires a keyframe to cover every tile and rejects malformed 
   const recordBytes = record(); recordBytes.writeUInt32LE(0, 48);
   assert.ok(decodeRdpRecord(recordBytes));
   assert.ok(inspectCmrf(recordBytes.subarray(60)));
+});
+
+test('multi-chunk 1080p CMRF waits for every chunk before reassembly or ACK', () => {
+  const body = largeCmrf();
+  assert.ok(body.length > 64 * 1024);
+  assert.ok(inspectCmrf(body));
+  const chunks = chunkRecords({ kind: 9, body, id: transferId, chunkMax: 64 * 1024 });
+  assert.equal(chunks.length, 2);
+  const observer = prepareObserver(); notify(observer);
+  observer.pushBinary('in', chunks[0]);
+  assert.equal(observer.error, null);
+  assert.equal(observer.bufferedBytes, chunks[0].length - 60);
+  assert.equal(observer.reservedTransferBytes, body.length);
+  assert.equal(observer.latestFrame(`${sessionId}/1`), null);
+  observer.pushBinary('in', chunks[1]);
+  assert.equal(observer.error, null);
+  assert.equal(observer.bufferedBytes, 0);
+  assert.equal(observer.reservedTransferBytes, 0);
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), false);
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), true);
+
+  const earlyAck = prepareObserver(); notify(earlyAck);
+  earlyAck.pushBinary('in', chunks[0]);
+  earlyAck.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.match(earlyAck.error, /ACK preceded/);
+});
+
+test('multi-chunk reassembly accepts reordered indices but rejects duplicate chunks', () => {
+  const body = largeCmrf(), ordered = chunkRecords({ kind: 9, body, id: transferId, chunkMax: 64 * 1024 });
+  const finalFirst = Buffer.from(ordered[1]); finalFirst.writeUInt32LE(2, 12);
+  const firstLast = Buffer.from(ordered[0]); firstLast.writeUInt32LE(3, 12);
+  const observer = prepareObserver(); notify(observer);
+  observer.pushBinary('in', finalFirst);
+  assert.equal(observer.error, null);
+  assert.equal(observer.latestFrame(`${sessionId}/1`), null);
+  assert.equal(observer.bufferedBytes, finalFirst.length - 60);
+  observer.pushBinary('in', firstLast);
+  assert.equal(observer.error, null);
+  assert.equal(observer.latestFrame(`${sessionId}/1`)?.keyframe, true);
+
+  const duplicate = prepareObserver();
+  duplicate.pushBinary('in', Buffer.from(finalFirst));
+  const repeated = Buffer.from(finalFirst); repeated.writeUInt32LE(3, 12);
+  duplicate.pushBinary('in', repeated);
+  assert.match(duplicate.error, /chunk metadata or uniqueness/);
+});
+
+test('multi-chunk workspace snapshot stays reserved until its exact byte total arrives', () => {
+  const snapshot = Buffer.from(JSON.stringify({ workspace: { connections: [], padding: 'x'.repeat(300_000) } }));
+  const chunks = chunkRecords({ kind: 7, body: snapshot, id: '55555555-5555-4555-8555-555555555556', firstSequence: 2, chunkMax: 256 * 1024 });
+  assert.equal(chunks.length, 2);
+  const observer = prepareObserver();
+  observer.pushBinary('in', chunks[0]);
+  assert.equal(observer.error, null);
+  assert.equal(observer.bufferedBytes, chunks[0].length - 60);
+  assert.equal(observer.reservedTransferBytes, snapshot.length);
+  observer.pushBinary('in', chunks[1]);
+  assert.equal(observer.error, null);
+  assert.equal(observer.bufferedBytes, 0);
+  assert.equal(observer.reservedTransferBytes, 0);
+});
+
+test('CMW2 cancel releases only the matching partial transfer and socket close releases remaining buffers', () => {
+  const body = largeCmrf(), chunks = chunkRecords({ kind: 9, body, id: transferId, chunkMax: 64 * 1024 });
+  const observer = prepareObserver(); notify(observer);
+  observer.pushBinary('in', chunks[0]);
+  const before = observer.bufferedBytes;
+  observer.pushBinary('in', record({ kind: 9, flag: 2, sequence: 3, id: '88888888-8888-4888-8888-888888888888', body: Buffer.alloc(0), chunkCount: 0, totalBytes: 0 }));
+  assert.equal(observer.bufferedBytes, before);
+  assert.equal(observer.reservedTransferBytes, body.length);
+  observer.pushBinary('in', record({ kind: 9, flag: 2, sequence: 4, id: transferId, body: Buffer.alloc(0), chunkCount: 0, totalBytes: 0 }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.bufferedBytes, 0);
+  assert.equal(observer.reservedTransferBytes, 0);
+
+  const socketClose = prepareObserver(); socketClose.pushBinary('in', chunks[0]);
+  assert.ok(socketClose.bufferedBytes > 0);
+  socketClose.socketClosed('ws1');
+  assert.equal(socketClose.activeWs, null);
+  assert.equal(socketClose.bufferedBytes, 0);
+  assert.equal(socketClose.reservedTransferBytes, 0);
+});
+
+test('pending aggregate transfer reservations never exceed the observer bound', () => {
+  const observer = prepareObserver();
+  const workspaceBody = Buffer.alloc(256 * 1024);
+  observer.pushBinary('in', record({ kind: 7, flag: 0, sequence: 2, id: '55555555-5555-4555-8555-555555555557', body: workspaceBody, chunkCount: 64, totalBytes: 16 * 1024 * 1024 }));
+  observer.pushBinary('in', record({ kind: 9, flag: 0, sequence: 3, id: '88888888-8888-4888-8888-888888888887', body: Buffer.alloc(64 * 1024), chunkCount: 256, totalBytes: 16 * 1024 * 1024 }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.reservedTransferBytes, 32 * 1024 * 1024);
+  observer.pushBinary('in', record({ kind: 9, flag: 1, sequence: 4, id: '88888888-8888-4888-8888-888888888886', body: Buffer.alloc(60), totalBytes: 60 }));
+  assert.match(observer.error, /observer bound exceeded/);
+  assert.equal(observer.reservedTransferBytes, 32 * 1024 * 1024);
 });
 
 test('RDP profile proof rejects a different credential reference and non-Keep secret mutation', () => {

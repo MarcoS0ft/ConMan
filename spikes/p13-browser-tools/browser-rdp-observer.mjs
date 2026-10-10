@@ -165,7 +165,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   let targetHostMatched = false, profileUsername = null, profileMutationOrdinal = null;
   const wsIds = new Set();
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
-  let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, error = null, buffered = 0, recordSequence = { in: null, out: null };
+  let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, error = null, buffered = 0, reservedBytes = 0, recordSequence = { in: null, out: null };
   const fail = (message) => { error ??= message; };
   const observeSession = (id, generation) => {
     if (!UUID_RE.test(id ?? '') || decimal(generation) === null) return null;
@@ -179,12 +179,33 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     const payload = pending.get(transferId)?.completeData;
     if (payload) validateBoundFrame(transferId, meta, payload);
   };
+  const discardPartialTransfer = (transferId, recordKind, recordEpoch = null) => {
+    const rdp = pending.get(transferId);
+    if (recordKind === 0x09 && rdp && (recordEpoch === null || rdp.recordEpoch === recordEpoch)) {
+      buffered = Math.max(0, buffered - rdp.bytes);
+      reservedBytes = Math.max(0, reservedBytes - rdp.total);
+      pending.delete(transferId);
+    }
+    const workspace = workspacePartial.get(transferId);
+    if (recordKind === 0x07 && workspace && (recordEpoch === null || workspace.recordEpoch === recordEpoch)) {
+      buffered = Math.max(0, buffered - workspace.bytes);
+      reservedBytes = Math.max(0, reservedBytes - workspace.total);
+      workspacePartial.delete(transferId);
+    }
+    if (recordKind === 0x09) notifications.delete(transferId);
+  };
+  const discardSocketBuffers = () => {
+    for (const part of pending.values()) { buffered = Math.max(0, buffered - part.bytes); reservedBytes = Math.max(0, reservedBytes - part.total); }
+    for (const part of workspacePartial.values()) { buffered = Math.max(0, buffered - part.bytes); reservedBytes = Math.max(0, reservedBytes - part.total); }
+    pending.clear(); workspacePartial.clear(); notifications.clear();
+    openRequests.clear(); closeRequests.clear(); challengeRequests.clear(); inputRequests.clear(); profileMutationRequests.clear();
+  };
   const validateBoundFrame = (id, meta, payload) => {
     const parsed = inspectCmrf(payload.bytes);
     if (!parsed) return fail('CMRF payload invalid');
     if (meta.sessionKey !== payload.sessionKey || meta.epoch !== parsed.streamEpoch || meta.sequence !== parsed.frameSequence || meta.base !== parsed.baseSequence) return fail('CMRF header disagrees with RDP notification/session');
     const p = pending.get(id);
-    if (p) buffered = Math.max(0, buffered - p.bytes);
+    if (p) { buffered = Math.max(0, buffered - p.bytes); reservedBytes = Math.max(0, reservedBytes - p.total); }
     pending.delete(id); notifications.delete(id);
     assembled.set(id, { ...meta, ...parsed, payloadSha256: createHash('sha256').update(payload.bytes).digest('hex'), bytes: payload.bytes.length, presented: false, acked: false });
     if (assembled.size > 32) { const first = assembled.keys().next().value; assembled.delete(first); }
@@ -200,6 +221,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     get profileCommitted() { return profileCommitted; },
     get profileUsesCredential() { return profileUsesCredential; },
     get bufferedBytes() { return buffered; },
+    get reservedTransferBytes() { return reservedBytes; },
     get evidence() {
       return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
@@ -209,7 +231,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       wsIds.add(requestId); return true;
     },
     socketHandshake(requestId, status) { if (!wsIds.has(requestId)) return false; if (status !== 101 || activeRequestId !== null) return fail('Authenticated WIRE2 socket handshake invalid'), false; activeRequestId = requestId; authenticated = false; authRequestSent = false; gatewayEpoch = null; recordSequence = { in: null, out: null }; return true; },
-    socketClosed(requestId) { if (activeRequestId === requestId) { activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; } },
+    socketClosed(requestId) { if (activeRequestId === requestId) { discardSocketBuffers(); activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; recordSequence = { in: null, out: null }; } },
     pushText(direction, payload) {
       if (error || payload.length > MAX_CONTROL_BYTES) return;
       let root; try { root = JSON.parse(payload); } catch { return; }
@@ -376,11 +398,15 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       const binaryOrdinal = ++wireOrdinal;
       if (r.kind === 0x07 && direction === 'in' && (r.flag === 0 || r.flag === 1)) {
         let part = workspacePartial.get(r.transferId);
-        if (!part) { if (workspacePartial.size >= 2 || buffered + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), bytes: 0, startedAfterProfileMutation: profileMutationOrdinal !== null && binaryOrdinal > profileMutationOrdinal }; workspacePartial.set(r.transferId, part); }
-        if (part.count !== r.chunkCount || part.total !== r.totalBytes || part.chunks[r.chunkIndex]) return fail('Workspace snapshot chunk identity invalid');
-        part.chunks[r.chunkIndex] = r.payload; part.bytes += r.payload.length; buffered += r.payload.length;
-        if (part.chunks.every(Boolean)) {
+        if (!part) { if (workspacePartial.size >= 2 || reservedBytes + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), receivedCount: 0, bytes: 0, recordEpoch: r.gatewayEpoch, startedAfterProfileMutation: profileMutationOrdinal !== null && binaryOrdinal > profileMutationOrdinal }; workspacePartial.set(r.transferId, part); reservedBytes += r.totalBytes; }
+        if (part.count !== r.chunkCount || part.total !== r.totalBytes || part.recordEpoch !== r.gatewayEpoch || part.chunks[r.chunkIndex]) return fail('Workspace snapshot chunk identity invalid');
+        if (buffered + r.payload.length > MAX_BUFFERED) return fail('Workspace transfer buffered-byte bound exceeded');
+        part.chunks[r.chunkIndex] = r.payload; part.receivedCount++; part.bytes += r.payload.length; buffered += r.payload.length;
+        if (part.bytes > part.total) return fail('Workspace transfer byte bound exceeded');
+        if (part.receivedCount === part.count) {
+          if (part.bytes !== part.total) return fail('Workspace transfer byte total mismatch');
           const data = Buffer.concat(part.chunks, part.bytes); workspacePartial.delete(r.transferId); buffered = Math.max(0, buffered - part.bytes);
+          reservedBytes = Math.max(0, reservedBytes - part.total);
           if (profileCommitted && part.startedAfterProfileMutation) {
             try {
               const decoded = new TextDecoder('utf-8', { fatal: true }).decode(data), snap = JSON.parse(decoded), conns = snap?.workspace?.connections;
@@ -401,18 +427,20 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         }
         return;
       }
+      if (r.flag === 2) { discardPartialTransfer(r.transferId, r.kind, r.gatewayEpoch); return; }
       if (r.kind !== 0x09) return;
       if (direction === 'in' && (r.flag === 0 || r.flag === 1)) {
         this.counts.rdpDataRecords++;
         let p = pending.get(r.transferId);
         if (!p) {
-          if (pending.size >= MAX_PENDING || buffered + r.totalBytes > MAX_BUFFERED) return fail('RDP transfer observer bound exceeded');
-          p = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), bytes: 0, recordEpoch: r.gatewayEpoch, sessionKey: null }; pending.set(r.transferId, p);
+          if (pending.size >= MAX_PENDING || reservedBytes + r.totalBytes > MAX_BUFFERED) return fail('RDP transfer observer bound exceeded');
+          p = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), receivedCount: 0, bytes: 0, recordEpoch: r.gatewayEpoch, sessionKey: null }; pending.set(r.transferId, p); reservedBytes += r.totalBytes;
         }
         if (p.count !== r.chunkCount || p.total !== r.totalBytes || p.recordEpoch !== r.gatewayEpoch || p.chunks[r.chunkIndex]) return fail('RDP chunk metadata or uniqueness invalid');
-        p.chunks[r.chunkIndex] = r.payload; p.bytes += r.payload.length; buffered += r.payload.length;
+        if (buffered + r.payload.length > MAX_BUFFERED) return fail('RDP transfer buffered-byte bound exceeded');
+        p.chunks[r.chunkIndex] = r.payload; p.receivedCount++; p.bytes += r.payload.length; buffered += r.payload.length;
         if (p.bytes > p.total || p.bytes > MAX_FRAME) return fail('RDP transfer byte bound exceeded');
-        if (p.chunks.every(Boolean)) {
+        if (p.receivedCount === p.count) {
           if (p.bytes !== p.total) return fail('RDP transfer byte total mismatch');
           const data = Buffer.concat(p.chunks, p.bytes); p.completeData = { bytes: data, payload: data, sessionKey: notifications.get(r.transferId)?.sessionKey ?? null };
           const meta = notifications.get(r.transferId);

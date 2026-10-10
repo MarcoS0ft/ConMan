@@ -190,6 +190,14 @@ run must retain its exact package/server revisions, actions file hash, and
 screenshots for review; synthetic observer unit tests do not count as a live
 browser result.
 
+The observer also keeps a bounded command trace for `open_session` and
+`close_session`: send count, command type, request ID, target or session
+identity, and the correlated canonical success type or error code plus a
+recognized session failure reason. It discards error messages and all other
+reply details. This lets a failed-session retry distinguish a close that was
+never sent from a rejected/stale close or a successful close that the runner
+did not recognize.
+
 ## SSH challenge and terminal smoke
 
 `browser-ssh-e2e.mjs` extends the live browser proof through the actual SSH
