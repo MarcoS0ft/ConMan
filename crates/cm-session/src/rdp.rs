@@ -576,6 +576,7 @@ pub struct RdpSession {
     admission_pump: Mutex<Option<JoinHandle<()>>>,
     driver: Mutex<Option<JoinHandle<()>>>,
     clipboard_events: Arc<ClipboardEventMailbox>,
+    framebuffer_limits: RdpFramebufferLimits,
 }
 
 impl RdpSession {
@@ -687,6 +688,7 @@ impl RdpSession {
             admission_pump: Mutex::new(Some(admission_pump)),
             driver: Mutex::new(Some(driver_handle)),
             clipboard_events,
+            framebuffer_limits,
         })
     }
 }
@@ -733,7 +735,7 @@ impl Session for RdpSession {
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
-        self.admission.try_admit(command, cm_core::SessionKind::Rdp)
+        try_admit_rdp_command(&self.admission, command, self.framebuffer_limits)
     }
 
     fn drain_rdp_clipboard_events(&self) -> Vec<cm_core::RdpClipboardEvent> {
@@ -765,6 +767,35 @@ fn framebuffer_storage_bytes(
         .checked_mul(usize::from(height))
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or(RdpError::ResourceLimit)
+}
+
+fn max_framebuffer_bytes(limits: RdpFramebufferLimits) -> usize {
+    usize::from(limits.max_width) * usize::from(limits.max_height) * 4
+}
+
+fn validate_resize_dimensions(
+    width: u32,
+    height: u32,
+    limits: RdpFramebufferLimits,
+) -> Result<(), RdpError> {
+    let width = u16::try_from(width).map_err(|_| RdpError::ResourceLimit)?;
+    let height = u16::try_from(height).map_err(|_| RdpError::ResourceLimit)?;
+    framebuffer_storage_bytes(width, height, limits).map(|_| ())
+}
+
+fn try_admit_rdp_command(
+    admission: &AdmissionProducer,
+    command: cm_core::SessionCommand,
+    limits: RdpFramebufferLimits,
+) -> cm_core::AdmissionResult {
+    if let cm_core::SessionCommand::ResizePixels { width, height } = &command
+        && validate_resize_dimensions(*width, *height, limits).is_err()
+    {
+        return cm_core::AdmissionResult::ResourceLimit {
+            limit_bytes: max_framebuffer_bytes(limits),
+        };
+    }
+    admission.try_admit(command, cm_core::SessionKind::Rdp)
 }
 
 fn validate_framebuffer_size(
@@ -1601,7 +1632,16 @@ where
                             cm_core::SessionCommand::Input(SessionInput::Rdp(events)) => Some(RdpCmd::Input(events)),
                             cm_core::SessionCommand::Input(SessionInput::RdpClipboard(command)) => Some(RdpCmd::Clipboard(command)),
                             cm_core::SessionCommand::ResizePixels { width, height } => {
-                                handle_admitted_resize(width, height, framed, active_stage, &mut last_resize_target).await?;
+                                handle_admitted_resize(
+                                    width,
+                                    height,
+                                    framebuffer_limits,
+                                    framed,
+                                    active_stage,
+                                    &mut last_resize_target,
+                                    status,
+                                )
+                                .await?;
                                 None
                             }
                             _ => unreachable!("backend validates command kind before admission"),
@@ -2118,14 +2158,20 @@ where
 async fn handle_admitted_resize<S>(
     width: u32,
     height: u32,
+    framebuffer_limits: RdpFramebufferLimits,
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     last_resize_target: &mut (u32, u32),
+    status: &Arc<Mutex<SessionStatus>>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
 {
     use ironrdp_tokio::FramedWrite as _;
+    if validate_resize_dimensions(width, height, framebuffer_limits).is_err() {
+        set_status(status, SessionStatus::ResourceLimit);
+        return Err("RDP resize exceeds the configured framebuffer limit".to_owned());
+    }
     let requested = (width, height);
     if !is_new_resize_target(*last_resize_target, requested) {
         return Ok(());
@@ -2698,6 +2744,72 @@ mod tests {
             validate_framebuffer_size(0, 1, native),
             Err(RdpError::ResourceLimit)
         ));
+    }
+
+    #[test]
+    fn pixel_resize_dimensions_obey_browser_and_native_profiles() {
+        let browser = RdpFramebufferLimits::browser_surface();
+        let native = RdpFramebufferLimits::native_desktop();
+
+        assert!(validate_resize_dimensions(1920, 1080, browser).is_ok());
+        assert!(validate_resize_dimensions(1921, 1080, browser).is_err());
+        assert!(validate_resize_dimensions(1920, 1081, browser).is_err());
+        assert!(validate_resize_dimensions(0, 1080, browser).is_err());
+        assert!(validate_resize_dimensions(1920, 0, browser).is_err());
+        assert!(validate_resize_dimensions(3840, 2160, native).is_ok());
+        assert!(validate_resize_dimensions(3841, 2160, native).is_err());
+
+        let (browser_admission, _browser_consumer) = admission::channel();
+        assert_eq!(
+            try_admit_rdp_command(
+                &browser_admission,
+                cm_core::SessionCommand::ResizePixels {
+                    width: 1921,
+                    height: 1080,
+                },
+                browser,
+            ),
+            cm_core::AdmissionResult::ResourceLimit {
+                limit_bytes: max_framebuffer_bytes(browser),
+            }
+        );
+        assert_eq!(
+            try_admit_rdp_command(
+                &browser_admission,
+                cm_core::SessionCommand::ResizePixels {
+                    width: 1920,
+                    height: 1080,
+                },
+                browser,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        );
+
+        let (native_admission, _native_consumer) = admission::channel();
+        assert_eq!(
+            try_admit_rdp_command(
+                &native_admission,
+                cm_core::SessionCommand::ResizePixels {
+                    width: 3840,
+                    height: 2160,
+                },
+                native,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        );
+        assert_eq!(
+            try_admit_rdp_command(
+                &native_admission,
+                cm_core::SessionCommand::ResizePixels {
+                    width: 3841,
+                    height: 2160,
+                },
+                native,
+            ),
+            cm_core::AdmissionResult::ResourceLimit {
+                limit_bytes: max_framebuffer_bytes(native),
+            }
+        );
     }
 
     #[test]
