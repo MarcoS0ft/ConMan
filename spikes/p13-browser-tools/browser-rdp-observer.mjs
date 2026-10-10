@@ -399,7 +399,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'mutate'
           && envelope.command.operation?.type === 'upsert_connection') {
           const operation = envelope.command.operation, c = operation.value;
-          if ((c?.id === connectionId || c?.id === '') && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
+          if ((c?.id === connectionId || c?.id === '0') && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
             const hostMatched = c.settings.value?.port === 3389 && ['win11-target', '10.200.0.103'].includes(String(c.settings.value?.host).toLowerCase());
             const source = c.credential_source;
             const usesCredential = source?.kind === 'object' && source.value === credentialId;
