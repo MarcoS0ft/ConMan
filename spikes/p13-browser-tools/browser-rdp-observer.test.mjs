@@ -49,6 +49,13 @@ function notify(observer, { id = transferId, frame = '1', base = null, epochValu
 function acknowledge(observer, sequence = 0, id = transferId) {
   const bytes = Buffer.alloc(60); bytes.write('CMW2'); bytes[4] = 9; bytes[5] = 4; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); observer.pushBinary('out', bytes);
 }
+function issueCertificateChallenge(observer, { id = '99999999-9999-4999-8999-999999999999', session = sessionId, generation = '1' } = {}) {
+  observer.pushText('in', textRecord({ notification: { type: 'challenge_issued', challenge: { challenge_id: id, session_id: session, session_generation: generation, kind: { type: 'rdp_certificate' } } } }));
+}
+function respondToChallenge(observer, { challengeId = '99999999-9999-4999-8999-999999999999', requestId = 'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaab', session = sessionId, generation = '1', accepted = false } = {}) {
+  observer.pushText('out', textRecord({ request_id: requestId, session_id: session, session_generation: generation, command: { type: 'respond_challenge', challenge_id: challengeId, response: { type: accepted ? 'accept_rdp_certificate' : 'reject_rdp_certificate' } } }));
+  return requestId;
+}
 
 test('RDP observer correlates actual notification, complete keyframe, and ACK', () => {
   const observer = prepareObserver();
@@ -141,4 +148,69 @@ test('RDP profile proof rejects a different credential reference and non-Keep se
 test('observer requires explicit positive IDs', () => {
   assert.throws(() => createRdpObserver(), /positive connectionId and credentialId/);
   assert.throws(() => createRdpObserver({ connectionId: '0', credentialId }), /positive connectionId and credentialId/);
+});
+
+test('typed failed session status requires the exact session identity and does not imply close', () => {
+  const observer = prepareObserver();
+  const wrongGeneration = textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '2', status: { type: 'failed', reason: 'setup' } } });
+  const wrongSession = textRecord({ notification: { type: 'session_changed', session_id: gatewayEpoch, session_generation: '1', status: { type: 'failed', reason: 'setup' } } });
+  observer.pushText('in', wrongGeneration);
+  observer.pushText('in', wrongSession);
+  assert.deepEqual(observer.session(`${sessionId}/1`), { sessionId, generation: '1', connectionId, connected: false, failed: false, failureReason: null, closed: false });
+  observer.pushText('in', textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'trust_rejected' } } }));
+  assert.equal(observer.hasFailedSession(`${sessionId}/1`), true);
+  assert.equal(observer.session(`${sessionId}/1`)?.failureReason, 'trust_rejected');
+  assert.equal(observer.session(`${sessionId}/1`)?.closed, false);
+});
+
+test('SessionFailed marks failure while only its correlated close result marks closed', () => {
+  const observer = prepareObserver();
+  observer.pushText('in', textRecord({ notification: { type: 'session_failed', session_id: sessionId, session_generation: '1', reason: 'trust_rejected' } }));
+  assert.equal(observer.hasFailedSession(`${sessionId}/1`), true);
+  assert.equal(observer.session(`${sessionId}/1`)?.closed, false);
+  const closeRequest = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', textRecord({ request_id: closeRequest, command: { type: 'close_session', session_id: sessionId, session_generation: '1' } }));
+  observer.pushText('in', textRecord({ request_id: closeRequest, result: { type: 'session_closed' } }));
+  assert.equal(observer.session(`${sessionId}/1`)?.failed, true);
+  assert.equal(observer.session(`${sessionId}/1`)?.closed, true);
+});
+
+test('certificate decision counts only after the exact session challenge gets ChallengeResponded', () => {
+  const observer = prepareObserver(); issueCertificateChallenge(observer);
+  const requestId = respondToChallenge(observer);
+  assert.equal(observer.counts.challengeRejected, 0);
+  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'challenge_responded' } }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.counts.challengeRejected, 1);
+
+  issueCertificateChallenge(observer, { id: 'aaaaaaaa-cccc-4aaa-8aaa-aaaaaaaaaaac' });
+  const acceptId = 'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaac';
+  respondToChallenge(observer, { challengeId: 'aaaaaaaa-cccc-4aaa-8aaa-aaaaaaaaaaac', requestId: acceptId, accepted: true });
+  assert.equal(observer.counts.challengeAccepted, 0);
+  observer.pushText('in', textRecord({ request_id: acceptId, result: { type: 'challenge_responded' } }));
+  assert.equal(observer.counts.challengeAccepted, 1);
+});
+
+test('certificate decision with wrong session or generation fails closed without counting', () => {
+  for (const mismatch of [{ session: gatewayEpoch, generation: '1' }, { session: sessionId, generation: '2' }]) {
+    const observer = prepareObserver(); issueCertificateChallenge(observer);
+    respondToChallenge(observer, mismatch);
+    assert.match(observer.error, /challenge response request identity/);
+    assert.equal(observer.counts.challengeRejected, 0);
+    assert.equal(observer.counts.challengeAccepted, 0);
+  }
+});
+
+test('challenge errors and missing results never count as resolved certificate decisions', () => {
+  const errorObserver = prepareObserver(); issueCertificateChallenge(errorObserver);
+  const errorId = respondToChallenge(errorObserver);
+  errorObserver.pushText('in', textRecord({ request_id: errorId, error: { code: 'validation_failed' } }));
+  assert.match(errorObserver.error, /lacked its exact correlated ChallengeResponded/);
+  assert.equal(errorObserver.counts.challengeRejected, 0);
+
+  const missingObserver = prepareObserver(); issueCertificateChallenge(missingObserver);
+  const missingId = respondToChallenge(missingObserver);
+  missingObserver.pushText('in', textRecord({ request_id: missingId, notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'setup' } } }));
+  assert.match(missingObserver.error, /lacked its exact correlated ChallengeResponded/);
+  assert.equal(missingObserver.counts.challengeRejected, 0);
 });

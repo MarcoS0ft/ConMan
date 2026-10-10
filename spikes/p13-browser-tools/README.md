@@ -126,7 +126,12 @@ The action file must be measured from the current package screenshot at
 `profile-name` actions, the `wait-for` conditions listed in the harness, one
 measured edit-profile path followed by three trusted double-clicks on the
 actual saved profile row, and
-explicit trusted clicks to reject then accept the certificate. Between
+explicit trusted clicks to reject then accept the certificate. After rejecting
+the first certificate, explicitly close that failed session tab and wait for
+the correlated `SessionClosed` reply for the exact first session identity. Keep
+the bounded 1500 ms actor-reap pause after that reply and before the second
+double-click; a delay alone does not prove the backend released the session.
+Between
 `rdp-before-input` and `delta-acked`, include at least one visible-canvas
 pointer action and a keyboard action. The after-input screenshot must differ
 from the pre-input screenshot; the evidence also records admitted pointer/key

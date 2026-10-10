@@ -15,6 +15,7 @@ function flow() {
     { type: 'wait-for', condition: 'first-certificate', timeoutMs: 10000 },
     { type: 'screenshot', name: 'certificate-reject' }, { type: 'click', x: 500, y: 400 },
     { type: 'wait-for', condition: 'first-trust-rejected', timeoutMs: 10000 },
+    { type: 'click', x: 760, y: 30 }, { type: 'wait-for', condition: 'first-session-closed', timeoutMs: 10000 }, { type: 'wait', ms: 1500 },
     { type: 'click', x: 100, y: 100, clickCount: 2 },
     { type: 'wait-for', condition: 'second-session-opened', timeoutMs: 10000 },
     { type: 'wait-for', condition: 'second-certificate', timeoutMs: 10000 },
@@ -48,6 +49,22 @@ test('right-click double-click is invalid and cannot open a saved RDP session', 
   const actions = flow();
   actions[10].button = 'right'; actions[10].clickCount = 2;
   assert.throws(() => actionsFrom(JSON.stringify(actions)), /invalid action/);
+});
+
+test('RDP retry requires exact first-session close and bounded actor-reap pause before second open', () => {
+  const actions = flow();
+  const closeWait = actions.findIndex((a) => a.type === 'wait-for' && a.condition === 'first-session-closed');
+  assert.ok(closeWait > 0);
+  const noClose = flow().filter((a) => !(a.type === 'wait-for' && a.condition === 'first-session-closed'));
+  assert.throws(() => actionsFrom(JSON.stringify(noClose)), /first-session-closed/);
+  const noPause = flow().filter((a) => !(a.type === 'wait' && a.ms === 1500));
+  assert.throws(() => actionsFrom(JSON.stringify(noPause)), /actor reap/);
+  const tooShort = flow(); tooShort[closeWait + 1].ms = 1000;
+  assert.throws(() => actionsFrom(JSON.stringify(tooShort)), /actor reap/);
+  const outOfOrder = flow(); outOfOrder.splice(closeWait, 1); outOfOrder.splice(outOfOrder.findIndex((a) => a.type === 'wait-for' && a.condition === 'second-session-opened'), 0, { type: 'wait-for', condition: 'first-session-closed', timeoutMs: 10000 });
+  assert.throws(() => actionsFrom(JSON.stringify(outOfOrder)), /actor reap/);
+  assert.equal(actions[closeWait - 1].type, 'click');
+  assert.equal(actions[closeWait + 1].ms, 1500);
 });
 
 test('driver requires explicit preseeded profile and credential IDs', () => {

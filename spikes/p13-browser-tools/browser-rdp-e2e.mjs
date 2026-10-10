@@ -53,7 +53,7 @@ function spkiPin(cert, host) {
 export function actionsFrom(text) {
   const actions = JSON.parse(text);
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > MAX_ACTIONS) throw new Error('actions file must have 1..128 steps');
-  const waitFor = new Set(['gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-certificate', 'first-trust-rejected', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked']);
+  const waitFor = new Set(['gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-certificate', 'first-trust-rejected', 'first-session-closed', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked']);
   for (const a of actions) {
     if (!a || typeof a !== 'object') throw new Error('invalid action');
     if (a.type === 'click' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && [1, 2].includes(a.clickCount ?? 1) && ['left', 'right'].includes(a.button ?? 'left') && !((a.button ?? 'left') === 'right' && (a.clickCount ?? 1) !== 1)) continue;
@@ -66,25 +66,27 @@ export function actionsFrom(text) {
     if (a.type === 'wait-for' && waitFor.has(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) continue;
     throw new Error('invalid action; see README for the RDP action file contract');
   }
-  const required = ['gateway-password', 'profile-name', 'gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-trust-rejected', 'first-certificate', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked'];
+  const required = ['gateway-password', 'profile-name', 'gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-trust-rejected', 'first-certificate', 'first-session-closed', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked'];
   const names = new Set(actions.filter((a) => a.type === 'wait-for').map((a) => a.condition));
   for (const condition of required.filter((x) => !['gateway-password', 'profile-name'].includes(x))) if (!names.has(condition)) throw new Error(`actions file must wait for ${condition}`);
   for (const type of ['gateway-password', 'profile-name']) if (!actions.some((a) => a.type === type)) throw new Error(`actions file must contain ${type}`);
   if (!actions.some((a) => a.type === 'screenshot' && a.name === 'certificate-reject') || !actions.some((a) => a.type === 'screenshot' && a.name === 'certificate-accept') || !actions.some((a) => a.type === 'screenshot' && a.name === 'rdp-before-input') || !actions.some((a) => a.type === 'screenshot' && a.name === 'rdp-after-input') || !actions.some((a) => a.type === 'screenshot' && a.name === 'rdp-reopened')) throw new Error('actions file must capture both certificate paths, pre/post input, and reopened desktop');
   const at = (type, nameOrCondition) => actions.findIndex((a) => a.type === type && (type === 'wait-for' ? a.condition === nameOrCondition : type === 'screenshot' ? a.name === nameOrCondition : true));
-  const rejectShot = at('screenshot', 'certificate-reject'), rejectWait = at('wait-for', 'first-trust-rejected');
+  const rejectShot = at('screenshot', 'certificate-reject'), rejectWait = at('wait-for', 'first-trust-rejected'), firstClosed = at('wait-for', 'first-session-closed');
   const secondChallenge = at('wait-for', 'second-certificate'), acceptShot = at('screenshot', 'certificate-accept'), connected = at('wait-for', 'session-connected');
   const keyframe = at('wait-for', 'keyframe-acked'), before = at('screenshot', 'rdp-before-input'), delta = at('wait-for', 'delta-acked'), after = at('screenshot', 'rdp-after-input');
   const closed = at('wait-for', 'session-closed'), reopened = at('wait-for', 'reopened-session'), reopenedFrame = at('wait-for', 'reopened-keyframe-acked'), reopenedShot = at('screenshot', 'rdp-reopened');
   const profileSaved = at('wait-for', 'profile-saved'), profileVisible = at('wait-for', 'profile-visible'), firstOpened = at('wait-for', 'first-session-opened'), firstCert = at('wait-for', 'first-certificate');
   const reopenedConnected = at('wait-for', 'reopened-connected');
   const secondOpened = at('wait-for', 'second-session-opened');
+  const reapPause = actions.findIndex((a, i) => i > firstClosed && a.type === 'wait' && a.ms >= 1500 && a.ms <= 5000);
   const gatewayPassword = at('gateway-password'), gatewayReady = at('wait-for', 'gateway-ready'), profileName = at('profile-name');
   const editActions = actions.slice(gatewayReady + 1, profileName);
   const profileSaveActions = actions.slice(profileName + 1, profileSaved);
   const rightMenuAt = editActions.findIndex((a) => a.type === 'click' && a.button === 'right');
   const leftEditAt = editActions.findIndex((a, i) => i > rightMenuAt && a.type === 'click' && (a.button ?? 'left') === 'left');
-  if (!(gatewayPassword < gatewayReady && actions.slice(gatewayPassword + 1, gatewayReady).some((a) => a.type === 'click') && gatewayReady < profileName && rightMenuAt >= 0 && leftEditAt > rightMenuAt && editActions.slice(leftEditAt + 1).some((a) => a.type === 'key' && a.key === 'CTRL+A') && profileName < profileSaved && profileSaveActions.some((a) => a.type === 'click' && (a.button ?? 'left') === 'left') && profileSaved < profileVisible && profileVisible < firstOpened && firstOpened < firstCert && firstCert < rejectShot && rejectShot < rejectWait && rejectWait < secondOpened && secondOpened < secondChallenge && secondChallenge < acceptShot && acceptShot < connected && connected < keyframe && keyframe < before && before < delta && delta < after && after < closed && closed < reopened && reopened < reopenedConnected && reopenedConnected < reopenedFrame && reopenedFrame < reopenedShot)) throw new Error('RDP action stages must use right-click + left Edit for profile metadata, then left double-clicks for session open');
+  if (!(gatewayPassword < gatewayReady && actions.slice(gatewayPassword + 1, gatewayReady).some((a) => a.type === 'click') && gatewayReady < profileName && rightMenuAt >= 0 && leftEditAt > rightMenuAt && editActions.slice(leftEditAt + 1).some((a) => a.type === 'key' && a.key === 'CTRL+A') && profileName < profileSaved && profileSaveActions.some((a) => a.type === 'click' && (a.button ?? 'left') === 'left') && profileSaved < profileVisible && profileVisible < firstOpened && firstOpened < firstCert && firstCert < rejectShot && rejectShot < rejectWait && rejectWait < firstClosed && firstClosed < reapPause && reapPause < secondOpened && secondOpened < secondChallenge && secondChallenge < acceptShot && acceptShot < connected && connected < keyframe && keyframe < before && before < delta && delta < after && after < closed && closed < reopened && reopened < reopenedConnected && reopenedConnected < reopenedFrame && reopenedFrame < reopenedShot)) throw new Error('RDP action stages must reject and close the first failed session, wait for actor reap, then use right-click + left Edit and left double-click session opens');
+  if (!actions.slice(rejectWait + 1, firstClosed).some((a) => a.type === 'click' && (a.button ?? 'left') === 'left')) throw new Error('The failed first session must be explicitly closed through the UI before its SessionClosed wait');
   const hasDoubleClick = (from, to) => actions.slice(from + 1, to).some((a) => a.type === 'click' && (a.clickCount ?? 1) === 2 && (a.button ?? 'left') === 'left');
   if (!hasDoubleClick(profileVisible, firstOpened) || !hasDoubleClick(rejectWait, secondOpened) || !hasDoubleClick(closed, reopened)) throw new Error('Each RDP session must open by double-clicking the saved profile row');
   if (!actions.slice(rejectShot + 1, rejectWait).some((a) => a.type === 'click') || !actions.slice(acceptShot + 1, connected).some((a) => a.type === 'click')) throw new Error('Certificate reject and accept must use explicit trusted UI clicks');
@@ -184,6 +186,7 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       case 'first-session-opened': return sessions.length >= 1 && first;
       case 'first-certificate': return first && observer.challengePending(first);
       case 'first-trust-rejected': return first && observer.hasFailedSession(first) && observer.challengeCount(first, false) > 0;
+      case 'first-session-closed': return first && observer.session(first)?.closed === true;
       case 'second-session-opened': return sessions.length >= 2 && accepted !== first;
       case 'second-certificate': return accepted && observer.challengePending(accepted);
       case 'session-connected': return accepted && observer.session(accepted)?.connected && observer.challengeCount(accepted, true) > 0;

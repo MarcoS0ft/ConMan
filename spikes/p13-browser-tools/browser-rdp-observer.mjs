@@ -104,6 +104,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const profileMutationRequests = new Map();
   const openRequests = new Map();
   const closeRequests = new Map();
+  const challengeRequests = new Map();
   const inputRequests = new Map();
   const inputEvidence = new Map();
   let wireOrdinal = 0;
@@ -199,15 +200,28 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'in' && item.type === 'session_changed') {
           const key = observeSession(item.session_id, item.session_generation);
           const prior = key && sessions.get(key);
-          if (prior && prior.connectionId === connectionId && item.status?.type === 'connected' && !prior.closed) { prior.connected = true; this.counts.connected++; }
+          if (prior && prior.connectionId === connectionId && item.status?.type === 'connected' && !prior.closed && !prior.failed && !prior.connected) { prior.connected = true; this.counts.connected++; }
+          if (prior && prior.connectionId === connectionId && item.status?.type === 'failed' && !prior.closed) {
+            prior.failed = true;
+            prior.failureReason = typeof item.status.reason === 'string' ? item.status.reason : null;
+          }
         }
         if (direction === 'in' && item.type === 'session_failed') {
           const key = observeSession(item.session_id, item.session_generation);
-          if (key && item.reason === 'trust_rejected') { const s = sessions.get(key); if (s) s.closed = true; }
+          const session = key && sessions.get(key);
+          if (session && session.connectionId === connectionId && typeof item.reason === 'string') {
+            session.failed = true;
+            session.failureReason = item.reason;
+          }
         }
         if (direction === 'out' && item.type === 'respond_challenge' && typeof item.challenge_id === 'string') {
           const challenge = challenges.get(item.challenge_id), response = item.response?.type;
-          if (challenge && !challenge.resolved && ['accept_rdp_certificate', 'reject_rdp_certificate'].includes(response)) { challenge.resolved = true; challenge.accepted = response === 'accept_rdp_certificate'; if (challenge.accepted) this.counts.challengeAccepted++; else this.counts.challengeRejected++; }
+          if (challenge && !challenge.resolved && ['accept_rdp_certificate', 'reject_rdp_certificate'].includes(response)) {
+            const requestId = envelope.request_id;
+            const requestSession = observeSession(envelope.session_id, envelope.session_generation);
+            if (!UUID_RE.test(requestId ?? '') || requestSession !== challenge.sessionKey || challengeRequests.size >= 16 || challengeRequests.has(requestId)) return fail('RDP challenge response request identity or bound invalid');
+            challengeRequests.set(requestId, { challengeId: item.challenge_id, sessionKey: challenge.sessionKey, accepted: response === 'accept_rdp_certificate' });
+          }
         }
         if (direction === 'out' && item.type === 'close_session' && typeof item.session_id === 'string') {
           const key = observeSession(item.session_id, item.session_generation);
@@ -237,6 +251,16 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         for (const child of Object.values(item)) if (child && typeof child === 'object') visit(child);
         };
         visit(envelope);
+        if (direction === 'in' && typeof envelope.request_id === 'string' && challengeRequests.has(envelope.request_id)) {
+          const request = challengeRequests.get(envelope.request_id);
+          challengeRequests.delete(envelope.request_id);
+          const challenge = challenges.get(request.challengeId);
+          const responseSession = envelope.session_id === undefined ? request.sessionKey : observeSession(envelope.session_id, envelope.session_generation);
+          if (responseSession !== request.sessionKey || !challenge || challenge.resolved || envelope.result?.type !== 'challenge_responded') return fail('RDP challenge response lacked its exact correlated ChallengeResponded result');
+          challenge.resolved = true;
+          challenge.accepted = request.accepted;
+          if (request.accepted) this.counts.challengeAccepted++; else this.counts.challengeRejected++;
+        }
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'mutate'
           && envelope.command.operation?.type === 'upsert_connection') {
           const operation = envelope.command.operation, c = operation.value;
@@ -272,7 +296,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           if (result?.type === 'session_opened' && result.value?.kind === 'rdp') {
             const v = result.value, key = observeSession(v.id, v.generation);
             if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
-            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', closed: false }); this.counts.sessionOpened++; }
+            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', failed: v.status?.type === 'failed', failureReason: v.status?.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, closed: false }); this.counts.sessionOpened++; }
           }
           openRequests.delete(envelope.request_id);
         }
@@ -357,7 +381,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     challengeCount(sessionKey, accepted) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey && c.resolved && c.accepted === accepted).length; },
     challengePending(sessionKey) { return [...challenges.values()].some((c) => c.sessionKey === sessionKey && !c.resolved); },
     challengeIssuedCount(sessionKey) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey).length; },
-    hasFailedSession(sessionKey) { return sessions.get(sessionKey)?.closed === true; },
+    hasFailedSession(sessionKey) { return sessions.get(sessionKey)?.failed === true; },
     latestFrame(sessionKey) { const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey); return frames.at(-1) ?? null; },
     inputSummary(sessionKey) { return { ...(inputEvidence.get(sessionKey) ?? { accepted: 0, pointer: 0, keyboard: 0 }) }; },
     latestAckedFrameAfterInputs(sessionKey, baselineSequence) { const record = inputEvidence.get(sessionKey); const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey && f.acked && !f.keyframe && BigInt(f.sequence) > BigInt(baselineSequence) && f.inputOrdinal >= (record?.accepted ?? 0)); return frames.at(-1) ?? null; },
