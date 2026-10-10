@@ -121,6 +121,24 @@ export function takeGatewayPassword(secrets) {
   return password;
 }
 
+export function trustedKeyEvents(key) {
+  const controlDown = { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', modifiers: 2, windowsVirtualKeyCode: 17 };
+  const controlUp = { type: 'keyUp', key: 'Control', code: 'ControlLeft', modifiers: 0, windowsVirtualKeyCode: 17 };
+  if (key === 'CTRL+A') return [
+    controlDown,
+    { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 },
+    { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 },
+    controlUp,
+  ];
+  if (key === 'CTRL+ESC') return [
+    controlDown,
+    { type: 'rawKeyDown', key: 'Escape', code: 'Escape', modifiers: 2, windowsVirtualKeyCode: 27 },
+    { type: 'keyUp', key: 'Escape', code: 'Escape', modifiers: 2, windowsVirtualKeyCode: 27 },
+    controlUp,
+  ];
+  return null;
+}
+
 export function isSlintImeInput({ activeTag, activeType, nextSiblingIsCanvas, inputAutocapitalize, inputPosition, inputZIndex, inputOpacity, inputVisibility }) {
   return activeTag === 'input' && activeType === null && nextSiblingIsCanvas === true && inputAutocapitalize === 'none' && inputPosition === 'absolute' && inputZIndex === '-1' && inputOpacity === '0' && inputVisibility === 'visible';
 }
@@ -234,15 +252,9 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       }
       if (a.key === 'CTRL+A') {
         if (profileEditActive && !profileSaved && !observer.profileCommitted) profileSelectAllUsed = true;
-        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
+        for (const event of trustedKeyEvents(a.key)) await cdp.send('Input.dispatchKeyEvent', event);
       } else if (a.key === 'CTRL+ESC') {
-        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', modifiers: 2, windowsVirtualKeyCode: 27 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', modifiers: 2 });
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft' });
+        for (const event of trustedKeyEvents(a.key)) await cdp.send('Input.dispatchKeyEvent', event);
       } else { const key = { ENTER: 'Enter', TAB: 'Tab', ESCAPE: 'Escape', BACKSPACE: 'Backspace' }[a.key]; const code = { Enter: 'Enter', Tab: 'Tab', Escape: 'Escape', Backspace: 'Backspace' }[key]; await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ENTER: 13, TAB: 9, ESCAPE: 27, BACKSPACE: 8 }[a.key] }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code }); }
     } else if (a.type === 'wait') await delay(a.ms);
     else if (a.type === 'wait-for') {

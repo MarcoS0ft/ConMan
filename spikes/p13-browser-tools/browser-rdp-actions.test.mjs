@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, isSlintImeInput, keyboardFocusAllowed, parseArgs, takeGatewayPassword, waitFor } from './browser-rdp-e2e.mjs';
+import { actionsFrom, isSlintImeInput, keyboardFocusAllowed, parseArgs, takeGatewayPassword, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
 
 function flow() {
   return [
@@ -105,6 +105,24 @@ test('RDP keyboard actions remain restricted to the visible focused canvas', () 
   assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true }), true);
   assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true, documentFocused: false }), false);
   assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true, visibility: 'hidden' }), false);
+});
+
+test('trusted Ctrl chords preserve modifier state and explicit virtual-key transitions', () => {
+  const controlA = trustedKeyEvents('CTRL+A');
+  assert.deepEqual(controlA.map(({ key, type, modifiers, windowsVirtualKeyCode }) => ({ key, type, modifiers, windowsVirtualKeyCode })), [
+    { key: 'Control', type: 'rawKeyDown', modifiers: 2, windowsVirtualKeyCode: 17 },
+    { key: 'a', type: 'rawKeyDown', modifiers: 2, windowsVirtualKeyCode: 65 },
+    { key: 'a', type: 'keyUp', modifiers: 2, windowsVirtualKeyCode: 65 },
+    { key: 'Control', type: 'keyUp', modifiers: 0, windowsVirtualKeyCode: 17 },
+  ]);
+  const controlEscape = trustedKeyEvents('CTRL+ESC');
+  assert.deepEqual(controlEscape.map(({ key, type, modifiers, windowsVirtualKeyCode }) => ({ key, type, modifiers, windowsVirtualKeyCode })), [
+    { key: 'Control', type: 'rawKeyDown', modifiers: 2, windowsVirtualKeyCode: 17 },
+    { key: 'Escape', type: 'rawKeyDown', modifiers: 2, windowsVirtualKeyCode: 27 },
+    { key: 'Escape', type: 'keyUp', modifiers: 2, windowsVirtualKeyCode: 27 },
+    { key: 'Control', type: 'keyUp', modifiers: 0, windowsVirtualKeyCode: 17 },
+  ]);
+  assert.equal(trustedKeyEvents('ENTER'), null);
 });
 
 test('driver readiness wait awaits asynchronous page predicates', async () => {
