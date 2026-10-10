@@ -10,6 +10,9 @@ cm-core = { path = "../cm-core" }
 cm-platform = { path = "../cm-platform" }
 cm-session = { path = "../cm-session", default-features = false }
 cm-storage = { path = "../cm-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 cm-session = { path = "../cm-session", features = ["engine-libghostty"] }

@@ -13,16 +13,26 @@ use cm_core::application::{
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
-    ConnectionSettings, Credential, CredentialKind, CredentialPurpose, CredentialSource,
-    DEFAULT_TERMINAL_FONT_FAMILY, DestinationError, DomainError, Group, GroupId, RepositoryError,
-    SessionCommand, SessionDestinationAuthorizer, SessionProvider, SessionStatus, SettingKey,
-    SettingsService, SshAuthMethod, SshSettings, TerminalOptions, WorkspaceResultOverhead,
+    ConnectionSettings, Credential, CredentialError, CredentialKind, CredentialPurpose,
+    CredentialSource, DEFAULT_TERMINAL_FONT_FAMILY, DestinationError, DomainError, Group, GroupId,
+    RepositoryError, SessionCommand, SessionDestinationAuthorizer, SessionProvider, SessionStatus,
+    SettingKey, SettingsService, SshAuthMethod, SshSettings, TerminalOptions,
+    WorkspaceResultOverhead,
 };
 use cm_session::{
     ChallengeClock, ChallengeIdAllocator, ChallengeRouterError, SessionActor, SessionActorError,
     SessionActorEvent, SessionActorSurface, SessionKey,
 };
-use cm_storage::{SqliteRepository, WorkspaceSnapshotError};
+use cm_storage::{
+    SecretCommitError, SecretMutationRepository, SecretMutationTransaction, SqliteRepository,
+    WorkspaceSnapshotError,
+};
+
+mod secret_mutations;
+pub use secret_mutations::{
+    CredentialAccessInitError, PreparedCredentialAccess, SecretMutationCapability,
+    prepare_credential_access_guard,
+};
 
 use crate::{BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation};
 
@@ -50,6 +60,8 @@ struct WorkspaceCommandBackend {
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
     outcomes: VecDeque<RetainedOutcome>,
+    secret_access: PreparedCredentialAccess,
+    secret_coordinator: Option<secret_mutations::SecretCoordinator>,
 }
 
 /// Required native session adapters. The gateway supplies an authorizer that
@@ -81,11 +93,13 @@ pub fn prepare_workspace_backend(
     repository: SqliteRepository,
     config: Arc<dyn AppConfigStore>,
     dependencies: WorkspaceBackendDependencies,
+    prepared_access: PreparedCredentialAccess,
 ) -> Result<Box<dyn NativeCommandBackend>, BackendInitError> {
     Ok(Box::new(WorkspaceCommandBackend::prepare(
         repository,
         config,
         dependencies,
+        prepared_access,
     )?))
 }
 
@@ -93,8 +107,10 @@ impl WorkspaceCommandBackend {
     fn prepare(
         repository: SqliteRepository,
         config: Arc<dyn AppConfigStore>,
-        dependencies: WorkspaceBackendDependencies,
+        mut dependencies: WorkspaceBackendDependencies,
+        prepared_access: PreparedCredentialAccess,
     ) -> Result<Self, BackendInitError> {
+        dependencies.credentials = prepared_access.guarded_store();
         let settings = SettingsService::new(config.as_ref())
             .load()
             .map_err(|_| BackendInitError::new("failed to load portable preferences"))?;
@@ -123,7 +139,415 @@ impl WorkspaceCommandBackend {
             preferences,
             revision: WorkspaceRevision(0),
             outcomes,
+            secret_coordinator: prepared_access.coordinator(),
+            secret_access: prepared_access,
         })
+    }
+}
+
+enum CoordinatedFailure {
+    Ordinary(AppError),
+    Partial {
+        id: cm_core::CredentialId,
+        metadata_committed: bool,
+        changed: bool,
+    },
+}
+
+fn coordinate_password_upsert(
+    repository: &SqliteRepository,
+    coordinator: &secret_mutations::SecretCoordinator,
+    value: Credential,
+    change: cm_core::application::SecretChange,
+) -> Result<(cm_core::CredentialId, bool), CoordinatedFailure> {
+    let creating = value.id.is_unsaved();
+    let mut tx = repository
+        .begin_secret_mutation()
+        .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
+    let mut metadata_unchanged = false;
+    if !creating {
+        let current = match tx.get_credential(value.id) {
+            Ok(current) => current,
+            Err(_) => {
+                let rolled_back = tx.rollback().is_ok();
+                if !rolled_back {
+                    coordinator.mark_degraded(value.id, true);
+                    return Err(CoordinatedFailure::Partial {
+                        id: value.id,
+                        metadata_committed: true,
+                        changed: true,
+                    });
+                }
+                return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+            }
+        };
+        if current
+            .as_ref()
+            .is_none_or(|credential| credential.kind != CredentialKind::Password)
+        {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded(value.id, true);
+                return Err(CoordinatedFailure::Partial {
+                    id: value.id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(AppError::NotFound));
+        }
+        metadata_unchanged = current.as_ref() == Some(&value);
+    }
+    let id = match tx.upsert_credential(&value) {
+        Ok(id) => id,
+        Err(error) => {
+            let rollback = tx.rollback();
+            if rollback.is_err() {
+                if !creating {
+                    coordinator.mark_degraded(value.id, true);
+                    return Err(CoordinatedFailure::Partial {
+                        id: value.id,
+                        metadata_committed: true,
+                        changed: true,
+                    });
+                }
+                return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+            }
+            return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
+        }
+    };
+    run_password_transaction(
+        coordinator,
+        tx,
+        id,
+        change,
+        false,
+        creating,
+        metadata_unchanged,
+    )
+    .map(|changed| (id, changed))
+}
+
+fn coordinate_password_delete(
+    repository: &SqliteRepository,
+    coordinator: &secret_mutations::SecretCoordinator,
+    id: cm_core::CredentialId,
+) -> Result<(), CoordinatedFailure> {
+    let mut tx = repository
+        .begin_secret_mutation()
+        .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
+    let current = match tx.get_credential(id) {
+        Ok(current) => current,
+        Err(_) => {
+            let rolled_back = tx.rollback().is_ok();
+            if !rolled_back {
+                coordinator.mark_degraded(id, true);
+                return Err(CoordinatedFailure::Partial {
+                    id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+        }
+    };
+    if current
+        .as_ref()
+        .is_none_or(|credential| credential.kind != CredentialKind::Password)
+    {
+        if tx.rollback().is_err() {
+            coordinator.mark_degraded(id, true);
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        return Err(CoordinatedFailure::Ordinary(AppError::NotFound));
+    }
+    if let Err(error) = tx.delete_credential(id) {
+        let rollback = tx.rollback();
+        if rollback.is_err() {
+            coordinator.mark_degraded(id, true);
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
+    }
+    run_password_transaction(
+        coordinator,
+        tx,
+        id,
+        cm_core::application::SecretChange::Clear,
+        true,
+        false,
+        false,
+    )
+    .map(|_| ())
+}
+
+fn coordinate_unresolved_cleanup(
+    repository: &SqliteRepository,
+    coordinator: &secret_mutations::SecretCoordinator,
+    id: cm_core::CredentialId,
+) -> Result<(), CoordinatedFailure> {
+    let tx = repository
+        .begin_secret_mutation()
+        .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
+    run_password_transaction(
+        coordinator,
+        tx,
+        id,
+        cm_core::application::SecretChange::Clear,
+        false,
+        false,
+        false,
+    )
+    .map(|_| ())
+}
+
+fn run_password_transaction(
+    coordinator: &secret_mutations::SecretCoordinator,
+    tx: Box<dyn SecretMutationTransaction + '_>,
+    id: cm_core::CredentialId,
+    change: cm_core::application::SecretChange,
+    delete_metadata: bool,
+    creating: bool,
+    metadata_unchanged: bool,
+) -> Result<bool, CoordinatedFailure> {
+    use cm_core::application::SecretChange;
+    let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+    let unresolved = coordinator.degraded();
+    if unresolved.is_some_and(|(degraded_id, _)| degraded_id != id) {
+        if tx.rollback().is_err() {
+            let (degraded_id, _) = unresolved.expect("checked unresolved record");
+            coordinator.mark_degraded(degraded_id, true);
+            return Err(CoordinatedFailure::Partial {
+                id: degraded_id,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        let (degraded_id, metadata_committed) = unresolved.expect("checked unresolved record");
+        return Err(CoordinatedFailure::Partial {
+            id: degraded_id,
+            metadata_committed,
+            changed: false,
+        });
+    }
+    let reconciling = unresolved.is_some();
+    let prior = match coordinator.raw_store().get(&key) {
+        Ok(value)
+            if value.as_ref().is_none_or(|secret| {
+                secret.expose().len() <= secret_mutations::MAX_SECRET_BYTES
+            }) =>
+        {
+            value
+        }
+        _ => {
+            let rollback = tx.rollback();
+            if rollback.is_err() {
+                coordinator.mark_degraded(id, true);
+                return Err(CoordinatedFailure::Partial {
+                    id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            if reconciling {
+                return Err(CoordinatedFailure::Partial {
+                    id,
+                    metadata_committed: unresolved.unwrap().1,
+                    changed: false,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(
+                AppError::SecretStoreUnavailable,
+            ));
+        }
+    };
+    if matches!(&change, SecretChange::Replace(secret) if secret.expose().len() > secret_mutations::MAX_SECRET_BYTES)
+    {
+        if tx.rollback().is_err() {
+            coordinator.mark_degraded(id, true);
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        if reconciling {
+            let metadata_committed = unresolved.expect("reconciliation record").1;
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed,
+                changed: false,
+            });
+        }
+        return Err(CoordinatedFailure::Ordinary(AppError::ResourceLimit));
+    }
+    if metadata_unchanged {
+        let same_secret = match &change {
+            SecretChange::Replace(secret) => prior
+                .as_ref()
+                .is_some_and(|stored| stored.expose() == secret.expose()),
+            SecretChange::Clear => prior.is_none(),
+            SecretChange::Keep => true,
+        };
+        if same_secret && !reconciling {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded(id, true);
+                return Err(CoordinatedFailure::Partial {
+                    id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Ok(false);
+        }
+    }
+    if !reconciling
+        && coordinator
+            .begin_entry(
+                id,
+                if creating {
+                    secret_mutations::Operation::Create
+                } else if delete_metadata {
+                    secret_mutations::Operation::Delete
+                } else if matches!(&change, SecretChange::Replace(_)) {
+                    secret_mutations::Operation::Replace
+                } else {
+                    secret_mutations::Operation::Clear
+                },
+                secret_mutations::SecretCoordinator::operation_id(),
+            )
+            .is_err()
+    {
+        let rollback = tx.rollback();
+        let metadata_committed = rollback.is_err();
+        coordinator.mark_degraded(id, metadata_committed);
+        return Err(CoordinatedFailure::Partial {
+            id,
+            metadata_committed,
+            changed: metadata_committed,
+        });
+    }
+    let keychain_result = match &change {
+        SecretChange::Replace(secret) => coordinator.raw_store().store(&key, secret),
+        SecretChange::Keep => Ok(()),
+        SecretChange::Clear => match coordinator.raw_store().delete(&key) {
+            Ok(()) | Err(CredentialError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    if keychain_result.is_err() {
+        let restored = coordinator
+            .compensate_uncertain(&key, prior.as_ref())
+            .is_ok();
+        let rolled_back = tx.rollback().is_ok();
+        if restored && rolled_back && !reconciling && coordinator.clear_journal().is_ok() {
+            return Err(CoordinatedFailure::Ordinary(AppError::SecretMutationFailed));
+        }
+        let metadata_committed = if rolled_back {
+            unresolved.is_some_and(|(_, committed)| committed)
+        } else {
+            true
+        };
+        coordinator.mark_degraded(id, metadata_committed);
+        return Err(CoordinatedFailure::Partial {
+            id,
+            metadata_committed,
+            changed: !restored || !rolled_back,
+        });
+    }
+    if !reconciling && coordinator.keychain_changed(id, false).is_err() {
+        let restored = coordinator.restore(&key, prior.as_ref()).is_ok();
+        let rolled_back = tx.rollback().is_ok();
+        if restored && rolled_back && coordinator.clear_journal().is_ok() {
+            return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+        }
+        let metadata_committed = !rolled_back;
+        coordinator.mark_degraded(id, metadata_committed);
+        return Err(CoordinatedFailure::Partial {
+            id,
+            metadata_committed,
+            changed: !restored || !rolled_back,
+        });
+    }
+    match tx.commit() {
+        Ok(()) => {}
+        Err(SecretCommitError::NotCommitted(_)) => {
+            let restored = coordinator.restore(&key, prior.as_ref()).is_ok();
+            if restored && !reconciling && coordinator.clear_journal().is_ok() {
+                return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+            }
+            // `NotCommitted` is the storage proof that its explicit rollback
+            // succeeded; only the prior unresolved record can contribute a
+            // committed hint during reconciliation.
+            let metadata_committed = unresolved.is_some_and(|(_, committed)| committed);
+            coordinator.mark_degraded(id, metadata_committed);
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed,
+                changed: !restored,
+            });
+        }
+        Err(SecretCommitError::Unknown) => {
+            coordinator.mark_degraded(id, true);
+            return Err(CoordinatedFailure::Partial {
+                id,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+    }
+    if !reconciling && coordinator.keychain_changed(id, true).is_err() {
+        coordinator.mark_degraded(id, true);
+        return Err(CoordinatedFailure::Partial {
+            id,
+            metadata_committed: true,
+            changed: true,
+        });
+    }
+    if coordinator.clear_journal().is_err() {
+        coordinator.mark_degraded(id, true);
+        return Err(CoordinatedFailure::Partial {
+            id,
+            metadata_committed: true,
+            changed: true,
+        });
+    }
+    coordinator.clear_degraded();
+    Ok(true)
+}
+
+fn partial_for_degraded(
+    coordinator: &secret_mutations::SecretCoordinator,
+    revision: WorkspaceRevision,
+) -> AppError {
+    let (id, committed) = coordinator
+        .degraded()
+        .unwrap_or((cm_core::CredentialId::UNSAVED, false));
+    partial_reconcile_error(id, committed, revision)
+}
+
+fn partial_reconcile_error(
+    id: cm_core::CredentialId,
+    metadata_committed: bool,
+    current_revision: WorkspaceRevision,
+) -> AppError {
+    AppError::PartialRequiresReconcile {
+        metadata_committed,
+        current_revision,
+        affected: vec![cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: CredentialPurpose::Password,
+        }]
+        .into_boxed_slice(),
+        affected_total: 1,
+        affected_truncated: false,
     }
 }
 
@@ -356,6 +780,19 @@ impl WorkspaceCommandBackend {
             .iter()
             .find(|connection| connection.id == connection_id)
             .ok_or(AppError::NotFound)?;
+        if let Some((degraded_id, metadata_committed)) = self
+            .secret_coordinator
+            .as_ref()
+            .and_then(|coordinator| coordinator.degraded())
+            && cm_core::resolve_effective_credential(connection, &snapshot.groups)
+                == Some(degraded_id)
+        {
+            return Err(partial_reconcile_error(
+                degraded_id,
+                metadata_committed,
+                self.revision,
+            ));
+        }
         if connection.kind == ConnectionKind::Rdp {
             return self.open_rdp_session(allocation, connection, &snapshot);
         }
@@ -750,7 +1187,13 @@ impl WorkspaceCommandBackend {
     }
 
     fn bootstrap(&self) -> Result<cm_core::application::BootstrapDto, AppError> {
-        let capabilities = vec![Capability::Ssh, Capability::Rdp];
+        let secret_mutations_available =
+            self.secret_access.secret_mutation_capability() == SecretMutationCapability::Available;
+        let mut capabilities = vec![Capability::Ssh, Capability::Rdp];
+        if secret_mutations_available {
+            capabilities.push(Capability::SecretStore);
+            capabilities.push(Capability::SavedCredentials);
+        }
         let sessions = Vec::new();
         let workspace = self.load_workspace(WorkspaceResultOverhead::Bootstrap {
             capabilities: &capabilities,
@@ -778,7 +1221,11 @@ impl WorkspaceCommandBackend {
                 },
                 max_import_bytes: 0,
                 max_clipboard_bytes: 0,
-                max_secret_bytes: 0,
+                max_secret_bytes: if secret_mutations_available {
+                    secret_mutations::MAX_SECRET_BYTES as u32
+                } else {
+                    0
+                },
             },
         })
     }
@@ -894,10 +1341,83 @@ impl WorkspaceCommandBackend {
                 secret_intent,
             } => self.upsert_credential(&snapshot, value, secret_intent),
             WorkspaceMutation::DeleteCredential { id } => {
-                if !snapshot.credentials.iter().any(|value| value.id == id) {
-                    return Err(AppError::NotFound);
+                let current = snapshot.credentials.iter().find(|value| value.id == id);
+                if current.is_none()
+                    && self
+                        .secret_coordinator
+                        .as_ref()
+                        .and_then(|coordinator| coordinator.unresolved_operation())
+                        .is_some_and(|(degraded_id, operation)| {
+                            degraded_id == id
+                                && matches!(
+                                    operation,
+                                    secret_mutations::Operation::Create
+                                        | secret_mutations::Operation::Delete
+                                )
+                        })
+                {
+                    let Some(coordinator) = self.secret_coordinator.clone() else {
+                        unreachable!()
+                    };
+                    self.ensure_revision_room()?;
+                    match coordinate_unresolved_cleanup(&self.repository, &coordinator, id) {
+                        Ok(()) => {
+                            self.bump_revision();
+                            Ok((MutationResult::Deleted, true))
+                        }
+                        Err(CoordinatedFailure::Ordinary(error)) => Err(error),
+                        Err(CoordinatedFailure::Partial {
+                            id,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error(
+                                id,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
+                    }
+                } else {
+                    let current = current.ok_or(AppError::NotFound)?;
+                    if current.kind != CredentialKind::Password {
+                        return Err(unavailable(Capability::SecretStore));
+                    }
+                    let Some(coordinator) = self.secret_coordinator.clone() else {
+                        return Err(unavailable(Capability::SecretStore));
+                    };
+                    if coordinator
+                        .degraded()
+                        .is_some_and(|(degraded_id, _)| degraded_id != id)
+                    {
+                        return Err(partial_for_degraded(&coordinator, self.revision));
+                    }
+                    self.ensure_revision_room()?;
+                    match coordinate_password_delete(&self.repository, &coordinator, id) {
+                        Ok(()) => {
+                            self.bump_revision();
+                            Ok((MutationResult::Deleted, true))
+                        }
+                        Err(CoordinatedFailure::Ordinary(error)) => Err(error),
+                        Err(CoordinatedFailure::Partial {
+                            id,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error(
+                                id,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
+                    }
                 }
-                Err(unavailable(Capability::SecretStore))
             }
             WorkspaceMutation::UpsertCredentialFolder { value } => {
                 if value.parent_id.is_some_and(|parent| {
@@ -1139,7 +1659,59 @@ impl WorkspaceCommandBackend {
             Some(_) => false,
         };
         if !metadata_only {
-            return Err(unavailable(Capability::SecretStore));
+            if value.kind != CredentialKind::Password {
+                return Err(unavailable(Capability::SecretStore));
+            }
+            let Some(coordinator) = self.secret_coordinator.clone() else {
+                return Err(unavailable(Capability::SecretStore));
+            };
+            if coordinator.degraded().is_some_and(|(id, _)| id != value.id) {
+                return Err(partial_for_degraded(&coordinator, self.revision));
+            }
+            if coordinator
+                .unresolved_operation()
+                .is_some_and(|(id, operation)| {
+                    id == value.id && operation == secret_mutations::Operation::Create
+                })
+            {
+                return Err(partial_for_degraded(&coordinator, self.revision));
+            }
+            self.ensure_revision_room()?;
+            return match coordinate_password_upsert(
+                &self.repository,
+                &coordinator,
+                value,
+                secret_intent.password,
+            ) {
+                Ok((id, changed)) => {
+                    if changed {
+                        self.bump_revision();
+                    }
+                    Ok((MutationResult::CredentialId(id), changed))
+                }
+                Err(CoordinatedFailure::Ordinary(error)) => Err(error),
+                Err(CoordinatedFailure::Partial {
+                    id,
+                    metadata_committed,
+                    changed,
+                }) => {
+                    if changed {
+                        self.bump_revision();
+                    }
+                    Err(partial_reconcile_error(
+                        id,
+                        metadata_committed,
+                        self.revision,
+                    ))
+                }
+            };
+        }
+        if let Some(coordinator) = self.secret_coordinator.as_ref()
+            && let Some((degraded_id, _)) = coordinator.degraded()
+            && !value.id.is_unsaved()
+            && value.id == degraded_id
+        {
+            return Err(partial_for_degraded(coordinator, self.revision));
         }
         if existing.is_some_and(|current| current == &value) {
             return Ok((MutationResult::CredentialId(value.id), false));
@@ -1547,15 +2119,76 @@ mod tests {
     }
 
     struct TestCredentialStore {
-        password: Option<Vec<u8>>,
+        password: std::sync::Mutex<Option<Vec<u8>>>,
         password_purpose_requested: Option<Arc<AtomicBool>>,
+    }
+
+    #[derive(Default)]
+    struct FaultCredentialStore {
+        values: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        store_calls: AtomicUsize,
+        fail_through: AtomicUsize,
+        fail_delete: AtomicBool,
+    }
+
+    impl cm_core::CredentialStore for FaultCredentialStore {
+        fn store(
+            &self,
+            key: &cm_core::CredentialRef,
+            secret: &cm_core::Secret,
+        ) -> Result<(), cm_core::CredentialError> {
+            let call = self.store_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.values
+                .lock()
+                .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
+                .insert(key.account().to_owned(), secret.expose().to_vec());
+            if call <= self.fail_through.load(Ordering::SeqCst) {
+                Err(cm_core::CredentialError::Backend(
+                    "injected store failure".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn get(
+            &self,
+            key: &cm_core::CredentialRef,
+        ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            Ok(self
+                .values
+                .lock()
+                .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
+                .get(key.account())
+                .map(|value| cm_core::Secret::new(value.clone())))
+        }
+
+        fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            self.values
+                .lock()
+                .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
+                .remove(key.account());
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(cm_core::CredentialError::Backend(
+                    "injected delete failure".into(),
+                ));
+            }
+            Ok(())
+        }
     }
 
     impl std::fmt::Debug for TestCredentialStore {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter
                 .debug_struct("TestCredentialStore")
-                .field("password", &self.password.as_ref().map(|_| "<test secret>"))
+                .field(
+                    "password",
+                    &self
+                        .password
+                        .lock()
+                        .ok()
+                        .and_then(|value| value.as_ref().map(|_| "<test secret>")),
+                )
                 .finish()
         }
     }
@@ -1563,10 +2196,15 @@ mod tests {
     impl cm_core::CredentialStore for TestCredentialStore {
         fn store(
             &self,
-            _key: &cm_core::CredentialRef,
-            _secret: &cm_core::Secret,
+            key: &cm_core::CredentialRef,
+            secret: &cm_core::Secret,
         ) -> Result<(), cm_core::CredentialError> {
-            unreachable!("metadata tests do not write secrets")
+            if key.purpose_str() == Some(CredentialPurpose::Password.as_str()) {
+                *self.password.lock().map_err(|_| {
+                    cm_core::CredentialError::Backend("test store poisoned".into())
+                })? = Some(secret.expose().to_vec());
+            }
+            Ok(())
         }
 
         fn get(
@@ -1579,14 +2217,21 @@ mod tests {
                 }
                 return Ok(self
                     .password
+                    .lock()
+                    .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
                     .as_ref()
                     .map(|password| cm_core::Secret::new(password.clone())));
             }
             Ok(None)
         }
 
-        fn delete(&self, _key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
-            unreachable!("metadata tests do not delete secrets")
+        fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            if key.purpose_str() == Some(CredentialPurpose::Password.as_str()) {
+                *self.password.lock().map_err(|_| {
+                    cm_core::CredentialError::Backend("test store poisoned".into())
+                })? = None;
+            }
+            Ok(())
         }
     }
 
@@ -1772,7 +2417,7 @@ mod tests {
                 staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
             credentials: Arc::new(TestCredentialStore {
-                password: None,
+                password: std::sync::Mutex::new(None),
                 password_purpose_requested: None,
             }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
@@ -1827,7 +2472,7 @@ mod tests {
                 staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
             credentials: Arc::new(TestCredentialStore {
-                password,
+                password: std::sync::Mutex::new(password),
                 password_purpose_requested: Some(Arc::clone(&password_purpose_requested)),
             }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer {
@@ -1850,12 +2495,11 @@ mod tests {
         repository: SqliteRepository,
         config: Arc<TextConfigStore>,
     ) -> WorkspaceCommandBackend {
-        WorkspaceCommandBackend::prepare(
+        backend_with_dependencies(
             repository,
             config,
             test_dependencies(true, Arc::new(AtomicUsize::new(0))),
         )
-        .expect("prepare backend")
     }
 
     fn backend_with_dependencies(
@@ -1863,7 +2507,13 @@ mod tests {
         config: Arc<TextConfigStore>,
         dependencies: WorkspaceBackendDependencies,
     ) -> WorkspaceCommandBackend {
-        WorkspaceCommandBackend::prepare(repository, config, dependencies).expect("prepare backend")
+        let private = config_path().with_extension("workspace");
+        fs::create_dir_all(&private).expect("create test workspace directory");
+        let prepared =
+            prepare_credential_access_guard(Arc::clone(&dependencies.credentials), &private)
+                .expect("prepare credential guard");
+        WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared)
+            .expect("prepare backend")
     }
 
     fn backend() -> (WorkspaceCommandBackend, PathBuf, Arc<TextConfigStore>) {
@@ -2114,14 +2764,17 @@ mod tests {
             cm_session::RdpPointerPolicy::Disabled,
             cm_session::RdpFramebufferLimits::browser_surface(),
         ));
+        let prepared_access = prepare_credential_access_guard(credential_store.clone(), &key_dir)
+            .expect("prepare credential guard");
         let dependencies = WorkspaceBackendDependencies {
             session_provider: provider,
-            credentials: credential_store,
+            credentials: prepared_access.guarded_store(),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny: false }),
             challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
         };
-        let mut backend = prepare_workspace_backend(repository, config, dependencies)
-            .expect("prepare actual provider backend");
+        let mut backend =
+            prepare_workspace_backend(repository, config, dependencies, prepared_access)
+                .expect("prepare actual provider backend");
         let mut mailbox = ApplicationMailbox::default();
         let request_id = mailbox.accept(AppCommand::Bootstrap).unwrap();
         mailbox.take_command().unwrap();
@@ -2374,7 +3027,19 @@ mod tests {
             bootstrap.control,
             ApplicationControl::ControlledByThisApplication
         );
-        assert_eq!(bootstrap.capabilities, [Capability::Ssh, Capability::Rdp]);
+        assert_eq!(
+            bootstrap.capabilities,
+            [
+                Capability::Ssh,
+                Capability::Rdp,
+                Capability::SecretStore,
+                Capability::SavedCredentials,
+            ]
+        );
+        assert_eq!(
+            bootstrap.limits.max_secret_bytes,
+            secret_mutations::MAX_SECRET_BYTES as u32
+        );
         assert!(bootstrap.sessions.is_empty());
         assert_eq!(bootstrap.limits.max_sessions, 8);
         assert_eq!(bootstrap.limits.max_rdp_sessions, 1);
@@ -2402,6 +3067,32 @@ mod tests {
         assert_eq!(workspace.revision, WorkspaceRevision(0));
         assert!(workspace.connections.is_empty());
         remove_config(&path);
+    }
+
+    #[test]
+    fn bootstrap_secret_limit_is_zero_when_secret_mutations_are_unavailable() {
+        let config_path = config_path();
+        let config = config_store(&config_path, "theme=system\n");
+        let workspace = config_path.with_extension("unavailable-secret-workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut dependencies = test_dependencies(true, Arc::new(AtomicUsize::new(0)));
+        let prepared = secret_mutations::PreparedCredentialAccess::unavailable_for_test(
+            Arc::clone(&dependencies.credentials),
+        );
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared).unwrap();
+        let result = backend
+            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .unwrap();
+        let AppResult::Bootstrap(bootstrap) = result else {
+            panic!("expected bootstrap")
+        };
+        assert_eq!(bootstrap.capabilities, [Capability::Ssh, Capability::Rdp]);
+        assert_eq!(bootstrap.limits.max_secret_bytes, 0);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[test]
@@ -3106,31 +3797,35 @@ mod tests {
                 now[1],
                 0,
                 WorkspaceMutation::DeleteCredential { id: credential_id },
-            ),
-            Err(unavailable(Capability::SecretStore))
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            }
         );
         assert_eq!(
             mutate(
                 &mut backend,
                 now[2],
-                0,
+                1,
                 WorkspaceMutation::DeleteGroup { id: group_id },
             ),
             Err(unavailable(Capability::SecretStore))
         );
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
             .unwrap();
         assert_eq!(snapshot.connections.len(), 1);
         assert_eq!(snapshot.groups.len(), 2);
-        assert_eq!(snapshot.credentials.len(), 1);
+        assert!(snapshot.credentials.is_empty());
 
         assert_eq!(
             mutate(
                 &mut backend,
                 now[3],
-                0,
+                1,
                 WorkspaceMutation::DeleteGroup {
                     id: GroupId::new(999)
                 },
@@ -3287,10 +3982,11 @@ mod tests {
         remove_config(&path);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn credential_metadata_guard_allows_only_clear_new_or_keep_existing_metadata() {
         let (mut backend, path, _) = backend();
-        let ids = request_ids(5);
+        let ids = request_ids(7);
         let clear_password = CredentialSecretIntent {
             password: SecretChange::Clear,
             ssh_key: SecretChange::Clear,
@@ -3319,6 +4015,32 @@ mod tests {
             } => id,
             other => panic!("unexpected credential result: {other:?}"),
         };
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[6],
+                1,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "credential".to_owned(),
+                        kind: CredentialKind::Password,
+                        folder_id: None,
+                        username: None,
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Clear,
+                        ssh_key: SecretChange::Clear,
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::CredentialId(id),
+            }
+        );
         assert_eq!(
             mutate(
                 &mut backend,
@@ -3366,18 +4088,50 @@ mod tests {
                         ssh_passphrase: SecretChange::Clear,
                     },
                 },
-            ),
-            Err(unavailable(Capability::SecretStore))
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(3),
+                result: MutationResult::CredentialId(id),
+            }
+        );
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[5],
+                3,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "secret change".to_owned(),
+                        kind: CredentialKind::Password,
+                        folder_id: None,
+                        username: None,
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Replace(cm_core::Secret::from_string(
+                            "secret".to_owned(),
+                        )),
+                        ssh_key: SecretChange::Clear,
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(3),
+                result: MutationResult::CredentialId(id),
+            }
         );
         assert_eq!(
             mutate(
                 &mut backend,
                 ids[4],
-                2,
+                3,
                 WorkspaceMutation::UpsertCredential {
                     value: Credential {
                         id,
-                        name: "renamed".to_owned(),
+                        name: "secret change".to_owned(),
                         kind: CredentialKind::Password,
                         folder_id: None,
                         username: None,
@@ -3391,7 +4145,7 @@ mod tests {
             )
             .unwrap(),
             AppResult::MutationCommitted {
-                revision: WorkspaceRevision(2),
+                revision: WorkspaceRevision(3),
                 result: MutationResult::CredentialId(id),
             }
         );
@@ -3399,7 +4153,7 @@ mod tests {
             mutate(
                 &mut backend,
                 ids[3],
-                2,
+                3,
                 WorkspaceMutation::UpsertCredential {
                     value: Credential {
                         id: CredentialId::UNSAVED,
@@ -3422,11 +4176,439 @@ mod tests {
         assert!(matches!(
             query(&mut backend, ids[4]),
             MutationOutcome::Committed {
-                revision: WorkspaceRevision(2),
+                revision: WorkspaceRevision(3),
                 result: MutationResult::CredentialId(outcome_id),
             } if outcome_id == id
         ));
         remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uncertain_store_failure_compensates_or_keeps_durable_degraded_record() {
+        for (fail_through, expect_partial) in [(1, false), (2, true)] {
+            let config_path = config_path();
+            let config = config_store(&config_path, "theme=system\n");
+            let workspace = config_path.with_extension(format!("workspace-{fail_through}"));
+            fs::create_dir_all(&workspace).unwrap();
+            let repository = SqliteRepository::open_in_memory().unwrap();
+            let id = repository
+                .upsert_credential(&Credential {
+                    id: CredentialId::UNSAVED,
+                    name: "before".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                })
+                .unwrap();
+            let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+            let raw = Arc::new(FaultCredentialStore::default());
+            raw.values
+                .lock()
+                .unwrap()
+                .insert(key.account().to_owned(), b"old".to_vec());
+            raw.fail_through.store(fail_through, Ordering::SeqCst);
+            let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+            let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+            dependencies.credentials = prepared.guarded_store();
+            let mut backend =
+                WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared)
+                    .unwrap();
+            let request_id = request_ids(1)[0];
+            let result = mutate(
+                &mut backend,
+                request_id,
+                0,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "after".to_owned(),
+                        kind: CredentialKind::Password,
+                        folder_id: None,
+                        username: None,
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Replace(cm_core::Secret::new(b"new".to_vec())),
+                        ssh_key: SecretChange::Clear,
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            );
+            let snapshot = backend
+                .repository
+                .load_workspace_snapshot(backend.revision, WorkspaceResultOverhead::Workspace)
+                .unwrap();
+            assert_eq!(snapshot.credentials[0].name, "before");
+            assert_eq!(
+                raw.values.lock().unwrap().get(key.account()).unwrap(),
+                b"old"
+            );
+            if expect_partial {
+                assert!(matches!(
+                    result,
+                    Err(AppError::PartialRequiresReconcile {
+                        metadata_committed: false,
+                        current_revision: WorkspaceRevision(1),
+                        ..
+                    })
+                ));
+                assert_eq!(backend.revision, WorkspaceRevision(1));
+                assert!(matches!(
+                    backend.dependencies.credentials.get(&key),
+                    Err(cm_core::CredentialError::Degraded)
+                ));
+                let recovered = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+                assert_eq!(recovered.degraded_id(), Some((id, false)));
+            } else {
+                assert_eq!(result, Err(AppError::SecretMutationFailed));
+                assert_eq!(backend.revision, WorkspaceRevision(0));
+                assert!(
+                    backend
+                        .dependencies
+                        .credentials
+                        .get(&key)
+                        .unwrap()
+                        .is_some()
+                );
+                let recovered = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+                assert_eq!(recovered.degraded_id(), None);
+            }
+            let _ = fs::remove_file(config_path);
+            let _ = fs::remove_dir_all(workspace);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn committed_delete_with_failed_journal_clear_recovers_through_delete() {
+        let config_path = config_path();
+        let config = config_store(&config_path, "theme=system\n");
+        let workspace = config_path.with_extension("delete-recovery");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let id = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "to delete".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+        let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+        let raw = Arc::new(FaultCredentialStore::default());
+        raw.values
+            .lock()
+            .unwrap()
+            .insert(key.account().to_owned(), b"secret".to_vec());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        prepared.inject_journal_failure(5, 4);
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config.clone(), dependencies, prepared)
+                .unwrap();
+        let failed = mutate(
+            &mut backend,
+            request_ids(1)[0],
+            0,
+            WorkspaceMutation::DeleteCredential { id },
+        );
+        assert!(matches!(
+            failed,
+            Err(AppError::PartialRequiresReconcile { .. })
+        ));
+        assert!(
+            backend
+                .repository
+                .load_workspace_snapshot(backend.revision, WorkspaceResultOverhead::Workspace)
+                .unwrap()
+                .credentials
+                .iter()
+                .all(|value| value.id != id)
+        );
+        assert!(raw.values.lock().unwrap().get(key.account()).is_none());
+        drop(backend);
+
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        assert_eq!(prepared.degraded_id(), Some((id, true)));
+        assert!(
+            !workspace
+                .join(".conman")
+                .join("gateway-private")
+                .join("pending-secrets.json.tmp")
+                .exists()
+        );
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut recovered = WorkspaceCommandBackend::prepare(
+            SqliteRepository::open_in_memory().unwrap(),
+            config,
+            dependencies,
+            prepared,
+        )
+        .unwrap();
+        let journal_path = workspace
+            .join(".conman")
+            .join("gateway-private")
+            .join("pending-secrets.json");
+        let recovery_path = workspace
+            .join(".conman")
+            .join("gateway-private")
+            .join("pending-secrets.recovery.json");
+        let journal_before = fs::read(&journal_path).unwrap();
+        let recovery_before = fs::read(&recovery_path).unwrap();
+        let main_document: serde_json::Value = serde_json::from_slice(&journal_before).unwrap();
+        assert!(main_document["entry"].is_null());
+        let recovery_document: serde_json::Value =
+            serde_json::from_slice(&recovery_before).unwrap();
+        assert!(!recovery_document["entry"].is_null());
+        raw.fail_delete.store(true, Ordering::SeqCst);
+        let failed_repair = mutate(
+            &mut recovered,
+            request_ids(1)[0],
+            0,
+            WorkspaceMutation::DeleteCredential { id },
+        );
+        assert!(matches!(
+            failed_repair,
+            Err(AppError::PartialRequiresReconcile { .. })
+        ));
+        assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
+        assert_eq!(fs::read(&recovery_path).unwrap(), recovery_before);
+        raw.fail_delete.store(false, Ordering::SeqCst);
+        let result = mutate(
+            &mut recovered,
+            request_ids(1)[0],
+            0,
+            WorkspaceMutation::DeleteCredential { id },
+        );
+        assert!(matches!(
+            result,
+            Ok(AppResult::MutationCommitted {
+                result: MutationResult::Deleted,
+                ..
+            })
+        ));
+        assert_eq!(
+            recovered.secret_coordinator.as_ref().unwrap().degraded(),
+            None
+        );
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_value_is_noop_only_without_pending_recovery() {
+        use cm_core::application::SecretChange;
+
+        for pending in [false, true] {
+            let path = config_path();
+            let config = config_store(&path, "theme=system\n");
+            let workspace = path.with_extension(format!("same-value-{pending}"));
+            fs::create_dir_all(&workspace).unwrap();
+            let repository = SqliteRepository::open_in_memory().unwrap();
+            let id = repository
+                .upsert_credential(&Credential {
+                    id: CredentialId::UNSAVED,
+                    name: "same".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                })
+                .unwrap();
+            let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+            let raw = Arc::new(FaultCredentialStore::default());
+            raw.values
+                .lock()
+                .unwrap()
+                .insert(key.account().to_owned(), b"same secret".to_vec());
+            let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+            if pending {
+                let coordinator = prepared.coordinator().unwrap();
+                coordinator
+                    .begin_entry(
+                        id,
+                        secret_mutations::Operation::Replace,
+                        secret_mutations::SecretCoordinator::operation_id(),
+                    )
+                    .unwrap();
+                coordinator.mark_degraded(id, false);
+            }
+            let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+            dependencies.credentials = prepared.guarded_store();
+            let mut backend =
+                WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared)
+                    .unwrap();
+            let result = mutate(
+                &mut backend,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "same".to_owned(),
+                        kind: CredentialKind::Password,
+                        folder_id: None,
+                        username: None,
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Replace(cm_core::Secret::new(
+                            b"same secret".to_vec(),
+                        )),
+                        ssh_key: SecretChange::Clear,
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            );
+            assert!(result.is_ok());
+            assert_eq!(
+                raw.store_calls.load(Ordering::SeqCst),
+                if pending { 1 } else { 0 }
+            );
+            assert_eq!(
+                backend.secret_coordinator.as_ref().unwrap().degraded(),
+                None
+            );
+            assert_eq!(
+                backend.revision,
+                WorkspaceRevision(if pending { 1 } else { 0 })
+            );
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir_all(workspace);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_size_limit_accepts_boundary_and_rejects_oversize_before_store() {
+        use cm_core::application::SecretChange;
+
+        let config_path = config_path();
+        let config = config_store(&config_path, "theme=system\n");
+        let workspace = config_path.with_extension("secret-size-boundary");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let id = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "bounded".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+        let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+        let raw = Arc::new(FaultCredentialStore::default());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared).unwrap();
+
+        let boundary = vec![b'x'; secret_mutations::MAX_SECRET_BYTES];
+        let accepted = mutate(
+            &mut backend,
+            request_ids(1)[0],
+            0,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id,
+                    name: "bounded".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Replace(cm_core::Secret::new(boundary.clone())),
+                    ssh_key: SecretChange::Clear,
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        );
+        assert!(accepted.is_ok());
+        assert_eq!(backend.revision, WorkspaceRevision(1));
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 1);
+
+        let too_large = vec![b'y'; secret_mutations::MAX_SECRET_BYTES + 1];
+        let rejected = mutate(
+            &mut backend,
+            request_ids(1)[0],
+            1,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id,
+                    name: "bounded".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Replace(cm_core::Secret::new(too_large)),
+                    ssh_key: SecretChange::Clear,
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        );
+        assert_eq!(rejected, Err(AppError::ResourceLimit));
+        assert_eq!(backend.revision, WorkspaceRevision(1));
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 1);
+
+        raw.values.lock().unwrap().insert(
+            key.account().to_owned(),
+            vec![b'z'; secret_mutations::MAX_SECRET_BYTES + 1],
+        );
+        let keep_legacy_value = mutate(
+            &mut backend,
+            request_ids(1)[0],
+            1,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id,
+                    name: "metadata change".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Keep,
+                    ssh_key: SecretChange::Clear,
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        );
+        assert!(keep_legacy_value.is_ok());
+        assert_eq!(backend.revision, WorkspaceRevision(2));
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 1);
+
+        let rejected_legacy_mutation = mutate(
+            &mut backend,
+            request_ids(1)[0],
+            2,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id,
+                    name: "metadata change".to_owned(),
+                    kind: CredentialKind::Password,
+                    folder_id: None,
+                    username: None,
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Replace(cm_core::Secret::new(b"new".to_vec())),
+                    ssh_key: SecretChange::Clear,
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        );
+        assert_eq!(
+            rejected_legacy_mutation,
+            Err(AppError::SecretStoreUnavailable)
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(2));
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
     }
 
     #[test]

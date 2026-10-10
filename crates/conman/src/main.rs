@@ -316,7 +316,23 @@ fn main() -> ExitCode {
     // adapter through its independent connection, atomic-import, and
     // machine-state ports. This keeps them in one transaction domain without
     // conflating their interfaces.
-    let secrets: Arc<dyn cm_core::CredentialStore> = Arc::new(KeyringStore::new());
+    let raw_secrets: Arc<dyn cm_core::CredentialStore> = Arc::new(KeyringStore::new());
+    let credential_access = match cm_app_service::prepare_credential_access_guard(
+        raw_secrets,
+        db_path.parent().expect("prepared database has a parent"),
+    ) {
+        Ok(access) => access,
+        Err(error) => {
+            return present_fatal(
+                &fatal_presenter,
+                StartupFailureKind::DatabaseOpen,
+                error,
+                startup_locations(&startup_paths),
+                true,
+            );
+        }
+    };
+    let secrets = credential_access.guarded_store();
     let repo = Arc::new(repo.with_credential_store(Arc::clone(&secrets)));
     let connection_repo: Arc<dyn cm_core::ConnectionRepository> = repo.clone();
     let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = repo.clone();
@@ -1053,7 +1069,9 @@ mod demo_seed_gating_tests {
     ) -> Result<AppConfig, Box<dyn std::error::Error>> {
         let db_path = directory.path().join("ds-test.sqlite");
         let config_path = directory.path().join("conman.ini");
-        let secrets: Arc<dyn cm_core::CredentialStore> = Arc::new(KeyringStore::new());
+        let raw_secrets: Arc<dyn cm_core::CredentialStore> = Arc::new(KeyringStore::new());
+        let secrets = cm_app_service::prepare_credential_access_guard(raw_secrets, directory.path())?
+            .guarded_store();
         let repo =
             Arc::new(SqliteRepository::open(&db_path)?.with_credential_store(Arc::clone(&secrets)));
         let connection_repo: Arc<dyn cm_core::ConnectionRepository> = repo.clone();

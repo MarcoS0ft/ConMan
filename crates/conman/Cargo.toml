@@ -40,6 +40,7 @@ cm-build-info = { path = "../cm-build-info" }
 cm-cli = { path = "../cm-cli", default-features = false }
 cm-ui = { path = "../cm-ui" }
 cm-core = { path = "../cm-core" }
+cm-app-service = { path = "../cm-app-service" }
 cm-storage = { path = "../cm-storage" }
 cm-secrets = { path = "../cm-secrets" }
 cm-platform = { path = "../cm-platform" }

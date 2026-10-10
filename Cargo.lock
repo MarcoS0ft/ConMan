@@ -1152,7 +1152,10 @@ dependencies = [
  "cm-session",
  "cm-storage",
  "russh",
+ "serde",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1367,6 +1370,7 @@ dependencies = [
 name = "conman"
 version = "0.2.0"
 dependencies = [
+ "cm-app-service",
  "cm-build-info",
  "cm-cli",
  "cm-core",

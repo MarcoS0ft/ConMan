@@ -16,7 +16,7 @@ use std::{
 use cm_app_service::{
     BackendInitError, NativeApplicationService, NativeBackendEvent, NativeCommandBackend,
     NativeSessionAllocation, ShutdownProgress, WorkspaceBackendDependencies,
-    prepare_workspace_backend,
+    prepare_credential_access_guard, prepare_workspace_backend,
 };
 use cm_core::application::{
     AppCommand, AppError, AppResult, ApplicationDeliveryEvent, ApplicationDeliverySource,
@@ -473,7 +473,10 @@ pub(crate) fn prepare_guarded_workspace(
         cm_session::RdpFramebufferLimits::browser_surface(),
     ));
     initialize_native_keyring();
-    let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
+    let raw_credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
+    let prepared_access = prepare_credential_access_guard(raw_credentials, &workspace_dir)
+        .map_err(|_| "workspace credential recovery is unavailable".to_owned())?;
+    let credentials = prepared_access.guarded_store();
     let destination_authorizer: Arc<dyn SessionDestinationAuthorizer> = Arc::new(
         PolicySessionDestinationAuthorizer::new(destination_policy)
             .map_err(|_| "workspace destination authorizer is unavailable".to_owned())?,
@@ -488,6 +491,7 @@ pub(crate) fn prepare_guarded_workspace(
             destination_authorizer,
             challenge_clock,
         },
+        prepared_access,
     )
     .map_err(|_| "workspace application backend is unavailable".to_owned())?;
     Ok((guard, backend))

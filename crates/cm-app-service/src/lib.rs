@@ -27,7 +27,10 @@ use cm_platform::WorkspaceGuard;
 
 mod workspace_backend;
 
-pub use workspace_backend::{WorkspaceBackendDependencies, prepare_workspace_backend};
+pub use workspace_backend::{
+    CredentialAccessInitError, PreparedCredentialAccess, SecretMutationCapability,
+    WorkspaceBackendDependencies, prepare_credential_access_guard, prepare_workspace_backend,
+};
 
 const CHANNEL_CAPACITY: usize = 64;
 const PUMP_BUDGET: usize = 64;
