@@ -756,7 +756,7 @@ async fn websocket_session(
             lease_generation,
         })
     };
-    let Ok(mut transfer_socket) = transfer_socket_result else {
+    let Ok(transfer_socket) = transfer_socket_result else {
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
@@ -912,17 +912,21 @@ async fn websocket_session(
                 };
                 notifications = Some(registration.receiver);
                 notification_owner = Some(owner);
-                let replacement = state.transfers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .open_connection(TransferSocketContext {
-                        endpoint: TransferEndpoint::Gateway,
-                        gateway_epoch: state.gateway_epoch.clone(),
-                        lease_generation: current_generation,
-                    });
-                let Ok(replacement) = replacement else { break; };
-                close_transfer_socket(&state, transfer_socket);
-                transfer_socket = replacement;
+                let updated = {
+                    let mut transfers = state.transfers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    update_transfer_lease_context(
+                        &mut transfers,
+                        transfer_socket,
+                        &state.gateway_epoch,
+                        current_generation,
+                        monotonic_ms(),
+                    )
+                };
+                if updated.is_err() {
+                    break;
+                }
                 lease_generation = current_generation;
                 if !state.bridge.notify_control_changed(owner) {
                     break;
@@ -2411,6 +2415,24 @@ fn close_transfer_socket(state: &HttpState, socket: cm_web_protocol::TransferSoc
         .close_connection(socket, monotonic_ms());
 }
 
+fn update_transfer_lease_context(
+    transfers: &mut TransferRegistry,
+    socket: cm_web_protocol::TransferSocketId,
+    gateway_epoch: &CanonicalUuid,
+    lease_generation: u64,
+    now_ms: u64,
+) -> Result<usize, cm_web_protocol::TransferError> {
+    transfers.update_context(
+        socket,
+        TransferSocketContext {
+            endpoint: TransferEndpoint::Gateway,
+            gateway_epoch: gateway_epoch.clone(),
+            lease_generation,
+        },
+        now_ms,
+    )
+}
+
 fn monotonic_ms() -> u64 {
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -2669,6 +2691,224 @@ mod authority_tests {
             TERMINAL_CHUNK_FASTLANE_BURST
         ));
         assert!(!terminal_chunk_fastlane_allowed(false, 0));
+    }
+
+    #[test]
+    fn lease_adoption_preserves_transfer_sequences_for_live_socket() {
+        let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
+        let epoch = uuid(700);
+        let old_context = TransferSocketContext {
+            endpoint: TransferEndpoint::Gateway,
+            gateway_epoch: epoch.clone(),
+            lease_generation: 2,
+        };
+        let peer_old_context = TransferSocketContext {
+            endpoint: TransferEndpoint::Browser,
+            gateway_epoch: epoch.clone(),
+            lease_generation: 2,
+        };
+        let mut gateway = TransferRegistry::new();
+        let mut browser = TransferRegistry::new();
+        let gateway_socket = gateway.open_connection(old_context).unwrap();
+        let browser_socket = browser.open_connection(peer_old_context).unwrap();
+
+        let workspace_id = uuid(701);
+        let workspace_permit = TransferPermit {
+            transfer_id: workspace_id.clone(),
+            kind: TransferKindDto::WorkspaceSnapshot,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::WorkspaceSnapshot,
+            request_id: Some(uuid(702)),
+            lease_generation: 2,
+            session: None,
+        };
+        let workspace_payload = serde_json::json!({
+            "workspace": {
+                "revision": "1",
+                "connections": [],
+                "groups": [],
+                "credentials": [],
+                "credential_folders": []
+            }
+        });
+        let workspace_bytes = serde_json::to_vec(&workspace_payload).unwrap();
+        gateway
+            .queue_outbound_owned(
+                gateway_socket,
+                workspace_permit.clone(),
+                TransferPayload::new(workspace_bytes.clone()),
+                0,
+            )
+            .unwrap();
+        browser
+            .register_permit(browser_socket, workspace_permit, 0)
+            .unwrap();
+        let record = gateway
+            .prepare_outbound_record(gateway_socket, workspace_id.clone(), 1)
+            .unwrap();
+        let workspace_record = gateway.outbound_record_bytes(&record).to_vec();
+        let record_header =
+            parse_binary_record(&workspace_record, TransferDirection::GatewayToBrowser)
+                .unwrap()
+                .header
+                .clone();
+        assert_eq!(record_header.record_seq, 0);
+        gateway.outbound_record_sent(record, 1).unwrap();
+        let mut workspace_record = workspace_record;
+        assert_eq!(
+            browser
+                .receive_binary(
+                    browser_socket,
+                    TransferDirection::GatewayToBrowser,
+                    &mut workspace_record,
+                    2,
+                )
+                .unwrap(),
+            TransferProgress::AckRequired
+        );
+        let ack = browser
+            .prepare_ack(browser_socket, workspace_id.clone(), 2)
+            .unwrap();
+        let workspace_ack = browser.outbound_record_bytes(&ack).to_vec();
+        assert_eq!(
+            parse_binary_record(&workspace_ack, TransferDirection::BrowserToGateway)
+                .unwrap()
+                .header
+                .record_seq,
+            0
+        );
+        browser.outbound_record_sent(ack, 2).unwrap();
+        let completed_workspace = browser
+            .acknowledge_received(browser_socket, workspace_id.clone(), 2)
+            .unwrap();
+        let _validated_workspace = browser
+            .validate_completed(completed_workspace, None)
+            .unwrap();
+        drop(_validated_workspace);
+        let mut workspace_ack = workspace_ack;
+        assert_eq!(
+            gateway
+                .receive_binary(
+                    gateway_socket,
+                    TransferDirection::BrowserToGateway,
+                    &mut workspace_ack,
+                    3,
+                )
+                .unwrap(),
+            TransferProgress::Acknowledged
+        );
+
+        // A stale old-generation permit is invalidated during the context
+        // update, while both peer registries keep their live socket counters.
+        let stale_id = uuid(703);
+        let stale_permit = TransferPermit {
+            transfer_id: stale_id,
+            kind: TransferKindDto::TerminalSnapshot,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::TerminalSurface,
+            request_id: None,
+            lease_generation: 2,
+            session: Some(TransferSessionBinding {
+                session_id: uuid(704),
+                generation: 1,
+            }),
+        };
+        gateway
+            .register_permit(gateway_socket, stale_permit.clone(), 4)
+            .unwrap();
+        browser
+            .register_permit(browser_socket, stale_permit, 4)
+            .unwrap();
+        let browser_context = TransferSocketContext {
+            endpoint: TransferEndpoint::Browser,
+            gateway_epoch: epoch,
+            lease_generation: 3,
+        };
+        assert_eq!(
+            update_transfer_lease_context(&mut gateway, gateway_socket, &uuid(700), 3, 5).unwrap(),
+            1
+        );
+        assert_eq!(
+            browser
+                .update_context(browser_socket, browser_context, 5)
+                .unwrap(),
+            1
+        );
+
+        let terminal_id = uuid(705);
+        let terminal_permit = TransferPermit {
+            transfer_id: terminal_id.clone(),
+            kind: TransferKindDto::TerminalSnapshot,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::TerminalSurface,
+            request_id: None,
+            lease_generation: 3,
+            session: Some(TransferSessionBinding {
+                session_id: uuid(706),
+                generation: 1,
+            }),
+        };
+        gateway
+            .queue_outbound_owned(
+                gateway_socket,
+                terminal_permit.clone(),
+                TransferPayload::new(b"frame".to_vec()),
+                6,
+            )
+            .unwrap();
+        browser
+            .register_permit(browser_socket, terminal_permit, 6)
+            .unwrap();
+        let record = gateway
+            .prepare_outbound_record(gateway_socket, terminal_id.clone(), 7)
+            .unwrap();
+        let terminal_record = gateway.outbound_record_bytes(&record).to_vec();
+        assert_eq!(
+            parse_binary_record(&terminal_record, TransferDirection::GatewayToBrowser)
+                .unwrap()
+                .header
+                .record_seq,
+            1,
+            "adoption must not replay the already consumed workspace sequence"
+        );
+        gateway.outbound_record_sent(record, 7).unwrap();
+        let mut terminal_record = terminal_record;
+        assert_eq!(
+            browser
+                .receive_binary(
+                    browser_socket,
+                    TransferDirection::GatewayToBrowser,
+                    &mut terminal_record,
+                    8,
+                )
+                .unwrap(),
+            TransferProgress::AckRequired
+        );
+        let ack = browser
+            .prepare_ack(browser_socket, terminal_id.clone(), 8)
+            .unwrap();
+        let terminal_ack = browser.outbound_record_bytes(&ack).to_vec();
+        assert_eq!(
+            parse_binary_record(&terminal_ack, TransferDirection::BrowserToGateway)
+                .unwrap()
+                .header
+                .record_seq,
+            1,
+            "adoption must preserve the peer's acknowledgement counter too"
+        );
+        browser.outbound_record_sent(ack, 8).unwrap();
+        let mut terminal_ack = terminal_ack;
+        assert_eq!(
+            gateway
+                .receive_binary(
+                    gateway_socket,
+                    TransferDirection::BrowserToGateway,
+                    &mut terminal_ack,
+                    9,
+                )
+                .unwrap(),
+            TransferProgress::Acknowledged
+        );
     }
 
     #[test]

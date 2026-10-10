@@ -1913,9 +1913,9 @@ mod tests {
         ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CommandEnvelope,
         CredentialRefDto, DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto,
         NotificationEnvelope, ReplyEnvelope, RequiredNullable, ResultDto, RetryHint,
-        SecretOwnerDto, SecretPurposeDto, TransferDirection, TransferEndpoint, TransferKindDto,
-        TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
-        encode_binary_record_header, parse_binary_record,
+        SecretOwnerDto, SecretPurposeDto, TransferConsumer, TransferDirection, TransferEndpoint,
+        TransferKindDto, TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext,
+        WireErrorCode, encode_binary_record_header, parse_binary_record,
     };
 
     use super::{
@@ -2605,11 +2605,12 @@ mod tests {
         epoch: &CanonicalUuid,
         transfer_id: &CanonicalUuid,
         payload: &[u8],
+        record_seq: u32,
     ) -> TransferProgress {
         let header = BinaryRecordHeader {
             kind: TransferKindDto::TerminalSnapshot,
             record_type: BinaryRecordType::Data { final_chunk: true },
-            record_seq: 0,
+            record_seq,
             gateway_epoch: epoch.clone(),
             transfer_id: transfer_id.clone(),
             chunk_index: 0,
@@ -2674,7 +2675,7 @@ mod tests {
         };
         let payload = crate::terminal_mapping::encode_grid_snapshot(&source).unwrap();
         assert_eq!(
-            receive_terminal_bytes(&fixture, &epoch, &transfer, &payload),
+            receive_terminal_bytes(&fixture, &epoch, &transfer, &payload, 0),
             TransferProgress::AckRequired
         );
         let session_binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
@@ -2753,6 +2754,188 @@ mod tests {
     }
 
     #[test]
+    fn terminal_snapshot_after_control_transfer_uses_the_advanced_lease() {
+        let session = idempotency_id();
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let transfer = idempotency_id();
+        let fixture = test_application(session.clone(), epoch.clone());
+
+        // The workspace snapshot is the first inbound binary record on a new
+        // browser socket. Consuming it advances the stream sequence that the
+        // terminal record must continue after a later lease update.
+        let workspace_transfer: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        fixture
+            .transfers
+            .borrow_mut()
+            .register_permit(
+                fixture.socket,
+                TransferPermit {
+                    transfer_id: workspace_transfer.clone(),
+                    kind: TransferKindDto::WorkspaceSnapshot,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::WorkspaceSnapshot,
+                    request_id: None,
+                    lease_generation: 3,
+                    session: None,
+                },
+                0,
+            )
+            .unwrap();
+        let workspace_payload = br#"{"workspace":{"revision":"0","connections":[],"groups":[],"credentials":[],"credential_folders":[]}}"#;
+        let workspace_header = BinaryRecordHeader {
+            kind: TransferKindDto::WorkspaceSnapshot,
+            record_type: BinaryRecordType::Data { final_chunk: true },
+            record_seq: 0,
+            gateway_epoch: epoch.clone(),
+            transfer_id: workspace_transfer.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            total_bytes: workspace_payload.len() as u32,
+        };
+        let mut workspace_record = encode_binary_record_header(
+            &workspace_header,
+            workspace_payload,
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .to_vec();
+        workspace_record.extend_from_slice(workspace_payload);
+        assert_eq!(
+            fixture.transfers.borrow_mut().receive_binary(
+                fixture.socket,
+                TransferDirection::GatewayToBrowser,
+                &mut workspace_record,
+                1,
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+        {
+            let mut transfers = fixture.transfers.borrow_mut();
+            let ack = transfers
+                .prepare_ack(fixture.socket, workspace_transfer.clone(), 2)
+                .unwrap();
+            transfers.outbound_record_sent(ack, 2).unwrap();
+            let completed = transfers
+                .acknowledge_received(fixture.socket, workspace_transfer.clone(), 2)
+                .unwrap();
+            let _validated = transfers.validate_completed(completed, None).unwrap();
+        }
+
+        // Match the wasm receive_text order: update the socket authority, then
+        // let the application consume ControlChanged and update its lease.
+        fixture
+            .transfers
+            .borrow_mut()
+            .update_context(
+                fixture.socket,
+                TransferSocketContext {
+                    endpoint: TransferEndpoint::Browser,
+                    gateway_epoch: epoch.clone(),
+                    lease_generation: 4,
+                },
+                1,
+            )
+            .unwrap();
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(4),
+                notification: NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                },
+            })
+            .unwrap();
+        let mut notification =
+            terminal_surface_envelope(session.clone(), epoch.clone(), transfer.clone(), 1, 4);
+        notification.lease_generation = DecimalU64(4);
+        fixture.app.receive_notification(notification).unwrap();
+
+        let source = cm_core::GridSnapshot {
+            size: cm_core::TerminalSize { rows: 1, cols: 1 },
+            cells: vec![cm_core::Cell {
+                grapheme: "R".to_owned(),
+                ..cm_core::Cell::default()
+            }],
+            cursor: cm_core::CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: cm_core::CursorShape::Block,
+            },
+            scrollback_len: 0,
+            scroll_offset: 0,
+            mouse_tracking: false,
+        };
+        let payload = crate::terminal_mapping::encode_grid_snapshot(&source).unwrap();
+        receive_terminal_bytes(&fixture, &epoch, &transfer, &payload, 1);
+        let binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
+
+        // The old lease must not inspect the newly permitted transfer.
+        assert!(
+            fixture
+                .transfers
+                .borrow()
+                .inspect_terminal_surface(
+                    fixture.socket,
+                    &transfer,
+                    &epoch,
+                    3,
+                    &binding,
+                    2,
+                    |_, _| (),
+                )
+                .is_err()
+        );
+
+        let mut decode_reservation = fixture.app.reserve_terminal_decode().unwrap();
+        let (snapshot, raw_capacity, decoded_capacity) = fixture
+            .transfers
+            .borrow()
+            .inspect_terminal_surface(
+                fixture.socket,
+                &transfer,
+                &epoch,
+                4,
+                &binding,
+                2,
+                |bytes, raw_capacity| {
+                    let (snapshot, decoded_capacity) =
+                        crate::terminal_mapping::decode_grid_snapshot(bytes).unwrap();
+                    (snapshot, raw_capacity, decoded_capacity)
+                },
+            )
+            .unwrap();
+        decode_reservation
+            .reconcile(decoded_capacity + PRESENTED_TERMINAL_OWNER_BYTES)
+            .unwrap();
+        let snapshot = Arc::new(snapshot);
+        fixture
+            .app
+            .complete_terminal_surface(
+                &transfer,
+                snapshot.clone(),
+                raw_capacity,
+                decode_reservation.commit(),
+            )
+            .unwrap();
+        fixture.app.presented(cm_core::SessionId(7), 4, &snapshot);
+        assert_eq!(fixture.transport.sent_binary.borrow().len(), 1);
+        assert_eq!(
+            parse_binary_record(
+                &fixture.transport.sent_binary.borrow()[0],
+                TransferDirection::BrowserToGateway,
+            )
+            .unwrap()
+            .header
+            .record_type,
+            BinaryRecordType::Ack
+        );
+    }
+
+    #[test]
     fn malformed_terminal_snapshot_is_never_acked() {
         let session = idempotency_id();
         let epoch: CanonicalUuid =
@@ -2769,7 +2952,7 @@ mod tests {
                 4,
             ))
             .unwrap();
-        receive_terminal_bytes(&fixture, &epoch, &transfer, b"not-a-CMTS-snapshot");
+        receive_terminal_bytes(&fixture, &epoch, &transfer, b"not-a-CMTS-snapshot", 0);
 
         let binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
         let decoded = fixture
