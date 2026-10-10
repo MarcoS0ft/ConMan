@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createWebSocketTransportGate, observeWire, webSocketOrigin } from './browser-ssh-e2e.mjs';
+import { Cdp, createWebSocketTransportGate, observeWire, webSocketOrigin } from './browser-ssh-e2e.mjs';
 
 const MARKER = 'P13MARKER';
 const EPOCH = '49d2f963-2bc2-4b47-95f0-7dce77e973f0';
@@ -375,4 +375,21 @@ test('transport gate revokes recovery when its single replacement closes and rej
   assert.match(gate.gateError, /additional authenticated API WebSocket/);
   assert.equal(gate.acceptsFrame('third-socket'), false);
   assert.equal(gate.reconnectReady, false);
+});
+
+test('CDP request deadline rejects and closes pending work when Chromium stops responding', async () => {
+  const listeners = new Map();
+  let socketClosed = false;
+  const socket = {
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    send() {},
+    close() { socketClosed = true; },
+  };
+  const cdp = new Cdp(socket, 5);
+  await assert.rejects(cdp.send('Page.reload'), /timed out after 5 ms/);
+  assert.equal(cdp.closed, true);
+  assert.equal(cdp.pending.size, 0);
+  assert.equal(socketClosed, true);
+  await assert.rejects(cdp.send('Runtime.evaluate'), /CDP closed/);
+  assert.equal(listeners.has('message'), true);
 });

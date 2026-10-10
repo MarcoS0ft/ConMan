@@ -19,6 +19,7 @@ const MAX_OBSERVER_SESSIONS = 8;
 const MAX_RETAINED_TRANSFERS_PER_SESSION = 16;
 const MAX_RETAINED_TRANSFERS = MAX_OBSERVER_SESSIONS * MAX_RETAINED_TRANSFERS_PER_SESSION;
 const MAX_OBSERVED_API_WEBSOCKETS = 8;
+const CDP_REQUEST_TIMEOUT_MS = 10000;
 const WIRE_COMMAND_KINDS = ['bootstrap', 'list_workspace', 'query_outcome', 'request_control', 'mutate', 'import_preview', 'export_secret_free', 'open_session', 'close_session', 'detach_session', 'attach_session', 'session_input', 'resize_session', 'set_viewport', 'search_terminal', 'clipboard_paste_text', 'respond_challenge'];
 const WIRE_RESULT_KINDS = ['bootstrap', 'workspace', 'import_preview', 'export', 'session_opened', 'session_closed', 'session_detached', 'session_attached', 'session_input_accepted', 'session_resized', 'viewport_set', 'search', 'clipboard_accepted', 'challenge_responded', 'control_transfer_requested', 'mutation_committed', 'mutation_outcome'];
 const WIRE_ERROR_CODES = ['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error'];
@@ -173,6 +174,51 @@ export function createWebSocketTransportGate(expectedOrigin) {
   };
 }
 
+export class Cdp {
+  constructor(ws, requestTimeoutMs = CDP_REQUEST_TIMEOUT_MS) {
+    this.ws = ws; this.requestTimeoutMs = requestTimeoutMs; this.nextId = 0; this.pending = new Map(); this.handlers = new Map(); this.closed = false;
+    ws.addEventListener('message', (event) => {
+      const raw = typeof event.data === 'string' ? event.data : '';
+      if (raw.length > MAX_CDP_MESSAGE) return this.close(new Error('CDP message limit exceeded'));
+      let msg; try { msg = JSON.parse(raw); } catch { return; }
+      if (msg.id) {
+        const p = this.pending.get(msg.id); if (!p) return;
+        this.pending.delete(msg.id); clearTimeout(p.timer);
+        msg.error ? p.reject(new Error(`CDP ${p.method} failed`)) : p.resolve(msg.result);
+      } else if (msg.method) for (const fn of this.handlers.get(msg.method) ?? []) fn(msg.params);
+    });
+    ws.addEventListener('close', () => this.close(new Error('CDP socket closed')));
+  }
+  on(name, fn) { const set = this.handlers.get(name) ?? new Set(); set.add(fn); this.handlers.set(name, set); return () => set.delete(fn); }
+  send(method, params = {}) {
+    if (this.closed) return Promise.reject(new Error('CDP closed'));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        const error = new Error(`CDP ${method} timed out after ${this.requestTimeoutMs} ms`);
+        reject(error);
+        try { this.ws.close(); } catch {}
+        this.close(error);
+      }, this.requestTimeoutMs);
+      this.pending.set(id, { resolve, reject, method, timer });
+      try { this.ws.send(JSON.stringify({ id, method, params })); }
+      catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+  close(error = new Error('CDP closed')) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
+    this.pending.clear();
+  }
+}
+
 async function password() {
   if (!process.stdin.isTTY) {
     const buffers = [];
@@ -196,27 +242,6 @@ async function password() {
     try { execFileSync('stty', ['echo'], { stdio: ['inherit', 'ignore', 'ignore'] }); } catch {}
     process.stdout.write('\n');
   }
-}
-
-class Cdp {
-  constructor(ws) {
-    this.ws = ws; this.nextId = 0; this.pending = new Map(); this.handlers = new Map(); this.closed = false;
-    ws.addEventListener('message', (event) => {
-      const raw = typeof event.data === 'string' ? event.data : '';
-      if (raw.length > MAX_CDP_MESSAGE) return this.close(new Error('CDP message limit exceeded'));
-      let msg; try { msg = JSON.parse(raw); } catch { return; }
-      if (msg.id) { const p = this.pending.get(msg.id); if (!p) return; this.pending.delete(msg.id); msg.error ? p.reject(new Error(`CDP ${p.method} failed`)) : p.resolve(msg.result); }
-      else if (msg.method) for (const fn of this.handlers.get(msg.method) ?? []) fn(msg.params);
-    });
-    ws.addEventListener('close', () => this.close(new Error('CDP socket closed')));
-  }
-  on(name, fn) { const set = this.handlers.get(name) ?? new Set(); set.add(fn); this.handlers.set(name, set); return () => set.delete(fn); }
-  send(method, params = {}) {
-    if (this.closed) return Promise.reject(new Error('CDP closed'));
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject, method }); this.ws.send(JSON.stringify({ id, method, params })); });
-  }
-  close(error = new Error('CDP closed')) { if (this.closed) return; this.closed = true; for (const p of this.pending.values()) p.reject(error); this.pending.clear(); }
 }
 
 async function waitFor(fn, limitMs, description) {
@@ -719,7 +744,7 @@ function parseActions(json, marker, flow) {
     if (a.type === 'text' && typeof a.value === 'string' && a.value.length <= 256) return a;
     if (a.type === 'profile-name') return { type: 'profile-name' };
     if (a.type === 'command-marker') return { type: 'command-marker' };
-    if (['reopened-command-marker', 'terminal-size-report', 'terminal-history-fill', 'recovery-password', 'recovery-login', 'recovery-command-marker', 'network-offline', 'network-online', 'reload-application'].includes(a.type)) return { type: a.type };
+    if (['reopened-command-marker', 'terminal-size-report', 'terminal-history-fill', 'recovery-password', 'recovery-login', 'recovery-command-marker', 'network-offline', 'network-online', 'fixture-transport-cut', 'reload-application'].includes(a.type)) return { type: a.type };
     if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
     if (a.type === 'resize-viewport' && Number.isInteger(a.width) && a.width >= 640 && a.width <= 2560 && Number.isInteger(a.height) && a.height >= 480 && a.height <= 1600) return a;
     if (a.type === 'wheel' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && Number.isInteger(a.deltaY) && a.deltaY !== 0 && Math.abs(a.deltaY) <= 2000) return a;
@@ -776,11 +801,19 @@ function parseActions(json, marker, flow) {
   const reopenedShot = position((a) => a.type === 'screenshot' && a.name === 'reopened-marker');
   if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < firstEnter && firstEnter < markerWait && markerWait < ackWait && ackWait < outputShot && outputShot < resizeAction && resizeAction < sessionResized && sessionResized < sizeReport && sizeReport < sizeEnter && sizeEnter < resizeProof && resizeProof < resizeShot && resizeShot < historyFill && historyFill < historyEnter && historyEnter < historyProduced && historyProduced < wheel && wheel < historyVisible && historyVisible < historyShot && historyShot < closeClick && closeClick < sessionClosed && sessionClosed < closeShot && closeShot < reopenClick && reopenClick < reopened && reopened < reopenedConnectedAt && reopenedConnectedAt < reopenedReadyAt && reopenedReadyAt < reopenedCommand && reopenedCommand < reopenedEnter && reopenedEnter < reopenedMarkerAt && reopenedMarkerAt < reopenedAckAt && reopenedAckAt < reopenedShot)) throw new Error('actions file SSH lifecycle stages are out of order');
   if (actions.slice(connectedWait + 1, historyShot + 1).some((a) => a.type === 'click')) throw new Error('Do not click between initial session focus and the terminal history scroll');
-  const recoveryActions = actions.filter((a) => ['network-offline', 'network-online', 'reload-application', 'recovery-password', 'recovery-login', 'recovery-command-marker'].includes(a.type));
+  const recoveryActions = actions.filter((a) => ['network-offline', 'network-online', 'fixture-transport-cut', 'reload-application', 'recovery-password', 'recovery-login', 'recovery-command-marker'].includes(a.type));
   const recoveryConditions = ['transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'];
   if (flow === 'ssh-recovery') {
-    if (recoveryActions.length !== 6 || recoveryConditions.some((condition) => !conditions.includes(condition))) throw new Error('ssh-recovery flow must include the complete transport reload and fresh-session recovery stages');
-    const recoveryOffline = position((a) => a.type === 'network-offline');
+    const networkOfflineActions = actions.filter((a) => a.type === 'network-offline');
+    const fixtureCutActions = actions.filter((a) => a.type === 'fixture-transport-cut');
+    const networkOnlineActions = actions.filter((a) => a.type === 'network-online');
+    if (recoveryConditions.some((condition) => !conditions.includes(condition))
+        || networkOfflineActions.length + fixtureCutActions.length !== 1
+        || networkOnlineActions.length !== networkOfflineActions.length
+        || recoveryActions.length !== (networkOfflineActions.length ? 6 : 5)) {
+      throw new Error('ssh-recovery flow must select exactly one transport-cut mode and include the complete reload and fresh-session recovery stages');
+    }
+    const recoveryLoss = position((a) => a.type === 'network-offline' || a.type === 'fixture-transport-cut');
     const disconnected = position((a) => a.type === 'wait-for' && a.condition === 'transport-disconnected');
     const online = position((a) => a.type === 'network-online');
     const disconnectedShot = position((a) => a.type === 'screenshot' && a.name === 'transport-disconnected');
@@ -799,7 +832,11 @@ function parseActions(json, marker, flow) {
     const recoveryMarker = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-marker');
     const recoveryAck = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-ack');
     const recoveryShot = position((a) => a.type === 'screenshot' && a.name === 'recovery-marker');
-    if (!(recoveryOffline > reopenedShot && recoveryOffline < disconnected && disconnected < disconnectedShot && disconnectedShot < online && online < reloadAction && reloadAction < loginVisible && loginVisible < recoveryPassword && recoveryPassword < recoveryLogin && recoveryLogin < workspaceReloaded && workspaceReloaded < recoveryWorkspaceShot && recoveryWorkspaceShot < recoveryOpenClick && recoveryOpenClick < recoveryOpened && recoveryOpened < recoveryConnected && recoveryConnected < recoveryReady && recoveryReady < recoveryCommand && recoveryCommand < recoveryEnter && recoveryEnter < recoveryMarker && recoveryMarker < recoveryAck && recoveryAck < recoveryShot)) throw new Error('actions file transport-recovery stages are out of order');
+    const cdpOfflineMode = networkOfflineActions.length === 1;
+    const recoveryOrderOkay = cdpOfflineMode
+      ? disconnectedShot < online && online < reloadAction
+      : disconnectedShot < reloadAction && online === -1;
+    if (!(recoveryLoss > reopenedShot && recoveryLoss < disconnected && disconnected < disconnectedShot && recoveryOrderOkay && reloadAction < loginVisible && loginVisible < recoveryPassword && recoveryPassword < recoveryLogin && recoveryLogin < workspaceReloaded && workspaceReloaded < recoveryWorkspaceShot && recoveryWorkspaceShot < recoveryOpenClick && recoveryOpenClick < recoveryOpened && recoveryOpened < recoveryConnected && recoveryConnected < recoveryReady && recoveryReady < recoveryCommand && recoveryCommand < recoveryEnter && recoveryEnter < recoveryMarker && recoveryMarker < recoveryAck && recoveryAck < recoveryShot)) throw new Error('actions file transport-recovery stages are out of order');
   } else if (recoveryActions.length || recoveryConditions.some((condition) => conditions.includes(condition))) {
     throw new Error('ssh-lifecycle flow must not contain transport-recovery actions');
   }
@@ -876,9 +913,15 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker, options 
     else if (action.type === 'terminal-history-fill') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'; /usr/bin/seq -f 'P13_HISTORY_%03g' 1 128; printf '%s\\n' 'P13_HISTORY_COMPLETE'`);
     else if (action.type === 'resize-viewport') await cdp.send('Emulation.setDeviceMetricsOverride', { width: action.width, height: action.height, deviceScaleFactor: 1, mobile: false });
     else if (action.type === 'wheel') await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: action.x, y: action.y, deltaX: 0, deltaY: action.deltaY });
-    else if (action.type === 'network-offline') {
+    else if (action.type === 'network-offline' || action.type === 'fixture-transport-cut') {
       if (!options.transportGate?.expectReconnect()) throw new Error('Could not bind recovery to the current authenticated WebSocket');
-      await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+      if (action.type === 'network-offline') {
+        await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+      } else {
+        const signalPath = path.join(outDir, 'transport-cut-request.json');
+        await writeFile(signalPath, '{"type":"request_transport_cut","version":1}\n', { mode: 0o600, flag: 'wx' });
+        evidence.fixtureTransportCutSignal = 'transport-cut-request.json';
+      }
     } else if (action.type === 'network-online') {
       await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     } else if (action.type === 'reload-application') {

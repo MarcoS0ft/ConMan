@@ -300,6 +300,30 @@ the flow opens a fresh SSH session after reauthentication; it does not claim
 same-session reattachment. If Chromium's offline emulation does not close the
 old socket in the current fixture, the flow fails at `transport-disconnected`.
 
+For a real TCP cut controlled by the isolated fixture runner, replace the
+`network-offline` and `network-online` actions in that flow with one
+`fixture-transport-cut` action:
+
+```json
+[
+  {"type":"fixture-transport-cut"},
+  {"type":"wait-for","condition":"transport-disconnected","timeoutMs":30000},
+  {"type":"screenshot","name":"transport-disconnected"},
+  {"type":"reload-application"}
+]
+```
+
+The driver writes the bounded, secret-free
+`transport-cut-request.json` signal in its new evidence directory. The
+task-owned external fixture controller consumes that signal to terminate and
+restart only the TLS forwarding process while keeping the gateway process
+alive. The browser proof still waits for Chromium to report the exact old
+WebSocket closed and for the visible disconnected state before using Reload;
+the signal file itself is not transport-loss evidence. Do not emulate a
+transport cut with application JavaScript, gateway APIs, or injected WIRE
+frames. CDP commands have a ten-second request deadline and fail closed if the
+page or browser stops responding during reload.
+
 Run the lifecycle-only acceptance mode with `--flow ssh-lifecycle`; run the
 reload/re-auth recovery extension with `--flow ssh-recovery` and the appended
 steps. Component observer tests validate correlation and rejection rules but
