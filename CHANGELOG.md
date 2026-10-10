@@ -21,6 +21,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 - Browser Request control action for reclaiming an inactive gateway connection
   after reload and sign-in, before opening a fresh saved session.
+- Browser RDP session support through the headless gateway, with certificate
+  decisions, bounded keyframe and delta delivery, and keyboard and pointer input.
+  The initial profile uses an existing saved password credential and fixed
+  dimensions up to 1920 × 1080; browser secret editing, resizing, and clipboard
+  redirection remain unavailable.
 
 ## [0.2.0] - 2026-10-07
 

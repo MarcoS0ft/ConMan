@@ -19,6 +19,14 @@ use semantic `vMAJOR.MINOR.PATCH` tags.
 See the [changelog](CHANGELOG.md) for dated development checkpoints and pending
 changes.
 
+The development tree also includes an experimental WebAssembly browser client
+and a headless `conman-gateway`. The gateway owns sessions and network access;
+the desktop application does not need to run alongside it. Initial web support
+covers saved SSH connections and one fixed-size RDP session using an existing
+password credential. Browser secret editing, RDP resizing and clipboard
+redirection remain pending. See the [browser build and test guide](spikes/p13-browser-tools/README.md)
+for the development workflow and qualification limits.
+
 ## Downloads
 
 Rolling builds are published on the [Releases](../../releases) page for:
