@@ -416,10 +416,16 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TELNET loopback");
     let port = listener.local_addr().expect("listener address").port();
     let (reply_tx, reply_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (flood_tx, flood_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept TELNET client");
         let mut startup = [0_u8; 21];
         stream.read_exact(&mut startup).expect("read startup");
+        ready_tx.send(()).expect("announce startup received");
+        flood_rx
+            .recv()
+            .expect("wait for test to observe connected status");
         for _ in 0..QUERY_COUNT {
             let mut chunk = vec![b'.'; 4096];
             chunk[..4].copy_from_slice(b"\x1b[6n");
@@ -444,7 +450,11 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
 
     let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
         .expect("start session");
+    ready_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server read startup negotiation");
     wait_for_connected(&session);
+    flood_tx.send(()).expect("release hostile VT query flood");
     wait_for_text(&session, "FINAL_LIVENESS_MARKER");
     let responses = reply_rx
         .recv_timeout(Duration::from_secs(3))
