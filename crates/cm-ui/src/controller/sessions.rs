@@ -30,6 +30,7 @@ pub(super) fn wire_sessions(ctx: &Ctx) {
     wire_key_input(ctx);
     wire_session_actions(ctx);
     wire_pointer(ctx);
+    wire_rdp_pointer(ctx);
     wire_scroll(ctx);
     wire_scroll_scrub(ctx);
     wire_rdp_scroll(ctx);
@@ -721,24 +722,17 @@ fn release_captured_pointer(st: &State, capture: PointerGestureCapture) {
         }
         PointerGestureSurface::Rdp {
             button,
-            surface_w,
-            surface_h,
-            rdp_w,
-            rdp_h,
-            x,
-            y,
+            last_point: Some((x, y)),
+            ..
         } => {
-            let coords = input::RdpCoords {
-                surface_w,
-                surface_h,
-                rdp_w,
-                rdp_h,
-            };
-            let events = input::map_rdp_mouse(button, KIND_RELEASE, x, y, &coords);
+            let events = input::map_rdp_mouse_at(button, KIND_RELEASE, x, y);
             if !events.is_empty() {
                 send_to_endpoint(st, capture.endpoint, SessionInput::Rdp(events));
             }
         }
+        PointerGestureSurface::Rdp {
+            last_point: None, ..
+        } => {}
         PointerGestureSurface::Terminal {
             forwarded_button: None,
             ..
@@ -1050,23 +1044,29 @@ fn wire_pointer(ctx: &Ctx) {
                         }
                     }
                     Surface::Framebuffer(_) => {
-                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h) = match captured {
-                            Some(PointerGestureCapture {
-                                endpoint,
-                                surface:
-                                    PointerGestureSurface::Rdp {
-                                        button: gesture_button,
-                                        surface_w,
-                                        surface_h,
-                                        rdp_w,
-                                        rdp_h,
-                                        ..
-                                    },
-                            }) if endpoint == tab.endpoint_id => {
-                                (gesture_button, surface_w, surface_h, rdp_w, rdp_h)
-                            }
-                            _ => (button, surface_w, surface_h, tab.rdp_w, tab.rdp_h),
-                        };
+                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h, last_point) =
+                            match captured {
+                                Some(PointerGestureCapture {
+                                    endpoint,
+                                    surface:
+                                        PointerGestureSurface::Rdp {
+                                            button: gesture_button,
+                                            surface_w,
+                                            surface_h,
+                                            rdp_w,
+                                            rdp_h,
+                                            last_point,
+                                        },
+                                }) if endpoint == tab.endpoint_id => (
+                                    gesture_button,
+                                    surface_w,
+                                    surface_h,
+                                    rdp_w,
+                                    rdp_h,
+                                    last_point,
+                                ),
+                                _ => (button, surface_w, surface_h, tab.rdp_w, tab.rdp_h, None),
+                            };
                         let coords = input::RdpCoords {
                             surface_w,
                             surface_h,
@@ -1078,12 +1078,18 @@ fn wire_pointer(ctx: &Ctx) {
                         } else {
                             kind
                         };
-                        let events =
-                            input::map_rdp_mouse(gesture_button, routed_kind, x, y, &coords);
+                        let (events, last_point) = input::map_rdp_mouse_captured(
+                            gesture_button,
+                            routed_kind,
+                            x,
+                            y,
+                            &coords,
+                            last_point,
+                        );
                         if !events.is_empty() {
                             admit_session_input(tab.session.as_ref(), SessionInput::Rdp(events));
                         }
-                        if retain_capture {
+                        if retain_capture && last_point.is_some() {
                             next_capture = Some(PointerGestureCapture {
                                 endpoint: tab.endpoint_id,
                                 surface: PointerGestureSurface::Rdp {
@@ -1092,8 +1098,7 @@ fn wire_pointer(ctx: &Ctx) {
                                     surface_h,
                                     rdp_w,
                                     rdp_h,
-                                    x,
-                                    y,
+                                    last_point,
                                 },
                             });
                         }
@@ -1174,23 +1179,29 @@ fn wire_pointer(ctx: &Ctx) {
                     // for a primary-pane RDP surface, scoped to this pane's
                     // own reported size instead of the whole window's.
                     Surface::Framebuffer(_) => {
-                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h) = match captured {
-                            Some(PointerGestureCapture {
-                                endpoint,
-                                surface:
-                                    PointerGestureSurface::Rdp {
-                                        button: gesture_button,
-                                        surface_w,
-                                        surface_h,
-                                        rdp_w,
-                                        rdp_h,
-                                        ..
-                                    },
-                            }) if endpoint == ep.endpoint_id => {
-                                (gesture_button, surface_w, surface_h, rdp_w, rdp_h)
-                            }
-                            _ => (button, ep.surface_w, ep.surface_h, ep.rdp_w, ep.rdp_h),
-                        };
+                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h, last_point) =
+                            match captured {
+                                Some(PointerGestureCapture {
+                                    endpoint,
+                                    surface:
+                                        PointerGestureSurface::Rdp {
+                                            button: gesture_button,
+                                            surface_w,
+                                            surface_h,
+                                            rdp_w,
+                                            rdp_h,
+                                            last_point,
+                                        },
+                                }) if endpoint == ep.endpoint_id => (
+                                    gesture_button,
+                                    surface_w,
+                                    surface_h,
+                                    rdp_w,
+                                    rdp_h,
+                                    last_point,
+                                ),
+                                _ => (button, ep.surface_w, ep.surface_h, ep.rdp_w, ep.rdp_h, None),
+                            };
                         let coords = input::RdpCoords {
                             surface_w,
                             surface_h,
@@ -1202,12 +1213,18 @@ fn wire_pointer(ctx: &Ctx) {
                         } else {
                             kind
                         };
-                        let events =
-                            input::map_rdp_mouse(gesture_button, routed_kind, x, y, &coords);
+                        let (events, last_point) = input::map_rdp_mouse_captured(
+                            gesture_button,
+                            routed_kind,
+                            x,
+                            y,
+                            &coords,
+                            last_point,
+                        );
                         if !events.is_empty() {
                             admit_session_input(ep.session.as_ref(), SessionInput::Rdp(events));
                         }
-                        if retain_capture {
+                        if retain_capture && last_point.is_some() {
                             next_capture = Some(PointerGestureCapture {
                                 endpoint: ep.endpoint_id,
                                 surface: PointerGestureSurface::Rdp {
@@ -1216,8 +1233,7 @@ fn wire_pointer(ctx: &Ctx) {
                                     surface_h,
                                     rdp_w,
                                     rdp_h,
-                                    x,
-                                    y,
+                                    last_point,
                                 },
                             });
                         }
@@ -1248,6 +1264,42 @@ fn wire_pointer(ctx: &Ctx) {
             // longer pays for a render it doesn't need.
             if selection_changed && let Some(ui) = weak.upgrade() {
                 render_active(&mut st, &ui);
+            }
+        }
+    });
+}
+
+/// Preserve the established pointer gesture routing while supplying geometry
+/// directly from the mounted RDP surface. A resize callback can precede the
+/// controller's active session state during mount, so it is not a reliable
+/// source for the first pointer event.
+fn wire_rdp_pointer(ctx: &Ctx) {
+    ctx.ui.on_rdp_pointer({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |button, kind, x, y, mods, surface_w, surface_h| {
+            {
+                let mut st = state.borrow_mut();
+                let active = st.active;
+                let focused = st
+                    .tabs
+                    .get(active)
+                    .map(|tab| tab.pane_group.focused())
+                    .unwrap_or(0);
+                if focused == 0 {
+                    st.surface_w = surface_w;
+                    st.surface_h = surface_h;
+                } else if let Some(pane) = st
+                    .tabs
+                    .get_mut(active)
+                    .and_then(|tab| tab.extra_panes.get_mut(focused - 1))
+                {
+                    pane.surface_w = surface_w;
+                    pane.surface_h = surface_h;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_pointer(button, kind, x, y, mods);
             }
         }
     });
@@ -1300,9 +1352,8 @@ fn wire_scroll(ctx: &Ctx) {
 fn wire_rdp_scroll(ctx: &Ctx) {
     ctx.ui.on_rdp_scroll({
         let state = ctx.state.clone();
-        move |x, y, _dx, dy| {
+        move |x, y, _dx, dy, surface_w, surface_h| {
             let st = state.borrow();
-            let (surface_w, surface_h) = (st.surface_w, st.surface_h);
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
@@ -1324,8 +1375,8 @@ fn wire_rdp_scroll(ctx: &Ctx) {
                 (
                     ep.session.surface(),
                     input::RdpCoords {
-                        surface_w: ep.surface_w,
-                        surface_h: ep.surface_h,
+                        surface_w,
+                        surface_h,
                         rdp_w: ep.rdp_w,
                         rdp_h: ep.rdp_h,
                     },

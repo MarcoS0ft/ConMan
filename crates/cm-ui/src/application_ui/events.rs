@@ -879,6 +879,9 @@ fn handle_notification(
                 if !state.authority_latched_closed {
                     state.control = Some(control);
                 }
+                if control != ApplicationControl::ControlledByThisApplication {
+                    state.sessions.clear_rdp_pointer_capture();
+                }
                 (
                     !state.authority_latched_closed
                         && state.control == Some(ApplicationControl::ControlledByThisApplication),
@@ -906,6 +909,7 @@ fn handle_notification(
                 state.authority_latched_closed = true;
                 state.control = None;
                 state.control_request = None;
+                state.sessions.clear_rdp_pointer_capture();
             }
             ui.set_workspace_writable(false);
             ui.set_workspace_control_request_pending(false);

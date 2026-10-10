@@ -54,7 +54,6 @@ struct SessionView {
     latest: Option<Arc<GridSnapshot>>,
     frame: Option<PresentedFrame>,
     rdp_frame: Option<RdpPresentedFrame>,
-    rdp_surface_size: (f32, f32),
     // While pending, identifies the most recently submitted resize intent.
     latest_resize_request: Option<RequestId>,
     // Monotonic request watermark for the grid last accepted by the service.
@@ -217,6 +216,20 @@ pub(crate) struct SessionUiState {
     current: Option<SessionView>,
     challenge: Option<ChallengeState>,
     pending: HashMap<RequestId, SessionAction>,
+    rdp_pointer_capture: Option<RdpPointerCapture>,
+}
+
+impl SessionUiState {
+    pub(super) fn clear_rdp_pointer_capture(&mut self) {
+        self.rdp_pointer_capture = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RdpPointerCapture {
+    key: SessionKey,
+    button: i32,
+    last_point: (u16, u16),
 }
 
 pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
@@ -327,11 +340,6 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |button, kind, x, y, mods| {
             let Some(ui) = weak.upgrade() else { return };
-            if let Some((key, coords)) = rdp_input_target(&shared) {
-                let events = crate::input::map_rdp_mouse(button, kind, x, y, &coords);
-                submit_rdp_events_for_key(&ui, &shared, key, events);
-                return;
-            }
             let mapped = {
                 let state = shared.borrow();
                 let Some(view) = state.sessions.current.as_ref().filter(|v| {
@@ -398,6 +406,53 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
 }
 
 fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_rdp_pointer({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |button, kind, x, y, _mods, surface_w, surface_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some((key, coords)) = rdp_input_target(&shared, surface_w, surface_h) else {
+                // Authority/status loss invalidates capture. Never send a
+                // balancing release after ownership has moved elsewhere.
+                shared.borrow_mut().sessions.rdp_pointer_capture = None;
+                return;
+            };
+            let (captured_button, previous) = {
+                let mut state = shared.borrow_mut();
+                let capture = state.sessions.rdp_pointer_capture;
+                if capture.is_some_and(|capture| capture.key != key) {
+                    state.sessions.rdp_pointer_capture = None;
+                    return;
+                } else if let Some(capture) = capture {
+                    (capture.button, Some(capture.last_point))
+                } else {
+                    (button, None)
+                }
+            };
+            if kind == 1
+                && let Some((x, y)) = previous
+            {
+                submit_rdp_events_for_key(
+                    &ui,
+                    &shared,
+                    key,
+                    crate::input::map_rdp_mouse_at(captured_button, 2, x, y),
+                );
+            }
+            // A replacement press belongs to its incoming button, after the
+            // previous button has been balanced at its captured point.
+            let gesture_button = if kind == 1 { button } else { captured_button };
+            let (events, next) =
+                crate::input::map_rdp_mouse_captured(gesture_button, kind, x, y, &coords, previous);
+            shared.borrow_mut().sessions.rdp_pointer_capture =
+                next.map(|last_point| RdpPointerCapture {
+                    key,
+                    button: gesture_button,
+                    last_point,
+                });
+            submit_rdp_events_for_key(&ui, &shared, key, events);
+        }
+    });
     ui.on_rdp_key_down({
         let shared = shared.clone();
         let weak = ui.as_weak();
@@ -427,9 +482,9 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
     ui.on_rdp_scroll({
         let shared = shared.clone();
         let weak = ui.as_weak();
-        move |x, y, _dx, dy| {
+        move |x, y, _dx, dy, surface_w, surface_h| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some((key, coords)) = rdp_input_target(&shared) else {
+            let Some((key, coords)) = rdp_input_target(&shared, surface_w, surface_h) else {
                 return;
             };
             let events = crate::input::map_rdp_scroll(dy, x, y, &coords);
@@ -438,7 +493,11 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
-fn rdp_input_target(shared: &SharedUiState) -> Option<(SessionKey, crate::input::RdpCoords)> {
+fn rdp_input_target(
+    shared: &SharedUiState,
+    surface_w: f32,
+    surface_h: f32,
+) -> Option<(SessionKey, crate::input::RdpCoords)> {
     let state = shared.borrow();
     if state.control != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
     {
@@ -454,8 +513,8 @@ fn rdp_input_target(shared: &SharedUiState) -> Option<(SessionKey, crate::input:
     Some((
         view.key,
         crate::input::RdpCoords {
-            surface_w: view.rdp_surface_size.0,
-            surface_h: view.rdp_surface_size.1,
+            surface_w,
+            surface_h,
             rdp_w: frame.width,
             rdp_h: frame.height,
         },
@@ -646,6 +705,13 @@ fn publish_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, frame:
 fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Option<u32> {
     let (snapshot, previous_frame, previous_rdp_frame, offset) = {
         let mut state = shared.borrow_mut();
+        if state
+            .sessions
+            .rdp_pointer_capture
+            .is_some_and(|capture| capture.key == key)
+        {
+            state.sessions.rdp_pointer_capture = None;
+        }
         let view = state
             .sessions
             .current
@@ -885,15 +951,6 @@ fn present_rdp_frame(
 
 fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, height: f32) {
     if ui.get_rdp_active() {
-        if let Some(view) = shared
-            .borrow_mut()
-            .sessions
-            .current
-            .as_mut()
-            .filter(|view| view.kind == ConnectionKind::Rdp)
-        {
-            view.rdp_surface_size = (width, height);
-        }
         return;
     }
     let scale = ui.window().scale_factor();
@@ -1125,7 +1182,6 @@ pub(super) fn handle_completion(
                 latest: None,
                 frame: None,
                 rdp_frame: None,
-                rdp_surface_size: (0.0, 0.0),
                 latest_resize_request: None,
                 last_accepted_resize_request: None,
                 surface_valid: false,
@@ -2031,10 +2087,8 @@ mod tests {
             "Qualification RDP"
         );
 
-        // RDP uses the saved fixed desktop dimensions; resizing the surface
-        // only updates input-coordinate mapping and submits no terminal resize.
-        ui.invoke_surface_resized(640.0, 480.0);
-        assert!(app.0.borrow_mut().take_command().is_none());
+        // RDP input carries its mounted surface geometry per event. It must
+        // work before any surface-resized callback has populated dimensions.
 
         let first = rdp_frame(
             2,
@@ -2092,15 +2146,49 @@ mod tests {
                 ..
             } if matches!(events.as_slice(), [RdpInputEvent::KeyUp { scancode: 0x1e, extended: false }])
         ));
-        ui.invoke_pointer(1, 1, 320.0, 240.0, 0);
+        ui.invoke_rdp_pointer(1, 1, 320.0, 240.0, 0, 640.0, 480.0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SessionInput {
                 input: cm_core::SessionInput::Rdp(events),
                 ..
-            } if events.len() == 2
+            } if matches!(events.as_slice(), [
+                RdpInputEvent::MouseMove { x: 1, y: 1 },
+                RdpInputEvent::MouseDown { button: cm_core::RdpMouseButton::Left, x: 1, y: 1 },
+            ])
         ));
-        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0);
+        // A second physical button press first releases the captured left
+        // button at its last point, then starts a right-button gesture.
+        ui.invoke_rdp_pointer(2, 1, 120.0, 80.0, 0, 640.0, 480.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events), ..
+            } if matches!(events.as_slice(), [
+                RdpInputEvent::MouseMove { x: 1, y: 1 },
+                RdpInputEvent::MouseUp { button: cm_core::RdpMouseButton::Left, x: 1, y: 1 },
+            ])
+        ));
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events), ..
+            } if matches!(events.as_slice(), [
+                RdpInputEvent::MouseMove { x: 0, y: 0 },
+                RdpInputEvent::MouseDown { button: cm_core::RdpMouseButton::Right, x: 0, y: 0 },
+            ])
+        ));
+        ui.invoke_rdp_pointer(2, 2, 120.0, 80.0, 0, 640.0, 480.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events), ..
+            } if matches!(events.as_slice(), [
+                RdpInputEvent::MouseMove { x: 0, y: 0 },
+                RdpInputEvent::MouseUp { button: cm_core::RdpMouseButton::Right, x: 0, y: 0 },
+            ])
+        ));
+        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0, 640.0, 480.0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SessionInput {
@@ -2142,8 +2230,8 @@ mod tests {
         shared.borrow_mut().control =
             Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
         ui.invoke_rdp_key_down("b".into(), 0, 0);
-        ui.invoke_pointer(1, 1, 320.0, 240.0, 0);
-        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0);
+        ui.invoke_rdp_pointer(1, 1, 320.0, 240.0, 0, 640.0, 480.0);
+        ui.invoke_rdp_scroll(320.0, 240.0, 0.0, 10.0, 640.0, 480.0);
         assert!(app.0.borrow_mut().take_command().is_none());
 
         ui.invoke_close_tab(0);
@@ -2578,7 +2666,6 @@ mod tests {
             latest: None,
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -2646,7 +2733,6 @@ mod tests {
             latest: None,
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -2714,7 +2800,6 @@ mod tests {
             latest: Some(source.clone()),
             frame: Some(old_frame),
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: source.size,
@@ -2777,7 +2862,6 @@ mod tests {
             latest: Some(source.clone()),
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: source.size,
@@ -2971,7 +3055,6 @@ mod tests {
             latest: None,
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -3135,7 +3218,6 @@ mod tests {
             latest: None,
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,
@@ -3530,7 +3612,6 @@ mod tests {
             latest: None,
             frame: None,
             rdp_frame: None,
-            rdp_surface_size: (0.0, 0.0),
             latest_resize_request: None,
             last_accepted_resize_request: None,
             size: INITIAL_SIZE,

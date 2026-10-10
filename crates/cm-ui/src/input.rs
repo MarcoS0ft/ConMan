@@ -463,17 +463,39 @@ pub(crate) struct RdpCoords {
 }
 
 impl RdpCoords {
-    /// Map a logical surface position to an RDP pixel position.
+    /// Map a logical surface position to the centered `contain` image rectangle.
     ///
-    /// Returns `None` when the surface or desktop dimensions are zero.
-    fn map(&self, x: f32, y: f32) -> Option<(u16, u16)> {
-        if self.surface_w <= 0.0 || self.surface_h <= 0.0 || self.rdp_w == 0 || self.rdp_h == 0 {
+    /// Returns `None` for invalid dimensions or points in the letterbox bars.
+    pub(crate) fn map(&self, x: f32, y: f32) -> Option<(u16, u16)> {
+        if !self.surface_w.is_finite()
+            || !self.surface_h.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || self.surface_w <= 0.0
+            || self.surface_h <= 0.0
+            || self.rdp_w == 0
+            || self.rdp_h == 0
+        {
             return None;
         }
-        let rx =
-            (x / self.surface_w * self.rdp_w as f32).clamp(0.0, self.rdp_w as f32 - 1.0) as u16;
-        let ry =
-            (y / self.surface_h * self.rdp_h as f32).clamp(0.0, self.rdp_h as f32 - 1.0) as u16;
+        let scale =
+            (self.surface_w / f32::from(self.rdp_w)).min(self.surface_h / f32::from(self.rdp_h));
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let display_w = f32::from(self.rdp_w) * scale;
+        let display_h = f32::from(self.rdp_h) * scale;
+        let left = (self.surface_w - display_w) * 0.5;
+        let top = (self.surface_h - display_h) * 0.5;
+        if x < left || y < top || x >= left + display_w || y >= top + display_h {
+            return None;
+        }
+        let rx = ((x - left) / scale)
+            .round()
+            .clamp(0.0, f32::from(self.rdp_w - 1)) as u16;
+        let ry = ((y - top) / scale)
+            .round()
+            .clamp(0.0, f32::from(self.rdp_h - 1)) as u16;
         Some((rx, ry))
     }
 }
@@ -486,6 +508,7 @@ impl RdpCoords {
 /// `button`: 1=left, 2=right, 3=middle, 0=none (move).
 /// `kind`: 1=down, 2=up, 3=move.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn map_rdp_mouse(
     button: i32,
     kind: i32,
@@ -496,6 +519,17 @@ pub(crate) fn map_rdp_mouse(
     let Some((rdp_x, rdp_y)) = coords.map(x, y) else {
         return Vec::new();
     };
+    map_rdp_mouse_at(button, kind, rdp_x, rdp_y)
+}
+
+/// Map a mouse event that already has validated desktop-pixel coordinates.
+#[must_use]
+pub(crate) fn map_rdp_mouse_at(
+    button: i32,
+    kind: i32,
+    rdp_x: u16,
+    rdp_y: u16,
+) -> Vec<RdpInputEvent> {
     let btn = match button {
         1 => Some(RdpMouseButton::Left),
         2 => Some(RdpMouseButton::Right),
@@ -519,6 +553,45 @@ pub(crate) fn map_rdp_mouse(
         _ => {}
     }
     events
+}
+
+/// Preserve an accepted press while allowing later captured move/release
+/// events to land in a letterbox bar. A bar move emits nothing and retains the
+/// last valid desktop point; a bar release is balanced at that point.
+pub(crate) fn map_rdp_mouse_captured(
+    button: i32,
+    kind: i32,
+    x: f32,
+    y: f32,
+    coords: &RdpCoords,
+    last: Option<(u16, u16)>,
+) -> (Vec<RdpInputEvent>, Option<(u16, u16)>) {
+    let mapped = coords.map(x, y);
+    match kind {
+        1 => {
+            let Some(point) = mapped else {
+                return (Vec::new(), None);
+            };
+            let events = map_rdp_mouse_at(button, 1, point.0, point.1);
+            let capture = events
+                .iter()
+                .any(|event| matches!(event, RdpInputEvent::MouseDown { .. }));
+            (events, capture.then_some(point))
+        }
+        2 | 0 if last.is_some() => {
+            let point = mapped.or(last).expect("guarded captured point");
+            (map_rdp_mouse_at(button, 2, point.0, point.1), None)
+        }
+        3 if last.is_some() => match mapped {
+            Some(point) => (map_rdp_mouse_at(button, 3, point.0, point.1), Some(point)),
+            None => (Vec::new(), last),
+        },
+        0 => (Vec::new(), None),
+        _ => (
+            mapped.map_or_else(Vec::new, |(px, py)| map_rdp_mouse_at(button, kind, px, py)),
+            None,
+        ),
+    }
 }
 
 /// Map a scroll-wheel delta from the RDP surface into `RdpInputEvent`s.
@@ -807,21 +880,80 @@ mod tests {
     }
 
     #[test]
-    fn rdp_coords_map_clamps_to_rdp_bounds() {
+    fn rdp_coords_map_rejects_points_outside_surface() {
         let c = RdpCoords {
             surface_w: 100.0,
             surface_h: 100.0,
             rdp_w: 200,
             rdp_h: 200,
         };
-        // Coordinates beyond the surface edge should clamp to rdp_w/h - 1.
-        let (rx, ry) = c.map(200.0, 200.0).unwrap();
-        assert_eq!(rx, 199);
-        assert_eq!(ry, 199);
-        // Negative — clamps to 0.
-        let (rx, ry) = c.map(-50.0, -50.0).unwrap();
-        assert_eq!(rx, 0);
-        assert_eq!(ry, 0);
+        assert!(c.map(200.0, 200.0).is_none());
+        assert!(c.map(-50.0, -50.0).is_none());
+    }
+
+    #[test]
+    fn rdp_coords_map_accounts_for_contain_letterboxing() {
+        let c = RdpCoords {
+            surface_w: 1280.0,
+            surface_h: 800.0,
+            rdp_w: 1280,
+            rdp_h: 720,
+        };
+        // A 1280x720 image is centered in the 1280x800 surface, leaving
+        // 40 logical pixels above and below the displayed desktop.
+        assert_eq!(c.map(640.0, 400.0), Some((640, 360)));
+        assert_eq!(c.map(640.0, 40.0), Some((640, 0)));
+        assert!(c.map(640.0, 39.9).is_none());
+        assert!(c.map(640.0, 760.0).is_none());
+        assert!(map_rdp_mouse(1, 1, 640.0, 20.0, &c).is_empty());
+        assert!(map_rdp_scroll(10.0, 640.0, 20.0, &c).is_empty());
+
+        let wide = RdpCoords {
+            surface_w: 1000.0,
+            surface_h: 500.0,
+            rdp_w: 1920,
+            rdp_h: 1080,
+        };
+        // The narrower image has horizontal bars; center maps to desktop center.
+        assert_eq!(wide.map(500.0, 250.0), Some((960, 540)));
+        assert!(wide.map(10.0, 250.0).is_none());
+    }
+
+    #[test]
+    fn captured_rdp_release_in_letterbox_balances_at_last_desktop_point() {
+        let coords = RdpCoords {
+            surface_w: 1280.0,
+            surface_h: 800.0,
+            rdp_w: 1280,
+            rdp_h: 720,
+        };
+        let (down, last) = map_rdp_mouse_captured(1, 1, 640.0, 400.0, &coords, None);
+        assert!(matches!(
+            down.last(),
+            Some(RdpInputEvent::MouseDown { x: 640, y: 360, .. })
+        ));
+        assert_eq!(last, Some((640, 360)));
+
+        let (bar_move, retained) = map_rdp_mouse_captured(1, 3, 640.0, 20.0, &coords, last);
+        assert!(bar_move.is_empty(), "moves in letterbox bars are rejected");
+        assert_eq!(retained, last);
+
+        let (up, capture) = map_rdp_mouse_captured(1, 2, 640.0, 20.0, &coords, retained);
+        assert!(matches!(
+            up.as_slice(),
+            [
+                RdpInputEvent::MouseMove { x: 640, y: 360 },
+                RdpInputEvent::MouseUp {
+                    button: RdpMouseButton::Left,
+                    x: 640,
+                    y: 360
+                }
+            ]
+        ));
+        assert_eq!(capture, None);
+
+        assert!(map_rdp_scroll(120.0, 640.0, 20.0, &coords).is_empty());
+        assert!(map_rdp_mouse(1, 1, 640.0, 20.0, &coords).is_empty());
     }
 
     // ── map_rdp_mouse ─────────────────────────────────────────────────────────

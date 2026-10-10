@@ -30,6 +30,7 @@ fn terminal_selection_pointer_boundary_suite() {
     split_focus_switch_after_hover_routes_the_current_rdp_pane();
     split_focus_switch_during_drag_releases_the_original_tui();
     tab_switch_after_hover_routes_the_current_rdp_tab();
+    rdp_click_uses_geometry_from_the_mounted_surface_event();
     tab_switch_during_drag_releases_the_original_tui();
     first_drag_after_split_focus_survives_redraw_tick();
 }
@@ -340,6 +341,98 @@ fn split_focus_switch_after_hover_routes_the_current_rdp_pane() {
             [RdpInputEvent::MouseMove { .. }]
         ),
         "buttonless terminal hover must not pin routing away from the newly focused RDP pane"
+    );
+}
+
+fn rdp_click_uses_geometry_from_the_mounted_surface_event() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1000.0, 900.0));
+    quick_connect_rdp(&h, &provider);
+    pump_ticks(1); // Let the RdpSurface complete layout; do not invoke resized.
+
+    assert!(
+        h.ui.get_rdp_active(),
+        "the active pane must render the RDP surface"
+    );
+    assert!(
+        !h.ui.get_overlay_connecting() && !h.ui.get_overlay_error(),
+        "the mounted pointer target must not be covered by a session overlay"
+    );
+
+    let area = rdp_touch_area(&h.ui);
+    let size = area.size();
+    assert!(
+        size.width > 0.0 && size.height > 0.0,
+        "mounted RdpSurface TouchArea must receive its parent's positive geometry, got {size:?}"
+    );
+    let position = center(&area);
+    press_left(&h.ui, position);
+    release_left(&h.ui, position);
+
+    let events = provider.rdp_pointer_events_for(1);
+    let down = events.iter().find_map(|event| match event {
+        RdpInputEvent::MouseDown {
+            button: cm_core::RdpMouseButton::Left,
+            x,
+            y,
+        } => Some((*x, *y)),
+        _ => None,
+    });
+    let up = events.iter().find_map(|event| match event {
+        RdpInputEvent::MouseUp {
+            button: cm_core::RdpMouseButton::Left,
+            x,
+            y,
+        } => Some((*x, *y)),
+        _ => None,
+    });
+    assert!(
+        down.is_some() && down == up,
+        "mounted RdpSurface click must produce a balanced, mapped RDP pointer; got {events:?}"
+    );
+    let (x, y) = down.unwrap();
+    assert!(
+        x < 1280 && y < 720,
+        "mapped point is inside the RDP desktop"
+    );
+
+    // The mounted surface is deliberately taller/narrower than 16:9, so a
+    // second captured drag can end in its top letterbox bar.
+    let origin = area.absolute_position();
+    let size = area.size();
+    let scale = (size.width / 1280.0).min(size.height / 720.0);
+    let display_h = 720.0 * scale;
+    let top_bar = (size.height - display_h) * 0.5;
+    assert!(
+        top_bar > 1.0,
+        "test surface must expose a top letterbox bar: {size:?}"
+    );
+    let down_position =
+        LogicalPosition::new(origin.x + size.width * 0.5, origin.y + size.height * 0.5);
+    let bar_position = LogicalPosition::new(origin.x + size.width * 0.5, origin.y + top_bar * 0.5);
+    press_left(&h.ui, down_position);
+    release_left(&h.ui, bar_position);
+    let events = provider.rdp_pointer_events_for(1);
+    let down = events.iter().rev().find_map(|event| match event {
+        RdpInputEvent::MouseDown {
+            button: cm_core::RdpMouseButton::Left,
+            x,
+            y,
+        } => Some((*x, *y)),
+        _ => None,
+    });
+    let up = events.iter().rev().find_map(|event| match event {
+        RdpInputEvent::MouseUp {
+            button: cm_core::RdpMouseButton::Left,
+            x,
+            y,
+        } => Some((*x, *y)),
+        _ => None,
+    });
+    assert!(
+        down.is_some() && down == up,
+        "captured release in letterbox must balance at the last desktop point: {events:?}"
     );
 }
 

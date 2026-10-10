@@ -421,9 +421,10 @@ component RdpSurface inherits Rectangle {
     // key-up: fired on key-released (key-up PDU to RDP).
     callback key-up(string /* text */, int /* special */, int /* mods */);
     callback release-keys();
-    callback pointer(int /* button */, int /* kind */, length /* x */, length /* y */, int /* mods */);
-    // rdp-scroll: passes actual pointer position .
-    callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */);
+    callback pointer(int /* button */, int /* kind */, length /* x */, length /* y */, int /* mods */, length /* surface width */, length /* surface height */);
+    // Pointer geometry is carried with each event so input never depends on
+    // a resize callback having run after this surface was mounted.
+    callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
     callback resized(length /* w */, length /* h */);
     in property <int> focus-request: 0;
 
@@ -527,6 +528,10 @@ component RdpSurface inherits Rectangle {
         }
 
         rdp-ta := TouchArea {
+            // The event geometry below must describe the mounted surface.
+            // TouchArea does not inherit the parent's dimensions implicitly.
+            width: 100%;
+            height: 100%;
             mouse-cursor: root.over-desktop && root.cursor.kind != 0 ? MouseCursor.none : MouseCursor.default;
             pointer-event(e) => {
                 rdp-fs.focus();
@@ -540,11 +545,12 @@ component RdpSurface inherits Rectangle {
                         : e.kind == PointerEventKind.move ? 3
                         : 0,
                     rdp-ta.mouse-x, rdp-ta.mouse-y,
-                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
+                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta),
+                    root.width, root.height);
             }
             scroll-event(e) => {
                 // Pass actual pointer position (was surface centre).
-                root.rdp-scroll(rdp-ta.mouse-x, rdp-ta.mouse-y, e.delta-x, e.delta-y);
+                root.rdp-scroll(rdp-ta.mouse-x, rdp-ta.mouse-y, e.delta-x, e.delta-y, root.width, root.height);
                 accept
             }
         }
@@ -1479,8 +1485,9 @@ component PaneSlot inherits Rectangle {
     callback key-up(string, int, int);      // RDP panes
     callback rdp-release-keys();
     callback pointer(int, int, length, length, int);
+    callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);                        // terminal panes
-    callback rdp-scroll(length, length, length, length);    // RDP panes
+    callback rdp-scroll(length, length, length, length, length, length); // RDP panes
     callback resized(length, length);
     // Scrollback viewport state for this pane's overlay scrollbar, mirrored
     // from the pane's latest `GridSnapshot` via `PaneCell` (see its doc
@@ -1536,11 +1543,11 @@ component PaneSlot inherits Rectangle {
             key-down(t, s, m) => { root.key-down(t, s, m); }
             key-up(t, s, m)   => { root.key-up(t, s, m); }
             release-keys => { root.rdp-release-keys(); }
-            pointer(b, k, x, y, m) => {
+            pointer(b, k, x, y, m, w, h) => {
                 root.pane-focused(root.pane-index);
-                root.pointer(b, k, x, y, m);
+                root.rdp-pointer(b, k, x, y, m, w, h);
             }
-            rdp-scroll(x, y, dx, dy) => { root.rdp-scroll(x, y, dx, dy); }
+            rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
             resized(w, h) => { root.resized(w, h); }
         }
 
@@ -2259,10 +2266,11 @@ export component AppWindow inherits Window {
 
     callback key-input(string, int, int);
     callback pointer(int, int, length, length, int);
+    callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
     callback surface-resized(length, length);
     // RDP scroll with actual pointer coordinates .
-    callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */);
+    callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
 
     // RDP surface key events — separate from terminal because RDP needs
     // both key-down and key-up PDUs (key-released fires key-up).
@@ -3107,8 +3115,8 @@ export component AppWindow inherits Window {
                     key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
                     key-up(t, s, m)   => { root.rdp-key-up(t, s, m); }
                     release-keys => { root.rdp-release-keys(); }
-                    pointer(b, k, x, y, m) => { root.pointer(b, k, x, y, m); }
-                    rdp-scroll(x, y, dx, dy) => { root.rdp-scroll(x, y, dx, dy); }
+                    pointer(b, k, x, y, m, w, h) => { root.rdp-pointer(b, k, x, y, m, w, h); }
+                    rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
                     resized(w, h)     => { root.surface-resized(w, h); }
                 }
 
@@ -3148,7 +3156,8 @@ export component AppWindow inherits Window {
                         rdp-release-keys => { root.rdp-release-keys(); }
                         pointer(b, k, px, py, m) => { root.pointer(b, k, px, py, m); }
                         scroll(dx, dy) => { root.scroll(dx, dy); }
-                        rdp-scroll(px, py, dx, dy) => { root.rdp-scroll(px, py, dx, dy); }
+                        rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
+                        rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
                         resized(w, h) => { root.pane-resized(cell.pane, w, h); }
                         pane-disconnect(i) => { root.pane-disconnect(i); }
                     }

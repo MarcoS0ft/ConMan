@@ -285,8 +285,7 @@ enum PointerGestureSurface {
         surface_h: f32,
         rdp_w: u16,
         rdp_h: u16,
-        x: f32,
-        y: f32,
+        last_point: Option<(u16, u16)>,
     },
 }
 
