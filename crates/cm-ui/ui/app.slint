@@ -2108,6 +2108,9 @@ export component AppWindow inherits Window {
     // Shared C1 workspace lifecycle and mutation settlement state.
     in property <bool> workspace-loading: false;
     in property <bool> workspace-writable: false;
+    in property <bool> workspace-control-transfer-supported: false;
+    in property <bool> workspace-control-request-available: false;
+    in property <bool> workspace-control-request-pending: false;
     in property <string> workspace-load-error: "";
     in property <bool> workspace-refresh-required: false;
     in property <bool> workspace-refresh-pending: false;
@@ -2120,6 +2123,7 @@ export component AppWindow inherits Window {
     in property <bool> preferences-saving: false;
     in property <string> preferences-save-error: "";
     callback retry-workspace-refresh();
+    callback request-workspace-control();
     callback profile-form-edited();
     callback group-form-edited();
     callback cred-form-edited();
@@ -2407,6 +2411,12 @@ export component AppWindow inherits Window {
                             font-size: Theme.font-xs;
                             font-family: Theme.font-family;
                             wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                        if root.workspace-control-request-available : request-control-connections-btn := SecondaryButton {
+                            text: root.workspace-control-request-pending ? "Requesting…" : "Request control";
+                            enabled: !root.workspace-control-request-pending && !root.workspace-refresh-required;
+                            clicked => { root.request-workspace-control(); }
                         }
                     }
                     if root.workspace-load-error != "" : HorizontalLayout {
@@ -2641,6 +2651,12 @@ export component AppWindow inherits Window {
                             font-size: Theme.font-xs;
                             font-family: Theme.font-family;
                             wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                        if root.workspace-control-request-available : request-control-credentials-btn := SecondaryButton {
+                            text: root.workspace-control-request-pending ? "Requesting…" : "Request control";
+                            enabled: !root.workspace-control-request-pending && !root.workspace-refresh-required;
+                            clicked => { root.request-workspace-control(); }
                         }
                     }
                     if root.workspace-load-error != "" : HorizontalLayout {

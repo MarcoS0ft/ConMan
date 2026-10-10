@@ -62,10 +62,16 @@ fn handle_action(
     result: Result<AppResult, AppError>,
     preferences_observer: Option<&dyn Fn(&cm_core::application::GatewayPreferences)>,
 ) {
+    if matches!(&action, PendingUiAction::RequestControl)
+        && shared.borrow().control_request != Some(request_id)
+    {
+        return;
+    }
     match &result {
         Err(AppError::NotController) => {
-            shared.borrow_mut().authority_observed = true;
-            shared.borrow_mut().control = Some(ApplicationControl::ReadOnlyOtherApplication);
+            let mut state = shared.borrow_mut();
+            state.authority_observed = true;
+            state.control = Some(ApplicationControl::ReadOnlyOtherApplication);
             ui.set_workspace_writable(false);
         }
         Err(AppError::StaleEpoch) => {
@@ -77,9 +83,13 @@ fn handle_action(
         }
         _ => {}
     }
+    update_control_request_availability(ui, shared);
     match (action, result) {
         (PendingUiAction::Bootstrap, Ok(AppResult::Bootstrap(value))) => {
             install_bootstrap(ui, shared, value, preferences_observer);
+        }
+        (PendingUiAction::RequestControl, result) => {
+            settle_control_request(ui, shared, request_id, result);
         }
         (PendingUiAction::RefreshWorkspace, Ok(AppResult::Workspace(value))) => {
             install_workspace(ui, shared, value);
@@ -92,6 +102,7 @@ fn handle_action(
                 format!("Workspace refresh failed: {}", describe_error(&error)).into(),
             );
             shared.borrow_mut().refresh_required = true;
+            update_control_request_availability(ui, shared);
             release_committed_editor_after_refresh_failure(ui, shared, &error);
         }
         (PendingUiAction::Bootstrap, Err(error)) => {
@@ -508,7 +519,9 @@ fn settle_uncertain_action(
                 None,
             );
         }
-        PendingUiAction::Bootstrap | PendingUiAction::RefreshWorkspace => {
+        PendingUiAction::Bootstrap
+        | PendingUiAction::RefreshWorkspace
+        | PendingUiAction::RequestControl => {
             super::push_toast(ui, shared, message);
         }
         PendingUiAction::QueryOutcome { .. } => unreachable!("nested outcome query"),
@@ -578,6 +591,9 @@ fn install_bootstrap(
 ) {
     let workspace = value.workspace.clone();
     let preferences = value.preferences.clone();
+    let control_transfer_supported = value
+        .capabilities
+        .contains(&cm_core::application::Capability::ControlTransfer);
     let writable;
     {
         let mut state = shared.borrow_mut();
@@ -592,6 +608,7 @@ fn install_bootstrap(
         writable = !state.authority_latched_closed
             && state.control == Some(ApplicationControl::ControlledByThisApplication);
     }
+    ui.set_workspace_control_transfer_supported(control_transfer_supported);
     ui.set_workspace_writable(writable);
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
@@ -602,7 +619,46 @@ fn install_bootstrap(
     ui.set_workspace_load_error("".into());
     ui.set_workspace_refresh_required(false);
     ui.set_workspace_refresh_pending(false);
+    update_control_request_availability(ui, shared);
     super::preferences::after_workspace_refresh(ui, shared);
+}
+
+fn settle_control_request(
+    ui: &crate::AppWindow,
+    shared: &super::state::SharedUiState,
+    request_id: RequestId,
+    result: Result<AppResult, AppError>,
+) {
+    if shared.borrow().control_request != Some(request_id) {
+        return;
+    }
+    match result {
+        Ok(AppResult::ControlTransferRequested) => {
+            super::push_toast(
+                ui,
+                shared,
+                "Control request accepted. Waiting for an authority update.",
+            );
+        }
+        Err(error) => {
+            shared.borrow_mut().control_request = None;
+            ui.set_workspace_control_request_pending(false);
+            super::push_toast(
+                ui,
+                shared,
+                &format!("Control request failed: {}", describe_error(&error)),
+            );
+        }
+        Ok(_) => {
+            shared.borrow_mut().control_request = None;
+            ui.set_workspace_control_request_pending(false);
+            super::push_toast(
+                ui,
+                shared,
+                "Control request returned an unexpected response.",
+            );
+        }
+    }
 }
 
 fn settle_preferences(
@@ -639,6 +695,7 @@ fn install_workspace(
     ui.set_workspace_refresh_required(false);
     ui.set_workspace_refresh_pending(false);
     ui.set_workspace_load_error("".into());
+    update_control_request_availability(ui, shared);
     super::preferences::after_workspace_refresh(ui, shared);
 }
 
@@ -767,6 +824,26 @@ fn release_committed_editor_after_refresh_failure(
 pub(super) fn require_refresh(ui: &crate::AppWindow, shared: &super::state::SharedUiState) {
     shared.borrow_mut().refresh_required = true;
     ui.set_workspace_refresh_required(true);
+    update_control_request_availability(ui, shared);
+}
+
+fn update_control_request_availability(
+    ui: &crate::AppWindow,
+    shared: &super::state::SharedUiState,
+) {
+    let available = {
+        let state = shared.borrow();
+        state.bootstrap.as_ref().is_some_and(|bootstrap| {
+            bootstrap
+                .capabilities
+                .contains(&cm_core::application::Capability::ControlTransfer)
+        }) && state.control == Some(ApplicationControl::ReadOnlyOtherApplication)
+            && !state.authority_latched_closed
+            && !state.refresh_required
+            && state.workspace.is_some()
+            && state.revision.is_some()
+    };
+    ui.set_workspace_control_request_available(available);
 }
 
 pub(super) fn submit_refresh(ui: &crate::AppWindow, shared: &super::state::SharedUiState) {
@@ -794,16 +871,25 @@ fn handle_notification(
     }
     match notification {
         AppNotification::ControlChanged { control } => {
-            let writable = {
+            let (writable, request_satisfied) = {
                 let mut state = shared.borrow_mut();
                 state.authority_observed = true;
+                let request_satisfied = control == ApplicationControl::ControlledByThisApplication
+                    && state.control_request.take().is_some();
                 if !state.authority_latched_closed {
                     state.control = Some(control);
                 }
-                !state.authority_latched_closed
-                    && state.control == Some(ApplicationControl::ControlledByThisApplication)
+                (
+                    !state.authority_latched_closed
+                        && state.control == Some(ApplicationControl::ControlledByThisApplication),
+                    request_satisfied,
+                )
             };
             ui.set_workspace_writable(writable);
+            if request_satisfied {
+                ui.set_workspace_control_request_pending(false);
+            }
+            update_control_request_availability(ui, shared);
             if !writable {
                 discard_order_plan(shared, ui);
                 super::push_toast(
@@ -819,8 +905,11 @@ fn handle_notification(
                 state.authority_observed = true;
                 state.authority_latched_closed = true;
                 state.control = None;
+                state.control_request = None;
             }
             ui.set_workspace_writable(false);
+            ui.set_workspace_control_request_pending(false);
+            update_control_request_availability(ui, shared);
             discard_order_plan(shared, ui);
             super::push_toast(
                 ui,
@@ -857,9 +946,9 @@ mod tests {
 
     use cm_core::application::{
         AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
-        ApplicationControl, ApplicationFailureKind, ApplicationMailbox, GatewayPreferences,
-        MutationMeta, MutationOutcome, MutationResult, RequestId, ResultClass, SubmitError,
-        WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+        ApplicationControl, ApplicationFailureKind, ApplicationMailbox, Capability,
+        GatewayPreferences, MutationMeta, MutationOutcome, MutationResult, RequestId, ResultClass,
+        SubmitError, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
     };
     use cm_core::{AccentColor, Density, TerminalTheme, ThemeMode};
     use slint::ComponentHandle;
@@ -1050,6 +1139,280 @@ mod tests {
         assert_eq!(shared.borrow().control, None);
     }
 
+    #[cfg(feature = "ui-introspection")]
+    #[test]
+    fn request_control_button_submits_once_and_waits_for_authoritative_notification() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::LogicalSize;
+        use slint::platform::WindowEvent;
+
+        let (ui, app, shared) = setup();
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ReadOnlyOtherApplication,
+                vec![Capability::ControlTransfer],
+            ),
+            None,
+        );
+        super::super::workspace::wire_workspace(&ui, &shared);
+        assert!(ui.get_workspace_control_transfer_supported());
+        assert!(ui.get_workspace_control_request_available());
+        assert!(!ui.get_workspace_writable());
+
+        ui.window().dispatch_event(WindowEvent::Resized {
+            size: LogicalSize::new(1280.0, 800.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+        let request_button =
+            ElementHandle::find_by_element_id(&ui, "AppWindow::request-control-connections-btn")
+                .next()
+                .expect("capable read-only workspace shows the recovery button");
+        assert!(request_button.size().width > 0.0 && request_button.size().height > 0.0);
+        request_button.mock_single_click(slint::platform::PointerEventButton::Left);
+
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+        assert!(ui.get_workspace_control_request_pending());
+        let (request_id, command) = app
+            .mailbox
+            .borrow_mut()
+            .take_command()
+            .expect("trusted button click submits RequestControl");
+        assert!(matches!(command, AppCommand::RequestControl));
+
+        // A disabled duplicate click and a direct duplicate callback are both
+        // inert while the exact accepted request is pending.
+        request_button.mock_single_click(slint::platform::PointerEventButton::Left);
+        ui.invoke_request_workspace_control();
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            request_id,
+            Ok(AppResult::ControlTransferRequested),
+        );
+        assert!(!ui.get_workspace_writable());
+        assert!(ui.get_workspace_control_request_pending());
+        assert!(ui.get_workspace_control_request_available());
+        assert_eq!(shared.borrow().control_request, Some(request_id));
+        assert_eq!(
+            shared.borrow().control,
+            Some(ApplicationControl::ReadOnlyOtherApplication)
+        );
+        ui.invoke_request_workspace_control();
+        request_button.mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+        assert!(app.mailbox.borrow_mut().take_command().is_none());
+        assert_eq!(shared.borrow().control_request, Some(request_id));
+        assert!(ui.get_workspace_control_request_pending());
+
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ControlledByThisApplication,
+            },
+        );
+        assert!(ui.get_workspace_writable());
+        assert!(!ui.get_workspace_control_request_pending());
+        assert!(!ui.get_workspace_control_request_available());
+    }
+
+    #[test]
+    fn request_control_requires_capability_and_ignores_stale_completion() {
+        let (ui, app, shared) = setup();
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ReadOnlyOtherApplication,
+                vec![],
+            ),
+            None,
+        );
+        super::super::workspace::wire_workspace(&ui, &shared);
+        assert!(!ui.get_workspace_control_transfer_supported());
+        assert!(!ui.get_workspace_control_request_available());
+        ui.invoke_request_workspace_control();
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ReadOnlyOtherApplication,
+                vec![Capability::ControlTransfer],
+            ),
+            None,
+        );
+        assert!(ui.get_workspace_control_request_available());
+        ui.invoke_request_workspace_control();
+        let (first_id, first_command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(first_command, AppCommand::RequestControl));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            first_id,
+            Err(AppError::PersistenceFailed),
+        );
+        assert!(!ui.get_workspace_writable());
+        assert!(!ui.get_workspace_control_request_pending());
+        assert!(ui.get_workspace_control_request_available());
+
+        ui.invoke_request_workspace_control();
+        let (second_id, second_command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(second_command, AppCommand::RequestControl));
+        assert_ne!(first_id, second_id);
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ControlledByThisApplication,
+            },
+        );
+        assert!(ui.get_workspace_writable());
+        assert!(!ui.get_workspace_control_request_pending());
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            },
+        );
+        assert!(ui.get_workspace_control_request_available());
+        ui.invoke_request_workspace_control();
+        let (third_id, third_command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(third_command, AppCommand::RequestControl));
+        assert_ne!(second_id, third_id);
+        let toast_count_before_stale_result = shared.borrow().toast_next_id;
+        assert_eq!(app.mailbox.borrow().accepted_count(), 2);
+        handle_completion(
+            &ui,
+            &shared,
+            second_id,
+            Ok(AppResult::ControlTransferRequested),
+            None,
+        );
+        assert_eq!(shared.borrow().control_request, Some(third_id));
+        assert!(ui.get_workspace_control_request_pending());
+        assert_eq!(
+            shared.borrow().toast_next_id,
+            toast_count_before_stale_result
+        );
+        assert_eq!(
+            app.mailbox.borrow().accepted_count(),
+            2,
+            "the stale request and current request remain outstanding"
+        );
+        assert!(
+            app.mailbox.borrow_mut().take_command().is_none(),
+            "a stale completion must not enqueue another request"
+        );
+
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            },
+        );
+        assert_eq!(shared.borrow().control_request, Some(third_id));
+        assert!(ui.get_workspace_control_request_pending());
+        handle_completion(
+            &ui,
+            &shared,
+            third_id,
+            Ok(AppResult::ControlTransferRequested),
+            None,
+        );
+        assert_eq!(shared.borrow().control_request, Some(third_id));
+        assert!(ui.get_workspace_control_request_pending());
+
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ControlChanged {
+                control: ApplicationControl::ControlledByThisApplication,
+            },
+        );
+        assert!(!ui.get_workspace_control_request_pending());
+        assert!(!ui.get_workspace_control_request_available());
+        handle_completion(
+            &ui,
+            &shared,
+            third_id,
+            Ok(AppResult::ControlTransferRequested),
+            None,
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 2);
+        assert!(ui.get_workspace_writable());
+    }
+
+    #[test]
+    fn request_control_is_hidden_after_authority_is_latched_closed() {
+        let (ui, app, shared) = setup();
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ReadOnlyOtherApplication,
+                vec![Capability::ControlTransfer],
+            ),
+            None,
+        );
+        super::super::workspace::wire_workspace(&ui, &shared);
+        assert!(ui.get_workspace_control_request_available());
+        handle_notification(
+            &ui,
+            &shared,
+            AppNotification::ApplicationFailure {
+                reason: ApplicationFailureKind::NotificationOverflow,
+            },
+        );
+        assert!(!ui.get_workspace_control_request_available());
+        ui.invoke_request_workspace_control();
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+    }
+
+    #[cfg(feature = "ui-introspection")]
+    #[test]
+    fn request_control_button_is_not_rendered_without_bootstrap_capability() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::LogicalSize;
+        use slint::platform::WindowEvent;
+
+        let (ui, _app, shared) = setup();
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ReadOnlyOtherApplication,
+                vec![],
+            ),
+            None,
+        );
+        super::super::workspace::wire_workspace(&ui, &shared);
+        ui.window().dispatch_event(WindowEvent::Resized {
+            size: LogicalSize::new(1280.0, 800.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+        assert!(
+            ElementHandle::find_by_element_id(&ui, "AppWindow::request-control-connections-btn")
+                .next()
+                .is_none()
+        );
+        assert!(!ui.get_workspace_control_request_available());
+    }
+
     #[test]
     fn pending_bootstrap_cannot_reopen_authority_after_read_only_or_failure() {
         let (ui, app, shared) = setup();
@@ -1095,10 +1458,22 @@ mod tests {
     }
 
     fn bootstrap(preferences: GatewayPreferences) -> cm_core::application::BootstrapDto {
+        bootstrap_with(
+            preferences,
+            ApplicationControl::ControlledByThisApplication,
+            vec![],
+        )
+    }
+
+    fn bootstrap_with(
+        preferences: GatewayPreferences,
+        control: ApplicationControl,
+        capabilities: Vec<Capability>,
+    ) -> cm_core::application::BootstrapDto {
         cm_core::application::BootstrapDto {
             workspace_revision: WorkspaceRevision(3),
-            control: ApplicationControl::ControlledByThisApplication,
-            capabilities: vec![],
+            control,
+            capabilities,
             workspace: WorkspaceDto {
                 revision: WorkspaceRevision(3),
                 connections: vec![],
@@ -1199,6 +1574,7 @@ mod tests {
     ) -> RequestId {
         let command = match &action {
             PendingUiAction::Bootstrap => AppCommand::Bootstrap,
+            PendingUiAction::RequestControl => AppCommand::RequestControl,
             PendingUiAction::RefreshWorkspace => AppCommand::ListWorkspace,
             PendingUiAction::QueryOutcome { original, .. } => AppCommand::QueryOutcome {
                 original_request_id: *original,

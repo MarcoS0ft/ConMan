@@ -55,6 +55,7 @@ pub(super) fn install_workspace_models(ui: &crate::AppWindow, workspace: &Worksp
 }
 
 pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
+    wire_request_workspace_control(ui, shared);
     wire_editor_tracking(ui, shared);
     wire_new_connection(ui, shared);
     wire_edit_connection(ui, shared);
@@ -72,6 +73,41 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
     wire_save_credential_folder(ui, shared);
     wire_reorder_conn_group(ui, shared);
     wire_reorder_credential_folder(ui, shared);
+}
+
+fn wire_request_workspace_control(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_request_workspace_control(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let allowed = {
+            let current = state.borrow();
+            current.control_request.is_none()
+                && !current.authority_latched_closed
+                && !current.refresh_required
+                && current.workspace.is_some()
+                && current.revision.is_some()
+                && current.control
+                    == Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication)
+                && current.bootstrap.as_ref().is_some_and(|bootstrap| {
+                    bootstrap
+                        .capabilities
+                        .contains(&cm_core::application::Capability::ControlTransfer)
+                })
+        };
+        if !allowed {
+            return;
+        }
+        if let Some(request_id) = super::submit(
+            &ui,
+            &state,
+            AppCommand::RequestControl,
+            PendingUiAction::RequestControl,
+        ) {
+            state.borrow_mut().control_request = Some(request_id);
+            ui.set_workspace_control_request_pending(true);
+        }
+    });
 }
 
 fn wire_editor_tracking(ui: &crate::AppWindow, shared: &SharedUiState) {

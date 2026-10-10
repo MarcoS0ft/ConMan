@@ -64,6 +64,7 @@ pub enum UiAttachError {
 #[derive(Debug, Clone)]
 pub(super) enum PendingUiAction {
     Bootstrap,
+    RequestControl,
     RefreshWorkspace,
     Mutation {
         editor: Option<EditorCorrelation>,
@@ -125,6 +126,9 @@ pub fn attach_application_ui(
     window.set_workspace_writable(false);
     window.set_workspace_load_error(SharedString::default());
     window.set_workspace_refresh_required(false);
+    window.set_workspace_control_transfer_supported(false);
+    window.set_workspace_control_request_available(false);
+    window.set_workspace_control_request_pending(false);
     sessions::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);

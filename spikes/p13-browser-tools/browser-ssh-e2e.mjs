@@ -303,13 +303,18 @@ export function observeWire() {
   const workspacePartial = new Map();
   const markerTransfers = new Map();
   const hostChallengeIds = new Map();
+  const requestControlRequests = new Map();
+  const requestControlReplies = new Map();
+  let wireOrdinal = 0;
   const challengeSessions = new Set();
   const acceptedChallengeSessions = new Set();
   const openedSessions = new Set();
+  const openedSessionLeaseGenerations = new Map();
   const connectedSessions = new Set();
   const sessionKeys = new Set();
   const profileMutationRequests = new Set();
   const targetOpenRequests = new Set();
+  const targetOpenRequestLeaseGenerations = new Map();
   const resizeRequests = new Map();
   const viewportRequests = new Map();
   const closeRequests = new Map();
@@ -336,7 +341,31 @@ export function observeWire() {
     profileMutationReplyResults: Object.fromEntries([...WIRE_RESULT_KINDS, 'other'].map((kind) => [kind, 0])),
     profileMutationReplyErrors: Object.fromEntries([...WIRE_ERROR_CODES, 'other'].map((kind) => [kind, 0])),
   };
-  const counts = { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, targetTerminalTransfersReassembled: 0, targetTerminalTransfersAcked: 0, resizeRequests: 0, resizeResults: 0, viewportRequests: 0, viewportResults: 0, sessionCloseRequests: 0, sessionCloseResults: 0, reopenedSessions: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0 };
+  const counts = { wsResponses: 0, incomingTerminalRecords: 0, outgoingTerminalAcks: 0, markerSnapshots: 0, markerSnapshotAcks: 0, hostKeyChallenges: 0, challengeResponses: 0, sessionOpened: 0, connectedNotifications: 0, terminalSurfaceNotifications: 0, targetTerminalTransfersReassembled: 0, targetTerminalTransfersAcked: 0, resizeRequests: 0, resizeResults: 0, viewportRequests: 0, viewportResults: 0, sessionCloseRequests: 0, sessionCloseResults: 0, reopenedSessions: 0, mutationCommitted: 0, profileMutationCommitted: 0, workspaceSnapshots: 0, profileSnapshots: 0, requestControlRequests: 0, requestControlReplies: 0, controlChangedNotifications: 0 };
+  let observedControlChange = null;
+  const recoveryControlEvidence = () => {
+    const request = requestControlRequests.size === 1 ? [...requestControlRequests.values()][0] : null;
+    const reply = request && requestControlReplies.get(request.requestId);
+    const change = observedControlChange;
+    return {
+      requestId: request?.requestId ?? null,
+      requestLeaseGeneration: request?.leaseGeneration ?? null,
+      replyResult: reply?.result ?? null,
+      replyLeaseGeneration: reply?.leaseGeneration ?? null,
+      replyError: reply?.error ?? null,
+      control: change?.control ?? null,
+      controlLeaseGeneration: change?.leaseGeneration ?? null,
+      observed: !!request && !!reply && !!change
+        && reply.result === 'control_transfer_requested'
+        && reply.error === null
+        && BigInt(reply.leaseGeneration) === BigInt(change.leaseGeneration)
+        && change.gatewayEpoch === request.gatewayEpoch
+        && reply.ordinal > request.ordinal
+        && change.ordinal > request.ordinal
+        && change.control === 'controlled_by_this_browser'
+        && BigInt(change.leaseGeneration) > BigInt(request.leaseGeneration),
+    };
+  };
   const countKind = (counts, allowed, value) => { counts[allowed.includes(value) ? value : 'other']++; };
   const makeSessionKey = (id, generation) => {
     if (typeof id !== 'string' || !id || !['string', 'number'].includes(typeof generation)
@@ -452,6 +481,11 @@ export function observeWire() {
     get profileConnectionId() { return profileConnectionId; },
     get targetSessionKey() { return targetSessionKey; },
     get reopenedSessionKey() { return reopenedSessionKey; },
+    get recoveryControlEvidence() { return recoveryControlEvidence(); },
+    hasRecoveryControlClaim: () => recoveryControlEvidence().observed,
+    hasTargetSessionLease(leaseGeneration) {
+      return targetSessionKey !== null && openedSessionLeaseGenerations.get(targetSessionKey) === String(leaseGeneration);
+    },
     hasTargetChallenge: targetHasChallenge,
     hasTargetChallengeAccepted: targetChallengeAccepted,
     hasTargetConnected: targetConnected,
@@ -575,6 +609,44 @@ export function observeWire() {
         if (direction === 'out' && typeof envelope.command?.type === 'string') {
           countKind(diagnostics.outgoingCommandKinds, WIRE_COMMAND_KINDS, envelope.command.type);
         }
+        if (direction === 'out' && requestId && envelope.command?.type === 'request_control') {
+          if (requestControlRequests.size >= 1 || requestControlRequests.has(requestId)
+              || typeof envelope.lease_generation !== 'string' || !/^\d{1,20}$/.test(envelope.lease_generation)
+              || typeof envelope.gateway_epoch !== 'string') {
+            failClosed('WIRE request_control identity or bound was invalid');
+          } else {
+            requestControlRequests.set(requestId, { requestId, leaseGeneration: envelope.lease_generation, gatewayEpoch: envelope.gateway_epoch, ordinal: ++wireOrdinal });
+            this.counts.requestControlRequests++;
+          }
+        }
+        if (direction === 'in' && requestId && requestControlRequests.has(requestId)) {
+          const request = requestControlRequests.get(requestId);
+          if (requestControlReplies.has(requestId)) {
+            failClosed('WIRE request_control received a duplicate reply');
+          } else if (envelope.gateway_epoch !== request.gatewayEpoch
+              || typeof envelope.lease_generation !== 'string' || !/^\d{1,20}$/.test(envelope.lease_generation)) {
+            failClosed('WIRE request_control reply identity was invalid');
+          } else if (envelope.result?.type === 'control_transfer_requested' || envelope.error) {
+            requestControlReplies.set(requestId, {
+              result: envelope.result?.type ?? null,
+              leaseGeneration: typeof envelope.lease_generation === 'string' ? envelope.lease_generation : null,
+              error: envelope.error?.code ?? null,
+              ordinal: ++wireOrdinal,
+            });
+            this.counts.requestControlReplies++;
+          }
+        }
+        if (direction === 'in' && envelope.notification?.type === 'control_changed') {
+          const control = envelope.notification.control;
+          const generation = envelope.lease_generation;
+          if (typeof generation !== 'string' || !/^\d{1,20}$/.test(generation)
+              || !['available', 'controlled_by_this_browser', 'read_only_other_browser'].includes(control)) {
+            failClosed('WIRE ControlChanged authority state was invalid');
+          } else {
+            observedControlChange = { control, leaseGeneration: generation, gatewayEpoch: envelope.gateway_epoch, ordinal: ++wireOrdinal };
+            this.counts.controlChangedNotifications++;
+          }
+        }
         const commandSessionKey = makeSessionKey(envelope.session_id, envelope.session_generation);
         if (direction === 'out' && requestId && targetSession(commandSessionKey)) {
           if (envelope.command?.type === 'resize_session') {
@@ -652,22 +724,30 @@ export function observeWire() {
             && profileConnectionId !== null && envelope.command.target?.type === 'saved'
             && String(envelope.command.target.connection_id) === profileConnectionId) {
           if (targetOpenRequests.size >= MAX_OBSERVER_SESSIONS && !targetOpenRequests.has(requestId)) failClosed('WIRE target open request bound exceeded');
-          else targetOpenRequests.add(requestId);
+          else if (typeof envelope.lease_generation !== 'string' || !/^\d{1,20}$/.test(envelope.lease_generation)) failClosed('WIRE target open lease generation was invalid');
+          else {
+            targetOpenRequests.add(requestId);
+            targetOpenRequestLeaseGenerations.set(requestId, envelope.lease_generation);
+          }
         }
         if (direction === 'in' && requestId && targetOpenRequests.has(requestId)
             && envelope.result?.type === 'session_opened') {
           targetOpenRequests.delete(requestId);
+          const openLeaseGeneration = targetOpenRequestLeaseGenerations.get(requestId);
+          targetOpenRequestLeaseGenerations.delete(requestId);
           const opened = envelope.result.value;
           const key = makeSessionKey(opened?.id, opened?.generation);
           if (!key || opened.kind !== 'ssh' || !addSession(openedSessions, key, 'opened session')) {
             if (!observerError) failClosed('Target SSH open result was invalid');
           } else if (targetSessionKey === null) {
             targetSessionKey = key;
+            openedSessionLeaseGenerations.set(key, openLeaseGeneration);
             this.counts.sessionOpened++;
           } else if (targetSessionKey !== key && reopenedSessionKey === null && closedSessions.has(targetSessionKey)) {
             if (key === targetSessionKey) failClosed('Reopened SSH session did not advance its generation');
             else {
               reopenedSessionKey = key;
+              openedSessionLeaseGenerations.set(key, openLeaseGeneration);
               this.counts.reopenedSessions++;
               this.counts.sessionOpened++;
             }
@@ -745,13 +825,14 @@ function parseActions(json, marker, flow) {
     if (a.type === 'profile-name') return { type: 'profile-name' };
     if (a.type === 'command-marker') return { type: 'command-marker' };
     if (['reopened-command-marker', 'terminal-size-report', 'terminal-history-fill', 'recovery-password', 'recovery-login', 'recovery-command-marker', 'network-offline', 'network-online', 'fixture-transport-cut', 'reload-application'].includes(a.type)) return { type: a.type };
+    if (a.type === 'request-control-click' && Number.isFinite(a.x) && Number.isFinite(a.y) && a.x >= 0 && a.y >= 0) return a;
     if (a.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(a.key)) return a;
     if (a.type === 'resize-viewport' && Number.isInteger(a.width) && a.width >= 640 && a.width <= 2560 && Number.isInteger(a.height) && a.height >= 480 && a.height <= 1600) return a;
     if (a.type === 'wheel' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && Number.isInteger(a.deltaY) && a.deltaY !== 0 && Math.abs(a.deltaY) <= 2000) return a;
     if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) return a;
     if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) return a;
-    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack', 'transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
-    throw new Error('step must be click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
+    if (a.type === 'wait-for' && ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack', 'transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-control-granted', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'].includes(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) return a;
+    throw new Error('step must be click, request-control-click, text, profile-name, command-marker, key, wait, screenshot, or wait-for');
   });
   const conditions = actions.filter((a) => a.type === 'wait-for').map((a) => a.condition);
   for (const condition of ['profile-save-committed', 'profile-published', 'session-opened', 'host-key-challenge', 'challenge-accepted', 'session-connected', 'terminal-ready', 'terminal-marker', 'terminal-ack', 'session-resized', 'resize-proof', 'history-produced', 'history-visible', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-terminal-ready', 'reopened-terminal-marker', 'reopened-terminal-ack']) {
@@ -801,8 +882,8 @@ function parseActions(json, marker, flow) {
   const reopenedShot = position((a) => a.type === 'screenshot' && a.name === 'reopened-marker');
   if (!(profileName < profileCommit && profileCommit < profilePublished && profilePublished < openedWait && openedWait < challengeWait && challengeWait < challengeShot && challengeShot < acceptedWait && acceptedWait < connectedWait && connectedWait < terminalReadyWait && terminalReadyWait < command && command < firstEnter && firstEnter < markerWait && markerWait < ackWait && ackWait < outputShot && outputShot < resizeAction && resizeAction < sessionResized && sessionResized < sizeReport && sizeReport < sizeEnter && sizeEnter < resizeProof && resizeProof < resizeShot && resizeShot < historyFill && historyFill < historyEnter && historyEnter < historyProduced && historyProduced < wheel && wheel < historyVisible && historyVisible < historyShot && historyShot < closeClick && closeClick < sessionClosed && sessionClosed < closeShot && closeShot < reopenClick && reopenClick < reopened && reopened < reopenedConnectedAt && reopenedConnectedAt < reopenedReadyAt && reopenedReadyAt < reopenedCommand && reopenedCommand < reopenedEnter && reopenedEnter < reopenedMarkerAt && reopenedMarkerAt < reopenedAckAt && reopenedAckAt < reopenedShot)) throw new Error('actions file SSH lifecycle stages are out of order');
   if (actions.slice(connectedWait + 1, historyShot + 1).some((a) => a.type === 'click')) throw new Error('Do not click between initial session focus and the terminal history scroll');
-  const recoveryActions = actions.filter((a) => ['network-offline', 'network-online', 'fixture-transport-cut', 'reload-application', 'recovery-password', 'recovery-login', 'recovery-command-marker'].includes(a.type));
-  const recoveryConditions = ['transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'];
+  const recoveryActions = actions.filter((a) => ['network-offline', 'network-online', 'fixture-transport-cut', 'reload-application', 'recovery-password', 'recovery-login', 'request-control-click', 'recovery-command-marker'].includes(a.type));
+  const recoveryConditions = ['transport-disconnected', 'login-form-visible', 'workspace-reloaded', 'recovery-control-granted', 'recovery-session-opened', 'recovery-connected', 'recovery-terminal-ready', 'recovery-terminal-marker', 'recovery-terminal-ack'];
   if (flow === 'ssh-recovery') {
     const networkOfflineActions = actions.filter((a) => a.type === 'network-offline');
     const fixtureCutActions = actions.filter((a) => a.type === 'fixture-transport-cut');
@@ -810,8 +891,8 @@ function parseActions(json, marker, flow) {
     if (recoveryConditions.some((condition) => !conditions.includes(condition))
         || networkOfflineActions.length + fixtureCutActions.length !== 1
         || networkOnlineActions.length !== networkOfflineActions.length
-        || recoveryActions.length !== (networkOfflineActions.length ? 6 : 5)) {
-      throw new Error('ssh-recovery flow must select exactly one transport-cut mode and include the complete reload and fresh-session recovery stages');
+        || recoveryActions.length !== (networkOfflineActions.length ? 7 : 6)) {
+      throw new Error('ssh-recovery flow must select exactly one transport-cut mode and include the trusted control request and complete fresh-session recovery stages');
     }
     const recoveryLoss = position((a) => a.type === 'network-offline' || a.type === 'fixture-transport-cut');
     const disconnected = position((a) => a.type === 'wait-for' && a.condition === 'transport-disconnected');
@@ -823,7 +904,10 @@ function parseActions(json, marker, flow) {
     const recoveryLogin = position((a) => a.type === 'recovery-login');
     const workspaceReloaded = position((a) => a.type === 'wait-for' && a.condition === 'workspace-reloaded');
     const recoveryWorkspaceShot = position((a) => a.type === 'screenshot' && a.name === 'recovery-workspace');
-    const recoveryOpenClick = actions.findIndex((a, i) => i > recoveryWorkspaceShot && a.type === 'click' && (a.clickCount ?? 1) === 2);
+    const requestControlClick = position((a) => a.type === 'request-control-click');
+    const controlGranted = position((a) => a.type === 'wait-for' && a.condition === 'recovery-control-granted');
+    const controlGrantedShot = position((a) => a.type === 'screenshot' && a.name === 'recovery-control-granted');
+    const recoveryOpenClick = actions.findIndex((a, i) => i > controlGrantedShot && a.type === 'click' && (a.clickCount ?? 1) === 2);
     const recoveryOpened = position((a) => a.type === 'wait-for' && a.condition === 'recovery-session-opened');
     const recoveryConnected = position((a) => a.type === 'wait-for' && a.condition === 'recovery-connected');
     const recoveryReady = position((a) => a.type === 'wait-for' && a.condition === 'recovery-terminal-ready');
@@ -836,7 +920,7 @@ function parseActions(json, marker, flow) {
     const recoveryOrderOkay = cdpOfflineMode
       ? disconnectedShot < online && online < reloadAction
       : disconnectedShot < reloadAction && online === -1;
-    if (!(recoveryLoss > reopenedShot && recoveryLoss < disconnected && disconnected < disconnectedShot && recoveryOrderOkay && reloadAction < loginVisible && loginVisible < recoveryPassword && recoveryPassword < recoveryLogin && recoveryLogin < workspaceReloaded && workspaceReloaded < recoveryWorkspaceShot && recoveryWorkspaceShot < recoveryOpenClick && recoveryOpenClick < recoveryOpened && recoveryOpened < recoveryConnected && recoveryConnected < recoveryReady && recoveryReady < recoveryCommand && recoveryCommand < recoveryEnter && recoveryEnter < recoveryMarker && recoveryMarker < recoveryAck && recoveryAck < recoveryShot)) throw new Error('actions file transport-recovery stages are out of order');
+    if (!(recoveryLoss > reopenedShot && recoveryLoss < disconnected && disconnected < disconnectedShot && recoveryOrderOkay && reloadAction < loginVisible && loginVisible < recoveryPassword && recoveryPassword < recoveryLogin && recoveryLogin < workspaceReloaded && workspaceReloaded < recoveryWorkspaceShot && recoveryWorkspaceShot + 1 === requestControlClick && requestControlClick + 1 === controlGranted && controlGranted + 1 === controlGrantedShot && controlGrantedShot + 1 === recoveryOpenClick && recoveryOpenClick < recoveryOpened && recoveryOpened < recoveryConnected && recoveryConnected < recoveryReady && recoveryReady < recoveryCommand && recoveryCommand < recoveryEnter && recoveryEnter < recoveryMarker && recoveryMarker < recoveryAck && recoveryAck < recoveryShot)) throw new Error('actions file transport-recovery stages are out of order');
   } else if (recoveryActions.length || recoveryConditions.some((condition) => conditions.includes(condition))) {
     throw new Error('ssh-lifecycle flow must not contain transport-recovery actions');
   }
@@ -904,6 +988,11 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker, options 
   const recoveryValue = recoveryMarker(marker);
   for (const action of actions) {
     if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1, evidence);
+    else if (action.type === 'request-control-click') {
+      const hitsCanvas = await evaluate(cdp, `(()=>{const canvas=document.querySelector('#canvas');const hit=document.elementFromPoint(${Number(action.x)},${Number(action.y)});const r=canvas?.getBoundingClientRect();return document.documentElement.dataset.browserState==='workspace-ready'&&!!r&&r.width>0&&r.height>0&&hit===canvas})()`);
+      if (!hitsCanvas) throw new Error('Request-control click must target the visible authenticated Slint canvas at the measured button point');
+      await click(cdp, action.x, action.y, 1, evidence);
+    }
     else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: marker });
     else if (action.type === 'command-marker') await dispatchTrustedAscii(cdp, `printf '%s\\n' '${marker}'`);
@@ -984,7 +1073,18 @@ async function runActions(cdp, actions, outDir, evidence, wire, marker, options 
         'login-form-visible': () => evaluate(cdp, `(()=>{const root=document.documentElement,p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');if(root.dataset.browserState!=='login-required'||!p||!b||p.disabled||b.disabled||p.hidden||b.hidden)return false;const v=e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0};return v(p)&&v(b)})()`),
         'workspace-reloaded': () => evaluate(cdp, `document.documentElement.dataset.browserState==='workspace-ready'`)
           .then((ready) => ready && options.transportGate?.reconnectReady === true && options.getRecoveryWire()?.counts.wsResponses === 1),
-        'recovery-session-opened': () => { const recovery = options.getRecoveryWire?.(); return !!recovery && recovery.targetSessionKey !== null; },
+        'recovery-control-granted': () => {
+          const recovery = options.getRecoveryWire?.();
+          if (!recovery) return false;
+          if (recovery.recoveryControlEvidence.replyError) throw new Error(`Request control was rejected: ${recovery.recoveryControlEvidence.replyError}`);
+          return recovery.hasRecoveryControlClaim();
+        },
+        'recovery-session-opened': () => {
+          const recovery = options.getRecoveryWire?.();
+          const control = recovery?.recoveryControlEvidence;
+          return !!recovery && recovery.targetSessionKey !== null
+            && !!control?.observed && recovery.hasTargetSessionLease(control.controlLeaseGeneration);
+        },
         'recovery-connected': () => options.getRecoveryWire()?.hasTargetConnected() === true,
         'recovery-terminal-ready': () => options.getRecoveryWire()?.hasTargetTerminalReady() === true,
         'recovery-terminal-marker': () => options.getRecoveryWire()?.hasTargetMarker() === true,
@@ -1147,7 +1247,9 @@ async function main() {
       const recoveryChecks = {
         oldTransportClosed: transportGate.isClosed(transportGate.reconnectFrom),
         newAuthenticatedWebSocket101: recoveryWire.counts.wsResponses === 1,
+        requestControlObservedAfterTrustedClick: recoveryWire.hasRecoveryControlClaim(),
         freshSessionIdentityAfterTransportLoss: freshIdentity,
+        freshSessionOpenedWithClaimedLease: recoveryWire.hasTargetSessionLease(recoveryWire.recoveryControlEvidence.controlLeaseGeneration),
         freshSessionConnected: recoveryWire.hasTargetConnected(),
         freshSessionTerminalReady: recoveryWire.hasTargetTerminalReady(),
         uniqueRecoveryMarkerObserved: recoveryWire.hasTargetMarker(),
@@ -1162,6 +1264,7 @@ async function main() {
         sessionKey: recoveryWire.targetSessionKey,
         previousSessionKey: wire.reopenedSessionKey,
         transport: transportGate.evidence,
+        control: recoveryWire.recoveryControlEvidence,
         wire: recoveryWire.counts,
         wireDiagnostics: recoveryWire.diagnostics,
       };
@@ -1174,6 +1277,8 @@ async function main() {
       transportGate.assertHealthy();
       recoveryWire.assertHealthy();
       if (!transportGate.reconnectReady || !recoveryWire.hasTargetConnected() || !recoveryWire.hasTargetTerminalReady()
+          || !recoveryWire.hasRecoveryControlClaim()
+          || !recoveryWire.hasTargetSessionLease(recoveryWire.recoveryControlEvidence.controlLeaseGeneration)
           || !recoveryWire.hasTargetMarker() || !recoveryWire.hasTargetMarkerAck()) {
         throw new Error('Browser transport or exact-session recovery proof was lost before qualification completed');
       }
@@ -1183,7 +1288,7 @@ async function main() {
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ result: evidence.result, checks: evidence.checks, browserVersion: evidence.browserVersion, wire: evidence.wire, outDir: config.outDir }));
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.transport = transportGate.evidence; if (recoveryWire) evidence.recovery = { marker: recoveryMarker(config.marker), sessionKey: recoveryWire.targetSessionKey, wire: recoveryWire.counts, wireDiagnostics: recoveryWire.diagnostics }; evidence.runtimeExceptions = runtimeExceptions; evidence.sessionLifecycle = wire.lifecycleEvidence(); evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
+    evidence.result = 'FAIL'; evidence.wire = wire.counts; evidence.wireDiagnostics = wire.diagnostics; evidence.transport = transportGate.evidence; if (recoveryWire) evidence.recovery = { marker: recoveryMarker(config.marker), sessionKey: recoveryWire.targetSessionKey, control: recoveryWire.recoveryControlEvidence, wire: recoveryWire.counts, wireDiagnostics: recoveryWire.diagnostics }; evidence.runtimeExceptions = runtimeExceptions; evidence.sessionLifecycle = wire.lifecycleEvidence(); evidence.completedAt = new Date().toISOString(); evidence.error = error.message;
     if (cdp) {
       try {
         evidence.inputEvents = await evaluate(cdp, `Array.isArray(window.__conmanInputTrace)?window.__conmanInputTrace.slice(-32):[]`);

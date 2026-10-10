@@ -49,6 +49,7 @@ pub(crate) trait BrowserTransport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
     Workspace,
+    RequestControl,
     Simple,
 }
 
@@ -60,6 +61,7 @@ struct PendingRequest {
     session_id: Option<CanonicalUuid>,
     session_generation: Option<u64>,
     challenge_id: Option<CanonicalUuid>,
+    lease_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -558,7 +560,14 @@ impl BrowserApplication {
         }
         .ok_or(WireAdapterError::UnknownRequest)?;
 
-        if reply.lease_generation.0 != self.shared.borrow().lease_generation {
+        let current_generation = self.shared.borrow().lease_generation;
+        let generation_matches = match pending.kind {
+            PendingKind::RequestControl => reply.lease_generation.0 >= pending.lease_generation,
+            PendingKind::Workspace | PendingKind::Simple => {
+                reply.lease_generation.0 == current_generation
+            }
+        };
+        if !generation_matches {
             self.finish_request(pending.local_id, Err(AppError::NotController));
             return Ok(());
         }
@@ -571,6 +580,11 @@ impl BrowserApplication {
             .result
             .0
             .ok_or(WireAdapterError::InvalidControlMessage)?;
+        if (pending.kind == PendingKind::RequestControl)
+            != matches!(&result, ResultDto::ControlTransferRequested {})
+        {
+            return Err(WireAdapterError::InvalidControlMessage);
+        }
         if let ResultDto::Workspace {
             transfer_id,
             revision,
@@ -1090,6 +1104,8 @@ impl BrowserApplication {
                 local_id: id,
                 kind: if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
                     PendingKind::Workspace
+                } else if matches!(&envelope.command, CommandDto::RequestControl {}) {
+                    PendingKind::RequestControl
                 } else {
                     PendingKind::Simple
                 },
@@ -1097,6 +1113,7 @@ impl BrowserApplication {
                 session_id: envelope.session_id.0.clone(),
                 session_generation: envelope.session_generation.0.map(|generation| generation.0),
                 challenge_id: mapped_challenge_id,
+                lease_generation: lease,
             },
         );
         if let Some(key) = idempotency_id {
@@ -1887,17 +1904,18 @@ mod tests {
 
     use cm_core::StreamStagingBudget;
     use cm_core::application::{
-        AppCommand, AppError, AppEvent, AppNotification, AppResult, ApplicationMailbox, RequestId,
-        WorkspaceRevision,
+        AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
+        ApplicationMailbox, RequestId, WorkspaceRevision,
     };
     use cm_ui::TerminalPresentationObserver;
     use cm_web_protocol::{
         BinaryRecordHeader, BinaryRecordType, CanonicalUuid, ChallengeDto as WireChallenge,
-        ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CredentialRefDto,
-        DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto, NotificationEnvelope,
-        RequiredNullable, ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto,
-        TransferDirection, TransferEndpoint, TransferKindDto, TransferProgress, TransferRegistry,
-        TransferSocketContext, WireErrorCode, encode_binary_record_header, parse_binary_record,
+        ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CommandEnvelope,
+        CredentialRefDto, DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto,
+        NotificationEnvelope, ReplyEnvelope, RequiredNullable, ResultDto, RetryHint,
+        SecretOwnerDto, SecretPurposeDto, TransferDirection, TransferEndpoint, TransferKindDto,
+        TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
+        encode_binary_record_header, parse_binary_record,
     };
 
     use super::{
@@ -2365,13 +2383,15 @@ mod tests {
     #[derive(Default)]
     struct TestTransport {
         sent_binary: RefCell<Vec<Vec<u8>>>,
+        sent_text: RefCell<Vec<Vec<u8>>>,
     }
 
     impl BrowserTransport for TestTransport {
         fn ready(&self) -> bool {
             true
         }
-        fn send_text(&self, _: &[u8]) -> bool {
+        fn send_text(&self, bytes: &[u8]) -> bool {
+            self.sent_text.borrow_mut().push(bytes.to_vec());
             true
         }
         fn send_binary(&self, bytes: &[u8]) -> bool {
@@ -2462,6 +2482,103 @@ mod tests {
             socket,
             budget,
         }
+    }
+
+    #[test]
+    fn control_request_reply_with_new_generation_does_not_grant_authority() {
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ReadOnlyOtherApplication;
+
+        let local_id = fixture.app.submit(AppCommand::RequestControl).unwrap();
+        let outgoing = fixture.transport.sent_text.borrow();
+        let command: CommandEnvelope = serde_json::from_slice(outgoing.last().unwrap()).unwrap();
+        assert!(matches!(command.command, CommandDto::RequestControl {}));
+        assert_eq!(command.lease_generation.0, 3);
+
+        let reply = ReplyEnvelope {
+            request_id: command.request_id,
+            gateway_epoch: epoch,
+            lease_generation: DecimalU64(4),
+            result: RequiredNullable(Some(ResultDto::ControlTransferRequested {})),
+            error: RequiredNullable(None),
+        };
+        fixture
+            .app
+            .receive_text(&cm_web_protocol::serialize_control(&reply).unwrap())
+            .unwrap();
+
+        let shared = fixture.app.shared.borrow();
+        assert_eq!(shared.lease_generation, 3);
+        assert_eq!(
+            shared.control,
+            cm_core::application::ApplicationControl::ReadOnlyOtherApplication
+        );
+        drop(shared);
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                request_id,
+                result: Ok(AppResult::ControlTransferRequested),
+            }) if request_id == local_id
+        ));
+    }
+
+    #[test]
+    fn control_request_reply_after_authoritative_notification_is_accepted() {
+        let epoch: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ReadOnlyOtherApplication;
+
+        let local_id = fixture.app.submit(AppCommand::RequestControl).unwrap();
+        let outgoing = fixture.transport.sent_text.borrow();
+        let command: CommandEnvelope = serde_json::from_slice(outgoing.last().unwrap()).unwrap();
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(4),
+                notification: NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                },
+            })
+            .unwrap();
+        let reply = ReplyEnvelope {
+            request_id: command.request_id,
+            gateway_epoch: epoch,
+            lease_generation: DecimalU64(4),
+            result: RequiredNullable(Some(ResultDto::ControlTransferRequested {})),
+            error: RequiredNullable(None),
+        };
+        fixture
+            .app
+            .receive_text(&cm_web_protocol::serialize_control(&reply).unwrap())
+            .unwrap();
+
+        let shared = fixture.app.shared.borrow();
+        assert_eq!(shared.lease_generation, 4);
+        assert_eq!(
+            shared.control,
+            cm_core::application::ApplicationControl::ControlledByThisApplication
+        );
+        drop(shared);
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Notification(AppNotification::ControlChanged {
+                control: cm_core::application::ApplicationControl::ControlledByThisApplication,
+            }))
+        ));
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                request_id,
+                result: Ok(AppResult::ControlTransferRequested),
+            }) if request_id == local_id
+        ));
     }
 
     fn terminal_surface_envelope(
@@ -2686,6 +2803,7 @@ mod tests {
             session_id: Some(wire_session),
             session_generation: Some(4),
             challenge_id: None,
+            lease_generation: 3,
         };
         assert_eq!(
             fixture

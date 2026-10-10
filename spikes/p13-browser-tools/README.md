@@ -268,6 +268,9 @@ Use `--flow ssh-recovery` with an action file that contains the complete
   {"type":"recovery-login"},
   {"type":"wait-for","condition":"workspace-reloaded","timeoutMs":45000},
   {"type":"screenshot","name":"recovery-workspace"},
+  {"type":"request-control-click","x":0,"y":0},
+  {"type":"wait-for","condition":"recovery-control-granted","timeoutMs":30000},
+  {"type":"screenshot","name":"recovery-control-granted"},
   {"type":"click","x":0,"y":0,"clickCount":2},
   {"type":"wait-for","condition":"recovery-session-opened","timeoutMs":30000},
   {"type":"wait-for","condition":"recovery-connected","timeoutMs":30000},
@@ -281,7 +284,17 @@ Use `--flow ssh-recovery` with an action file that contains the complete
 ```
 
 The click coordinates for the saved SSH row must be measured from
-`recovery-workspace.png`. `network-offline` uses Chromium's CDP network
+`recovery-control-granted.png`. Measure a single trusted `request-control-click`
+from `recovery-workspace.png` against the visible `Request control` button first.
+The runner requires the real outgoing `request_control`, its matching
+`control_transfer_requested` result, and `ControlChanged` to
+`controlled_by_this_browser` at the incremented lease generation on the exact
+replacement WebSocket. Both must follow the request, but the result and
+notification may arrive in either order. The authoritative notification is
+required to grant control. The runner then captures `recovery-control-granted.png`
+before the saved-row double-click; verify that the read-only banner has disappeared.
+The fresh SSH open must use that claimed lease generation. A successful request
+result by itself never satisfies the recovery gate. `network-offline` uses Chromium's CDP network
 emulation and requires the original authenticated WebSocket to close and the
 page to show its disconnected state. `reload-application` clicks the visible
 Reload control through trusted pointer input. The runner retains the entered
@@ -323,6 +336,17 @@ the signal file itself is not transport-loss evidence. Do not emulate a
 transport cut with application JavaScript, gateway APIs, or injected WIRE
 frames. CDP commands have a ten-second request deadline and fail closed if the
 page or browser stops responding during reload.
+
+For the control-transfer step in the complete flow, measure the
+`request-control-click` point from `recovery-workspace.png` over the visible
+Connections or Credentials `Request control` button. The driver fails unless
+that trusted click produces one correlated request, its successful result, and
+a newer `ControlChanged` on the replacement socket. The result and notification
+may arrive in either order, but both must follow the request. The separate
+`recovery-control-granted.png` screenshot captures the UI after the authoritative
+notification and before opening the saved profile; review it to confirm the
+read-only banner is gone. The saved-session open must use the notified lease
+generation.
 
 Run the lifecycle-only acceptance mode with `--flow ssh-lifecycle`; run the
 reload/re-auth recovery extension with `--flow ssh-recovery` and the appended

@@ -595,13 +595,20 @@ pub(crate) fn map_result(
             }
             let revision = value.workspace_revision.0;
             let payload = serialize_workspace(value.workspace)?;
+            let mut capabilities: Vec<_> =
+                value.capabilities.into_iter().map(map_capability).collect();
+            if context.delivery == ResultDelivery::InitialAuthentication
+                && !capabilities.contains(&CapabilityDto::ControlTransfer)
+            {
+                capabilities.push(CapabilityDto::ControlTransfer);
+            }
             let bootstrap = BootstrapResultDto {
                 build_id: context.build_id,
                 schema: cm_web_protocol::SCHEMA_VERSION,
                 gateway_epoch: context.gateway_epoch,
                 lease_generation: DecimalU64(context.lease_generation),
                 workspace_revision: DecimalU64(revision),
-                capabilities: value.capabilities.into_iter().map(map_capability).collect(),
+                capabilities,
                 workspace_transfer_id: transfer_id.clone(),
                 preferences: map_preferences_to_wire(value.preferences),
                 sessions: Vec::new(),

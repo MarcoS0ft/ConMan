@@ -20,6 +20,14 @@ presentation acceptance. Saved SSH profiles using Agent or PublicKey auth
 are composed by the gateway. Paste, RDP input, and clipboard payloads remain
 unavailable. Mapping code does not advertise capabilities.
 
+If the gateway connection closes, reload the application and sign in again.
+The recovered browser starts read-only. Use **Request control** to claim the
+workspace when no other browser currently controls it, then open the saved
+profile to start a fresh session. Signing in does not transfer control, and
+requesting control does not preempt an active browser or reattach an old
+session. The UI enables session actions only after authoritative control state
+arrives from the gateway.
+
 The static files are `assets/index.html`, `assets/bootstrap.js`, and
 `assets/bootstrap.css`. The canvas uses viewport-owned CSS dimensions with
 `!important` so Winit’s inline pixel sizing cannot freeze it at the initial

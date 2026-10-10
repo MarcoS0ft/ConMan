@@ -196,6 +196,103 @@ test('observer rejects cross-session challenge and terminal-marker evidence', ()
   assert.equal(wire.observerError, null);
 });
 
+test('recovery control grant requires the exact request reply and a newer authoritative notification', () => {
+  const wire = observeWire();
+  const requestId = '00000000-0000-4000-8000-000000000041';
+  wire.pushText('out', JSON.stringify(commandEnvelope(requestId, { type: 'request_control' })));
+  wire.pushText('in', JSON.stringify({
+    request_id: requestId,
+    gateway_epoch: EPOCH,
+    lease_generation: '4',
+    result: { type: 'control_transfer_requested' },
+    error: null,
+  }));
+
+  assert.equal(wire.recoveryControlEvidence.replyResult, 'control_transfer_requested');
+  assert.equal(wire.hasRecoveryControlClaim(), false, 'the request result alone cannot grant browser authority');
+
+  wire.pushText('in', JSON.stringify({
+    gateway_epoch: EPOCH,
+    lease_generation: '4',
+    notification: { type: 'control_changed', control: 'controlled_by_this_browser' },
+  }));
+
+  assert.equal(wire.hasRecoveryControlClaim(), true);
+  assert.deepEqual(wire.recoveryControlEvidence, {
+    requestId,
+    requestLeaseGeneration: '3',
+    replyResult: 'control_transfer_requested',
+    replyLeaseGeneration: '4',
+    replyError: null,
+    control: 'controlled_by_this_browser',
+    controlLeaseGeneration: '4',
+    observed: true,
+  });
+});
+
+test('recovery control grant rejects a claim result without matching newer control state', () => {
+  const wire = observeWire();
+  const requestId = '00000000-0000-4000-8000-000000000042';
+  wire.pushText('out', JSON.stringify(commandEnvelope(requestId, { type: 'request_control' })));
+  wire.pushText('in', JSON.stringify({
+    request_id: requestId,
+    gateway_epoch: EPOCH,
+    lease_generation: '4',
+    result: { type: 'control_transfer_requested' },
+    error: null,
+  }));
+  wire.pushText('in', JSON.stringify({
+    gateway_epoch: EPOCH,
+    lease_generation: '3',
+    notification: { type: 'control_changed', control: 'controlled_by_this_browser' },
+  }));
+
+  assert.equal(wire.hasRecoveryControlClaim(), false, 'an old-generation notification cannot grant authority');
+  assert.equal(wire.observerError, null);
+});
+
+test('recovery control notification may precede its correlated successful result', () => {
+  const wire = observeWire();
+  const requestId = '00000000-0000-4000-8000-000000000043';
+  wire.pushText('out', JSON.stringify(commandEnvelope(requestId, { type: 'request_control' })));
+  wire.pushText('in', JSON.stringify({
+    gateway_epoch: EPOCH,
+    lease_generation: '5',
+    notification: { type: 'control_changed', control: 'controlled_by_this_browser' },
+  }));
+  assert.equal(wire.hasRecoveryControlClaim(), false, 'notification alone cannot grant authority');
+
+  wire.pushText('in', JSON.stringify({
+    request_id: requestId,
+    gateway_epoch: EPOCH,
+    lease_generation: '5',
+    result: { type: 'control_transfer_requested' },
+    error: null,
+  }));
+
+  assert.equal(wire.hasRecoveryControlClaim(), true);
+});
+
+test('recovery control ignores a result that does not match its request id', () => {
+  const wire = observeWire();
+  const requestId = '00000000-0000-4000-8000-000000000044';
+  wire.pushText('out', JSON.stringify(commandEnvelope(requestId, { type: 'request_control' })));
+  wire.pushText('in', JSON.stringify({
+    request_id: '00000000-0000-4000-8000-000000000045',
+    gateway_epoch: EPOCH,
+    lease_generation: '4',
+    result: { type: 'control_transfer_requested' },
+    error: null,
+  }));
+  wire.pushText('in', JSON.stringify({
+    gateway_epoch: EPOCH,
+    lease_generation: '4',
+    notification: { type: 'control_changed', control: 'controlled_by_this_browser' },
+  }));
+
+  assert.equal(wire.hasRecoveryControlClaim(), false, 'a different request result cannot satisfy this click');
+});
+
 test('observer revokes an exact-session proof if a later bound is exceeded', () => {
   const wire = observeWire();
   wire.profileName = MARKER;

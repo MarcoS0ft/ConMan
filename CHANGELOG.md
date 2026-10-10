@@ -17,6 +17,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ## [Unreleased]
 
+### Added
+
+- Browser Request control action for reclaiming an inactive gateway connection
+  after reload and sign-in, before opening a fresh saved session.
+
 ## [0.2.0] - 2026-10-07
 
 ### Added

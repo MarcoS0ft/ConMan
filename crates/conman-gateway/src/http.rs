@@ -161,7 +161,6 @@ pub(crate) struct SocketAuthority {
     pub(crate) socket_instance: u64,
     pub(crate) auth_session_id: AuthSessionId,
     pub(crate) lease_generation: u64,
-    owns_active_lease: bool,
 }
 
 impl std::fmt::Debug for SocketAuthority {
@@ -221,7 +220,6 @@ impl GatewayLease {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut owns_active_lease = false;
         if state.exhausted {
             return Err(());
         }
@@ -229,7 +227,6 @@ impl GatewayLease {
             state.owner = Some(auth_session_id);
             state.generation = 1;
             state.active_socket = Some(socket_instance);
-            owns_active_lease = true;
             self.changed.send_replace(1);
         }
         Ok(SocketAuthority {
@@ -237,8 +234,37 @@ impl GatewayLease {
             socket_instance,
             auth_session_id,
             lease_generation: state.generation,
-            owns_active_lease,
         })
+    }
+
+    fn claim_inactive_socket(
+        &self,
+        auth_session_id: AuthSessionId,
+        socket_instance: u64,
+        expected_generation: u64,
+    ) -> Result<u64, DispatchFailure> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.exhausted || state.generation != expected_generation {
+            return Err(DispatchFailure::StaleSession);
+        }
+        if state.active_socket == Some(socket_instance) && state.owner == Some(auth_session_id) {
+            return Ok(state.generation);
+        }
+        if state.active_socket.is_some() {
+            return Err(DispatchFailure::NotController);
+        }
+        let Some(generation) = state.generation.checked_add(1) else {
+            state.exhausted = true;
+            return Err(DispatchFailure::StaleSession);
+        };
+        state.owner = Some(auth_session_id);
+        state.active_socket = Some(socket_instance);
+        state.generation = generation;
+        self.changed.send_replace(generation);
+        Ok(generation)
     }
 }
 
@@ -260,13 +286,26 @@ impl SocketAuthority {
         };
         (state.generation, control)
     }
+
+    fn adopt_claim(&mut self) -> bool {
+        let state = self
+            .lease
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner == Some(self.auth_session_id)
+            && state.active_socket == Some(self.socket_instance)
+        {
+            self.lease_generation = state.generation;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for SocketAuthority {
     fn drop(&mut self) {
-        if !self.owns_active_lease {
-            return;
-        }
         let mut state = self
             .lease
             .state
@@ -683,13 +722,13 @@ async fn websocket_session(
     };
     let auth_session_id = authenticated.auth_session_id();
     let authenticated_socket = authenticated.dispatch_token();
-    let Ok(authority) = state.lease.open_socket(auth_session_id) else {
+    let Ok(mut authority) = state.lease.open_socket(auth_session_id) else {
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
     let (lease_generation, control_state) = authority.current_context();
-    let notification_owner =
-        (control_state == ControlStateDto::ControlledByThisBrowser).then_some(SessionOwner {
+    let mut notification_owner = (control_state == ControlStateDto::ControlledByThisBrowser)
+        .then_some(SessionOwner {
             auth_session_id: auth_session_id.as_uuid(),
             socket_instance: authority.socket_instance,
             lease_generation,
@@ -717,7 +756,7 @@ async fn websocket_session(
             lease_generation,
         })
     };
-    let Ok(transfer_socket) = transfer_socket_result else {
+    let Ok(mut transfer_socket) = transfer_socket_result else {
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
@@ -771,13 +810,13 @@ async fn websocket_session(
             return;
         }
     };
-    let (current_generation, current_control) = authority.current_context();
+    let (mut lease_generation, current_control) = authority.current_context();
     let mapped = crate::wire_mapping::map_result(
         result,
         crate::wire_mapping::ResultContext {
             build_id: state.package.build_id().clone(),
             gateway_epoch: state.gateway_epoch.clone(),
-            lease_generation: current_generation,
+            lease_generation,
             control_state: current_control,
             transfer_id: Some(transfer_id),
             delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
@@ -799,7 +838,7 @@ async fn websocket_session(
         &state,
         transfer_socket,
         transfer_id.clone(),
-        current_generation,
+        lease_generation,
         None,
         payload,
     ) else {
@@ -849,7 +888,43 @@ async fn websocket_session(
                 break;
             }
             changed = lease_changes.changed() => {
-                if changed.is_err() || *lease_changes.borrow() != lease_generation {
+                if changed.is_err() {
+                    break;
+                }
+                let changed_generation = *lease_changes.borrow();
+                if changed_generation == lease_generation {
+                    continue;
+                }
+                let (current_generation, control_state) = authority.current_context();
+                if current_generation != changed_generation
+                    || control_state != ControlStateDto::ControlledByThisBrowser
+                    || !authority.adopt_claim()
+                {
+                    break;
+                }
+                let owner = SessionOwner {
+                    auth_session_id: auth_session_id.as_uuid(),
+                    socket_instance: authority.socket_instance,
+                    lease_generation: current_generation,
+                };
+                let Ok(registration) = state.bridge.register_notification_writer(owner) else {
+                    break;
+                };
+                notifications = Some(registration.receiver);
+                notification_owner = Some(owner);
+                let replacement = state.transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .open_connection(TransferSocketContext {
+                        endpoint: TransferEndpoint::Gateway,
+                        gateway_epoch: state.gateway_epoch.clone(),
+                        lease_generation: current_generation,
+                    });
+                let Ok(replacement) = replacement else { break; };
+                close_transfer_socket(&state, transfer_socket);
+                transfer_socket = replacement;
+                lease_generation = current_generation;
+                if !state.bridge.notify_control_changed(owner) {
                     break;
                 }
             }
@@ -899,10 +974,15 @@ async fn websocket_session(
             } => {
                 let Some(notification) = notification else { break; };
                 let Some(notification_owner) = notification_owner else { break; };
-                let Some(wire_notification) = crate::wire_mapping::map_notification(
-                    &notification.delivery,
-                    &notification.identity,
-                ) else {
+                let wire_notification = match (&notification.delivery, notification.control_state) {
+                    (Some(delivery), None) => crate::wire_mapping::map_notification(
+                        delivery,
+                        &notification.identity,
+                    ),
+                    (None, Some(control)) => Some(cm_web_protocol::NotificationDto::ControlChanged { control }),
+                    _ => None,
+                };
+                let Some(wire_notification) = wire_notification else {
                     break;
                 };
                 let envelope = cm_web_protocol::NotificationEnvelope {
@@ -918,7 +998,7 @@ async fn websocket_session(
                 {
                     break;
                 }
-                // Keep `notification.delivery` alive through the actual send attempt.
+                // Keep any native delivery alive through the actual send attempt.
                 drop(notification);
             }
             incoming = socket.recv() => {
@@ -1280,6 +1360,10 @@ async fn handle_command_text(
         _ => None,
     };
     let owner_required = cm_web_protocol::command_requires_owner(&envelope.command);
+    let control_claim_requested = matches!(
+        &envelope.command,
+        cm_web_protocol::CommandDto::RequestControl {}
+    );
     let dispatch_guard = external_dispatch_guard(ExternalDispatchContext {
         auth: state.auth.clone(),
         lease: Arc::clone(&state.lease),
@@ -1291,7 +1375,20 @@ async fn handle_command_text(
         owner_required,
         session_check: session_dispatch_check,
     });
-    let admission = if let Some((id, descriptor)) = idempotency {
+    let admission = if control_claim_requested {
+        let lease = Arc::clone(&state.lease);
+        let auth_session_id = authority.auth_session_id;
+        let socket_instance = authority.socket_instance;
+        let claim_generation = lease_generation;
+        state.bridge.try_admit_control_claim(
+            key,
+            dispatch_guard,
+            crate::application_bridge::OwnerControlClaim::new(move || {
+                lease.claim_inactive_socket(auth_session_id, socket_instance, claim_generation)?;
+                Ok(())
+            }),
+        )
+    } else if let Some((id, descriptor)) = idempotency {
         let query_guard = dispatch_guard.clone();
         match state.bridge.try_admit_mutation(
             key,
@@ -3612,5 +3709,68 @@ mod authority_tests {
             new_login.current_context(),
             (2, ControlStateDto::ReadOnlyOtherBrowser)
         );
+    }
+
+    #[test]
+    fn explicit_claim_requires_inactive_lease_and_drop_releases_before_adoption() {
+        let lease = Arc::new(GatewayLease::new());
+        let initial = lease.open_socket(identity(1)).unwrap();
+        let claimant = lease.open_socket(identity(2)).unwrap();
+        let claimant_socket = claimant.socket_instance;
+        drop(initial);
+        assert_eq!(claimant.current_context().0, 2);
+
+        assert_eq!(
+            lease.claim_inactive_socket(identity(2), claimant_socket, 2),
+            Ok(3)
+        );
+        // Exercise the race window: the socket can close before its event loop
+        // adopts the new generation. Drop must still release this exact claim.
+        drop(claimant);
+        let next = lease.open_socket(identity(3)).unwrap();
+        assert_eq!(
+            next.current_context(),
+            (4, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+        assert_eq!(
+            lease.state.lock().unwrap().active_socket,
+            None,
+            "a pre-adoption disconnect must not leave a ghost controller"
+        );
+    }
+
+    #[test]
+    fn explicit_claim_rejects_another_active_socket_and_generation_overflow() {
+        let lease = Arc::new(GatewayLease::new());
+        let active = lease.open_socket(identity(1)).unwrap();
+        let sibling = lease.open_socket(identity(2)).unwrap();
+        assert_eq!(
+            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 1),
+            Err(DispatchFailure::NotController)
+        );
+        assert_eq!(
+            active.current_context(),
+            (1, ControlStateDto::ControlledByThisBrowser)
+        );
+        drop(active);
+        assert_eq!(
+            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 2),
+            Ok(3)
+        );
+
+        let exhausted = Arc::new(GatewayLease::new());
+        let socket = exhausted.open_socket(identity(4)).unwrap();
+        drop(socket);
+        {
+            let mut state = exhausted.state.lock().unwrap();
+            state.generation = u64::MAX;
+            state.active_socket = None;
+        }
+        let contender = exhausted.open_socket(identity(5)).unwrap();
+        assert_eq!(
+            exhausted.claim_inactive_socket(identity(5), contender.socket_instance, u64::MAX),
+            Err(DispatchFailure::StaleSession)
+        );
+        assert!(exhausted.state.lock().unwrap().exhausted);
     }
 }

@@ -356,7 +356,18 @@ struct BridgeRequest {
     frame_reservation: SlotReservation,
     idempotency: Option<IdempotencyReservation>,
     dispatch_guard: Option<DispatchGuard>,
+    control_claim: Option<OwnerControlClaim>,
     reply: mpsc::Sender<BridgeResponse>,
+}
+
+pub(crate) struct OwnerControlClaim(Box<dyn FnOnce() -> Result<(), DispatchFailure> + Send>);
+
+impl OwnerControlClaim {
+    pub(crate) fn new(
+        claim: impl FnOnce() -> Result<(), DispatchFailure> + Send + 'static,
+    ) -> Self {
+        Self(Box::new(claim))
+    }
 }
 
 impl std::fmt::Debug for BridgeRequest {
@@ -410,9 +421,10 @@ pub(crate) enum NotificationIdentity {
 }
 
 pub(crate) struct QueuedNotification {
-    pub(crate) delivery: NotificationDelivery,
+    pub(crate) delivery: Option<NotificationDelivery>,
     pub(crate) identity: NotificationIdentity,
     pub(crate) lease_generation: u64,
+    pub(crate) control_state: Option<cm_web_protocol::ControlStateDto>,
 }
 
 pub(crate) struct NotificationRegistration {
@@ -560,6 +572,21 @@ impl BridgeSender {
         lock(&self.notification_writers).register(owner)
     }
 
+    pub(crate) fn notify_control_changed(&self, owner: SessionOwner) -> bool {
+        let sender = lock(&self.notification_writers).sender(owner);
+        let Some(sender) = sender else {
+            return false;
+        };
+        sender
+            .try_send(QueuedNotification {
+                delivery: None,
+                identity: NotificationIdentity::None,
+                lease_generation: owner.lease_generation,
+                control_state: Some(cm_web_protocol::ControlStateDto::ControlledByThisBrowser),
+            })
+            .is_ok()
+    }
+
     pub(crate) fn session_registry(&self) -> Arc<Mutex<SessionRegistry>> {
         Arc::clone(&self.sessions)
     }
@@ -623,7 +650,7 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, None)
+        self.try_admit_inner(key, command, None, None, None)
     }
 
     pub(crate) fn try_admit_guarded(
@@ -632,7 +659,22 @@ impl BridgeSender {
         command: AppCommand,
         dispatch_guard: DispatchGuard,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, Some(dispatch_guard))
+        self.try_admit_inner(key, command, None, Some(dispatch_guard), None)
+    }
+
+    pub(crate) fn try_admit_control_claim(
+        &self,
+        key: RequestOwnerKey,
+        dispatch_guard: DispatchGuard,
+        claim: OwnerControlClaim,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        self.try_admit_inner(
+            key,
+            AppCommand::RequestControl,
+            None,
+            Some(dispatch_guard),
+            Some(claim),
+        )
     }
 
     pub(crate) fn resolve_idempotency(
@@ -683,7 +725,7 @@ impl BridgeSender {
                 IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
             }
         };
-        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard)) {
+        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard), None) {
             Ok(submission) => Ok(IdempotentSubmission::Submitted(submission)),
             Err(error) => {
                 self.idempotency
@@ -701,6 +743,7 @@ impl BridgeSender {
         command: AppCommand,
         idempotency: Option<IdempotencyReservation>,
         dispatch_guard: Option<DispatchGuard>,
+        control_claim: Option<OwnerControlClaim>,
     ) -> Result<BridgeSubmission, AdmissionError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
@@ -746,6 +789,7 @@ impl BridgeSender {
             frame_reservation,
             idempotency,
             dispatch_guard,
+            control_claim,
             reply,
         };
 
@@ -1107,6 +1151,14 @@ struct PendingRequest {
     reply: mpsc::Sender<BridgeResponse>,
 }
 
+struct LocalControlPending {
+    binding: u64,
+    delivery_live: Arc<AtomicBool>,
+    _credit: RequestCredit,
+    _result_reservation: ByteReservation,
+    _frame_reservation: SlotReservation,
+}
+
 struct HeldSessionNotification {
     session_id: SessionId,
     generation: u64,
@@ -1146,6 +1198,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
     cancelled_preopen_overflow: bool,
     pending: HashMap<RequestOwnerKey, PendingRequest>,
+    local_control_pending: HashMap<RequestOwnerKey, LocalControlPending>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
     _local: PhantomData<Rc<()>>,
 }
@@ -1245,6 +1298,7 @@ pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
             cancelled_preopen_overflow: false,
             pending: HashMap::with_capacity(REQUEST_CREDITS),
+            local_control_pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
             _local: PhantomData,
         },
@@ -1371,6 +1425,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
 
     pub(crate) fn is_drained(&self) -> bool {
         self.pending.is_empty()
+            && self.local_control_pending.is_empty()
             && self.ingress.is_empty()
             && self.preopen_notifications.iter().all(Option::is_none)
     }
@@ -1483,10 +1538,29 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             frame_reservation,
             idempotency,
             dispatch_guard,
+            control_claim,
             reply,
         } = request;
-        debug_assert_eq!(key.epoch(), self.epoch);
         debug_assert_eq!(credit.pool.issuer, self.issuer);
+        if key.epoch() != self.epoch {
+            if let Some(reservation) = idempotency {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(reservation.key);
+            }
+            delivery_live.store(false, Ordering::Release);
+            let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::StaleSession,
+            )));
+            drop((
+                credit,
+                command_reservation,
+                result_reservation,
+                frame_reservation,
+            ));
+            return;
+        }
         if !delivery_live.load(Ordering::Acquire) {
             if let Some(reservation) = idempotency {
                 self.idempotency
@@ -1522,6 +1596,60 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 result_reservation,
                 frame_reservation,
             ));
+            return;
+        }
+        if let Some(claim) = control_claim {
+            let result = (claim.0)().map(|()| AppResult::ControlTransferRequested);
+            if let Some(reservation) = idempotency {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(reservation.key);
+            }
+            let response = match result {
+                Ok(result) => BridgeResponse::Completed {
+                    result: Box::new(Ok(result)),
+                    session_wire_id: None,
+                    writer_receipt: WriterReceipt {
+                        issuer: self.issuer,
+                        key,
+                        binding,
+                        delivery_live: Arc::clone(&delivery_live),
+                        receipt_sender: self.receipt_sender.clone(),
+                        wake: Arc::clone(&self.wake),
+                    },
+                },
+                Err(failure) => BridgeResponse::Rejected(Rejection::Dispatch(failure)),
+            };
+            if matches!(&response, BridgeResponse::Completed { .. }) {
+                let previous = self.local_control_pending.insert(
+                    key,
+                    LocalControlPending {
+                        binding,
+                        delivery_live: Arc::clone(&delivery_live),
+                        _credit: credit,
+                        _result_reservation: result_reservation,
+                        _frame_reservation: frame_reservation,
+                    },
+                );
+                debug_assert!(previous.is_none());
+                drop(command_reservation);
+                if let Err(error) = reply.try_send(response) {
+                    drop(error.into_inner());
+                    if let Some(pending) = self.local_control_pending.remove(&key) {
+                        pending.delivery_live.store(false, Ordering::Release);
+                    }
+                }
+            } else {
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(response);
+                drop((
+                    credit,
+                    command_reservation,
+                    result_reservation,
+                    frame_reservation,
+                ));
+            }
             return;
         }
         let closing_session = match &command {
@@ -2064,9 +2192,10 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             return;
         };
         let queued = QueuedNotification {
-            delivery,
+            delivery: Some(delivery),
             identity,
             lease_generation: owner.lease_generation,
+            control_state: None,
         };
         if let Err(error) = sender.try_send(queued) {
             drop(error.into_inner());
@@ -2079,6 +2208,13 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     fn settle_receipt(&mut self, receipt: BoundWriterReceipt) -> bool {
         if receipt.issuer != self.issuer || receipt.key.epoch() != self.epoch {
             return false;
+        }
+        if let Some(pending) = self.local_control_pending.get(&receipt.key)
+            && pending.binding == receipt.binding
+        {
+            let pending = self.local_control_pending.remove(&receipt.key).unwrap();
+            pending.delivery_live.store(false, Ordering::Release);
+            return true;
         }
         let Some(pending) = self.pending.get_mut(&receipt.key) else {
             return false;
@@ -2162,7 +2298,7 @@ impl<A: ApplicationDeliverySource> Drop for BridgeOwner<A> {
     fn drop(&mut self) {
         self.stop_ingress();
         debug_assert!(
-            self.pending.is_empty(),
+            self.pending.is_empty() && self.local_control_pending.is_empty(),
             "owner shutdown must consume accepted completions before dropping"
         );
     }
@@ -2395,6 +2531,99 @@ mod tests {
             observed_cancellations.borrow().as_slice(),
             &[(SessionId(36), 37)]
         );
+    }
+
+    #[test]
+    fn owner_local_control_claim_returns_typed_result_without_c1_submission() {
+        let application = LocalApplication::new();
+        let mailbox = Rc::clone(&application.mailbox);
+        let (sender, mut owner) = bridge_channel(47, application).unwrap();
+        let key = RequestOwnerKey::wire(
+            47,
+            48,
+            AuthSessionId::from_uuid(Uuid::from_u128(49)),
+            50,
+            Uuid::from_u128(51),
+        );
+        let mut submission = sender
+            .try_admit_control_claim(
+                key,
+                DispatchGuard::new(|| Ok(())),
+                OwnerControlClaim::new(|| Ok(())),
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        assert!(mailbox.borrow_mut().take_command().is_none());
+        let response = submission.response.try_recv().unwrap();
+        let (result, session_wire_id, receipt) = response.into_completion().unwrap();
+        assert_eq!(*result, Ok(AppResult::ControlTransferRequested));
+        assert!(session_wire_id.is_none());
+        receipt.written();
+        owner.pump_after(PumpReport::default());
+        assert!(owner.local_control_pending.is_empty());
+    }
+
+    #[test]
+    fn disconnected_queued_control_claim_does_not_run_owner_callback() {
+        let (sender, mut owner) = bridge_channel(48, LocalApplication::new()).unwrap();
+        let socket_live = Arc::new(AtomicBool::new(true));
+        let callback_ran = Arc::new(AtomicBool::new(false));
+        let guard_live = Arc::clone(&socket_live);
+        let callback_observed = Arc::clone(&callback_ran);
+        let key = RequestOwnerKey::wire(
+            48,
+            49,
+            AuthSessionId::from_uuid(Uuid::from_u128(50)),
+            51,
+            Uuid::from_u128(52),
+        );
+        let mut submission = sender
+            .try_admit_control_claim(
+                key,
+                DispatchGuard::new(move || {
+                    if !guard_live.load(Ordering::Acquire) {
+                        return Err(DispatchFailure::Unauthorized);
+                    }
+                    Ok(())
+                }),
+                OwnerControlClaim::new(move || {
+                    callback_observed.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        socket_live.store(false, Ordering::Release);
+        owner.pump_after(PumpReport::default());
+        assert!(!callback_ran.load(Ordering::Acquire));
+        assert!(matches!(
+            submission.response.try_recv().unwrap(),
+            BridgeResponse::Rejected(Rejection::Dispatch(DispatchFailure::Unauthorized))
+        ));
+    }
+
+    #[test]
+    fn gateway_control_change_notification_is_bound_to_exact_new_owner() {
+        let (sender, _owner) = bridge_channel(49, LocalApplication::new()).unwrap();
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(50),
+            socket_instance: 51,
+            lease_generation: 52,
+        };
+        let mut registration = sender.register_notification_writer(owner).unwrap();
+        assert!(sender.notify_control_changed(owner));
+        let notification = registration.receiver.try_recv().unwrap();
+        assert_eq!(notification.lease_generation, 52);
+        assert_eq!(
+            notification.control_state,
+            Some(cm_web_protocol::ControlStateDto::ControlledByThisBrowser)
+        );
+        assert!(notification.delivery.is_none());
+
+        let sibling = SessionOwner {
+            lease_generation: 53,
+            ..owner
+        };
+        assert!(!sender.notify_control_changed(sibling));
     }
 
     #[test]
