@@ -165,6 +165,9 @@ pub fn validate_result(value: &ResultDto) -> Result<(), ProtocolError> {
         ResultDto::SessionOpened { value } | ResultDto::SessionAttached { value } => {
             validate_session(value)
         }
+        ResultDto::RdpResizeAccepted { width, height } => {
+            crate::command::validate_rdp_dimensions(*width, *height)
+        }
         ResultDto::Search { value } => validate_search(value),
         ResultDto::MutationCommitted { result, .. } => match result {
             crate::result::MutationResultDto::Preferences { .. }
@@ -204,6 +207,9 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
                 Ok(())
             }
         }
+        NotificationDto::RdpResizeReady {
+            session_generation, ..
+        } if session_generation.0 == 0 => Err(ProtocolError::InvalidRequest),
         NotificationDto::SecretUploadReady { kind, .. }
             if *kind != crate::TransferKindDto::SecretPassword =>
         {
@@ -248,8 +254,11 @@ fn validate_bootstrap(value: &BootstrapResultDto) -> Result<(), ProtocolError> {
 }
 
 fn validate_session(value: &crate::result::SessionDto) -> Result<(), ProtocolError> {
-    let _ = value;
-    Ok(())
+    if value.rdp_resize_ready && value.kind != crate::result::SessionKindDto::Rdp {
+        Err(ProtocolError::InvalidRequest)
+    } else {
+        Ok(())
+    }
 }
 
 fn validate_search(value: &SearchResultsDto) -> Result<(), ProtocolError> {
@@ -384,7 +393,10 @@ fn nesting_exceeds_limit(input: &[u8], maximum: usize) -> bool {
 mod tests {
     use crate::{DecimalU64, NotificationDto, NotificationEnvelope};
 
-    use super::{ProtocolError, parse_command, parse_notification, validate_notification};
+    use super::{
+        ProtocolError, parse_command, parse_notification, validate_notification, validate_result,
+        validate_session,
+    };
 
     fn notification(sequence: u64) -> NotificationDto {
         NotificationDto::TerminalSurface {
@@ -426,6 +438,60 @@ mod tests {
         assert_eq!(
             validate_notification(&invalid),
             Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn rdp_resize_ready_requires_a_nonzero_session_generation() {
+        let notification = |generation| NotificationDto::RdpResizeReady {
+            session_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            session_generation: DecimalU64(generation),
+        };
+        assert_eq!(validate_notification(&notification(1)), Ok(()));
+        assert_eq!(
+            validate_notification(&notification(0)),
+            Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn resize_readiness_snapshot_is_only_valid_for_rdp_sessions() {
+        let session = |kind, rdp_resize_ready| crate::result::SessionDto {
+            id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            generation: DecimalU64(1),
+            kind,
+            status: crate::result::SessionStatusDto::Connected {},
+            rdp_resize_ready,
+        };
+        assert_eq!(
+            validate_session(&session(crate::result::SessionKindDto::Rdp, true)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_session(&session(crate::result::SessionKindDto::Ssh, false)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_session(&session(crate::result::SessionKindDto::Ssh, true)),
+            Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn rdp_resize_result_preserves_bounded_pixel_dimensions() {
+        assert_eq!(
+            validate_result(&crate::ResultDto::RdpResizeAccepted {
+                width: 1920,
+                height: 1080,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_result(&crate::ResultDto::RdpResizeAccepted {
+                width: 0,
+                height: 1080,
+            }),
+            Err(ProtocolError::ResourceLimit)
         );
     }
 

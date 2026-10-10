@@ -74,10 +74,11 @@
 //! Setting `CONMAN_RDP_DISABLE_DISPLAYCONTROL=1` opts out for hosts that hang
 //! on the DVC channel join; this is a manual escape hatch, not an automatic
 //! fallback. The DVC capability exchange must complete before resize requests
-//! can be encoded, so a resize during that short window is intentionally a
-//! no-op.
+//! can be encoded. The session reports readiness only after that callback and
+//! rejects earlier pixel-resize commands before they enter the admitted lane.
 
 use std::io::{Read as _, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -577,6 +578,31 @@ pub struct RdpSession {
     driver: Mutex<Option<JoinHandle<()>>>,
     clipboard_events: Arc<ClipboardEventMailbox>,
     framebuffer_limits: RdpFramebufferLimits,
+    display_control_readiness: Arc<DisplayControlReadiness>,
+}
+
+/// Monotonic DisplayControl readiness for this one RDP session generation.
+/// The callback publishes `ready` before latching the one-shot actor event.
+#[derive(Debug, Default)]
+struct DisplayControlReadiness {
+    ready: AtomicBool,
+    event_latched: AtomicBool,
+}
+
+impl DisplayControlReadiness {
+    fn mark_ready(&self) {
+        if !self.ready.swap(true, Ordering::AcqRel) {
+            self.event_latched.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn take_event(&self) -> bool {
+        self.event_latched.swap(false, Ordering::AcqRel)
+    }
 }
 
 impl RdpSession {
@@ -608,6 +634,8 @@ impl RdpSession {
         let (frame_tx, frame_rx) = latest_channel::<StagedArc<FrameUpdate>>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<RdpCmd>();
         let (admission, admission_rx) = admission::channel();
+        let display_control_readiness = Arc::new(DisplayControlReadiness::default());
+        let driver_display_control_readiness = Arc::clone(&display_control_readiness);
         let cancel_admission = admission.clone();
         let cancel_commands = cmd_tx.clone();
         let cancellation = SessionCancelHandle::new(move || {
@@ -665,6 +693,7 @@ impl RdpSession {
                         endpoint_id,
                         clipboard_root,
                         stream_staging,
+                        display_control_readiness: driver_display_control_readiness,
                         pointer_policy,
                         framebuffer_limits,
                     },
@@ -689,6 +718,7 @@ impl RdpSession {
             driver: Mutex::new(Some(driver_handle)),
             clipboard_events,
             framebuffer_limits,
+            display_control_readiness,
         })
     }
 }
@@ -735,7 +765,20 @@ impl Session for RdpSession {
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
-        try_admit_rdp_command(&self.admission, command, self.framebuffer_limits)
+        try_admit_rdp_command(
+            &self.admission,
+            command,
+            self.framebuffer_limits,
+            self.display_control_readiness.is_ready(),
+        )
+    }
+
+    fn rdp_resize_ready(&self) -> bool {
+        self.display_control_readiness.is_ready()
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        self.display_control_readiness.take_event()
     }
 
     fn drain_rdp_clipboard_events(&self) -> Vec<cm_core::RdpClipboardEvent> {
@@ -787,12 +830,19 @@ fn try_admit_rdp_command(
     admission: &AdmissionProducer,
     command: cm_core::SessionCommand,
     limits: RdpFramebufferLimits,
+    display_control_ready: bool,
 ) -> cm_core::AdmissionResult {
     if let cm_core::SessionCommand::ResizePixels { width, height } = &command
         && validate_resize_dimensions(*width, *height, limits).is_err()
     {
         return cm_core::AdmissionResult::ResourceLimit {
             limit_bytes: max_framebuffer_bytes(limits),
+        };
+    }
+    if matches!(command, cm_core::SessionCommand::ResizePixels { .. }) && !display_control_ready {
+        return cm_core::AdmissionResult::Unavailable {
+            command: cm_core::SessionCommandKind::ResizePixels,
+            session: cm_core::SessionKind::Rdp,
         };
     }
     admission.try_admit(command, cm_core::SessionKind::Rdp)
@@ -847,6 +897,7 @@ struct DriveCtx {
     endpoint_id: cm_core::SessionEndpointId,
     clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
     stream_staging: StreamStagingBudget,
+    display_control_readiness: Arc<DisplayControlReadiness>,
     pointer_policy: RdpPointerPolicy,
     framebuffer_limits: RdpFramebufferLimits,
 }
@@ -1091,8 +1142,12 @@ async fn drive_inner(
     let mut connector =
         ClientConnector::new(connector_config, local_addr).with_static_channel(cliprdr);
     if !displaycontrol_disabled {
-        let drdynvc = DrdynvcClient::new()
-            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+        let readiness = Arc::clone(&ctx.display_control_readiness);
+        let drdynvc =
+            DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(move |_caps| {
+                readiness.mark_ready();
+                Ok(Vec::new())
+            }));
         connector = connector.with_static_channel(drdynvc);
     }
 
@@ -2185,11 +2240,12 @@ where
             *last_resize_target = requested;
         }
         Some(Err(error)) => return Err(error.to_string()),
-        None => tracing::debug!(
-            width,
-            height,
-            "rdp: admitted resize awaits DisplayControl readiness"
-        ),
+        None => {
+            return Err(
+                "DisplayControl reported ready but the admitted resize could not be encoded"
+                    .to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -2768,6 +2824,7 @@ mod tests {
                     height: 1080,
                 },
                 browser,
+                true,
             ),
             cm_core::AdmissionResult::ResourceLimit {
                 limit_bytes: max_framebuffer_bytes(browser),
@@ -2781,6 +2838,7 @@ mod tests {
                     height: 1080,
                 },
                 browser,
+                true,
             ),
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         );
@@ -2794,6 +2852,7 @@ mod tests {
                     height: 2160,
                 },
                 native,
+                true,
             ),
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         );
@@ -2805,11 +2864,67 @@ mod tests {
                     height: 2160,
                 },
                 native,
+                true,
             ),
             cm_core::AdmissionResult::ResourceLimit {
                 limit_bytes: max_framebuffer_bytes(native),
             }
         );
+    }
+
+    #[test]
+    fn not_ready_resize_is_rejected_without_queue_sequence_or_input_blocking() {
+        let limits = RdpFramebufferLimits::browser_surface();
+        let (producer, consumer) = admission::channel();
+        assert_eq!(
+            try_admit_rdp_command(
+                &producer,
+                cm_core::SessionCommand::ResizePixels {
+                    width: 1024,
+                    height: 768,
+                },
+                limits,
+                false,
+            ),
+            cm_core::AdmissionResult::Unavailable {
+                command: cm_core::SessionCommandKind::ResizePixels,
+                session: cm_core::SessionKind::Rdp,
+            }
+        );
+        assert!(
+            consumer
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .is_none()
+        );
+
+        assert_eq!(
+            try_admit_rdp_command(
+                &producer,
+                cm_core::SessionCommand::Input(cm_core::SessionInput::Rdp(Vec::new())),
+                limits,
+                false,
+            ),
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        );
+        let admitted = consumer
+            .recv_timeout(std::time::Duration::from_millis(1))
+            .expect("ordinary RDP input is admitted while resize is not ready");
+        assert_eq!(admitted.sequence, 1);
+    }
+
+    #[test]
+    fn display_control_readiness_is_monotonic_and_latches_one_edge() {
+        let readiness = DisplayControlReadiness::default();
+        assert!(!readiness.is_ready());
+        assert!(!readiness.take_event());
+
+        readiness.mark_ready();
+        readiness.mark_ready();
+
+        assert!(readiness.is_ready());
+        assert!(readiness.take_event());
+        assert!(!readiness.take_event());
+        assert!(readiness.is_ready());
     }
 
     #[test]
@@ -4174,10 +4289,34 @@ mod tests {
         // would only hold for a compliant host, and this test runs against
         // whatever `CONMAN_LIVE_RDP_HOST` points at.
         let (resize_w, resize_h) = (1024u16, 768u16);
-        let _ = session.try_admit(cm_core::SessionCommand::ResizePixels {
+        let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.rdp_resize_ready()
+            && std::time::Instant::now() < readiness_deadline
+            && matches!(session.status(), SessionStatus::Connected)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let admission = session.try_admit(cm_core::SessionCommand::ResizePixels {
             width: u32::from(resize_w),
             height: u32::from(resize_h),
         });
+        if !session.rdp_resize_ready() {
+            assert_eq!(
+                admission,
+                cm_core::AdmissionResult::Unavailable {
+                    command: cm_core::SessionCommandKind::ResizePixels,
+                    session: cm_core::SessionKind::Rdp,
+                },
+                "unready DisplayControl must reject resize before admission"
+            );
+            assert!(matches!(session.status(), SessionStatus::Connected));
+            session.shutdown();
+            return;
+        }
+        assert!(
+            matches!(&admission, cm_core::AdmissionResult::Accepted { .. }),
+            "ready DisplayControl resize should be admitted: {admission:?}"
+        );
 
         let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut post_resize_frame: Option<StagedArc<FrameUpdate>> = None;

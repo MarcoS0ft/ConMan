@@ -298,6 +298,10 @@ pub enum AdmissionResult {
         command: SessionCommandKind,
         session: SessionKind,
     },
+    Unavailable {
+        command: SessionCommandKind,
+        session: SessionKind,
+    },
     Closed,
     SequenceExhausted,
 }
@@ -463,6 +467,12 @@ pub trait Session: Send {
     fn rdp_cursor(&self) -> Option<RdpCursor> {
         None
     }
+    /// Whether DisplayControl currently accepts RDP pixel resize commands.
+    /// Non-RDP sessions report false.
+    fn rdp_resize_ready(&self) -> bool;
+    /// Consume the one-shot edge for a transition to resize-ready.
+    /// Non-RDP sessions have no such event.
+    fn take_rdp_resize_ready_event(&self) -> bool;
     /// Consume the latest cursor change without waiting for a desktop redraw.
     fn take_rdp_cursor_update(&self) -> Option<RdpCursor> {
         None
@@ -533,6 +543,14 @@ impl Session for FailedSession {
 
     fn status(&self) -> SessionStatus {
         SessionStatus::Failed(self.reason.clone())
+    }
+
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
     }
 
     fn shutdown(&self) {

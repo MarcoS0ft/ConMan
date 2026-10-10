@@ -495,6 +495,9 @@ fn resize_during_flight_waits_for_ack_then_starts_new_epoch_keyframe() {
     let first = state.prepare_next(now).unwrap().unwrap();
     let first_meta = first.metadata();
     state.offer(native(11, 3, 2, 2), now).unwrap();
+    // A second actual size arrives before the outstanding ACK. Only the
+    // newest complete frame may become the next epoch's keyframe.
+    state.offer(native(11, 4, 3, 3), now).unwrap();
     assert!(state.prepare_next(now + FRAME_INTERVAL).unwrap().is_none());
     state
         .acknowledge(
@@ -510,8 +513,34 @@ fn resize_during_flight_waits_for_ack_then_starts_new_epoch_keyframe() {
     let resized = state.prepare_next(now + FRAME_INTERVAL).unwrap().unwrap();
     let metadata = resized.metadata();
     assert_eq!(metadata.kind, FrameKind::Keyframe);
-    assert_eq!((metadata.width, metadata.height), (3, 2));
+    assert_eq!((metadata.width, metadata.height), (4, 3));
     assert_eq!(metadata.epoch, first_meta.epoch + 1);
+    assert!(metadata.sequence > first_meta.sequence);
+    assert_eq!(metadata.base_sequence, None);
+
+    state
+        .acknowledge(
+            FrameAck {
+                generation: 11,
+                epoch: metadata.epoch,
+                sequence: metadata.sequence,
+            },
+            now + FRAME_INTERVAL,
+        )
+        .unwrap();
+    drop(resized);
+    state
+        .offer(native(11, 4, 3, 4), now + FRAME_INTERVAL * 2)
+        .unwrap();
+    let same_size = state
+        .prepare_next(now + FRAME_INTERVAL * 2)
+        .unwrap()
+        .unwrap();
+    let delta = same_size.metadata();
+    assert_eq!(delta.kind, FrameKind::Delta);
+    assert_eq!(delta.epoch, metadata.epoch);
+    assert_eq!(delta.base_sequence, Some(metadata.sequence));
+    assert!(delta.sequence > metadata.sequence);
 }
 
 #[test]

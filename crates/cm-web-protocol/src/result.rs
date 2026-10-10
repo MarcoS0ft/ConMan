@@ -43,6 +43,10 @@ pub enum ResultDto {
         cols: u16,
         rows: u16,
     },
+    RdpResizeAccepted {
+        width: u32,
+        height: u32,
+    },
     RdpFrameResync {
         outcome: RdpFrameResyncOutcomeDto,
     },
@@ -119,6 +123,7 @@ pub struct SessionDto {
     pub generation: DecimalU64,
     pub kind: SessionKindDto,
     pub status: SessionStatusDto,
+    pub rdp_resize_ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +210,10 @@ pub enum NotificationDto {
         revision: DecimalU64,
         transfer_id: CanonicalUuid,
     },
+    RdpResizeReady {
+        session_id: CanonicalUuid,
+        session_generation: DecimalU64,
+    },
     SecretUploadReady {
         request_id: CanonicalUuid,
         transfer_id: CanonicalUuid,
@@ -263,6 +272,7 @@ pub enum CapabilityDto {
     Search,
     ControlTransfer,
     SecretStore,
+    RdpResize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

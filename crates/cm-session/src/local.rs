@@ -307,6 +307,14 @@ impl Drop for LocalTerminalSession {
 /// converted to cell dimensions using an approximate 8×16 font size; the UI
 /// should submit cell dimensions when it has precise font metrics.
 impl Session for LocalTerminalSession {
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
+    }
+
     fn surface(&self) -> &Surface {
         &self.surface
     }

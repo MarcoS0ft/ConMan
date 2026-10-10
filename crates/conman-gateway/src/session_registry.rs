@@ -21,6 +21,7 @@ pub(crate) struct ResolvedSession {
     pub(crate) generation: u64,
     pub(crate) owner: SessionOwner,
     pub(crate) accepts_input: bool,
+    pub(crate) rdp_resize_ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,7 @@ struct SessionBinding {
     generation: u64,
     owner: SessionOwner,
     accepts_input: bool,
+    rdp_resize_ready: bool,
     challenge: Option<ChallengeBinding>,
 }
 
@@ -70,12 +72,13 @@ impl SessionRegistry {
     }
 
     /// Register only after Core returns a successful `SessionOpened` result.
-    pub(crate) fn register(
+    pub(crate) fn register_with_rdp_resize_ready(
         &mut self,
         wire_id: &CanonicalUuid,
         core_id: SessionId,
         generation: u64,
         owner: SessionOwner,
+        rdp_resize_ready: bool,
     ) -> Result<(), RegistryError> {
         if self
             .entries
@@ -94,6 +97,7 @@ impl SessionRegistry {
             generation,
             owner,
             accepts_input: true,
+            rdp_resize_ready,
             challenge: None,
         });
         Ok(())
@@ -125,7 +129,31 @@ impl SessionRegistry {
             generation: entry.generation,
             owner: entry.owner,
             accepts_input: entry.accepts_input,
+            rdp_resize_ready: entry.rdp_resize_ready,
         })
+    }
+
+    /// Apply the one-way readiness edge only to the exact still-active
+    /// generation. Returns true only for the first transition to ready.
+    pub(crate) fn mark_rdp_resize_ready(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Result<bool, RegistryError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+            .ok_or(RegistryError::NotFound)?;
+        if !entry.accepts_input {
+            return Err(RegistryError::Inactive);
+        }
+        if entry.rdp_resize_ready {
+            return Ok(false);
+        }
+        entry.rdp_resize_ready = true;
+        Ok(true)
     }
 
     pub(crate) fn owner_for_core(
@@ -325,17 +353,18 @@ mod tests {
         let mut registry = SessionRegistry::new();
         for index in 0..MAX_LIVE_SESSION_BINDINGS {
             registry
-                .register(
+                .register_with_rdp_resize_ready(
                     &uuid(index as u128 + 1),
                     SessionId(index as u64 + 1),
                     9,
                     owner(),
+                    false,
                 )
                 .expect("register bounded slot");
         }
         assert_eq!(registry.len(), MAX_LIVE_SESSION_BINDINGS);
         assert_eq!(
-            registry.register(&uuid(20), SessionId(20), 9, owner()),
+            registry.register_with_rdp_resize_ready(&uuid(20), SessionId(20), 9, owner(), false),
             Err(RegistryError::Capacity)
         );
         assert_eq!(
@@ -362,7 +391,7 @@ mod tests {
         let session_wire = uuid(1);
         let challenge_wire = uuid(2);
         registry
-            .register(&session_wire, SessionId(4), 6, owner())
+            .register_with_rdp_resize_ready(&session_wire, SessionId(4), 6, owner(), false)
             .expect("session");
         registry
             .register_challenge(SessionId(4), 6, owner(), &challenge_wire, ChallengeId(88))
@@ -426,7 +455,7 @@ mod tests {
     fn logical_invalidation_keeps_route_until_exact_retirement() {
         let mut registry = SessionRegistry::new();
         registry
-            .register(&uuid(1), SessionId(4), 6, owner())
+            .register_with_rdp_resize_ready(&uuid(1), SessionId(4), 6, owner(), false)
             .expect("session");
         assert!(registry.invalidate(SessionId(4), 6));
         assert_eq!(
@@ -437,5 +466,45 @@ mod tests {
         assert!(!registry.retire(SessionId(4), 7));
         assert!(registry.retire(SessionId(4), 6));
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn rdp_resize_ready_is_exact_generation_and_monotonic() {
+        let mut registry = SessionRegistry::new();
+        let session = SessionId(54);
+        let generation = 8;
+        let wire = uuid(54);
+        registry
+            .register_with_rdp_resize_ready(&wire, session, generation, owner(), false)
+            .expect("register not-ready RDP session");
+        assert!(
+            !registry
+                .resolve(&wire, generation, owner(), true)
+                .expect("resolve exact generation")
+                .rdp_resize_ready
+        );
+        assert_eq!(
+            registry.mark_rdp_resize_ready(session, generation + 1),
+            Err(RegistryError::NotFound)
+        );
+        assert_eq!(
+            registry.mark_rdp_resize_ready(session, generation),
+            Ok(true)
+        );
+        assert_eq!(
+            registry.mark_rdp_resize_ready(session, generation),
+            Ok(false)
+        );
+        assert!(
+            registry
+                .resolve(&wire, generation, owner(), true)
+                .expect("ready exact generation")
+                .rdp_resize_ready
+        );
+        registry.invalidate(session, generation);
+        assert_eq!(
+            registry.mark_rdp_resize_ready(session, generation),
+            Err(RegistryError::Inactive)
+        );
     }
 }

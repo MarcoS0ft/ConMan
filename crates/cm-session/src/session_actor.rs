@@ -84,6 +84,9 @@ pub enum SessionActorEvent {
         key: SessionKey,
         challenge: ChallengeDto,
     },
+    RdpResizeReady {
+        key: SessionKey,
+    },
 }
 
 enum SlotState {
@@ -281,6 +284,16 @@ impl SessionActor {
         }
     }
 
+    /// Current readiness snapshot for this exact active session generation.
+    /// Opening, retiring, stale and non-existent keys have no snapshot.
+    pub fn rdp_resize_ready(&self, key: SessionKey) -> Option<bool> {
+        let slot = self.find(key)?;
+        match &slot.state {
+            SlotState::Active { session, .. } => Some(session.rdp_resize_ready()),
+            SlotState::Opening { .. } | SlotState::Retiring => None,
+        }
+    }
+
     /// Request a fresh terminal surface from this exact live session without
     /// changing its current viewport. The owner applies the request through
     /// its existing bounded command admission lane.
@@ -350,6 +363,10 @@ impl SessionActor {
             if let Some(challenge) = router.try_take_pending() {
                 self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
                 return Some(SessionActorEvent::Challenge { key, challenge });
+            }
+            if session.take_rdp_resize_ready_event() {
+                self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
+                return Some(SessionActorEvent::RdpResizeReady { key });
             }
             let status = session.status();
             if status == SessionStatus::ResourceLimit || status != *last_status {
@@ -549,6 +566,8 @@ mod tests {
         stopped: Arc<AtomicBool>,
         callback: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
         shutdown_gate: Mutex<Option<mpsc::Receiver<()>>>,
+        resize_ready: AtomicBool,
+        resize_ready_event: AtomicBool,
     }
 
     impl FakeSession {
@@ -575,6 +594,8 @@ mod tests {
                     stopped: Arc::clone(&stopped),
                     callback: Arc::clone(&callback),
                     shutdown_gate: Mutex::new(None),
+                    resize_ready: AtomicBool::new(false),
+                    resize_ready_event: AtomicBool::new(false),
                 },
                 tx,
                 stopped,
@@ -627,6 +648,14 @@ mod tests {
                 SessionCommand::RefreshSurface => AdmissionResult::Accepted { sequence: 1 },
             }
         }
+
+        fn rdp_resize_ready(&self) -> bool {
+            self.resize_ready.load(Ordering::Acquire)
+        }
+
+        fn take_rdp_resize_ready_event(&self) -> bool {
+            self.resize_ready_event.swap(false, Ordering::AcqRel)
+        }
     }
 
     fn key(id: u64, generation: u64) -> SessionKey {
@@ -634,6 +663,27 @@ mod tests {
             id: SessionId(id),
             generation,
         }
+    }
+
+    #[test]
+    fn resize_readiness_snapshot_and_latched_event_are_generation_scoped() {
+        let mut actor = actor();
+        let session_key = key(700, 3);
+        let reservation = actor.reserve(session_key).unwrap();
+        let (session, _, _, _, _) = FakeSession::new();
+
+        // The DVC callback can run after provider creation but before commit.
+        session.resize_ready.store(true, Ordering::Release);
+        session.resize_ready_event.store(true, Ordering::Release);
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        assert_eq!(actor.rdp_resize_ready(session_key), Some(true));
+        assert_eq!(actor.rdp_resize_ready(key(700, 2)), None);
+        assert!(matches!(
+            actor.try_poll_event(),
+            Some(SessionActorEvent::RdpResizeReady { key: event_key }) if event_key == session_key
+        ));
+        assert!(actor.try_poll_event().is_none());
     }
 
     fn actor() -> SessionActor {

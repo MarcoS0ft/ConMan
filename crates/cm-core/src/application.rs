@@ -137,6 +137,12 @@ pub enum AppCommand {
         cols: u16,
         rows: u16,
     },
+    ResizeRdpSession {
+        session_id: SessionId,
+        session_generation: u64,
+        width: u32,
+        height: u32,
+    },
     SetViewport {
         session_id: SessionId,
         session_generation: u64,
@@ -190,6 +196,7 @@ impl AppCommand {
             | AppCommand::AttachSession { .. }
             | AppCommand::SessionInput { .. }
             | AppCommand::ResizeSession { .. }
+            | AppCommand::ResizeRdpSession { .. }
             | AppCommand::SetViewport { .. }
             | AppCommand::ClipboardPasteText { .. }
             | AppCommand::RespondChallenge { .. } => ResultClass::Standard,
@@ -361,6 +368,8 @@ pub struct SessionDto {
     pub generation: u64,
     pub kind: ConnectionKind,
     pub status: ApplicationSessionStatus,
+    /// Current per-generation readiness for browser-driven RDP pixel resize.
+    pub rdp_resize_ready: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDto {
@@ -454,6 +463,7 @@ pub enum Capability {
     Search,
     ControlTransfer,
     SecretStore,
+    RdpResize,
 }
 /// Whether this application instance currently has workspace write authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,6 +534,10 @@ pub enum AppResult {
     SessionResized {
         cols: u16,
         rows: u16,
+    },
+    RdpResizeAccepted {
+        width: u32,
+        height: u32,
     },
     ViewportSet,
     Search(SearchResultsDto),
@@ -1102,6 +1116,11 @@ pub enum AppNotification {
         session_generation: u64,
         revision: u64,
         text: String,
+    },
+    /// The session's DisplayControl channel became ready for pixel resize.
+    RdpResizeReady {
+        session_id: SessionId,
+        session_generation: u64,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2131,6 +2150,7 @@ fn command_capacity(value: &AppCommand) -> Result<usize, SubmitError> {
         | AppCommand::DetachSession { .. }
         | AppCommand::AttachSession { .. }
         | AppCommand::ResizeSession { .. }
+        | AppCommand::ResizeRdpSession { .. }
         | AppCommand::SetViewport { .. } => {}
     }
     Ok(n)
@@ -2156,6 +2176,7 @@ fn result_capacity(value: &AppResult) -> Result<usize, SubmitError> {
         | AppResult::SessionDetached
         | AppResult::SessionInputAccepted { .. }
         | AppResult::SessionResized { .. }
+        | AppResult::RdpResizeAccepted { .. }
         | AppResult::ViewportSet
         | AppResult::ClipboardAccepted { .. }
         | AppResult::ChallengeResponded
@@ -2213,6 +2234,14 @@ fn critical_overflow_for(event: &AppNotification) -> Option<CriticalOverflow> {
             session_id,
             session_generation,
             ..
+        } => (
+            *session_id,
+            *session_generation,
+            OverflowAction::CancelSession,
+        ),
+        AppNotification::RdpResizeReady {
+            session_id,
+            session_generation,
         } => (
             *session_id,
             *session_generation,
@@ -2276,6 +2305,10 @@ fn notification_key(event: &AppNotification) -> Option<(SessionId, u64, u8)> {
             session_generation,
             ..
         } => Some((*session_id, *session_generation, 2)),
+        AppNotification::RdpResizeReady {
+            session_id,
+            session_generation,
+        } => Some((*session_id, *session_generation, 3)),
         AppNotification::SessionChanged { .. }
         | AppNotification::SurfaceResyncRequired { .. }
         | AppNotification::ChallengeIssued { .. }
@@ -2357,7 +2390,8 @@ fn notification_cost(
         | AppNotification::ChallengeCancelled { .. }
         | AppNotification::SessionFailed { .. }
         | AppNotification::ApplicationFailure { .. }
-        | AppNotification::ControlChanged { .. } => {}
+        | AppNotification::ControlChanged { .. }
+        | AppNotification::RdpResizeReady { .. } => {}
     }
     Ok((bytes, arc))
 }
@@ -2921,6 +2955,27 @@ mod tests {
             }]
         );
         assert!(signals.take_worker().is_none());
+    }
+
+    #[test]
+    fn rdp_resize_ready_is_fixed_cost_and_critical_for_its_exact_generation() {
+        let notification = AppNotification::RdpResizeReady {
+            session_id: SessionId(12),
+            session_generation: 7,
+        };
+        assert_eq!(
+            notification_cost(&notification).unwrap(),
+            (size_of::<AppNotification>(), None)
+        );
+        assert_eq!(notification_key(&notification), Some((SessionId(12), 7, 3)));
+        assert_eq!(
+            critical_overflow_for(&notification),
+            Some(CriticalOverflow {
+                session_id: SessionId(12),
+                generation: 7,
+                action: OverflowAction::CancelSession,
+            })
+        );
     }
 
     #[test]

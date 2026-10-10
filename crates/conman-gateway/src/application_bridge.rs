@@ -2488,7 +2488,13 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         let wire_id = wire_id.zip(crate::runtime::wire_uuid_from_random().ok());
                         let registered = wire_id.as_ref().is_some_and(|(owner, wire_id)| {
                             if lock(&self.sessions)
-                                .register(wire_id, session.id, session.generation, *owner)
+                                .register_with_rdp_resize_ready(
+                                    wire_id,
+                                    session.id,
+                                    session.generation,
+                                    *owner,
+                                    session.rdp_resize_ready,
+                                )
                                 .is_err()
                             {
                                 return false;
@@ -2811,6 +2817,40 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         let mut session_to_cancel = None;
         let mut session_to_invalidate = None;
         let (owner, identity) = match delivery.notification() {
+            AppNotification::RdpResizeReady {
+                session_id,
+                session_generation,
+            } => {
+                let (session_id, generation) = (*session_id, *session_generation);
+                let marked_ready =
+                    { lock(&self.sessions).mark_rdp_resize_ready(session_id, generation) };
+                match marked_ready {
+                    Ok(true) => {}
+                    // SessionOpened is authoritative; duplicate edges are
+                    // idempotent and need not be delivered twice.
+                    Ok(false) => return,
+                    Err(_) => {
+                        self.cancel_session(session_id, generation);
+                        return;
+                    }
+                }
+                session_to_cancel = Some((session_id, generation));
+                let binding = {
+                    let sessions = lock(&self.sessions);
+                    sessions
+                        .owner_for_core(session_id, generation)
+                        .zip(sessions.wire_for_core(session_id, generation))
+                };
+                match binding {
+                    Some((owner, session_id)) => {
+                        (Some(owner), NotificationIdentity::Session { session_id })
+                    }
+                    None => {
+                        self.cancel_session(session_id, generation);
+                        return;
+                    }
+                }
+            }
             AppNotification::SessionChanged {
                 session_id,
                 session_generation,
@@ -3053,6 +3093,10 @@ fn notification_session_key(notification: &AppNotification) -> Option<(SessionId
             session_id,
             session_generation,
             ..
+        }
+        | AppNotification::RdpResizeReady {
+            session_id,
+            session_generation,
         }
         | AppNotification::ChallengeCancelled {
             session_id,
@@ -3328,7 +3372,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&wire_id, SessionId(17), 18, owner)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(17), 18, owner, false)
             .unwrap();
 
         assert_eq!(
@@ -3370,7 +3414,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&wire_id, SessionId(26), 27, owner_id)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(26), 27, owner_id, false)
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(26), 27)
@@ -3405,7 +3449,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&wire_id, SessionId(56), 57, owner_id)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(56), 57, owner_id, false)
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(56), 57)
@@ -3437,7 +3481,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&wire_id, SessionId(36), 37, owner_id)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(36), 37, owner_id, false)
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(36), 37)
@@ -3633,7 +3677,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&wire_id, SessionId(46), 47, owner_id)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(46), 47, owner_id, false)
             .unwrap();
         sender
             .request_session_refresh(owner_id, SessionId(46), 47)
@@ -4962,7 +5006,7 @@ mod tests {
         let session_id = SessionId(7);
         let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(201));
         lock(&owner.sessions)
-            .register(&wire_id, session_id, 9, primary)
+            .register_with_rdp_resize_ready(&wire_id, session_id, 9, primary, false)
             .expect("register successful session identity");
         let budget = cm_core::application::NotificationBudget::new();
         let delivery = budget
@@ -5037,15 +5081,22 @@ mod tests {
             let sessions = sender.session_registry();
             let mut sessions = lock(&sessions);
             sessions
-                .register(
+                .register_with_rdp_resize_ready(
                     &disconnected_wire,
                     disconnected_session,
                     disconnected_generation,
                     disconnected_owner,
+                    false,
                 )
                 .expect("register exact disconnected session generation");
             sessions
-                .register(&live_wire, live_session, live_generation, live_owner)
+                .register_with_rdp_resize_ready(
+                    &live_wire,
+                    live_session,
+                    live_generation,
+                    live_owner,
+                    false,
+                )
                 .expect("register sibling live session");
         }
         {
@@ -5193,6 +5244,7 @@ mod tests {
                     generation: 11,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connected,
+                    rdp_resize_ready: false,
                 })),
             },
             &mut BridgePumpReport::default(),
@@ -5216,6 +5268,93 @@ mod tests {
         ));
         assert_eq!(budget.retained_records(), 1);
         drop(queued);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn preopen_rdp_resize_ready_updates_exact_registered_generation_once() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(42, app).unwrap();
+        let request_key = key(42, 302);
+        let owner_id = request_key.session_owner().expect("wire owner");
+        let mut writer = sender
+            .register_notification_writer(owner_id)
+            .expect("register session owner writer");
+        let mut submission = sender
+            .try_admit(
+                request_key,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::Saved(cm_core::ConnectionId::new(
+                        5,
+                    )),
+                    size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                },
+            )
+            .expect("accept RDP open request");
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&request_key].request_id;
+
+        let session_id = SessionId(72);
+        let generation = 15;
+        let budget = cm_core::application::NotificationBudget::new();
+        let ready = budget
+            .prepare(AppNotification::RdpResizeReady {
+                session_id,
+                session_generation: generation,
+            })
+            .expect("critical readiness notification");
+        owner.consume_event(
+            ApplicationDeliveryEvent::Notification(ready),
+            &mut BridgePumpReport::default(),
+        );
+        assert!(writer.receiver.try_recv().is_err());
+        assert_eq!(owner.preopen_notifications.iter().flatten().count(), 1);
+
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id,
+                result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: session_id,
+                    generation,
+                    kind: cm_core::ConnectionKind::Rdp,
+                    status: ApplicationSessionStatus::Connected,
+                    rdp_resize_ready: false,
+                })),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        let response = submission.response.try_recv().expect("open response");
+        let (_result, _wire_id, receipt) = response.into_completion().unwrap();
+        receipt.written();
+        owner.process_wake_turn();
+
+        let resolved = {
+            let sessions = lock(&owner.sessions);
+            let wire_id = sessions
+                .wire_for_core(session_id, generation)
+                .expect("registered exact wire session");
+            sessions.resolve(&wire_id, generation, owner_id, true)
+        };
+        assert!(resolved.is_ok_and(|resolved| resolved.rdp_resize_ready));
+        let queued = writer
+            .receiver
+            .try_recv()
+            .expect("ready edge follows the open reply");
+        assert!(matches!(
+            queued.delivery.as_ref().map(NotificationDelivery::notification),
+            Some(AppNotification::RdpResizeReady { session_id: actual, session_generation })
+                if *actual == session_id && *session_generation == generation
+        ));
+        drop(queued);
+
+        let duplicate = budget
+            .prepare(AppNotification::RdpResizeReady {
+                session_id,
+                session_generation: generation,
+            })
+            .expect("duplicate event is independently credited");
+        owner.route_notification(duplicate);
+        assert!(writer.receiver.try_recv().is_err());
         assert_eq!(budget.retained_records(), 0);
     }
 
@@ -5255,12 +5394,11 @@ mod tests {
 
         let overflow_budget = cm_core::application::NotificationBudget::new();
         let overflow = overflow_budget
-            .prepare(AppNotification::SessionChanged {
+            .prepare(AppNotification::RdpResizeReady {
                 session_id: SessionId(65),
                 session_generation: 12,
-                status: ApplicationSessionStatus::Connecting,
             })
-            .expect("credit overflow candidate independently");
+            .expect("readiness overflow candidate independently");
         owner.consume_event(
             ApplicationDeliveryEvent::Notification(overflow),
             &mut BridgePumpReport::default(),
@@ -5332,6 +5470,7 @@ mod tests {
                     generation: 12,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connecting,
+                    rdp_resize_ready: false,
                 })),
             },
             &mut BridgePumpReport::default(),
@@ -5421,6 +5560,7 @@ mod tests {
                     generation: 14,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connected,
+                    rdp_resize_ready: false,
                 })),
             },
             &mut BridgePumpReport::default(),

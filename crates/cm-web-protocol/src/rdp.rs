@@ -15,8 +15,9 @@
 //! 64x64 grid, clipped at right/bottom edges. A keyframe covers every cell;
 //! a delta has at least one cell and may cover all cells. A delta's base is
 //! the last completely presented and acknowledged frame, never a queued or
-//! merely decoded frame. Dimensions are fixed per session and capped at
-//! 1920x1080. PNG CRC and complete decoder validation are consumer duties.
+//! merely decoded frame. Dimensions are fixed within a stream epoch and
+//! capped at 1920x1080; they may change only on a higher-epoch full keyframe.
+//! PNG CRC and complete decoder validation are consumer duties.
 
 use std::convert::TryInto;
 

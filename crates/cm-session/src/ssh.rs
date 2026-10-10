@@ -709,6 +709,14 @@ impl Drop for SshTerminalSession {
 /// cell dimensions from pixel dimensions using an 8×16 font size; the UI
 /// should submit cell dimensions when it has precise font metrics.
 impl Session for SshTerminalSession {
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
+    }
+
     fn surface(&self) -> &Surface {
         &self.surface
     }

@@ -1341,6 +1341,7 @@ mod tests {
                         generation: allocation.generation,
                         kind: cm_core::ConnectionKind::Ssh,
                         status: cm_core::ApplicationSessionStatus::Connecting,
+                        rdp_resize_ready: false,
                     }))
                 }
                 OpenReply::WrongSession => {
@@ -1349,6 +1350,7 @@ mod tests {
                         generation: allocation.generation,
                         kind: cm_core::ConnectionKind::Ssh,
                         status: cm_core::ApplicationSessionStatus::Connecting,
+                        rdp_resize_ready: false,
                     }))
                 }
             }

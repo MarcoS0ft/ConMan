@@ -366,6 +366,14 @@ impl Drop for TelnetTerminalSession {
 }
 
 impl Session for TelnetTerminalSession {
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
+    }
+
     fn surface(&self) -> &Surface {
         &self.surface
     }

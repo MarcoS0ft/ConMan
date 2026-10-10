@@ -221,6 +221,15 @@ fn map_command_inner(
                 rows,
             }
         }
+        CommandDto::ResizeRdpSession { width, height } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::ResizeRdpSession {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                width,
+                height,
+            }
+        }
         CommandDto::SetViewport { offset } => {
             let session = require_session(context.resolved_session)?;
             AppCommand::SetViewport {
@@ -774,6 +783,7 @@ pub(crate) fn map_result(
                         }
                     },
                     status: session_status_to_wire(value.status),
+                    rdp_resize_ready: value.rdp_resize_ready,
                 },
             })
         }
@@ -785,6 +795,9 @@ pub(crate) fn map_result(
         }
         A::SessionResized { cols, rows } => {
             MappedResult::Inline(ResultDto::SessionResized { cols, rows })
+        }
+        A::RdpResizeAccepted { width, height } => {
+            MappedResult::Inline(ResultDto::RdpResizeAccepted { width, height })
         }
         A::ViewportSet => MappedResult::Inline(ResultDto::ViewportSet {}),
         A::SessionAttached(_) | A::SessionDetached => {
@@ -889,6 +902,15 @@ pub(crate) fn map_notification(
             session_id: session_id.clone(),
             session_generation: DecimalU64(*session_generation),
             reason: map_session_failure(*reason),
+        },
+        (
+            N::RdpResizeReady {
+                session_generation, ..
+            },
+            I::Session { session_id },
+        ) => cm_web_protocol::NotificationDto::RdpResizeReady {
+            session_id: session_id.clone(),
+            session_generation: DecimalU64(*session_generation),
         },
         (N::ApplicationFailure { reason }, I::None) => {
             cm_web_protocol::NotificationDto::ApplicationFailure {
@@ -1399,6 +1421,7 @@ fn map_capability(value: Capability) -> CapabilityDto {
         Capability::Search => CapabilityDto::Search,
         Capability::ControlTransfer => CapabilityDto::ControlTransfer,
         Capability::SecretStore => CapabilityDto::SecretStore,
+        Capability::RdpResize => CapabilityDto::RdpResize,
     }
 }
 
@@ -1507,6 +1530,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rdp_resize_ready_notification_preserves_exact_session_generation() {
+        let budget = cm_core::application::NotificationBudget::new();
+        let delivery = budget
+            .prepare(cm_core::application::AppNotification::RdpResizeReady {
+                session_id: cm_core::application::SessionId(42),
+                session_generation: 7,
+            })
+            .expect("bounded ready notification");
+        assert_eq!(
+            map_notification(
+                &delivery,
+                &crate::application_bridge::NotificationIdentity::Session {
+                    session_id: uuid(88),
+                }
+            ),
+            Some(cm_web_protocol::NotificationDto::RdpResizeReady {
+                session_id: uuid(88),
+                session_generation: DecimalU64(7),
+            })
+        );
+        assert_eq!(budget.retained_records(), 1);
+        drop(delivery);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
     fn context(control_state: ControlStateDto) -> CommandContext {
         CommandContext {
             expected_epoch: uuid(1),
@@ -1530,6 +1579,7 @@ mod tests {
                 lease_generation: 9,
             },
             accepts_input: true,
+            rdp_resize_ready: false,
         }
     }
 
@@ -1857,6 +1907,10 @@ mod tests {
                 cols: 100,
                 rows: 36,
             },
+            CommandDto::ResizeRdpSession {
+                width: 1280,
+                height: 720,
+            },
             CommandDto::SetViewport { offset: 17 },
         ];
         for command in commands {
@@ -1885,6 +1939,15 @@ mod tests {
                         rows: 36,
                     }
                 )),
+                CommandDto::ResizeRdpSession { .. } => assert!(matches!(
+                    mapped.command,
+                    AppCommand::ResizeRdpSession {
+                        session_id: cm_core::application::SessionId(42),
+                        session_generation: 7,
+                        width: 1280,
+                        height: 720,
+                    }
+                )),
                 CommandDto::SetViewport { .. } => assert!(matches!(
                     mapped.command,
                     AppCommand::SetViewport {
@@ -1899,6 +1962,39 @@ mod tests {
     }
 
     #[test]
+    fn rdp_resize_mapping_rejects_invalid_pixels_and_read_only_authority() {
+        let mut invalid = envelope(CommandDto::ResizeRdpSession {
+            width: 1921,
+            height: 720,
+        });
+        invalid.expected_revision = RequiredNullable(None);
+        invalid.idempotency_id = RequiredNullable(None);
+        invalid.session_id = RequiredNullable(Some(uuid(88)));
+        invalid.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        assert_eq!(
+            map_command(invalid, ctx).unwrap_err(),
+            MappingError::Protocol(ProtocolError::ResourceLimit)
+        );
+
+        let mut valid = envelope(CommandDto::ResizeRdpSession {
+            width: 1280,
+            height: 720,
+        });
+        valid.expected_revision = RequiredNullable(None);
+        valid.idempotency_id = RequiredNullable(None);
+        valid.session_id = RequiredNullable(Some(uuid(88)));
+        valid.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ReadOnlyOtherBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        assert_eq!(
+            map_command(valid, ctx).unwrap_err(),
+            MappingError::Protocol(ProtocolError::LeaseRevoked)
+        );
+    }
+
+    #[test]
     fn session_results_map_with_browser_session_alias_and_exact_ack_fields() {
         let session_alias = uuid(88);
         let opened = map_result(
@@ -1907,6 +2003,7 @@ mod tests {
                 generation: 7,
                 kind: ConnectionKind::Ssh,
                 status: ApplicationSessionStatus::Connecting,
+                rdp_resize_ready: false,
             }),
             result_context(Some(session_alias.clone())),
         )
@@ -1919,8 +2016,32 @@ mod tests {
                     generation: DecimalU64(7),
                     kind: cm_web_protocol::SessionKindDto::Ssh,
                     status: cm_web_protocol::SessionStatusDto::Connecting {},
+                    rdp_resize_ready: false,
                 }
             }) if id == session_alias
+        ));
+
+        let ready_rdp = map_result(
+            AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: cm_core::application::SessionId(43),
+                generation: 8,
+                kind: ConnectionKind::Rdp,
+                status: ApplicationSessionStatus::Connected,
+                rdp_resize_ready: true,
+            }),
+            result_context(Some(session_alias.clone())),
+        )
+        .unwrap();
+        assert!(matches!(
+            ready_rdp,
+            MappedResult::Inline(ResultDto::SessionOpened {
+                value: cm_web_protocol::SessionDto {
+                    kind: cm_web_protocol::SessionKindDto::Rdp,
+                    generation: DecimalU64(8),
+                    rdp_resize_ready: true,
+                    ..
+                }
+            })
         ));
 
         for (result, expected) in [
@@ -1938,6 +2059,16 @@ mod tests {
                 ResultDto::SessionResized {
                     cols: 120,
                     rows: 44,
+                },
+            ),
+            (
+                AppResult::RdpResizeAccepted {
+                    width: 1280,
+                    height: 720,
+                },
+                ResultDto::RdpResizeAccepted {
+                    width: 1280,
+                    height: 720,
                 },
             ),
             (AppResult::ViewportSet, ResultDto::ViewportSet {}),

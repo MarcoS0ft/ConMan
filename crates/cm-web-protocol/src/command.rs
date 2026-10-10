@@ -53,6 +53,10 @@ pub enum CommandDto {
         cols: u16,
         rows: u16,
     },
+    ResizeRdpSession {
+        width: u32,
+        height: u32,
+    },
     ResyncRdpFrame {
         frame_epoch: DecimalU64,
         frame_sequence: DecimalU64,
@@ -654,6 +658,7 @@ impl CommandEnvelope {
             | C::AttachSession {}
             | C::SessionInput { .. }
             | C::ResizeSession { .. }
+            | C::ResizeRdpSession { .. }
             | C::ResyncRdpFrame { .. }
             | C::SetViewport { .. }
             | C::SearchTerminal { .. }
@@ -720,11 +725,30 @@ fn validate_command(command: &CommandDto) -> Result<(), crate::ProtocolError> {
                 Ok(())
             }
         }
+        C::ResizeRdpSession { width, height } => validate_rdp_dimensions(*width, *height),
         C::RespondChallenge {
             response: ChallengeResponseDto::KeyboardInteractive { transfer_ids },
             ..
         } => check_array(transfer_ids, 32),
         _ => Ok(()),
+    }
+}
+
+pub(crate) fn validate_rdp_dimensions(width: u32, height: u32) -> Result<(), crate::ProtocolError> {
+    let rgba_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0
+        || height == 0
+        || width > u32::from(crate::rdp::MAX_RDP_WIDTH)
+        || height > u32::from(crate::rdp::MAX_RDP_HEIGHT)
+        || rgba_bytes.is_none_or(|bytes| {
+            bytes > u64::from(crate::rdp::MAX_RDP_WIDTH) * u64::from(crate::rdp::MAX_RDP_HEIGHT) * 4
+        })
+    {
+        Err(crate::ProtocolError::ResourceLimit)
+    } else {
+        Ok(())
     }
 }
 
@@ -1048,6 +1072,47 @@ mod tests {
         assert_eq!(
             envelope(None, None, 1, 2).validate(),
             Err(crate::ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn rdp_pixel_resize_is_session_scoped_and_uses_bounded_pixel_dimensions() {
+        let gateway_epoch = CanonicalUuid(uuid::Uuid::from_u128(1));
+        let envelope = |session_id, session_generation, width, height| CommandEnvelope {
+            request_id: CanonicalUuid(uuid::Uuid::from_u128(2)),
+            gateway_epoch: gateway_epoch.clone(),
+            lease_generation: DecimalU64(3),
+            session_id: RequiredNullable(session_id),
+            session_generation: RequiredNullable(session_generation),
+            expected_revision: RequiredNullable(None),
+            idempotency_id: RequiredNullable(None),
+            command: CommandDto::ResizeRdpSession { width, height },
+        };
+        let session_id = CanonicalUuid(uuid::Uuid::from_u128(4));
+
+        let valid = envelope(Some(session_id.clone()), Some(DecimalU64(5)), 1920, 1080);
+        valid
+            .validate()
+            .expect("maximum browser RDP pixels are valid");
+        assert!(crate::command_requires_owner(&valid.command));
+        let encoded = crate::serialize_control(&valid).unwrap();
+        assert_eq!(crate::parse_command(&encoded).unwrap(), valid);
+
+        assert_eq!(
+            envelope(None, None, 1920, 1080).validate(),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            envelope(Some(session_id.clone()), Some(DecimalU64(5)), 0, 1).validate(),
+            Err(crate::ProtocolError::ResourceLimit)
+        );
+        assert_eq!(
+            envelope(Some(session_id.clone()), Some(DecimalU64(5)), 1921, 1080).validate(),
+            Err(crate::ProtocolError::ResourceLimit)
+        );
+        assert_eq!(
+            envelope(Some(session_id), Some(DecimalU64(5)), 1920, 1081).validate(),
+            Err(crate::ProtocolError::ResourceLimit)
         );
     }
 }

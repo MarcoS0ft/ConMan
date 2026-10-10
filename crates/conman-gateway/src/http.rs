@@ -2590,6 +2590,7 @@ fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
             | cm_web_protocol::CommandDto::AttachSession {}
             | cm_web_protocol::CommandDto::SessionInput { .. }
             | cm_web_protocol::CommandDto::ResizeSession { .. }
+            | cm_web_protocol::CommandDto::ResizeRdpSession { .. }
             | cm_web_protocol::CommandDto::SetViewport { .. }
             | cm_web_protocol::CommandDto::ResyncRdpFrame { .. }
             | cm_web_protocol::CommandDto::SearchTerminal { .. }
@@ -4011,6 +4012,19 @@ mod authority_tests {
     use uuid::Uuid;
 
     #[test]
+    fn rdp_resize_requires_exact_session_binding_at_the_gateway_boundary() {
+        assert!(command_has_session(
+            &cm_web_protocol::CommandDto::ResizeRdpSession {
+                width: 1280,
+                height: 720,
+            }
+        ));
+        assert!(!command_has_session(
+            &cm_web_protocol::CommandDto::Bootstrap {}
+        ));
+    }
+
+    #[test]
     fn in_flight_secret_mutation_gets_a_terminal_retry_later_error() {
         let error = in_flight_secret_mutation_error();
         assert_eq!(error.code, WireErrorCode::RateLimited);
@@ -5200,19 +5214,21 @@ mod authority_tests {
         {
             let mut registry = sessions.lock().unwrap();
             registry
-                .register(
+                .register_with_rdp_resize_ready(
                     &stale_wire_id,
                     cm_core::application::SessionId(41),
                     3,
                     owner,
+                    false,
                 )
                 .unwrap();
             registry
-                .register(
+                .register_with_rdp_resize_ready(
                     &challenge_wire_session,
                     cm_core::application::SessionId(42),
                     4,
                     owner,
+                    false,
                 )
                 .unwrap();
             registry
