@@ -48,6 +48,13 @@ pub trait RdpPresentationObserver {
     fn retired(&self, session_id: SessionId, generation: u64, frame: Arc<FrameUpdate>);
 }
 
+/// Reports the CSS content-box size of the active, unsplit RDP surface.
+/// Browser adapters combine it with the current device-pixel ratio; native
+/// compositions leave the observer unset and continue using native resize.
+pub trait RdpGeometryObserver {
+    fn observed(&self, session_id: SessionId, generation: u64, width: f32, height: f32);
+}
+
 /// Observer used by native compositions that do not need transfer acknowledgements.
 #[derive(Debug, Default)]
 pub struct NoopRdpPresentationObserver;
@@ -64,6 +71,9 @@ pub struct CommonApplicationUiConfig {
     pub application: Rc<dyn Application>,
     pub terminal_presentation_observer: Rc<dyn TerminalPresentationObserver>,
     pub rdp_presentation_observer: Rc<dyn RdpPresentationObserver>,
+    /// Optional browser viewport sampling. `None` keeps native sizing owned
+    /// by the existing native session path.
+    pub rdp_geometry_observer: Option<Rc<dyn RdpGeometryObserver>>,
     /// Shared accounting ledger for decoded and rendered terminal and RDP images.
     pub stream_staging_budget: StreamStagingBudget,
     pub build_identity: BuildIdentity,
@@ -143,6 +153,7 @@ pub fn attach_application_ui(
         config.stream_staging_budget.clone(),
     )));
     state.borrow_mut().rdp_presentation_observer = config.rdp_presentation_observer.clone();
+    state.borrow_mut().rdp_geometry_observer = config.rdp_geometry_observer.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
@@ -356,6 +367,7 @@ mod tests {
                 application: app.clone(),
                 terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
                 rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
+                rdp_geometry_observer: None,
                 stream_staging_budget: StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: BuildIdentity::default(),
             },

@@ -408,6 +408,9 @@ component TerminalSurface inherits Rectangle {
 component RdpSurface inherits Rectangle {
     in property <image> frame;
     in property <RemoteCursor> cursor;
+    in property <string> session-id: "";
+    in property <string> session-generation: "";
+    in property <int> geometry-refresh: 0;
     clip: true;
     property <float> desktop-scale: min(self.width / (max(1, frame.width) * 1px), self.height / (max(1, frame.height) * 1px));
     property <length> desktop-x: (self.width - frame.width * desktop-scale * 1px) / 2;
@@ -426,6 +429,7 @@ component RdpSurface inherits Rectangle {
     // a resize callback having run after this surface was mounted.
     callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
     callback resized(length /* w */, length /* h */);
+    callback geometry-changed(string /* session id */, string /* session generation */, length /* css width */, length /* css height */);
     in property <int> focus-request: 0;
 
     pure function mods(c: bool, a: bool, s: bool, m: bool) -> int {
@@ -564,8 +568,33 @@ component RdpSurface inherits Rectangle {
         }
     }
 
-    changed width  => { root.resized(self.width, self.height); }
-    changed height => { root.resized(self.width, self.height); }
+    changed width => {
+        root.resized(self.width, self.height);
+        if (self.width > 0px && self.height > 0px) {
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
+    changed height => {
+        root.resized(self.width, self.height);
+        if (self.width > 0px && self.height > 0px) {
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
+    changed session-id => {
+        if (self.width > 0px && self.height > 0px) {
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
+    changed session-generation => {
+        if (self.width > 0px && self.height > 0px) {
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
+    changed geometry-refresh => {
+        if (self.width > 0px && self.height > 0px) {
+            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+        }
+    }
 }
 
 // ── Tab ────────────────────────────────────────────────────────────────────
@@ -1730,6 +1759,9 @@ export component AppWindow inherits Window {
     in property <image>     rdp-frame;
     in property <RemoteCursor> rdp-cursor;
     in-out property <bool>  rdp-active: false;
+    in property <string> rdp-session-id: "";
+    in property <string> rdp-session-generation: "";
+    in-out property <int> rdp-geometry-refresh: 0;
     // ── Terminal overlay scrollbar (single-pane) ───────────────────
     // Scrollback viewport state of the active tab's primary terminal pane,
     // mirrored from its latest `GridSnapshot` (see `TerminalScrollbar`).
@@ -2275,6 +2307,7 @@ export component AppWindow inherits Window {
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
     callback surface-resized(length, length);
+    callback rdp-surface-geometry-changed(string, string, length, length);
     // RDP scroll with actual pointer coordinates .
     callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
 
@@ -3126,6 +3159,9 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     frame: root.rdp-frame;
                     cursor: root.rdp-cursor;
+                    session-id: root.rdp-session-id;
+                    session-generation: root.rdp-session-generation;
+                    geometry-refresh: root.rdp-geometry-refresh;
                     focus-request: root.session-focus-request;
                     key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
                     key-up(t, s, m)   => { root.rdp-key-up(t, s, m); }
@@ -3133,6 +3169,9 @@ export component AppWindow inherits Window {
                     pointer(b, k, x, y, m, w, h) => { root.rdp-pointer(b, k, x, y, m, w, h); }
                     rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
                     resized(w, h)     => { root.surface-resized(w, h); }
+                    geometry-changed(id, generation, w, h) => {
+                        root.rdp-surface-geometry-changed(id, generation, w, h);
+                    }
                 }
 
                 // ── N-way split: one PaneSlot per `pane-cells` entry,

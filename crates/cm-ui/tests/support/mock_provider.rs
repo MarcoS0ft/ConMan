@@ -102,6 +102,14 @@ impl Session for ScriptedSession {
         self.cursor.as_ref().map(|c| c.lock().unwrap().0.clone())
     }
 
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
+    }
+
     fn take_rdp_cursor_update(&self) -> Option<RdpCursor> {
         let mut state = self.cursor.as_ref()?.lock().unwrap();
         std::mem::take(&mut state.1).then(|| state.0.clone())

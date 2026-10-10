@@ -608,9 +608,11 @@ fn install_bootstrap(
     let secret_store_supported = value
         .capabilities
         .contains(&cm_core::application::Capability::SecretStore);
-    let writable;
+    let (was_writable, writable);
     {
         let mut state = shared.borrow_mut();
+        was_writable = !state.authority_latched_closed
+            && state.control == Some(ApplicationControl::ControlledByThisApplication);
         state.revision = Some(workspace.revision);
         state.workspace = Some(workspace.clone());
         state.preferences = Some(value.preferences.clone());
@@ -626,6 +628,9 @@ fn install_bootstrap(
     ui.set_workspace_saved_credentials_supported(saved_credentials_supported);
     ui.set_workspace_secret_store_supported(secret_store_supported);
     ui.set_workspace_writable(writable);
+    if writable && !was_writable {
+        super::sessions::resample_rdp_surface(ui);
+    }
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
     if let Some(observer) = preferences_observer {
@@ -887,8 +892,10 @@ fn handle_notification(
     }
     match notification {
         AppNotification::ControlChanged { control } => {
-            let (writable, request_satisfied) = {
+            let (was_writable, writable, request_satisfied) = {
                 let mut state = shared.borrow_mut();
+                let was_writable = !state.authority_latched_closed
+                    && state.control == Some(ApplicationControl::ControlledByThisApplication);
                 state.authority_observed = true;
                 let request_satisfied = control == ApplicationControl::ControlledByThisApplication
                     && state.control_request.take().is_some();
@@ -899,12 +906,16 @@ fn handle_notification(
                     state.sessions.clear_rdp_pointer_capture();
                 }
                 (
+                    was_writable,
                     !state.authority_latched_closed
                         && state.control == Some(ApplicationControl::ControlledByThisApplication),
                     request_satisfied,
                 )
             };
             ui.set_workspace_writable(writable);
+            if writable && !was_writable {
+                super::sessions::resample_rdp_surface(ui);
+            }
             if request_satisfied {
                 ui.set_workspace_control_request_pending(false);
             }

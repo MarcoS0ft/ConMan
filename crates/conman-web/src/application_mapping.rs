@@ -169,6 +169,7 @@ pub(crate) fn capability(source: CapabilityDto) -> Capability {
         CapabilityDto::Ssh => Capability::Ssh,
         CapabilityDto::Telnet => Capability::Telnet,
         CapabilityDto::Rdp => Capability::Rdp,
+        CapabilityDto::RdpResize => Capability::RdpResize,
         CapabilityDto::GatewayTerminal => Capability::GatewayTerminal,
         CapabilityDto::SavedCredentials => Capability::SavedCredentials,
         CapabilityDto::Import => Capability::Import,
@@ -195,6 +196,7 @@ pub(crate) fn session_dto(source: &WireSession, id: SessionId) -> Result<Session
         generation: source.generation.0,
         kind,
         status,
+        rdp_resize_ready: source.rdp_resize_ready,
     })
 }
 

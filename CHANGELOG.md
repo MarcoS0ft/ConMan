@@ -28,9 +28,13 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   Password credential creation, replacement, clearing, and deletion through
   the headless gateway's operating-system credential store. Linux requires
   durable private state and an available, unlocked Secret Service provider.
-  RDP resizing, clipboard redirection, and SSH-key credential editing remain
+  Clipboard redirection and SSH-key credential editing remain
   unavailable. Chromium qualification passed password creation, replacement,
   clearing and deletion, including an RDP connection using the created credential.
+- Browser RDP pixel resize from the active pane's size and display scale, gated
+  by DisplayControl readiness and bounded to 1920 × 1080. Resize acceptance
+  confirms command admission; acknowledged native frames confirm the actual
+  dimensions. Live Chromium resize qualification remains pending.
 
 ### Fixed
 

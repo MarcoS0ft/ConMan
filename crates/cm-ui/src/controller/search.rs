@@ -497,6 +497,12 @@ mod tests {
         fn surface(&self) -> &cm_session::Surface {
             &self.surface
         }
+        fn rdp_resize_ready(&self) -> bool {
+            false
+        }
+        fn take_rdp_resize_ready_event(&self) -> bool {
+            false
+        }
         fn status(&self) -> cm_session::SessionStatus {
             cm_session::SessionStatus::Connected
         }

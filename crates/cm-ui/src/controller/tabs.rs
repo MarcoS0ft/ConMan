@@ -863,6 +863,12 @@ mod tests {
         fn surface(&self) -> &Surface {
             &self.surface
         }
+        fn rdp_resize_ready(&self) -> bool {
+            false
+        }
+        fn take_rdp_resize_ready_event(&self) -> bool {
+            false
+        }
         fn status(&self) -> SessionStatus {
             self.status.clone()
         }

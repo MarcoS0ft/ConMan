@@ -46,6 +46,38 @@ const PRESENTED_RDP_OWNER_BYTES: usize = std::mem::size_of::<PresentedRdpBaselin
 const RDP_TILE_SCRATCH_BYTES: usize = 64 * 64 * 4;
 const MAX_RDP_DECODER_WORKING_BYTES: usize = 64 * 1024;
 const RDP_PRESENTATION_TIMEOUT_MS: u64 = 5_000;
+const MAX_RDP_RESIZE_WIDTH: f64 = 1920.0;
+const MAX_RDP_RESIZE_HEIGHT: f64 = 1080.0;
+
+pub(crate) fn calculate_rdp_resize_target(
+    css_width: f64,
+    css_height: f64,
+    device_pixel_ratio: f64,
+) -> Option<(u32, u32)> {
+    if !css_width.is_finite()
+        || !css_height.is_finite()
+        || !device_pixel_ratio.is_finite()
+        || css_width <= 0.0
+        || css_height <= 0.0
+        || device_pixel_ratio <= 0.0
+    {
+        return None;
+    }
+    let raw_width = css_width * device_pixel_ratio;
+    let raw_height = css_height * device_pixel_ratio;
+    if !raw_width.is_finite() || !raw_height.is_finite() || raw_width <= 0.0 || raw_height <= 0.0 {
+        return None;
+    }
+    let scale = 1.0_f64
+        .min(MAX_RDP_RESIZE_WIDTH / raw_width)
+        .min(MAX_RDP_RESIZE_HEIGHT / raw_height);
+    Some((
+        (raw_width * scale).round().clamp(1.0, MAX_RDP_RESIZE_WIDTH) as u32,
+        (raw_height * scale)
+            .round()
+            .clamp(1.0, MAX_RDP_RESIZE_HEIGHT) as u32,
+    ))
+}
 
 /// Minimal synchronous transport surface. Browser methods are invoked on the
 /// JS event-loop thread; test transports can capture exact JSON bytes.
@@ -63,6 +95,76 @@ enum PendingKind {
     Workspace,
     RequestControl,
     Simple,
+    RdpResize {
+        session_id: SessionId,
+        generation: u64,
+        target: RdpResizeTarget,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RdpResizeTarget {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RdpResizeState {
+    generation: u64,
+    connected: bool,
+    ready: bool,
+    desired: Option<RdpResizeTarget>,
+    accepted: Option<RdpResizeTarget>,
+    blocked: Option<RdpResizeTarget>,
+    in_flight: Option<(RequestId, RdpResizeTarget)>,
+}
+
+impl RdpResizeState {
+    fn new(generation: u64, connected: bool, ready: bool) -> Self {
+        Self {
+            generation,
+            connected,
+            ready,
+            desired: None,
+            accepted: None,
+            blocked: None,
+            in_flight: None,
+        }
+    }
+
+    fn set_desired(&mut self, target: RdpResizeTarget) -> bool {
+        if self.desired == Some(target) {
+            return false;
+        }
+        self.desired = Some(target);
+        self.blocked = None;
+        true
+    }
+
+    fn ready_edge(&mut self) -> bool {
+        if self.ready {
+            return false;
+        }
+        self.ready = true;
+        self.blocked = None;
+        true
+    }
+
+    fn next_target(&self) -> Option<RdpResizeTarget> {
+        let target = self.desired?;
+        (self.ready
+            && self.in_flight.is_none()
+            && self.accepted != Some(target)
+            && self.blocked != Some(target))
+        .then_some(target)
+    }
+
+    fn clear_authority(&mut self) {
+        self.desired = None;
+        self.accepted = None;
+        self.blocked = None;
+        self.in_flight = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -163,28 +265,42 @@ pub(crate) fn validate_rdp_frame_header(
     if header.stream_epoch != announcement.frame_epoch
         || header.frame_sequence != announcement.frame_sequence
         || header.base_sequence != announcement.base_sequence
+        || header.width == 0
+        || header.height == 0
+        || header.width > cm_web_protocol::MAX_RDP_WIDTH
+        || header.height > cm_web_protocol::MAX_RDP_HEIGHT
     {
         return Err(RdpHeaderError::AnnouncementMismatch);
     }
-    if expected_dimensions
-        .is_some_and(|(width, height)| header.width != width || header.height != height)
-    {
-        return Err(RdpHeaderError::BaselineMismatch);
-    }
     if let Some(base_sequence) = header.base_sequence {
-        let Some((baseline_epoch, acknowledged_sequence, frame)) = baseline else {
+        let Some((baseline_epoch, acknowledged_sequence, frame)) = baseline.as_ref() else {
             return Err(RdpHeaderError::BaselineMismatch);
         };
-        if header.stream_epoch != baseline_epoch
-            || header.frame_sequence <= acknowledged_sequence
-            || base_sequence != acknowledged_sequence
+        if header.stream_epoch != *baseline_epoch
+            || header.frame_sequence <= *acknowledged_sequence
+            || base_sequence != *acknowledged_sequence
             || header.width != frame.width
             || header.height != frame.height
         {
             return Err(RdpHeaderError::BaselineMismatch);
         }
-    } else if baseline.is_some_and(|(epoch, sequence, _)| {
-        header.stream_epoch < epoch || header.frame_sequence <= sequence
+    } else if baseline.as_ref().is_some_and(|(epoch, sequence, _)| {
+        header.stream_epoch < *epoch || header.frame_sequence <= *sequence
+    }) {
+        return Err(RdpHeaderError::BaselineMismatch);
+    }
+    if let Some((baseline_epoch, _, frame)) = baseline.as_ref()
+        && header.base_sequence.is_none()
+        && header.stream_epoch == *baseline_epoch
+        && (header.width != frame.width || header.height != frame.height)
+    {
+        return Err(RdpHeaderError::BaselineMismatch);
+    }
+    if expected_dimensions.is_some_and(|(width, height)| {
+        (header.width != width || header.height != height)
+            && baseline.as_ref().is_none_or(|(epoch, _, _)| {
+                header.base_sequence.is_some() || header.stream_epoch <= *epoch
+            })
     }) {
         return Err(RdpHeaderError::BaselineMismatch);
     }
@@ -382,6 +498,7 @@ struct Shared {
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     secret_uploads: HashMap<CanonicalUuid, PendingSecretUpload>,
     secret_store_available: bool,
+    rdp_resize_available: bool,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
@@ -394,6 +511,7 @@ struct Shared {
     retired_rdp_baselines: HashMap<usize, PresentedRdpBaseline>,
     retired_rdp_candidates: HashMap<usize, RetiredRdpFrame>,
     rdp_dimensions: HashMap<CanonicalUuid, (u64, u16, u16)>,
+    rdp_resize_states: HashMap<SessionId, RdpResizeState>,
     rdp_resync_requests: HashMap<CanonicalUuid, PendingRdpResync>,
     stream_budget: StreamStagingBudget,
     next_challenge_id: u64,
@@ -462,6 +580,21 @@ impl BrowserApplication {
                     .then_some(wire_id.clone())
             })
             .collect();
+        let rdp_resize_states = bootstrap
+            .sessions
+            .iter()
+            .filter(|session| session.kind == cm_core::ConnectionKind::Rdp)
+            .map(|session| {
+                (
+                    session.id,
+                    RdpResizeState::new(
+                        session.generation,
+                        session.status == cm_core::ApplicationSessionStatus::Connected,
+                        session.rdp_resize_ready,
+                    ),
+                )
+            })
+            .collect();
         Rc::new(Self {
             shared: RefCell::new(Shared {
                 mailbox: ApplicationMailbox::default(),
@@ -470,6 +603,7 @@ impl BrowserApplication {
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 secret_uploads: HashMap::with_capacity(MAX_PENDING),
                 secret_store_available: bootstrap.capabilities.contains(&Capability::SecretStore),
+                rdp_resize_available: bootstrap.capabilities.contains(&Capability::RdpResize),
                 session_ids,
                 close_only_session_ids,
                 rdp_session_ids,
@@ -482,6 +616,7 @@ impl BrowserApplication {
                 retired_rdp_baselines: HashMap::new(),
                 retired_rdp_candidates: HashMap::new(),
                 rdp_dimensions: HashMap::new(),
+                rdp_resize_states,
                 rdp_resync_requests: HashMap::new(),
                 stream_budget,
                 next_challenge_id: 1,
@@ -730,6 +865,111 @@ impl BrowserApplication {
             .map(|(_, width, height)| (*width, *height))
     }
 
+    pub(crate) fn observe_rdp_resize_geometry(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        css_width: f64,
+        css_height: f64,
+        device_pixel_ratio: f64,
+    ) {
+        let Some((width, height)) =
+            calculate_rdp_resize_target(css_width, css_height, device_pixel_ratio)
+        else {
+            return;
+        };
+        self.observe_rdp_resize_target(session_id, generation, RdpResizeTarget { width, height });
+    }
+
+    fn observe_rdp_resize_target(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        target: RdpResizeTarget,
+    ) {
+        if target.width == 0
+            || target.height == 0
+            || target.width > MAX_RDP_RESIZE_WIDTH as u32
+            || target.height > MAX_RDP_RESIZE_HEIGHT as u32
+        {
+            return;
+        }
+        let changed = {
+            let mut shared = self.shared.borrow_mut();
+            let live_rdp_session =
+                shared
+                    .session_ids
+                    .iter()
+                    .any(|(wire_id, (local_id, active_generation))| {
+                        *local_id == session_id
+                            && *active_generation == generation
+                            && shared.rdp_session_ids.contains(wire_id)
+                    });
+            if !live_rdp_session {
+                return;
+            }
+            let Some(state) = shared.rdp_resize_states.get_mut(&session_id) else {
+                return;
+            };
+            if state.generation != generation {
+                return;
+            }
+            state.set_desired(target)
+        };
+        if changed {
+            self.try_schedule_rdp_resize(session_id, generation);
+        }
+    }
+
+    fn try_schedule_rdp_resize(&self, session_id: SessionId, generation: u64) {
+        let target = {
+            let shared = self.shared.borrow();
+            if shared.closed
+                || !shared.rdp_resize_available
+                || shared.control != ApplicationControl::ControlledByThisApplication
+                || !self.transport.ready()
+                || !shared
+                    .session_ids
+                    .iter()
+                    .any(|(wire_id, (local_id, active_generation))| {
+                        *local_id == session_id
+                            && *active_generation == generation
+                            && shared.rdp_session_ids.contains(wire_id)
+                    })
+            {
+                return;
+            }
+            let Some(state) = shared.rdp_resize_states.get(&session_id) else {
+                return;
+            };
+            if state.generation != generation || !state.connected {
+                return;
+            }
+            state.next_target()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let result = self.submit(AppCommand::ResizeRdpSession {
+            session_id,
+            session_generation: generation,
+            width: target.width,
+            height: target.height,
+        });
+        if result.is_err()
+            && let Some(state) = self
+                .shared
+                .borrow_mut()
+                .rdp_resize_states
+                .get_mut(&session_id)
+            && state.generation == generation
+            && state.desired == Some(target)
+            && state.in_flight.is_none()
+        {
+            state.blocked = Some(target);
+        }
+    }
+
     pub(crate) fn complete_terminal_surface(
         &self,
         transfer_id: &CanonicalUuid,
@@ -805,7 +1045,7 @@ impl BrowserApplication {
         mut decoded_reservation: StagingReservation,
     ) -> Result<(), WireAdapterError> {
         let mut shared = self.shared.borrow_mut();
-        let (local_session_id, generation, wire_session_id) = {
+        let (local_session_id, generation) = {
             let pending = shared
                 .rdp_surfaces
                 .get(transfer_id)
@@ -819,21 +1059,7 @@ impl BrowserApplication {
             {
                 return Err(WireAdapterError::StaleConnection);
             }
-            if shared
-                .rdp_dimensions
-                .get(&pending.wire_session_id)
-                .is_some_and(|(active_generation, width, height)| {
-                    *active_generation == pending.generation
-                        && (*width != frame.width || *height != frame.height)
-                })
-            {
-                return Err(WireAdapterError::StaleConnection);
-            }
-            (
-                pending.local_session_id,
-                pending.generation,
-                pending.wire_session_id.clone(),
-            )
+            (pending.local_session_id, pending.generation)
         };
         let frame_allocation = std::mem::size_of::<FrameUpdate>()
             .checked_add(2 * std::mem::size_of::<usize>())
@@ -868,9 +1094,6 @@ impl BrowserApplication {
             .mailbox
             .enqueue_notification(notification)
             .map_err(|_| WireAdapterError::MailboxFailure)?;
-        shared
-            .rdp_dimensions
-            .insert(wire_session_id, (generation, frame.width, frame.height));
         let pending = shared
             .rdp_surfaces
             .get_mut(transfer_id)
@@ -992,7 +1215,7 @@ impl BrowserApplication {
             shared.retired_rdp_baselines.insert(previous_ptr, previous);
         }
         shared.rdp_baselines.insert(
-            wire_session_id,
+            wire_session_id.clone(),
             PresentedRdpBaseline {
                 local_session_id,
                 generation,
@@ -1002,6 +1225,16 @@ impl BrowserApplication {
                 _frame_credit: frame_credit,
             },
         );
+        let (width, height) = {
+            let baseline = shared
+                .rdp_baselines
+                .get(&wire_session_id)
+                .expect("inserted RDP baseline");
+            (baseline.frame.width, baseline.frame.height)
+        };
+        shared
+            .rdp_dimensions
+            .insert(wire_session_id, (generation, width, height));
         Ok(())
     }
 
@@ -1471,7 +1704,7 @@ impl BrowserApplication {
         let current_generation = self.shared.borrow().lease_generation;
         let generation_matches = match pending.kind {
             PendingKind::RequestControl => reply.lease_generation.0 >= pending.lease_generation,
-            PendingKind::Workspace | PendingKind::Simple => {
+            PendingKind::Workspace | PendingKind::Simple | PendingKind::RdpResize { .. } => {
                 reply.lease_generation.0 == current_generation
             }
         };
@@ -1580,6 +1813,14 @@ impl BrowserApplication {
                 shared.close_only_session_ids.remove(&value.id);
                 if value.kind == cm_web_protocol::SessionKindDto::Rdp {
                     shared.rdp_session_ids.insert(value.id.clone());
+                    shared.rdp_resize_states.insert(
+                        local_id,
+                        RdpResizeState::new(
+                            value.generation.0,
+                            value.status == cm_web_protocol::SessionStatusDto::Connected {},
+                            value.rdp_resize_ready,
+                        ),
+                    );
                 }
                 Ok(Ok(AppResult::SessionOpened(session)))
             }
@@ -1607,6 +1848,7 @@ impl BrowserApplication {
                     self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
                     retain_rdp_baseline_for_retirement(&mut shared, &value.id);
                     shared.rdp_dimensions.remove(&value.id);
+                    shared.rdp_resize_states.remove(&local_id);
                 }
                 shared
                     .session_ids
@@ -1614,8 +1856,17 @@ impl BrowserApplication {
                 shared.close_only_session_ids.remove(&value.id);
                 if value.kind == cm_web_protocol::SessionKindDto::Rdp {
                     shared.rdp_session_ids.insert(value.id);
+                    shared.rdp_resize_states.insert(
+                        local_id,
+                        RdpResizeState::new(
+                            value.generation.0,
+                            value.status == cm_web_protocol::SessionStatusDto::Connected {},
+                            value.rdp_resize_ready,
+                        ),
+                    );
                 } else {
                     shared.rdp_session_ids.remove(&value.id);
+                    shared.rdp_resize_states.remove(&local_id);
                     self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
                     retain_rdp_baseline_for_retirement(&mut shared, &value.id);
                     shared.rdp_dimensions.remove(&value.id);
@@ -1632,6 +1883,9 @@ impl BrowserApplication {
                         .get(&wire_id)
                         .is_some_and(|(_, current)| *current == generation)
                     {
+                        if let Some((local_id, _)) = shared.session_ids.get(&wire_id).copied() {
+                            shared.rdp_resize_states.remove(&local_id);
+                        }
                         shared.session_ids.remove(&wire_id);
                         shared.close_only_session_ids.remove(&wire_id);
                         shared.rdp_session_ids.remove(&wire_id);
@@ -1656,6 +1910,24 @@ impl BrowserApplication {
             }
             ResultDto::SessionResized { cols, rows } => {
                 Ok(Ok(AppResult::SessionResized { cols, rows }))
+            }
+            ResultDto::RdpResizeAccepted { width, height } => {
+                let (Some(session_id), Some(generation)) =
+                    (pending.session_id.as_ref(), pending.session_generation)
+                else {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                };
+                let shared = self.shared.borrow();
+                let Some((local_id, active_generation)) = shared.session_ids.get(session_id) else {
+                    return Err(WireAdapterError::StaleConnection);
+                };
+                if *active_generation != generation
+                    || !shared.rdp_session_ids.contains(session_id)
+                    || !matches!(pending.kind, PendingKind::RdpResize { session_id: local, generation: expected, target } if local == *local_id && expected == generation && target == (RdpResizeTarget { width, height }))
+                {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                }
+                Ok(Ok(AppResult::RdpResizeAccepted { width, height }))
             }
             ResultDto::RdpFrameResync { .. } => Err(WireAdapterError::InvalidControlMessage),
             ResultDto::ViewportSet {} => Ok(Ok(AppResult::ViewportSet)),
@@ -1721,6 +1993,7 @@ impl BrowserApplication {
             }
         }
         let mut shared = self.shared.borrow_mut();
+        let mut resize_wakeup = None;
         match envelope.notification {
             NotificationDto::SessionChanged {
                 session_id,
@@ -1733,6 +2006,14 @@ impl BrowserApplication {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 let status = application_mapping::session_status(status);
+                if let Some(state) = shared.rdp_resize_states.get_mut(&id)
+                    && state.generation == generation
+                {
+                    state.connected = status == cm_core::ApplicationSessionStatus::Connected;
+                    if state.connected {
+                        resize_wakeup = Some((id, generation));
+                    }
+                }
                 if matches!(status, cm_core::ApplicationSessionStatus::Failed(_)) {
                     shared.close_only_session_ids.insert(session_id.clone());
                 } else {
@@ -1751,6 +2032,10 @@ impl BrowserApplication {
                         | cm_core::ApplicationSessionStatus::Exited(_)
                         | cm_core::ApplicationSessionStatus::Failed(_)
                 ) {
+                    if let Some(state) = shared.rdp_resize_states.get_mut(&id) {
+                        state.clear_authority();
+                        state.connected = false;
+                    }
                     // Failed sessions remain addressable until the UI sends
                     // CloseSession. The gateway still owns the failed resource
                     // and needs that exact wire ID/generation to release it.
@@ -1787,6 +2072,10 @@ impl BrowserApplication {
                 // The failed tab may still be explicitly closed by the user,
                 // so retain its wire session mapping until CloseSession replies.
                 shared.close_only_session_ids.insert(session_id.clone());
+                if let Some(state) = shared.rdp_resize_states.get_mut(&id) {
+                    state.clear_authority();
+                    state.connected = false;
+                }
                 shared.rdp_session_ids.remove(&session_id);
                 retain_rdp_baseline_for_retirement(&mut shared, &session_id);
                 shared.rdp_dimensions.remove(&session_id);
@@ -1984,7 +2273,13 @@ impl BrowserApplication {
             }
             NotificationDto::ControlChanged { control } => {
                 let control = application_mapping::control(control);
+                let advances_lease = envelope.lease_generation.0 > shared.lease_generation;
                 shared.control = control;
+                if advances_lease || control != ApplicationControl::ControlledByThisApplication {
+                    for state in shared.rdp_resize_states.values_mut() {
+                        state.clear_authority();
+                    }
+                }
                 if envelope.lease_generation.0 > shared.lease_generation {
                     shared.lease_generation = envelope.lease_generation.0;
                     shared.challenge_ids.clear();
@@ -2009,6 +2304,37 @@ impl BrowserApplication {
                     .mailbox
                     .enqueue_notification(AppNotification::ControlChanged { control });
             }
+            NotificationDto::RdpResizeReady {
+                session_id,
+                session_generation,
+            } => {
+                let (local_id, generation) = session_binding(&shared.session_ids, &session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
+                if generation != session_generation.0
+                    || !shared.rdp_session_ids.contains(&session_id)
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let state = shared
+                    .rdp_resize_states
+                    .entry(local_id)
+                    .or_insert_with(|| RdpResizeState::new(generation, false, false));
+                if state.generation != generation {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let became_ready = state.ready_edge();
+                let _ = shared
+                    .mailbox
+                    .enqueue_notification(AppNotification::RdpResizeReady {
+                        session_id: local_id,
+                        session_generation: generation,
+                    });
+                drop(shared);
+                if became_ready {
+                    self.try_schedule_rdp_resize(local_id, generation);
+                }
+                return Ok(());
+            }
             NotificationDto::ApplicationFailure { reason } => {
                 let reason = match reason {
                     ApplicationFailureKindDto::NotificationOverflow => {
@@ -2026,6 +2352,10 @@ impl BrowserApplication {
             NotificationDto::SecretUploadReady { .. } => unreachable!("handled above"),
             // Surface and clipboard records have no browser-owned consumer yet.
             _ => return Err(WireAdapterError::UnsupportedNotification),
+        }
+        drop(shared);
+        if let Some((session_id, generation)) = resize_wakeup {
+            self.try_schedule_rdp_resize(session_id, generation);
         }
         Ok(())
     }
@@ -2190,6 +2520,25 @@ impl BrowserApplication {
 
     fn finish_request(&self, id: RequestId, result: Result<AppResult, AppError>) {
         let mut shared = self.shared.borrow_mut();
+        let mut resize_wakeup = None;
+        for (session_id, state) in &mut shared.rdp_resize_states {
+            if let Some((request_id, target)) = state.in_flight
+                && request_id == id
+            {
+                state.in_flight = None;
+                if matches!(&result, Ok(AppResult::RdpResizeAccepted { width, height }) if *width == target.width && *height == target.height)
+                {
+                    state.accepted = Some(target);
+                    state.blocked = None;
+                } else {
+                    state.blocked = Some(target);
+                }
+                if state.desired != Some(target) {
+                    resize_wakeup = Some((*session_id, state.generation));
+                }
+                break;
+            }
+        }
         let completed = shared
             .by_wire_id
             .iter()
@@ -2213,6 +2562,10 @@ impl BrowserApplication {
             }
         }
         let _ = shared.mailbox.enqueue_completion(id, result);
+        drop(shared);
+        if let Some((session_id, generation)) = resize_wakeup {
+            self.try_schedule_rdp_resize(session_id, generation);
+        }
     }
 
     fn enqueue_completion(
@@ -2228,6 +2581,22 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
+        let resize_request = match &command {
+            AppCommand::ResizeRdpSession {
+                session_id,
+                session_generation,
+                width,
+                height,
+            } => Some((
+                *session_id,
+                *session_generation,
+                RdpResizeTarget {
+                    width: *width,
+                    height: *height,
+                },
+            )),
+            _ => None,
+        };
         let (
             epoch,
             lease,
@@ -2374,7 +2743,13 @@ impl BrowserApplication {
             wire_id.clone(),
             PendingRequest {
                 local_id: id,
-                kind: if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
+                kind: if let Some((session_id, generation, target)) = resize_request {
+                    PendingKind::RdpResize {
+                        session_id,
+                        generation,
+                        target,
+                    }
+                } else if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
                     PendingKind::Workspace
                 } else if matches!(&envelope.command, CommandDto::RequestControl {}) {
                     PendingKind::RequestControl
@@ -2427,6 +2802,41 @@ impl Application for BrowserApplication {
         if is_bootstrap && shared.initial_bootstrap.is_none() {
             return Err(SubmitError::Closed);
         }
+        let resize = match &command {
+            AppCommand::ResizeRdpSession {
+                session_id,
+                session_generation,
+                width,
+                height,
+            } => {
+                let target = RdpResizeTarget {
+                    width: *width,
+                    height: *height,
+                };
+                let state = shared
+                    .rdp_resize_states
+                    .get(session_id)
+                    .ok_or(SubmitError::Closed)?;
+                if !shared.rdp_resize_available
+                    || shared.control != ApplicationControl::ControlledByThisApplication
+                    || state.generation != *session_generation
+                    || !state.connected
+                    || state.next_target() != Some(target)
+                    || !shared
+                        .session_ids
+                        .iter()
+                        .any(|(wire_id, (local, generation))| {
+                            *local == *session_id
+                                && *generation == *session_generation
+                                && shared.rdp_session_ids.contains(wire_id)
+                        })
+                {
+                    return Err(SubmitError::Closed);
+                }
+                Some((*session_id, *session_generation, target))
+            }
+            _ => None,
+        };
         let result_class = command.result_class();
         let id = shared.mailbox.accept(command)?;
         let (accepted_id, accepted_command) = shared
@@ -2435,6 +2845,14 @@ impl Application for BrowserApplication {
             .expect("accepted command is queued");
         debug_assert_eq!(accepted_id, id);
         shared.mailbox.reserve_result(id, result_class)?;
+        if let Some((session_id, generation, target)) = resize {
+            shared
+                .rdp_resize_states
+                .get_mut(&session_id)
+                .expect("preflighted resize session")
+                .in_flight = Some((id, target));
+            debug_assert_eq!(shared.rdp_resize_states[&session_id].generation, generation);
+        }
         if let AppCommand::Bootstrap = accepted_command {
             let bootstrap = shared.initial_bootstrap.take().expect("checked above");
             shared
@@ -2651,6 +3069,32 @@ fn wire_command(
             map_session(local, generation)?;
             Ok(MappedCommand {
                 command: CommandDto::ResizeSession { cols, rows },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: None,
+            })
+        }
+        AppCommand::ResizeRdpSession {
+            session_id: local,
+            session_generation: generation,
+            width,
+            height,
+        } => {
+            map_session(local, generation)?;
+            if width == 0
+                || height == 0
+                || width > MAX_RDP_RESIZE_WIDTH as u32
+                || height > MAX_RDP_RESIZE_HEIGHT as u32
+            {
+                return Err(AppError::Validation {
+                    field: AppField::Input,
+                });
+            }
+            Ok(MappedCommand {
+                command: CommandDto::ResizeRdpSession { width, height },
                 expected_revision: None,
                 session_id,
                 session_generation,
@@ -3367,10 +3811,34 @@ mod tests {
     use super::{
         BrowserApplication, BrowserTransport, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
         PRESENTED_TERMINAL_OWNER_BYTES, PendingKind, PendingRequest, PendingWorkspace,
-        RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError, decode_rdp_frame,
-        decode_rdp_png_tile, map_error, secret_ref_id, validate_rdp_frame_header, wire_command,
-        workspace_transfer_matches,
+        RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError,
+        calculate_rdp_resize_target, decode_rdp_frame, decode_rdp_png_tile, map_error,
+        secret_ref_id, validate_rdp_frame_header, wire_command, workspace_transfer_matches,
     };
+
+    #[test]
+    fn rdp_resize_target_scales_css_box_by_dpr_with_bounded_aspect_ratio() {
+        assert_eq!(calculate_rdp_resize_target(0.0, 100.0, 2.0), None);
+        assert_eq!(calculate_rdp_resize_target(f64::INFINITY, 1.0, 1.0), None);
+        assert_eq!(calculate_rdp_resize_target(100.0, 100.0, f64::NAN), None);
+        assert_eq!(calculate_rdp_resize_target(5.5, 3.5, 1.5), Some((8, 5)));
+        assert_eq!(
+            calculate_rdp_resize_target(1920.0, 1080.0, 1.0),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(4000.0, 1000.0, 1.0),
+            Some((1920, 480))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(1000.0, 4000.0, 1.0),
+            Some((270, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(6000.0, 4000.0, 2.0),
+            Some((1620, 1080))
+        );
+    }
 
     fn rdp_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -3475,7 +3943,43 @@ mod tests {
                 Some((16, 16)),
             ),
             Err(RdpHeaderError::BaselineMismatch),
-            "a keyframe cannot change dimensions after baseline reset"
+            "without the acknowledged baseline epoch, a changed size is not trusted"
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                changed_dimensions,
+                &rdp_announcement(5, 22, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Ok(()),
+            "a higher-epoch full keyframe may report the server's changed size"
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                cm_web_protocol::RdpFrameHeader {
+                    stream_epoch: 4,
+                    ..changed_dimensions
+                },
+                &rdp_announcement(4, 22, None),
+                baseline.clone(),
+                Some((16, 16)),
+            ),
+            Err(RdpHeaderError::BaselineMismatch),
+            "a same-epoch keyframe must retain the epoch's dimensions"
+        );
+        assert_eq!(
+            validate_rdp_frame_header(
+                cm_web_protocol::RdpFrameHeader {
+                    base_sequence: Some(20),
+                    ..changed_dimensions
+                },
+                &rdp_announcement(5, 22, Some(20)),
+                baseline,
+                Some((16, 16)),
+            ),
+            Err(RdpHeaderError::BaselineMismatch),
+            "a delta cannot cross dimensions or epochs"
         );
     }
 
@@ -4550,8 +5054,7 @@ mod tests {
                 fixture.app.reserve_rdp_decode(2, 2).unwrap(),
             )
             .unwrap();
-        let dimensions = fixture.app.rdp_dimensions(&idempotency_id(), 4);
-        assert_eq!(dimensions, Some((2, 2)));
+        assert_eq!(fixture.app.rdp_dimensions(&idempotency_id(), 4), None);
         let queued = fixture.app.try_recv().expect("C1 frame queued");
         let queued_frame = match queued {
             AppEvent::Notification(AppNotification::RdpFrame { frame, .. }) => frame,
@@ -4564,8 +5067,8 @@ mod tests {
         assert!(after_retire > 0, "queued frame credit must remain owned");
         assert_eq!(
             fixture.app.rdp_dimensions(&idempotency_id(), 4),
-            Some((2, 2)),
-            "stream dimensions remain frozen after transfer retirement"
+            None,
+            "unpresented frames do not replace the acknowledged dimension baseline"
         );
 
         fixture.app.retire_presented_rdp_surface(
@@ -4594,10 +5097,7 @@ mod tests {
             .retire_presented_rdp_surface(cm_core::SessionId(7), 4, queued_frame);
         assert!(fixture.budget.used_bytes() < after_retire);
         assert_eq!(fixture.budget.used_bytes(), 0);
-        assert_eq!(
-            fixture.app.rdp_dimensions(&idempotency_id(), 4),
-            Some((2, 2))
-        );
+        assert_eq!(fixture.app.rdp_dimensions(&idempotency_id(), 4), None);
         assert!(before_retire >= after_retire);
     }
 

@@ -41,6 +41,16 @@ export function socket_send_binary(bytes) {
 }
 export function random_uuid() { return crypto.randomUUID(); }
 export function monotonic_millis() { return performance.now(); }
+export function window_device_pixel_ratio() { return Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1; }
+let rdp_resize_frame_pending = false;
+export function schedule_rdp_resize_frame(callback) {
+  if (rdp_resize_frame_pending) return;
+  rdp_resize_frame_pending = true;
+  requestAnimationFrame(() => {
+    rdp_resize_frame_pending = false;
+    callback(window_device_pixel_ratio());
+  });
+}
 export function close_socket() {
   const socket = globalThis.__conmanWireSocket;
   try { socket?.close(4008); } catch { }
@@ -53,6 +63,20 @@ extern "C" {
     fn socket_send_binary(bytes: &[u8]) -> bool;
     fn random_uuid() -> String;
     fn monotonic_millis() -> f64;
+    fn window_device_pixel_ratio() -> f64;
+    fn schedule_rdp_resize_frame(callback: &JsValue);
+}
+
+type RdpGeometry = (cm_core::SessionId, u64, f32, f32);
+struct BrowserRdpGeometryObserver {
+    latest: Rc<RefCell<Option<RdpGeometry>>>,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+}
+impl cm_ui::RdpGeometryObserver for BrowserRdpGeometryObserver {
+    fn observed(&self, session_id: cm_core::SessionId, generation: u64, width: f32, height: f32) {
+        *self.latest.borrow_mut() = Some((session_id, generation, width, height));
+        schedule_rdp_resize_frame(self.callback.as_ref());
+    }
 }
 
 struct JsTransport;
@@ -532,6 +556,18 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     runtime.socket,
                     runtime.stream_budget.clone(),
                 );
+                let latest_geometry = Rc::new(RefCell::new(None));
+                let resize_pending = Rc::new(Cell::new(false));
+                let pending_signal = resize_pending.clone();
+                let resize_callback =
+                    wasm_bindgen::closure::Closure::wrap(Box::new(move |_dpr: f64| {
+                        pending_signal.set(true);
+                    })
+                        as Box<dyn FnMut(f64)>);
+                let geometry_observer = Rc::new(BrowserRdpGeometryObserver {
+                    latest: latest_geometry.clone(),
+                    callback: resize_callback,
+                });
                 let window =
                     Rc::new(AppWindow::new().map_err(|_| {
                         js_error("The browser workspace window could not be created.")
@@ -547,6 +583,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             as Rc<dyn cm_ui::TerminalPresentationObserver>,
                         rdp_presentation_observer: app.clone()
                             as Rc<dyn cm_ui::RdpPresentationObserver>,
+                        rdp_geometry_observer: Some(
+                            geometry_observer as Rc<dyn cm_ui::RdpGeometryObserver>,
+                        ),
                         stream_staging_budget: runtime.stream_budget.clone(),
                         build_identity: BuildIdentity {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -556,7 +595,25 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 )
                 .map_err(|_| js_error("The common workspace controller could not be attached."))?;
                 let timer = Timer::default();
-                timer.start(TimerMode::Repeated, Duration::from_millis(16), || {
+                let resize_app = app.clone();
+                let sampled_dpr = Rc::new(Cell::new(0.0));
+                let sampled_dpr_tick = sampled_dpr.clone();
+                timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                    let dpr = window_device_pixel_ratio();
+                    if resize_pending.replace(false) || sampled_dpr_tick.get() != dpr {
+                        sampled_dpr_tick.set(dpr);
+                        if let Some((session_id, generation, width, height)) =
+                            *latest_geometry.borrow()
+                        {
+                            resize_app.observe_rdp_resize_geometry(
+                                session_id,
+                                generation,
+                                width as f64,
+                                height as f64,
+                                dpr,
+                            );
+                        }
+                    }
                     RUNTIME.with(|slot| {
                         if let Some(runtime) = slot.borrow_mut().as_mut() {
                             if let Some(controller) = runtime.controller.as_mut() {

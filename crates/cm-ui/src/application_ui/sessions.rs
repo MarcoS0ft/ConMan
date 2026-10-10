@@ -335,6 +335,40 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         }
     });
 
+    ui.on_rdp_surface_geometry_changed({
+        let shared = shared.clone();
+        move |session_id, generation, width, height| {
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let (Ok(id), Ok(generation)) = (
+                session_id.as_str().parse::<u64>(),
+                generation.as_str().parse::<u64>(),
+            ) else {
+                return;
+            };
+            let (observer, matches_active) = {
+                let state = shared.borrow();
+                let Some(view) = state.sessions.current.as_ref() else {
+                    return;
+                };
+                (
+                    state.rdp_geometry_observer.clone(),
+                    view.key.id.0 == id
+                        && view.key.generation == generation
+                        && view.kind == ConnectionKind::Rdp
+                        && view.status != "error"
+                        && !state.authority_latched_closed
+                        && state.control
+                            == Some(cm_core::application::ApplicationControl::ControlledByThisApplication),
+                )
+            };
+            if matches_active && let Some(observer) = observer {
+                observer.observed(SessionId(id), generation, width, height);
+            }
+        }
+    });
+
     ui.on_pointer({
         let shared = shared.clone();
         let weak = ui.as_weak();
@@ -1205,6 +1239,7 @@ pub(super) fn handle_completion(
             ui.set_launchpad_open(false);
             ui.set_frame(Image::default());
             ui.set_rdp_frame(Image::default());
+            set_rdp_surface_key(ui, key);
             ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
             ui.invoke_focus_active_session();
         }
@@ -1794,6 +1829,17 @@ fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_launchpad_open(true);
     ui.set_session_status("disconnected".into());
     ui.set_session_identity(SharedString::default());
+    ui.set_rdp_session_id(SharedString::default());
+    ui.set_rdp_session_generation(SharedString::default());
+}
+
+fn set_rdp_surface_key(ui: &AppWindow, key: SessionKey) {
+    ui.set_rdp_session_id(key.id.0.to_string().into());
+    ui.set_rdp_session_generation(key.generation.to_string().into());
+}
+
+pub(super) fn resample_rdp_surface(ui: &AppWindow) {
+    ui.set_rdp_geometry_refresh(ui.get_rdp_geometry_refresh().wrapping_add(1));
 }
 
 fn current_key(shared: &SharedUiState) -> Option<SessionKey> {
@@ -1887,6 +1933,17 @@ mod tests {
         (ui, app, shared)
     }
 
+    #[derive(Default)]
+    struct RecordingRdpGeometryObserver(RefCell<Vec<(SessionId, u64, f32, f32)>>);
+
+    impl super::super::RdpGeometryObserver for RecordingRdpGeometryObserver {
+        fn observed(&self, session_id: SessionId, generation: u64, width: f32, height: f32) {
+            self.0
+                .borrow_mut()
+                .push((session_id, generation, width, height));
+        }
+    }
+
     fn open_test_rdp_session(
         ui: &AppWindow,
         app: &TestApplication,
@@ -1952,9 +2009,68 @@ mod tests {
             generation,
             kind: ConnectionKind::Rdp,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            rdp_resize_ready: true,
         }));
         assert!(handle_completion(ui, shared, request, &opened));
         SessionKey { id, generation }
+    }
+
+    #[test]
+    fn rdp_geometry_delivery_is_scoped_to_exact_rust_session_generation() {
+        let presentation = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(presentation);
+        let geometry = Rc::new(RecordingRdpGeometryObserver::default());
+        {
+            let mut state = shared.borrow_mut();
+            state.rdp_geometry_observer = Some(geometry.clone());
+            state.control = Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(u64::MAX), u64::MAX - 2);
+        // The first geometry is valid while the session is still connecting
+        // and before a framebuffer exists. No Connected/frame gate is needed
+        // for the browser to learn the actual available RdpSurface viewport.
+        if let Some(view) = shared.borrow_mut().sessions.current.as_mut() {
+            view.status = "connecting".into();
+            assert!(!view.surface_valid);
+        }
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            key.generation.to_string().into(),
+            801.5,
+            603.25,
+        );
+        assert_eq!(
+            geometry.0.borrow().as_slice(),
+            &[(key.id, key.generation, 801.5, 603.25)]
+        );
+
+        // A delayed callback from the prior generation cannot retarget the
+        // currently open session, even though the numeric session ID matches.
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            (key.generation - 1).to_string().into(),
+            900.0,
+            700.0,
+        );
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            key.generation.to_string().into(),
+            0.0,
+            700.0,
+        );
+        assert_eq!(geometry.0.borrow().len(), 1);
+
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            key.generation.to_string().into(),
+            1000.0,
+            700.0,
+        );
+        assert_eq!(geometry.0.borrow().len(), 1);
     }
 
     #[cfg(feature = "ui-introspection")]
@@ -3412,6 +3528,7 @@ mod tests {
             generation: 3,
             kind: ConnectionKind::Ssh,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            rdp_resize_ready: false,
         }));
         assert!(!handle_completion(&ui, &shared, stale_request, &stale_open));
         assert!(shared.borrow().sessions.current.is_none());
@@ -3424,6 +3541,7 @@ mod tests {
             generation: 4,
             kind: ConnectionKind::Ssh,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            rdp_resize_ready: false,
         }));
         assert!(handle_completion(&ui, &shared, open_request, &opened));
         let surface = snapshot("ready");
@@ -3454,6 +3572,7 @@ mod tests {
                 generation: 5,
                 kind: ConnectionKind::Ssh,
                 status: cm_core::application::ApplicationSessionStatus::Connected,
+                rdp_resize_ready: false,
             })),
         ));
         let stale_close_request = app.submit(AppCommand::Bootstrap).unwrap();
