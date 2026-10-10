@@ -484,6 +484,12 @@ CMW2 headers for `SecretPassword`; it does not retain, hash, or assemble secret
 payload bytes. Workspace snapshots are reduced to credential IDs/kinds and
 connection object references before evidence is written.
 
+The driver waits for the configured origin and a loaded login form. Click the
+gateway password field before `gateway-password`, then click the submit button;
+password insertion checks that the exact visible, enabled, empty login field is
+focused. A `wheel` action accepts viewport coordinates and a nonzero `deltaY`
+up to 4096 pixels in either direction for scrolling the profile editor.
+
 The action file must include the ordered waits `gateway-ready`,
 `credential-created`, `create-upload-committed`, `create-verified`,
 `credential-replaced`, `replace-upload-committed`, `replace-verified`,

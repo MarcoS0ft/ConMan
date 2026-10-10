@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credentialActionsFrom } from './browser-credential-actions.mjs';
+import { credentialLoginPageReady, gatewayPasswordTargetReady } from './browser-credential-e2e.mjs';
 
 function flow() {
   return [
-    { type: 'gateway-password' }, { type: 'click', x: 1, y: 1 }, { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 10000 },
+    { type: 'click', x: 2, y: 2 }, { type: 'wait', ms: 250 }, { type: 'gateway-password' },
+    { type: 'click', x: 1, y: 1 }, { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 10000 },
     { type: 'credential-name' }, { type: 'credential-username' },
     { type: 'secret-slot', slot: 'initial-create' },
     { type: 'wait-for', condition: 'credential-created', timeoutMs: 10000 },
@@ -37,7 +39,7 @@ function flow() {
 }
 
 test('credential action schema requires ordered create, replace, connected RDP, clear, unlink, replace and delete stages', () => {
-  assert.equal(credentialActionsFrom(JSON.stringify(flow())).length, 34);
+  assert.equal(credentialActionsFrom(JSON.stringify(flow())).length, 36);
   const broken = flow().filter((a) => !(a.type === 'wait-for' && a.condition === 'delete-verified'));
   assert.throws(() => credentialActionsFrom(JSON.stringify(broken)), /delete-verified/);
   const duplicate = flow(); duplicate.splice(4, 0, { type: 'secret-slot', slot: 'initial-create' });
@@ -55,6 +57,41 @@ test('certificate acceptance is a single conditional trusted click between pendi
   const malformed = flow();
   malformed.find((action) => action.type === 'certificate-accept').x = -1;
   assert.throws(() => credentialActionsFrom(JSON.stringify(malformed)), /invalid credential action/);
+});
+
+test('credential startup waits for the completed configured origin and visible enabled login controls', () => {
+  const ready = { origin: 'https://localhost:19443', readyState: 'complete', passwordVisible: true, passwordDisabled: false, buttonVisible: true, buttonDisabled: false };
+  assert.equal(credentialLoginPageReady(ready, 'https://localhost:19443'), true);
+  assert.equal(credentialLoginPageReady({ ...ready, origin: 'about:blank' }, 'https://localhost:19443'), false);
+  assert.equal(credentialLoginPageReady({ ...ready, readyState: 'loading' }, 'https://localhost:19443'), false);
+  assert.equal(credentialLoginPageReady({ ...ready, passwordVisible: false }, 'https://localhost:19443'), false);
+  assert.equal(credentialLoginPageReady({ ...ready, buttonDisabled: true }, 'https://localhost:19443'), false);
+});
+
+test('gateway password insertion requires the exact focused visible empty password field at the expected origin', () => {
+  const target = { origin: 'https://localhost:19443', activeElementIsPassword: true, passwordVisible: true, passwordType: 'password', passwordDisabled: false, passwordEmpty: true };
+  assert.equal(gatewayPasswordTargetReady(target, 'https://localhost:19443'), true);
+  for (const change of [
+    { origin: 'about:blank' }, { activeElementIsPassword: false }, { passwordVisible: false },
+    { passwordType: 'text' }, { passwordDisabled: true }, { passwordEmpty: false },
+  ]) assert.equal(gatewayPasswordTargetReady({ ...target, ...change }, 'https://localhost:19443'), false);
+});
+
+test('credential action flow rejects gateway password entry without a preceding trusted click', () => {
+  const noClick = flow(); noClick.splice(0, 1, { type: 'wait', ms: 250 });
+  assert.throws(() => credentialActionsFrom(JSON.stringify(noClick)), /focus the gateway password with a trusted click/);
+});
+
+test('credential flow accepts only bounded trusted viewport wheel actions', () => {
+  assert.equal(credentialActionsFrom(JSON.stringify([...flow(), { type: 'wheel', x: 1279, y: 799, deltaY: -4096 }])).length, 37);
+  for (const action of [
+    { type: 'wheel', x: -1, y: 0, deltaY: 20 },
+    { type: 'wheel', x: 1280, y: 0, deltaY: 20 },
+    { type: 'wheel', x: 0, y: 800, deltaY: 20 },
+    { type: 'wheel', x: 0, y: 0, deltaY: 4097 },
+    { type: 'wheel', x: 0, y: 0, deltaY: 0 },
+    { type: 'wheel', x: 0, y: 0, deltaY: Number.NaN },
+  ]) assert.throws(() => credentialActionsFrom(JSON.stringify([...flow(), action])), /invalid credential action/);
 });
 
 test('secret values cannot be embedded in action JSON; only fixed symbolic secret slots are accepted', () => {

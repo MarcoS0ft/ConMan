@@ -42,6 +42,18 @@ export function parseArgs(argv) {
   return { base, outDir: path.resolve(values.get('--out-dir')), actionsFile: path.resolve(values.get('--actions-file')), marker: values.get('--marker'), connectionId: values.get('--connection-id'), expectedCredentialId: expectedId, credentialName: values.get('--credential-name'), credentialUsername: values.get('--credential-username'), workspace: path.resolve(values.get('--workspace')), verifier: path.resolve(values.get('--credential-verifier')), browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser', tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null };
 }
 
+export function credentialLoginPageReady(snapshot, expectedOrigin) {
+  return snapshot?.origin === expectedOrigin && snapshot.readyState === 'complete'
+    && snapshot.passwordVisible === true && snapshot.passwordDisabled === false
+    && snapshot.buttonVisible === true && snapshot.buttonDisabled === false;
+}
+
+export function gatewayPasswordTargetReady(snapshot, expectedOrigin) {
+  return snapshot?.origin === expectedOrigin && snapshot.activeElementIsPassword === true
+    && snapshot.passwordVisible === true && snapshot.passwordType === 'password'
+    && snapshot.passwordDisabled === false && snapshot.passwordEmpty === true;
+}
+
 function help() {
   return `Usage: node browser-credential-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --marker UNIQUE_MARKER --connection-id ID --expected-credential-id RESERVED_ID --credential-name NAME --credential-username USER --workspace ABSOLUTE_PATH --credential-verifier PRIVATE_TOOL [--browser PATH]\n\nReads two hidden stdin lines: gateway password, then target RDP password. A random initial password is generated in memory. All credential creation, replacement, clear, assignment, and deletion occurs through trusted UI actions. The private verifier is invoked only as --credential-verifier and receives its JSON request on stdin.`;
 }
@@ -188,8 +200,15 @@ async function runActions(cdp, actions, secrets, config, outDir, evidence, secre
       if (rdpObserver.challengePending(key)) await trustedClick(cdp, action);
     }
     else if (action.type === 'click') await trustedClick(cdp, action);
+    else if (action.type === 'wheel') await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: action.x, y: action.y, deltaX: 0, deltaY: action.deltaY,
+    });
     else if (action.type === 'wait') await delay(action.ms);
-    else if (action.type === 'gateway-password') { const value = secrets.gateway; secrets.gateway = ''; await cdp.send('Input.insertText', { text: value }); }
+    else if (action.type === 'gateway-password') {
+      const target = await evaluate(cdp, `(()=>{const e=document.querySelector('#gateway-password'),s=e?getComputedStyle(e):null;return {origin:location.origin,activeElementIsPassword:document.activeElement===e,passwordVisible:!!e&&!!e.getClientRects().length&&s?.visibility==='visible'&&s?.display!=='none',passwordType:e?.type??null,passwordDisabled:e?.disabled??true,passwordEmpty:e?.value==='' }})()`);
+      if (!gatewayPasswordTargetReady(target, config.base.origin)) throw new Error('Gateway password requires the focused, visible, enabled, empty password field on the expected origin');
+      const value = secrets.gateway; secrets.gateway = ''; await cdp.send('Input.insertText', { text: value });
+    }
     else if (action.type === 'credential-name') await cdp.send('Input.insertText', { text: config.credentialName });
     else if (action.type === 'credential-username') await cdp.send('Input.insertText', { text: config.credentialUsername });
     else if (action.type === 'profile-name') await cdp.send('Input.insertText', { text: config.marker });
@@ -305,7 +324,10 @@ async function main() {
     cdp.on('Network.webSocketFrameSent', (p) => { if (p.requestId !== secretObserver.transportRequestId) return; if (p.response.opcode === 1) { secretObserver.pushText('out', p.response.payloadData); rdpObserver.pushText('out', p.response.payloadData); } else if (p.response.opcode === 2) { secretObserver.pushBinary('out', p.response.payloadData); const bytes = Buffer.from(p.response.payloadData, 'base64'); try { rdpObserver.pushBinary('out', bytes); } finally { bytes.fill(0); } } });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable'); await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }); await cdp.send('Page.navigate', { url: config.base.href });
-    await waitFor(() => evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');return !!p&&!!b&&!p.disabled&&!b.disabled&&p.offsetWidth>0&&b.offsetWidth>0})()`), 20000, 'visible login form');
+    await waitFor(async () => {
+      const snapshot = await evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button'),v=e=>!!e&&!!e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&getComputedStyle(e).display!=='none';return {origin:location.origin,readyState:document.readyState,passwordVisible:v(p),passwordDisabled:p?.disabled??true,buttonVisible:v(b),buttonDisabled:b?.disabled??true}})()`);
+      return credentialLoginPageReady(snapshot, config.base.origin);
+    }, 20000, 'loaded same-origin visible login form');
     evidence.viewport = await evaluate(cdp, '({innerWidth,innerHeight,devicePixelRatio,hasFocus:document.hasFocus()})');
     if (evidence.viewport.innerWidth !== 1280 || evidence.viewport.innerHeight !== 800 || evidence.viewport.devicePixelRatio !== 1) throw new Error('Chromium viewport must be 1280x800 at DPR 1');
     await runActions(cdp, actions, secrets, config, outDir, evidence, secretObserver, rdpObserver, state);

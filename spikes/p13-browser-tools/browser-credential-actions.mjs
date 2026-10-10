@@ -13,6 +13,9 @@ export function credentialActionsFrom(text) {
   for (const action of actions) {
     if (!action || typeof action !== 'object' || Array.isArray(action)) throw new Error('invalid action');
     if (action.type === 'click' && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000 && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000 && [1, 2].includes(action.clickCount ?? 1)) continue;
+    if (action.type === 'wheel' && Number.isFinite(action.x) && action.x >= 0 && action.x < 1280
+      && Number.isFinite(action.y) && action.y >= 0 && action.y < 800
+      && Number.isFinite(action.deltaY) && action.deltaY !== 0 && Math.abs(action.deltaY) <= 4096) continue;
     if (action.type === 'certificate-accept' && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000 && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000) continue;
     if (action.type === 'key' && ['ENTER', 'TAB', 'ESCAPE', 'BACKSPACE', 'CTRL+A'].includes(action.key)) continue;
     if (action.type === 'wait' && Number.isInteger(action.ms) && action.ms >= 50 && action.ms <= 30000) continue;
@@ -46,7 +49,13 @@ export function credentialActionsFrom(text) {
   if (pendingIndex < positions.get('profile-visible') || accept <= pendingIndex || acceptedIndex <= accept || acceptedIndex >= positions.get('session-connected')) throw new Error('RDP certificate acceptance must follow profile visibility and be conditionally gated before connection');
   if (!actions.some((action) => action.type === 'screenshot' && action.name === 'credential-rdp-connected')) throw new Error('actions file must capture the connected RDP desktop for visual review');
   const gatewayPassword = actions.findIndex((action) => action.type === 'gateway-password');
-  if (gatewayPassword < 0 || gatewayPassword >= positions.get('gateway-ready') || !actions.slice(gatewayPassword + 1, positions.get('gateway-ready')).some((action) => action.type === 'click')) throw new Error('actions file must enter the gateway password through the visible login UI');
+  let priorToGatewayPassword = gatewayPassword - 1;
+  while (priorToGatewayPassword >= 0 && actions[priorToGatewayPassword].type === 'wait') priorToGatewayPassword--;
+  if (gatewayPassword < 0 || gatewayPassword >= positions.get('gateway-ready')
+    || actions[priorToGatewayPassword]?.type !== 'click'
+    || !actions.slice(gatewayPassword + 1, positions.get('gateway-ready')).some((action) => action.type === 'click')) {
+    throw new Error('actions file must focus the gateway password with a trusted click before entry and submit through the visible login UI');
+  }
   const shot = actions.findIndex((action) => action.type === 'screenshot' && action.name === 'credential-rdp-connected');
   if (shot <= positions.get('keyframe-acked') || shot >= positions.get('session-closed')) throw new Error('RDP screenshot must follow the exact keyframe ACK and precede the trusted session close');
   for (const type of ['profile-name', 'target-host', 'target-port']) {
