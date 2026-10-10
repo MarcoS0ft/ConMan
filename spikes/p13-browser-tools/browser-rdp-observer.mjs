@@ -21,6 +21,24 @@ const COMMAND_DIAGNOSTIC_TYPES = new Set(['open_session', 'close_session']);
 const COMMAND_SUCCESS_TYPES = new Set(['session_opened', 'session_closed']);
 const COMMAND_ERROR_CODES = new Set(['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error']);
 const SESSION_FAILURE_REASONS = new Set(['setup', 'authentication', 'trust_rejected', 'destination_denied', 'timeout', 'disconnected', 'resource_limit', 'cancelled']);
+const BOOTSTRAP_CAPABILITIES = new Set(['ssh', 'telnet', 'rdp', 'gateway_terminal', 'saved_credentials', 'import', 'export', 'text_clipboard', 'search', 'control_transfer', 'secret_store', 'rdp_resize']);
+const SESSION_KINDS = new Set(['rdp', 'ssh', 'telnet', 'gateway_terminal']);
+const SESSION_STATUSES = new Set(['connecting', 'connected', 'disconnected', 'exited', 'failed']);
+function validBootstrap(value) {
+  if (!value || typeof value !== 'object' || typeof value.build_id !== 'string' || !value.build_id.length || !Number.isInteger(value.schema) || !UUID_RE.test(value.gateway_epoch ?? '') || decimal(value.lease_generation) === null || !UUID_RE.test(value.workspace_transfer_id ?? '')) return false;
+  if (!Array.isArray(value.capabilities) || value.capabilities.length > BOOTSTRAP_CAPABILITIES.size || value.capabilities.some((cap) => typeof cap !== 'string' || !BOOTSTRAP_CAPABILITIES.has(cap)) || new Set(value.capabilities).size !== value.capabilities.length) return false;
+  if (!Array.isArray(value.sessions) || value.sessions.length > 8) return false;
+  return value.sessions.every((session) => validSessionDto(session));
+}
+function validSessionDto(value) {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 5 || !UUID_RE.test(value.id ?? '') || decimal(value.generation) === null || !SESSION_KINDS.has(value.kind) || typeof value.rdp_resize_ready !== 'boolean') return false;
+  if (value.rdp_resize_ready && value.kind !== 'rdp') return false;
+  const status = value.status;
+  if (!status || typeof status !== 'object' || !SESSION_STATUSES.has(status.type)) return false;
+  if (status.type === 'exited') return Object.keys(status).length === 3 && typeof status.success === 'boolean' && Number.isInteger(status.code) && status.code >= 0 && status.code <= 0xffffffff;
+  if (status.type === 'failed') return Object.keys(status).length === 2 && SESSION_FAILURE_REASONS.has(status.reason);
+  return Object.keys(status).length === 1;
+}
 
 export class SafeCommandDiagnostics {
   #records = [];
@@ -222,7 +240,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
   const latestFrames = new Map(), latestAcknowledgedFrames = new Map(), epochDimensions = new Map();
   let activeResizeQualification = null;
-  let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, error = null, buffered = 0, reservedBytes = 0, recordSequence = { in: null, out: null };
+  let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, bootstrapCapabilities = null, error = null, buffered = 0, reservedBytes = 0, recordSequence = { in: null, out: null };
   const fail = (message) => { error ??= message; };
   const observeSession = (id, generation) => {
     if (!UUID_RE.test(id ?? '') || decimal(generation) === null) return null;
@@ -300,6 +318,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     counts,
     get error() { return error; },
     get activeWs() { return authenticated ? activeRequestId : null; },
+    get bootstrapCapabilities() { return bootstrapCapabilities ? [...bootstrapCapabilities] : null; },
     get transportRequestId() { return activeRequestId; },
     get profileConnectionId() { return profileConnectionId; },
     get profileVisible() { return profileVisible; },
@@ -317,8 +336,8 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       if (wsIds.size >= 8) return fail('Observed WebSocket bound exceeded'), false;
       wsIds.add(requestId); return true;
     },
-    socketHandshake(requestId, status) { if (!wsIds.has(requestId)) return false; if (status !== 101 || activeRequestId !== null) return fail('Authenticated WIRE2 socket handshake invalid'), false; activeRequestId = requestId; authenticated = false; authRequestSent = false; gatewayEpoch = null; recordSequence = { in: null, out: null }; return true; },
-    socketClosed(requestId) { if (activeRequestId === requestId) { discardSocketBuffers(); activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; recordSequence = { in: null, out: null }; } },
+    socketHandshake(requestId, status) { if (!wsIds.has(requestId)) return false; if (status !== 101 || activeRequestId !== null) return fail('Authenticated WIRE2 socket handshake invalid'), false; activeRequestId = requestId; authenticated = false; authRequestSent = false; gatewayEpoch = null; bootstrapCapabilities = null; recordSequence = { in: null, out: null }; return true; },
+    socketClosed(requestId) { if (activeRequestId === requestId) { discardSocketBuffers(); activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; bootstrapCapabilities = null; recordSequence = { in: null, out: null }; } },
     pushText(direction, payload) {
       if (error || payload.length > MAX_CONTROL_BYTES) return;
       let root; try { root = JSON.parse(payload); } catch { return; }
@@ -329,7 +348,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       }
       if (direction === 'in' && activeRequestId !== null && !authenticated) {
         const bootstrap = (Array.isArray(root) ? root : [root]).find((value) => value?.bootstrap)?.bootstrap;
-        if (authRequestSent && bootstrap && UUID_RE.test(bootstrap.gateway_epoch ?? '') && decimal(bootstrap.lease_generation) !== null && UUID_RE.test(bootstrap.workspace_transfer_id ?? '') && Number.isInteger(bootstrap.schema) && typeof bootstrap.build_id === 'string') { authenticated = true; gatewayEpoch = bootstrap.gateway_epoch.toLowerCase(); }
+        if (authRequestSent && validBootstrap(bootstrap)) { authenticated = true; gatewayEpoch = bootstrap.gateway_epoch.toLowerCase(); bootstrapCapabilities = new Set(bootstrap.capabilities); }
       }
       if (!authenticated) return;
       for (const envelope of Array.isArray(root) ? root : [root]) {
@@ -480,8 +499,11 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'in' && typeof envelope.request_id === 'string' && openRequests.has(envelope.request_id)) {
           commandDiagnostics.replied(envelope.request_id, envelope);
           const result = envelope.result;
-          if (result?.type === 'session_opened' && result.value?.kind === 'rdp') {
-            const v = result.value, key = observeSession(v.id, v.generation);
+          if (result?.type === 'session_opened') {
+            const v = result.value;
+            if (v?.kind !== 'rdp') return fail('RDP session-opened result kind invalid');
+            if (!validSessionDto(v)) return fail('RDP session-opened readiness fields invalid');
+            const key = observeSession(v.id, v.generation);
             if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
             if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', failed: v.status?.type === 'failed', failureReason: v.status?.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, closed: false }); this.counts.sessionOpened++; }
           }
@@ -598,7 +620,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     latestFrame(sessionKey) { const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey); return frames.at(-1) ?? null; },
     beginViewportResize(sessionKey, { width, height, dpr, baseline }) {
       const current = latestAcknowledgedFrames.get(sessionKey);
-      if (!sessions.has(sessionKey) || !current || !current.acked || baseline?.sessionKey !== sessionKey || baseline.epoch !== current.epoch || baseline.sequence !== current.sequence || baseline.width !== current.width || baseline.height !== current.height
+      if (!authenticated || !bootstrapCapabilities?.has('rdp_resize') || !sessions.has(sessionKey) || !current || !current.acked || baseline?.sessionKey !== sessionKey || baseline.epoch !== current.epoch || baseline.sequence !== current.sequence || baseline.width !== current.width || baseline.height !== current.height
         || !Number.isInteger(width) || width < 320 || width > 1920 || !Number.isInteger(height) || height < 240 || height > 1080 || !Number.isFinite(dpr) || dpr < 0.5 || dpr > 2 || width * height * dpr * dpr > 1920 * 1080 * 4) return false;
       if (activeResizeQualification && !activeResizeQualification.frame?.acked) return false;
       activeResizeQualification = { sessionKey, viewport: { width, height, dpr }, baseline: { epoch: current.epoch, sequence: current.sequence, width: current.width, height: current.height }, admission: null, frame: null };
