@@ -24,12 +24,19 @@ function png(width = 64, height = 64, length = 33) {
   const bytes = Buffer.alloc(length); Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
   bytes.writeUInt32BE(13, 8); bytes.write('IHDR', 12, 'ascii'); bytes.writeUInt32BE(width, 16); bytes.writeUInt32BE(height, 20); bytes[24] = 8; bytes[25] = 6; return bytes;
 }
-function cmrf({ frame = 1n, base = 0n, streamEpoch = 7n } = {}) {
-  const image = png(), rect = Buffer.alloc(14 + image.length), end = Buffer.alloc(12), out = Buffer.alloc(48 + rect.length + end.length);
-  out.write('CMRF', 0); out.writeUInt16LE(1, 4); out.writeUInt16LE(48, 6); out.writeUInt16LE(base === 0n ? 0 : 1, 8);
-  out.writeBigUInt64LE(streamEpoch, 12); out.writeBigUInt64LE(frame, 20); out.writeBigUInt64LE(base, 28); out.writeUInt16LE(64, 36); out.writeUInt16LE(64, 38); out.writeUInt16LE(1, 40); out.writeUInt32LE(image.length, 44);
-  rect[0] = 1; rect.writeUInt16LE(64, 6); rect.writeUInt16LE(64, 8); rect.writeUInt32LE(image.length, 10); image.copy(rect, 14); rect.copy(out, 48);
-  end[0] = 0xff; end.writeUInt16LE(1, 4); end.writeUInt32LE(image.length, 8); end.copy(out, 48 + rect.length); return out;
+function cmrf({ frame = 1n, base = 0n, streamEpoch = 7n, width = 64, height = 64 } = {}) {
+  const tiles = [];
+  let pngBytes = 0, count = 0;
+  for (let y = 0; y < Math.ceil(height / 64); y++) for (let x = 0; x < Math.ceil(width / 64); x++) {
+    const tileWidth = Math.min(64, width - x * 64), tileHeight = Math.min(64, height - y * 64), image = png(tileWidth, tileHeight);
+    const rect = Buffer.alloc(14 + image.length); rect[0] = 1; rect.writeUInt16LE(x * 64, 2); rect.writeUInt16LE(y * 64, 4); rect.writeUInt16LE(tileWidth, 6); rect.writeUInt16LE(tileHeight, 8); rect.writeUInt32LE(image.length, 10); image.copy(rect, 14);
+    tiles.push(rect); pngBytes += image.length; count++;
+  }
+  const header = Buffer.alloc(48), end = Buffer.alloc(12);
+  header.write('CMRF', 0); header.writeUInt16LE(1, 4); header.writeUInt16LE(48, 6); header.writeUInt16LE(base === 0n ? 0 : 1, 8);
+  header.writeBigUInt64LE(streamEpoch, 12); header.writeBigUInt64LE(frame, 20); header.writeBigUInt64LE(base, 28); header.writeUInt16LE(width, 36); header.writeUInt16LE(height, 38); header.writeUInt16LE(count, 40); header.writeUInt32LE(pngBytes, 44);
+  end[0] = 0xff; end.writeUInt16LE(count, 4); end.writeUInt32LE(pngBytes, 8);
+  return Buffer.concat([header, ...tiles, end]);
 }
 function record({ kind = 9, flag = 1, sequence = 0, id = transferId, body = cmrf(), chunkIndex = 0, chunkCount = 1, totalBytes = body.length } = {}) {
   const bytes = Buffer.alloc(60 + body.length); bytes.write('CMW2', 0); bytes[4] = kind; bytes[5] = flag; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(body.length, 8); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); bytes.writeUInt32LE(chunkIndex, 48); bytes.writeUInt32LE(chunkCount, 52); bytes.writeUInt32LE(totalBytes, 56); body.copy(bytes, 60); return bytes;
@@ -110,6 +117,106 @@ test('RDP observer correlates actual notification, complete keyframe, and ACK', 
   assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), true);
   assert.equal(observer.evidence.frames[0].rectangleCount, 1);
   assert.equal(observer.evidence.frames[0].payloadSha256.length, 64);
+});
+
+test('viewport resize requires exact admission, then a newer-epoch changed-size keyframe and its ACK', () => {
+  const observer = prepareObserver(), key = `${sessionId}/1`;
+  notify(observer);
+  observer.pushBinary('in', record({ sequence: 2, body: cmrf() }));
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  const baseline = observer.latestAckedVisibleFrame(key);
+  assert.ok(baseline?.acked);
+  assert.equal(observer.beginViewportResize(key, { width: 1280, height: 800, dpr: 2, baseline: { sessionKey: key, epoch: baseline.epoch, sequence: baseline.sequence, width: baseline.width, height: baseline.height } }), true);
+
+  const staleRequestId = 'aaaaaaaa-bbbb-4aaa-8bbb-aaaaaaaaaaab';
+  observer.pushText('out', textRecord({ request_id: staleRequestId, session_id: sessionId, session_generation: '1', command: { type: 'resize_rdp_session', width: 128, height: 64 } }));
+  observer.pushText('in', textRecord({ request_id: staleRequestId, result: { type: 'rdp_resize_accepted', width: 128, height: 64 } }));
+  assert.equal(observer.resizeAdmission(key), null);
+  assert.equal(observer.armViewportResize(key), true);
+
+  const requestId = 'aaaaaaaa-bbbb-4aaa-8bbb-aaaaaaaaaaac';
+  observer.pushText('out', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', command: { type: 'resize_rdp_session', width: 128, height: 64 } }));
+  observer.pushText('in', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', result: { type: 'rdp_resize_accepted', width: 128, height: 64 } }));
+  assert.deepEqual(observer.resizeAdmission(key), { requestId, sessionId, generation: '1', width: 128, height: 64 });
+  assert.equal(observer.resizeFrame(key), null);
+
+  const resizedTransfer = '44444444-4444-4444-8444-444444444445';
+  notify(observer, { id: resizedTransfer, frame: '2', base: null, epochValue: '8' });
+  observer.pushBinary('in', record({ sequence: 3, id: resizedTransfer, body: cmrf({ frame: 2n, streamEpoch: 8n, width: 128, height: 64 }) }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.latestFrame(key)?.keyframe, true);
+  assert.equal(observer.resizeFrame(key)?.acked, false);
+  observer.pushBinary('out', ackRecord({ sequence: 2, id: resizedTransfer }));
+  assert.equal(observer.resizeFrame(key)?.acked, true);
+  assert.deepEqual(observer.resizeProofs().at(-1), { requestId, requestedWidth: 128, requestedHeight: 64, sessionKey: key, sessionId, generation: '1', epoch: '8', sequence: '2', width: 128, height: 64, acked: true, viewport: { width: 1280, height: 800, dpr: 2 }, baseline: { epoch: '7', sequence: '1', width: 64, height: 64 } });
+});
+
+test('RDP resize admission rejects wrong session and mismatched accepted dimensions', () => {
+  for (const reply of [
+    { session_id: '99999999-9999-4999-8999-999999999999', session_generation: '1', result: { type: 'rdp_resize_accepted', width: 128, height: 64 } },
+    { session_id: sessionId, session_generation: '1', result: { type: 'rdp_resize_accepted', width: 127, height: 64 } },
+  ]) {
+    const observer = prepareObserver(), key = `${sessionId}/1`;
+    notify(observer); observer.pushBinary('in', record({ sequence: 2 })); observer.pushBinary('out', ackRecord({ sequence: 1 }));
+    const frame = observer.latestAckedVisibleFrame(key);
+    assert.equal(observer.beginViewportResize(key, { width: 1280, height: 800, dpr: 1, baseline: { sessionKey: key, epoch: frame.epoch, sequence: frame.sequence, width: frame.width, height: frame.height } }), true);
+    const requestId = 'aaaaaaaa-bbbb-4aaa-8bbb-aaaaaaaaaaac';
+    observer.pushText('out', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', command: { type: 'resize_rdp_session', width: 128, height: 64 } }));
+    observer.pushText('in', textRecord({ request_id: requestId, ...reply }));
+    assert.match(observer.error, /exact session-bound pixel dimensions/);
+    assert.equal(observer.resizeAdmission(key), null);
+  }
+});
+
+test('a pre-arm resize stays unqualified even when its acceptance, changed frame, and ACK arrive after arming', () => {
+  const observer = prepareObserver(), key = `${sessionId}/1`;
+  notify(observer); observer.pushBinary('in', record({ sequence: 2 })); observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  const frame = observer.latestAckedVisibleFrame(key);
+  const baseline = { sessionKey: key, epoch: frame.epoch, sequence: frame.sequence, width: frame.width, height: frame.height };
+  assert.equal(observer.beginViewportResize(key, { width: 1280, height: 800, dpr: 2, baseline }), true);
+  const requestId = 'aaaaaaaa-bbbb-4aaa-8bbb-aaaaaaaaaaad';
+  observer.pushText('out', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', command: { type: 'resize_rdp_session', width: 128, height: 64 } }));
+  assert.equal(observer.armViewportResize(key), true);
+  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'rdp_resize_accepted', width: 128, height: 64 } }));
+  assert.equal(observer.resizeAdmission(key), null);
+
+  const resizedTransfer = '44444444-4444-4444-8444-444444444446';
+  notify(observer, { id: resizedTransfer, frame: '2', base: null, epochValue: '8' });
+  observer.pushBinary('in', record({ sequence: 3, id: resizedTransfer, body: cmrf({ frame: 2n, streamEpoch: 8n, width: 128, height: 64 }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 2, id: resizedTransfer }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.latestAckedVisibleFrame(key)?.width, 128);
+  assert.equal(observer.resizeFrame(key), null);
+  assert.equal(observer.resizeProofs().length, 0);
+});
+
+test('direct viewport-resize admission applies the action geometry and DPR bounds', () => {
+  const observer = prepareObserver(), key = `${sessionId}/1`;
+  notify(observer); observer.pushBinary('in', record({ sequence: 2 })); observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  const frame = observer.latestAckedVisibleFrame(key), baseline = { sessionKey: key, epoch: frame.epoch, sequence: frame.sequence, width: frame.width, height: frame.height };
+  for (const viewport of [
+    { width: 319, height: 800, dpr: 1 }, { width: 1280, height: 239, dpr: 1 },
+    { width: 1280, height: 800, dpr: 2.01 }, { width: 1920, height: 1080, dpr: 2.01 },
+  ]) assert.equal(observer.beginViewportResize(key, { ...viewport, baseline }), false);
+  assert.equal(observer.beginViewportResize(key, { width: 1280, height: 800, dpr: 2, baseline }), true);
+});
+
+test('RDP dimension changes require a newer-epoch full keyframe and strictly advance sequence', () => {
+  const sameEpoch = prepareObserver(); notify(sameEpoch);
+  sameEpoch.pushBinary('in', record({ sequence: 2 })); sameEpoch.pushBinary('out', ackRecord({ sequence: 1 }));
+  notify(sameEpoch, { id: '44444444-4444-4444-8444-444444444445', frame: '2', base: null, epochValue: '7' });
+  sameEpoch.pushBinary('in', record({ sequence: 3, id: '44444444-4444-4444-8444-444444444445', body: cmrf({ frame: 2n, width: 128, height: 64 }) }));
+  assert.match(sameEpoch.error, /dimensions changed within one epoch/);
+
+  const deltaEpoch = prepareObserver(); notify(deltaEpoch);
+  deltaEpoch.pushBinary('in', record({ sequence: 2 })); deltaEpoch.pushBinary('out', ackRecord({ sequence: 1 }));
+  notify(deltaEpoch, { id: '44444444-4444-4444-8444-444444444445', frame: '2', base: '1', epochValue: '8' });
+  assert.match(deltaEpoch.error, /must name a keyframe/);
+
+  const staleSequence = prepareObserver(); notify(staleSequence);
+  staleSequence.pushBinary('in', record({ sequence: 2 })); staleSequence.pushBinary('out', ackRecord({ sequence: 1 }));
+  notify(staleSequence, { id: '44444444-4444-4444-8444-444444444445', frame: '1', base: null, epochValue: '8' });
+  assert.match(staleSequence.error, /did not advance/);
 });
 
 test('RDP delta names the last ACKed base and follows admitted pointer and keyboard input', () => {

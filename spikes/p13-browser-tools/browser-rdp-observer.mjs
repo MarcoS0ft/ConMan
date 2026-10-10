@@ -208,6 +208,9 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const openRequests = new Map();
   const closeRequests = new Map();
   const challengeRequests = new Map();
+  const resizeRequests = new Map();
+  const resizeAdmissions = new Map();
+  const resizeProofs = [];
   const commandDiagnostics = new SafeCommandDiagnostics();
   const sessionInputDiagnostics = new SafeSessionInputDiagnostics();
   const inputRequests = new Map();
@@ -217,6 +220,8 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   let targetHostMatched = false, profileUsername = null, profileMutationOrdinal = null;
   const wsIds = new Set();
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
+  const latestFrames = new Map(), latestAcknowledgedFrames = new Map(), epochDimensions = new Map();
+  let activeResizeQualification = null;
   let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, error = null, buffered = 0, reservedBytes = 0, recordSequence = { in: null, out: null };
   const fail = (message) => { error ??= message; };
   const observeSession = (id, generation) => {
@@ -250,16 +255,40 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     for (const part of pending.values()) { buffered = Math.max(0, buffered - part.bytes); reservedBytes = Math.max(0, reservedBytes - part.total); }
     for (const part of workspacePartial.values()) { buffered = Math.max(0, buffered - part.bytes); reservedBytes = Math.max(0, reservedBytes - part.total); }
     pending.clear(); workspacePartial.clear(); notifications.clear();
-    openRequests.clear(); closeRequests.clear(); challengeRequests.clear(); inputRequests.clear(); profileMutationRequests.clear();
+    openRequests.clear(); closeRequests.clear(); challengeRequests.clear(); resizeRequests.clear(); inputRequests.clear(); profileMutationRequests.clear();
   };
   const validateBoundFrame = (id, meta, payload) => {
     const parsed = inspectCmrf(payload.bytes);
     if (!parsed) return fail('CMRF payload invalid');
     if (meta.sessionKey !== payload.sessionKey || meta.epoch !== parsed.streamEpoch || meta.sequence !== parsed.frameSequence || meta.base !== parsed.baseSequence) return fail('CMRF header disagrees with RDP notification/session');
+    const session = meta.sessionKey;
+    const previous = latestFrames.get(session);
+    const previousEpoch = previous?.epoch ?? streamEpochs.get(session);
+    const dimensions = `${parsed.width}x${parsed.height}`;
+    if (previousEpoch !== undefined && parsed.streamEpoch !== previousEpoch) {
+      if (BigInt(parsed.streamEpoch) <= BigInt(previousEpoch) || !parsed.keyframe || parsed.baseSequence !== null) return fail('RDP epoch transition requires a newer no-base keyframe');
+      if (previous && !previous.acked) return fail('RDP epoch transition arrived before the prior frame ACK');
+      const baseline = latestAcknowledgedFrames.get(session);
+      if (baseline && baseline.width === parsed.width && baseline.height === parsed.height) return fail('RDP epoch transition did not change actual framebuffer dimensions');
+    } else if (previous && (previous.width !== parsed.width || previous.height !== parsed.height)) {
+      return fail('RDP framebuffer dimensions changed within one epoch');
+    }
+    const epochKey = `${session}:${parsed.streamEpoch}`;
+    const epochSize = epochDimensions.get(epochKey);
+    if (epochSize && epochSize !== dimensions) return fail('RDP framebuffer dimensions changed within one epoch');
+    if (activeResizeQualification?.armed && activeResizeQualification.sessionKey === session && !activeResizeQualification.frame) {
+      const admitted = activeResizeQualification.admission;
+      if (admitted && admitted.requestWireOrdinal > activeResizeQualification.armedAtOrdinal && admitted.wireOrdinal > activeResizeQualification.armedAtOrdinal && meta.wireOrdinal > admitted.wireOrdinal && previous && BigInt(parsed.frameSequence) > BigInt(activeResizeQualification.baseline.sequence)
+        && BigInt(parsed.streamEpoch) > BigInt(activeResizeQualification.baseline.epoch) && parsed.keyframe && parsed.baseSequence === null
+        && (parsed.width !== activeResizeQualification.baseline.width || parsed.height !== activeResizeQualification.baseline.height)) {
+        activeResizeQualification.frame = { requestId: admitted.requestId, requestedWidth: admitted.width, requestedHeight: admitted.height, sessionKey: session, sessionId: meta.sessionId, generation: meta.generation, epoch: parsed.streamEpoch, sequence: parsed.frameSequence, width: parsed.width, height: parsed.height, acked: false };
+      }
+    }
     const p = pending.get(id);
     if (p) { buffered = Math.max(0, buffered - p.bytes); reservedBytes = Math.max(0, reservedBytes - p.total); }
     pending.delete(id); notifications.delete(id);
-    assembled.set(id, { ...meta, ...parsed, payloadSha256: createHash('sha256').update(payload.bytes).digest('hex'), bytes: payload.bytes.length, presented: false, acked: false });
+    const frame = { ...meta, ...parsed, payloadSha256: createHash('sha256').update(payload.bytes).digest('hex'), bytes: payload.bytes.length, presented: false, acked: false };
+    assembled.set(id, frame); latestFrames.set(session, frame); epochDimensions.set(epochKey, dimensions); streamEpochs.set(session, parsed.streamEpoch);
     if (assembled.size > 32) { const first = assembled.keys().next().value; assembled.delete(first); }
   };
   return {
@@ -281,7 +310,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     get bufferedBytes() { return buffered; },
     get reservedTransferBytes() { return reservedBytes; },
     get evidence() {
-      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, profileUnlinked, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, profileUnlinked, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), resizeAdmissions: [...resizeAdmissions.values()].map(({ requestId, sessionId, generation, width, height }) => ({ requestId, sessionId, generation, width, height })), resizeProofs: this.resizeProofs(), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
     socketCreated(requestId, url, origin) {
       try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
@@ -315,10 +344,11 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           const sessionState = sessions.get(session);
           if (!sessionState || sessionState.closed) return fail('RDP frame notification belongs to an unopened or closed session');
           const priorEpoch = streamEpochs.get(session), priorSequence = latestFrameSequences.get(session);
-          if (priorEpoch !== undefined && priorEpoch !== epoch) return fail('RDP stream epoch changed within one live session');
+          if (priorEpoch !== undefined && BigInt(epoch) < BigInt(priorEpoch)) return fail('RDP stream epoch moved backwards');
+          if (priorEpoch !== undefined && epoch !== priorEpoch && base !== null) return fail('RDP epoch transition notification must name a keyframe');
           if (priorSequence !== undefined && BigInt(sequence) <= BigInt(priorSequence)) return fail('RDP frame sequence did not advance');
           if (base !== null && latestAcknowledgedSequences.get(`${session}:${epoch}`) !== base) return fail('RDP delta notification does not name the last acknowledged base');
-          streamEpochs.set(session, epoch); latestFrameSequences.set(session, sequence);
+          latestFrameSequences.set(session, sequence);
           this.counts.rdpNotifications++;
           bindFrame(n.transfer_id, { sessionKey: session, sessionId: n.session_id, generation: n.session_generation, epoch, sequence, base, wireOrdinal: textOrdinal, inputOrdinal: inputEvidence.get(session)?.accepted ?? 0 });
         }
@@ -423,6 +453,22 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           }
           profileMutationRequests.delete(envelope.request_id);
         }
+        if (direction === 'out' && envelope.command?.type === 'resize_rdp_session') {
+          const key = observeSession(envelope.session_id, envelope.session_generation);
+          const width = envelope.command.width, height = envelope.command.height;
+          if (!UUID_RE.test(envelope.request_id ?? '') || !key || !sessions.has(key) || !Number.isInteger(width) || width < 1 || width > 1920 || !Number.isInteger(height) || height < 1 || height > 1080 || resizeRequests.size >= 16 || resizeRequests.has(envelope.request_id)) return fail('RDP resize command identity, dimensions, or bound invalid');
+          resizeRequests.set(envelope.request_id, { sessionKey: key, sessionId: envelope.session_id, generation: envelope.session_generation, width, height, wireOrdinal: textOrdinal });
+        }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && resizeRequests.has(envelope.request_id)) {
+          const request = resizeRequests.get(envelope.request_id); resizeRequests.delete(envelope.request_id);
+          const responseSession = envelope.session_id === undefined ? request.sessionKey : observeSession(envelope.session_id, envelope.session_generation);
+          if (responseSession !== request.sessionKey || envelope.result?.type !== 'rdp_resize_accepted' || envelope.result.width !== request.width || envelope.result.height !== request.height) return fail('RDP resize reply did not admit its exact session-bound pixel dimensions');
+          const accepted = { requestId: envelope.request_id, sessionId: request.sessionId, generation: request.generation, sessionKey: request.sessionKey, width: request.width, height: request.height, wireOrdinal: textOrdinal };
+          resizeAdmissions.set(request.sessionKey, accepted);
+          if (activeResizeQualification?.armed && activeResizeQualification.sessionKey === request.sessionKey && !activeResizeQualification.admission && request.wireOrdinal > activeResizeQualification.armedAtOrdinal) {
+            activeResizeQualification.admission = { ...accepted, requestWireOrdinal: request.wireOrdinal };
+          }
+        }
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'open_session') {
           const target = envelope.command.target;
           if (target?.type === 'saved' && profileConnectionId === connectionId && target.connection_id === connectionId && profileVisible && profileUsesCredential) {
@@ -519,6 +565,13 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (!frame || frame.awaitingNotification || frame.acked) return fail('RDP ACK preceded exact correlated reassembly');
         frame.acked = true;
         latestAcknowledgedSequences.set(`${frame.sessionKey}:${frame.epoch}`, frame.sequence);
+        latestAcknowledgedFrames.set(frame.sessionKey, frame);
+        if (activeResizeQualification?.frame && activeResizeQualification.frame.sessionKey === frame.sessionKey
+          && activeResizeQualification.frame.epoch === frame.epoch && activeResizeQualification.frame.sequence === frame.sequence) {
+          activeResizeQualification.frame.acked = true;
+          resizeProofs.push({ ...activeResizeQualification.frame, viewport: { ...activeResizeQualification.viewport }, baseline: { ...activeResizeQualification.baseline } });
+          if (resizeProofs.length > 8) resizeProofs.shift();
+        }
       }
     },
     presentation(sessionId, generation, epoch, sequence, screenshotHash) {
@@ -543,6 +596,23 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     challengeIssuedCount(sessionKey) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey).length; },
     hasFailedSession(sessionKey) { return sessions.get(sessionKey)?.failed === true; },
     latestFrame(sessionKey) { const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey); return frames.at(-1) ?? null; },
+    beginViewportResize(sessionKey, { width, height, dpr, baseline }) {
+      const current = latestAcknowledgedFrames.get(sessionKey);
+      if (!sessions.has(sessionKey) || !current || !current.acked || baseline?.sessionKey !== sessionKey || baseline.epoch !== current.epoch || baseline.sequence !== current.sequence || baseline.width !== current.width || baseline.height !== current.height
+        || !Number.isInteger(width) || width < 320 || width > 1920 || !Number.isInteger(height) || height < 240 || height > 1080 || !Number.isFinite(dpr) || dpr < 0.5 || dpr > 2 || width * height * dpr * dpr > 1920 * 1080 * 4) return false;
+      if (activeResizeQualification && !activeResizeQualification.frame?.acked) return false;
+      activeResizeQualification = { sessionKey, viewport: { width, height, dpr }, baseline: { epoch: current.epoch, sequence: current.sequence, width: current.width, height: current.height }, admission: null, frame: null };
+      return true;
+    },
+    armViewportResize(sessionKey) {
+      if (!activeResizeQualification || activeResizeQualification.sessionKey !== sessionKey || activeResizeQualification.armed || activeResizeQualification.frame) return false;
+      activeResizeQualification.armed = true;
+      activeResizeQualification.armedAtOrdinal = wireOrdinal;
+      return true;
+    },
+    resizeAdmission(sessionKey) { const value = activeResizeQualification?.sessionKey === sessionKey ? activeResizeQualification.admission : null; return value ? { requestId: value.requestId, sessionId: value.sessionId, generation: value.generation, width: value.width, height: value.height } : null; },
+    resizeFrame(sessionKey) { const value = activeResizeQualification?.sessionKey === sessionKey ? activeResizeQualification.frame : null; return value ? { ...value } : null; },
+    resizeProofs() { return resizeProofs.map((value) => ({ ...value, viewport: { ...value.viewport }, baseline: { ...value.baseline } })); },
     inputSummary(sessionKey) { return { ...(inputEvidence.get(sessionKey) ?? { accepted: 0, pointer: 0, keyboard: 0 }) }; },
     latestAckedFrameAfterInputs(sessionKey, baselineSequence) { const record = inputEvidence.get(sessionKey); const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey && f.acked && !f.keyframe && BigInt(f.sequence) > BigInt(baselineSequence) && f.inputOrdinal >= (record?.accepted ?? 0)); return frames.at(-1) ?? null; },
     assertHealthy() { if (error) throw new Error(error); },

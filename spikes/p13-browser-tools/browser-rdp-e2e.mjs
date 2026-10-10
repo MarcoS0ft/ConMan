@@ -53,7 +53,8 @@ function spkiPin(cert, host) {
 export function actionsFrom(text) {
   const actions = JSON.parse(text);
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > MAX_ACTIONS) throw new Error('actions file must have 1..128 steps');
-  const waitFor = new Set(['gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-certificate', 'first-trust-rejected', 'first-session-closed', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked']);
+  const waitFor = new Set(['gateway-ready', 'profile-saved', 'profile-visible', 'first-session-opened', 'first-certificate', 'first-trust-rejected', 'first-session-closed', 'second-session-opened', 'second-certificate', 'session-connected', 'keyframe-acked', 'rdp-resize-admitted', 'rdp-resize-frame-acked', 'delta-acked', 'session-closed', 'reopened-session', 'reopened-connected', 'reopened-keyframe-acked']);
+  let viewportCount = 0;
   for (const a of actions) {
     if (!a || typeof a !== 'object') throw new Error('invalid action');
     if (a.type === 'click' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && [1, 2].includes(a.clickCount ?? 1) && ['left', 'right'].includes(a.button ?? 'left') && !((a.button ?? 'left') === 'right' && (a.clickCount ?? 1) !== 1)) continue;
@@ -63,6 +64,7 @@ export function actionsFrom(text) {
     if (a.type === 'wait' && Number.isInteger(a.ms) && a.ms >= 50 && a.ms <= 30000) continue;
     if (a.type === 'screenshot' && typeof a.name === 'string' && /^[a-z0-9-]{1,32}$/.test(a.name)) continue;
     if (a.type === 'pointer' && Number.isFinite(a.x) && a.x >= 0 && a.x <= 10000 && Number.isFinite(a.y) && a.y >= 0 && a.y <= 10000 && ['click', 'move', 'down', 'up'].includes(a.action)) continue;
+    if (a.type === 'viewport' && Number.isInteger(a.width) && a.width >= 320 && a.width <= 1920 && Number.isInteger(a.height) && a.height >= 240 && a.height <= 1080 && Number.isFinite(a.dpr) && a.dpr >= 0.5 && a.dpr <= 2 && a.width * a.height * a.dpr * a.dpr <= 1920 * 1080 * 4 && ++viewportCount <= 4) continue;
     if (a.type === 'wait-for' && waitFor.has(a.condition) && Number.isInteger(a.timeoutMs) && a.timeoutMs >= 1000 && a.timeoutMs <= 120000) continue;
     throw new Error('invalid action; see README for the RDP action file contract');
   }
@@ -90,6 +92,18 @@ export function actionsFrom(text) {
   const hasDoubleClick = (from, to) => actions.slice(from + 1, to).some((a) => a.type === 'click' && (a.clickCount ?? 1) === 2 && (a.button ?? 'left') === 'left');
   if (!hasDoubleClick(profileVisible, firstOpened) || !hasDoubleClick(rejectWait, secondOpened) || !hasDoubleClick(closed, reopened)) throw new Error('Each RDP session must open by double-clicking the saved profile row');
   if (!actions.slice(rejectShot + 1, rejectWait).some((a) => a.type === 'click') || !actions.slice(acceptShot + 1, connected).some((a) => a.type === 'click')) throw new Error('Certificate reject and accept must use explicit trusted UI clicks');
+  if (viewportCount) {
+    const keyframeWait = at('wait-for', 'keyframe-acked'), beforeInputShot = at('screenshot', 'rdp-before-input');
+    let prior = keyframeWait;
+    for (const [index, action] of actions.entries()) {
+      if (action.type !== 'viewport') continue;
+      const admitted = actions.findIndex((candidate, i) => i > index && candidate.type === 'wait-for' && candidate.condition === 'rdp-resize-admitted');
+      const frameAcked = actions.findIndex((candidate, i) => i > admitted && candidate.type === 'wait-for' && candidate.condition === 'rdp-resize-frame-acked');
+      const nextViewport = actions.findIndex((candidate, i) => i > index && candidate.type === 'viewport');
+      if (!(index > prior && index < beforeInputShot && admitted > index && frameAcked > admitted && frameAcked < beforeInputShot && (nextViewport < 0 || frameAcked < nextViewport))) throw new Error('Each viewport change must follow the accepted session keyframe and wait for exact resize admission plus an acknowledged changed-dimension keyframe before the next viewport or pre-input screenshot');
+      prior = frameAcked;
+    }
+  }
   const postInput = actions.slice(before + 1, delta);
   if (!postInput.some((a) => a.type === 'pointer') || !postInput.some((a) => a.type === 'key')) throw new Error('The active RDP session needs trusted pointer and keyboard input between screenshots');
   return actions;
@@ -200,6 +214,7 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
   let profileEditActive = false;
   let profileSaved = false;
   let profileSelectAllUsed = false;
+  let activeViewportProof = null;
   const waitCondition = (condition) => {
     observer.assertHealthy();
     const sessions = observer.sessionKeys();
@@ -216,6 +231,8 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       case 'second-certificate': return accepted && observer.challengePending(accepted);
       case 'session-connected': return accepted && observer.session(accepted)?.connected && observer.challengeCount(accepted, true) > 0;
       case 'keyframe-acked': return accepted && observer.hasAckedKeyframe(accepted);
+      case 'rdp-resize-admitted': return accepted && observer.resizeAdmission(accepted) !== null;
+      case 'rdp-resize-frame-acked': return accepted && observer.resizeFrame(accepted)?.acked === true;
       case 'delta-acked': return accepted && postInputDeltaFrame(observer, accepted, evidence.beforeInputFrame?.frameSequence) !== null;
       case 'session-closed': return accepted && observer.session(accepted)?.closed;
       case 'reopened-session': return sessions.length >= 3 && reopened !== accepted;
@@ -236,6 +253,19 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       if (a.action === 'move') await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
       else if (a.action === 'down' || a.action === 'up') await cdp.send('Input.dispatchMouseEvent', { type: a.action === 'down' ? 'mousePressed' : 'mouseReleased', x: a.x, y: a.y, button: 'left', buttons: a.action === 'down' ? 1 : 0 });
       else await click(cdp, a.x, a.y);
+    } else if (a.type === 'viewport') {
+      const sessionKey = sessionAt(observer, 1), session = sessionKey && observer.session(sessionKey);
+      const baselineFrame = sessionKey && observer.latestAckedVisibleFrame(sessionKey);
+      if (!sessionKey || !session?.connected || !baselineFrame?.acked) throw new Error('Viewport changes require the exact connected RDP session and its latest acknowledged frame');
+      const before = await evaluate(cdp, '({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})');
+      const baseline = { sessionKey, epoch: baselineFrame.epoch, sequence: baselineFrame.sequence, width: baselineFrame.width, height: baselineFrame.height };
+      if (!observer.beginViewportResize(sessionKey, { width: a.width, height: a.height, dpr: a.dpr, baseline })) throw new Error('RDP observer rejected the exact session resize baseline');
+      activeViewportProof = { viewport: { width: a.width, height: a.height, dpr: a.dpr }, before, baseline: { sessionId: baselineFrame.sessionId, sessionGeneration: baselineFrame.generation, frameEpoch: baselineFrame.epoch, frameSequence: baselineFrame.sequence, width: baselineFrame.width, height: baselineFrame.height, acked: baselineFrame.acked } };
+      (evidence.rdpResize ??= []).push(activeViewportProof);
+      if (!observer.armViewportResize(sessionKey)) throw new Error('RDP resize observer could not arm before Chromium viewport dispatch');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: a.width, height: a.height, deviceScaleFactor: a.dpr, mobile: false });
+      activeViewportProof.after = await waitFor(() => evaluate(cdp, `(()=>({width:innerWidth,height:innerHeight,dpr:devicePixelRatio}))()`)
+        .then((v) => v.width === a.width && v.height === a.height && Math.abs(v.dpr - a.dpr) < 0.01 ? v : false), 5000, 'requested Chromium viewport geometry');
     } else if (a.type === 'text') await cdp.send('Input.insertText', { text: a.value });
     else if (a.type === 'profile-name') { await cdp.send('Input.insertText', { text: evidence.marker }); }
     else if (a.type === 'gateway-password') {
@@ -259,6 +289,19 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
     } else if (a.type === 'wait') await delay(a.ms);
     else if (a.type === 'wait-for') {
       await waitFor(() => waitCondition(a.condition), a.timeoutMs, a.condition);
+      if (a.condition === 'rdp-resize-admitted') {
+        const admitted = observer.resizeAdmission(sessionAt(observer, 1));
+        if (!activeViewportProof || !admitted) throw new Error('RDP resize admission was not correlated to the active viewport action');
+        activeViewportProof.admission = admitted;
+      }
+      if (a.condition === 'rdp-resize-frame-acked') {
+        const frame = observer.resizeFrame(sessionAt(observer, 1));
+        if (!activeViewportProof || !frame?.acked) throw new Error('No exact ACKed changed-dimension keyframe followed the viewport resize');
+        activeViewportProof.frame = frame;
+        activeViewportProof.resizeProof = observer.resizeProofs().at(-1) ?? null;
+        if (!activeViewportProof.resizeProof) throw new Error('RDP resize frame ACK did not produce a session-bound resize proof');
+        activeViewportProof = null;
+      }
       if (a.condition === 'profile-saved') { profileSaved = true; profileEditActive = false; profileContextMenuOpen = false; }
     }
     else if (a.type === 'screenshot') {
@@ -359,6 +402,7 @@ async function main() {
     if (!accepted || !reopened || sessionEvidenceKey(accepted) === sessionEvidenceKey(reopened)) throw new Error('Close/reopen did not create a fresh RDP session identity and generation');
     if (accepted.connectionId !== config.connectionId || reopened.connectionId !== config.connectionId || !accepted.connected || !reopened.connected) throw new Error('NLA connection was not correlated to the exact preseeded profile on both session identities');
     if (!observer.hasAckedKeyframe(sessionEvidenceKey(accepted)) || !observer.hasAckedDelta(sessionEvidenceKey(accepted)) || !observer.hasAckedKeyframe(sessionEvidenceKey(reopened))) throw new Error('Keyframe/delta/reopen presentation ACK proof incomplete');
+    if (actions.some((action) => action.type === 'viewport') && (!Array.isArray(evidence.rdpResize) || evidence.rdpResize.length !== actions.filter((action) => action.type === 'viewport').length || evidence.rdpResize.some((proof) => !proof.admission || !proof.frame?.acked || !proof.resizeProof))) throw new Error('Not every viewport action has exact resize admission and changed-dimension keyframe ACK evidence');
     evidence.checks.firstCertificateRejected = true; evidence.checks.secondCertificateAccepted = true; evidence.checks.keyframeAndDeltaAcked = true; evidence.checks.reopenFreshKeyframeAcked = true;
     evidence.checks.preseededCredential = { profileCredentialReferenceMatched: true, credentialId: config.credentialId, usernameFromMetadata: all.profileUsername, connectedSessionId: accepted.sessionId, connectedSessionGeneration: accepted.generation, windowsDesktopScreenshots: ['rdp-before-input.png', 'rdp-after-input.png', 'rdp-reopened.png'], secretPresenceProvenBySnapshot: false, windowsVisualReviewRequired: true };
     evidence.wire = all; evidence.result = 'PASS'; evidence.finishedAt = new Date().toISOString();

@@ -33,6 +33,16 @@ function flow() {
   ];
 }
 
+function viewportFlow({ width = 1280, height = 800, dpr = 2 } = {}) {
+  const actions = flow();
+  const keyframe = actions.findIndex((a) => a.type === 'wait-for' && a.condition === 'keyframe-acked');
+  actions.splice(keyframe + 1, 0,
+    { type: 'viewport', width, height, dpr },
+    { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 });
+  return actions;
+}
+
 test('RDP action flow uses right-click context menu, left Edit, and left double-click opens', () => {
   const parsed = actionsFrom(JSON.stringify(flow()));
   assert.equal(parsed.find((a) => a.button === 'right').clickCount ?? 1, 1);
@@ -65,6 +75,50 @@ test('RDP retry requires exact first-session close and bounded actor-reap pause 
   assert.throws(() => actionsFrom(JSON.stringify(outOfOrder)), /actor reap/);
   assert.equal(actions[closeWait - 1].type, 'click');
   assert.equal(actions[closeWait + 1].ms, 1500);
+});
+
+test('RDP viewport action requires session resize admission and changed-dimension frame ACK gates', () => {
+  const actions = viewportFlow();
+  assert.equal(actionsFrom(JSON.stringify(actions)).find((a) => a.type === 'viewport').dpr, 2);
+  const noAdmission = viewportFlow().filter((a) => a.condition !== 'rdp-resize-admitted');
+  assert.throws(() => actionsFrom(JSON.stringify(noAdmission)), /Each viewport change/);
+  const noFrameAck = viewportFlow().filter((a) => a.condition !== 'rdp-resize-frame-acked');
+  assert.throws(() => actionsFrom(JSON.stringify(noFrameAck)), /Each viewport change/);
+  const beforeKeyframe = flow(), keyframe = beforeKeyframe.findIndex((a) => a.type === 'wait-for' && a.condition === 'keyframe-acked');
+  beforeKeyframe.splice(keyframe, 0, { type: 'viewport', width: 1280, height: 800, dpr: 2 }, { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 }, { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 });
+  assert.throws(() => actionsFrom(JSON.stringify(beforeKeyframe)), /Each viewport change/);
+  const reversed = viewportFlow();
+  const admission = reversed.findIndex((a) => a.condition === 'rdp-resize-admitted'), frameAck = reversed.findIndex((a) => a.condition === 'rdp-resize-frame-acked');
+  [reversed[admission], reversed[frameAck]] = [reversed[frameAck], reversed[admission]];
+  assert.throws(() => actionsFrom(JSON.stringify(reversed)), /Each viewport change/);
+  const secondBeforeFirstAck = flow(), base = secondBeforeFirstAck.findIndex((a) => a.type === 'wait-for' && a.condition === 'keyframe-acked');
+  secondBeforeFirstAck.splice(base + 1, 0,
+    { type: 'viewport', width: 1280, height: 800, dpr: 2 },
+    { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 },
+    { type: 'viewport', width: 1280, height: 800, dpr: 1.5 },
+    { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 });
+  assert.throws(() => actionsFrom(JSON.stringify(secondBeforeFirstAck)), /Each viewport change/);
+  const sequential = flow(), sequentialKeyframe = sequential.findIndex((a) => a.type === 'wait-for' && a.condition === 'keyframe-acked');
+  sequential.splice(sequentialKeyframe + 1, 0,
+    { type: 'viewport', width: 1280, height: 800, dpr: 2 },
+    { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 },
+    { type: 'viewport', width: 1280, height: 800, dpr: 1.5 },
+    { type: 'wait-for', condition: 'rdp-resize-admitted', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-resize-frame-acked', timeoutMs: 30000 });
+  assert.equal(actionsFrom(JSON.stringify(sequential)).filter((a) => a.type === 'viewport').length, 2);
+});
+
+test('viewport action supports DPR-only changes and bounds Chromium geometry', () => {
+  assert.equal(actionsFrom(JSON.stringify(viewportFlow({ width: 1280, height: 800, dpr: 2 }))).some((a) => a.type === 'viewport'), true);
+  for (const invalid of [
+    { width: 319, height: 800, dpr: 1 },
+    { width: 1280, height: 1081, dpr: 1 },
+    { width: 1280, height: 800, dpr: 2.01 },
+  ]) assert.throws(() => actionsFrom(JSON.stringify(viewportFlow(invalid))), /invalid action/);
+  assert.doesNotThrow(() => actionsFrom(JSON.stringify(viewportFlow({ width: 1920, height: 1080, dpr: 2 }))));
 });
 
 test('driver requires explicit preseeded profile and credential IDs', () => {

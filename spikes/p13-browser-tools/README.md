@@ -148,6 +148,31 @@ the latest assembled frame itself is acknowledged. This prevents a screenshot
 from being labeled with an older keyframe after newer unacknowledged output.
 Coordinates are fixture specific and are not provided as a reusable template.
 
+An optional `viewport` action exercises browser-driven RDP pixel resize after
+the accepted session's first acknowledged keyframe and before the pre-input
+screenshot. It changes only Chromium's emulated viewport; it does not inject
+application or WIRE commands. Use integer CSS dimensions 320–1920 by 240–1080,
+DPR 0.5–2, and a physical viewport area no greater than 1920×1080×4 pixels.
+The DPR may change while CSS width and height remain the same. Each viewport
+action must be followed by `rdp-resize-admitted` and
+`rdp-resize-frame-acked` waits before another viewport action or the pre-input
+screenshot. The observer correlates `ResizeRdpSession` and exact
+`RdpResizeAccepted` dimensions to the active session generation, then requires
+a complete no-base keyframe in a strictly newer epoch, a greater sequence,
+different actual framebuffer dimensions, and its exact ACK. The actual frame
+dimensions are reported as server-observed output and need not equal the
+requested dimensions because RDP may align or constrain the target size.
+Example syntax (geometry only; the UI action file still needs measured trusted
+clicks for the fixture):
+
+```json
+[
+  { "type": "viewport", "width": 1280, "height": 800, "dpr": 2 },
+  { "type": "wait-for", "condition": "rdp-resize-admitted", "timeoutMs": 30000 },
+  { "type": "wait-for", "condition": "rdp-resize-frame-acked", "timeoutMs": 30000 }
+]
+```
+
 The profile-edit portion must click the existing profile’s edit control, focus
 the name field, send trusted `CTRL+A`, insert the marker, and click Save before
 the `profile-saved` wait. Keep the target host, port, and selected credential
