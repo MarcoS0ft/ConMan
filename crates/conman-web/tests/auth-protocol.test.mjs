@@ -81,11 +81,45 @@ test("canonical UUID validation accepts non-RFC version and variant bits", () =>
         generation: "0",
         kind: "ssh",
         status: { type: "connecting" },
+        rdp_resize_ready: false,
       }],
     },
   };
   assert.equal(validateAuthenticated(value, manifest), value.bootstrap);
   assert.throws(() => validateAuthenticated({ bootstrap: { ...value.bootstrap, gateway_epoch: canonical.toUpperCase() } }, manifest));
+});
+
+test("authenticated bootstrap accepts RDP resize capability and exact readiness fields", () => {
+  const rdpSession = {
+    id: "019a1234-5678-0000-0def-0123456789ad",
+    generation: "3",
+    kind: "rdp",
+    status: { type: "connected" },
+    rdp_resize_ready: true,
+  };
+  const readyBootstrap = {
+    ...bootstrap,
+    capabilities: [
+      "ssh", "telnet", "rdp", "gateway_terminal", "saved_credentials", "import", "export",
+      "text_clipboard", "search", "control_transfer", "secret_store", "rdp_resize",
+    ],
+    sessions: [rdpSession],
+  };
+  assert.equal(validateAuthenticated({ bootstrap: readyBootstrap }, manifest), readyBootstrap);
+
+  const { rdp_resize_ready: _omitted, ...missingReadiness } = rdpSession;
+  assert.throws(() => validateAuthenticated({
+    bootstrap: { ...readyBootstrap, sessions: [missingReadiness] },
+  }, manifest));
+  assert.throws(() => validateAuthenticated({
+    bootstrap: { ...readyBootstrap, sessions: [{ ...rdpSession, rdp_resize_ready: "true" }] },
+  }, manifest));
+  assert.throws(() => validateAuthenticated({
+    bootstrap: {
+      ...readyBootstrap,
+      sessions: [{ ...rdpSession, kind: "ssh", rdp_resize_ready: true }],
+    },
+  }, manifest));
 });
 
 test("secure socket URL stays same-origin and ticket is carried only in the first message", () => {

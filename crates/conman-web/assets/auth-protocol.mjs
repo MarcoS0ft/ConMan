@@ -6,7 +6,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/;
 const CAPABILITIES = new Set([
   "ssh", "telnet", "rdp", "gateway_terminal", "saved_credentials", "import", "export",
-  "text_clipboard", "search", "control_transfer", "secret_store",
+  "text_clipboard", "search", "control_transfer", "secret_store", "rdp_resize",
 ]);
 const SESSION_KINDS = new Set(["rdp", "ssh", "telnet", "gateway_terminal"]);
 const FAILURE_KINDS = new Set([
@@ -56,9 +56,11 @@ function validLimits(value) {
 
 function validSession(value) {
   if (
-    !boundedDto(value, ["id", "generation", "kind", "status"]) ||
+    !boundedDto(value, ["id", "generation", "kind", "status", "rdp_resize_ready"]) ||
     !UUID_PATTERN.test(value.id) || typeof value.generation !== "string" || !DECIMAL_PATTERN.test(value.generation) ||
-    !SESSION_KINDS.has(value.kind) || value.status === null || typeof value.status !== "object"
+    !SESSION_KINDS.has(value.kind) || typeof value.rdp_resize_ready !== "boolean" ||
+    (value.kind !== "rdp" && value.rdp_resize_ready) ||
+    value.status === null || typeof value.status !== "object"
   ) return false;
   const status = value.status;
   if (status.type === "connecting" || status.type === "connected" || status.type === "disconnected") {
@@ -113,7 +115,7 @@ export function validateAuthenticated(value, manifest) {
     !UUID_PATTERN.test(bootstrap.gateway_epoch) ||
     !UUID_PATTERN.test(bootstrap.workspace_transfer_id) ||
     !["available", "controlled_by_this_browser", "read_only_other_browser"].includes(bootstrap.control_state) ||
-    !Array.isArray(bootstrap.capabilities) || bootstrap.capabilities.length > 11 ||
+    !Array.isArray(bootstrap.capabilities) || bootstrap.capabilities.length > CAPABILITIES.size ||
     !bootstrap.capabilities.every((item) => CAPABILITIES.has(item)) ||
     new Set(bootstrap.capabilities).size !== bootstrap.capabilities.length ||
     !validPreferences(bootstrap.preferences) || !Array.isArray(bootstrap.sessions) ||
