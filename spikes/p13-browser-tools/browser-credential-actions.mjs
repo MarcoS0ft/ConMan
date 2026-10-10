@@ -12,7 +12,11 @@ export function credentialActionsFrom(text) {
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 256) throw new Error('actions file must have 1..256 steps');
   for (const action of actions) {
     if (!action || typeof action !== 'object' || Array.isArray(action)) throw new Error('invalid action');
-    if (action.type === 'click' && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000 && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000 && [1, 2].includes(action.clickCount ?? 1)) continue;
+    if (action.type === 'click' && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000
+      && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000
+      && [1, 2].includes(action.clickCount ?? 1)
+      && [undefined, 'left', 'right'].includes(action.button)
+      && !(action.button === 'right' && (action.clickCount ?? 1) !== 1)) continue;
     if (action.type === 'wheel' && Number.isFinite(action.x) && action.x >= 0 && action.x < 1280
       && Number.isFinite(action.y) && action.y >= 0 && action.y < 800
       && Number.isFinite(action.deltaY) && action.deltaY !== 0 && Math.abs(action.deltaY) <= 4096) continue;

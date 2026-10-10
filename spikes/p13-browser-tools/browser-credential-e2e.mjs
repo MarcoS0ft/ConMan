@@ -144,11 +144,13 @@ async function evaluate(cdp, expression) {
   return value.result?.value;
 }
 
-async function trustedClick(cdp, action) {
+export async function trustedClick(cdp, action) {
+  const button = action.button ?? 'left';
+  const pressedButtons = button === 'right' ? 2 : 1;
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: action.x, y: action.y });
   for (let index = 1; index <= (action.clickCount ?? 1); index++) {
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: action.x, y: action.y, button: 'left', clickCount: index });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: action.x, y: action.y, button: 'left', clickCount: index });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: action.x, y: action.y, button, buttons: pressedButtons, clickCount: index });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: action.x, y: action.y, button, buttons: 0, clickCount: index });
     if (index < (action.clickCount ?? 1)) await delay(60);
   }
 }

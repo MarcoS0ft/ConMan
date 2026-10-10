@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credentialActionsFrom } from './browser-credential-actions.mjs';
-import { credentialLoginPageReady, gatewayPasswordTargetReady } from './browser-credential-e2e.mjs';
+import { credentialLoginPageReady, gatewayPasswordTargetReady, trustedClick } from './browser-credential-e2e.mjs';
 
 function flow() {
   return [
@@ -92,6 +92,24 @@ test('credential flow accepts only bounded trusted viewport wheel actions', () =
     { type: 'wheel', x: 0, y: 0, deltaY: 0 },
     { type: 'wheel', x: 0, y: 0, deltaY: Number.NaN },
   ]) assert.throws(() => credentialActionsFrom(JSON.stringify([...flow(), action])), /invalid credential action/);
+});
+
+test('credential clicks support right-click context menus but reject right double-clicks', async () => {
+  assert.equal(credentialActionsFrom(JSON.stringify([...flow(), { type: 'click', x: 140, y: 97, button: 'right' }])).length, 37);
+  assert.equal(credentialActionsFrom(JSON.stringify([...flow(), { type: 'click', x: 140, y: 97, button: 'left', clickCount: 2 }])).length, 37);
+  for (const click of [
+    { type: 'click', x: 140, y: 97, button: 'right', clickCount: 2 },
+    { type: 'click', x: 140, y: 97, button: 'middle' },
+  ]) assert.throws(() => credentialActionsFrom(JSON.stringify([...flow(), click])), /invalid credential action/);
+
+  const sent = [];
+  const cdp = { send: async (method, params) => sent.push({ method, params }) };
+  await trustedClick(cdp, { x: 140, y: 97, button: 'right' });
+  assert.deepEqual(sent.map((row) => row.params), [
+    { type: 'mouseMoved', x: 140, y: 97 },
+    { type: 'mousePressed', x: 140, y: 97, button: 'right', buttons: 2, clickCount: 1 },
+    { type: 'mouseReleased', x: 140, y: 97, button: 'right', buttons: 0, clickCount: 1 },
+  ]);
 });
 
 test('secret values cannot be embedded in action JSON; only fixed symbolic secret slots are accepted', () => {

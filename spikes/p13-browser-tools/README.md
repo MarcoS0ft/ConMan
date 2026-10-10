@@ -489,6 +489,8 @@ gateway password field before `gateway-password`, then click the submit button;
 password insertion checks that the exact visible, enabled, empty login field is
 focused. A `wheel` action accepts viewport coordinates and a nonzero `deltaY`
 up to 4096 pixels in either direction for scrolling the profile editor.
+A `click` defaults to the left button; `button: "right"` opens row context menus.
+Right-button clicks must be single clicks.
 
 The action file must include the ordered waits `gateway-ready`,
 `credential-created`, `create-upload-committed`, `create-verified`,
