@@ -103,6 +103,23 @@ export function sessionEvidenceKey(session) {
   return `${session.sessionId}/${session.generation}`;
 }
 
+export function takeGatewayPassword(secrets) {
+  if (!secrets || typeof secrets.gateway !== 'string' || secrets.gateway.length === 0) {
+    throw new Error('Gateway password is unavailable');
+  }
+  const password = secrets.gateway;
+  secrets.gateway = '';
+  return password;
+}
+
+export function keyboardFocusAllowed({ key, profileEditActive, profileSaved, profileSelectAllUsed, documentFocused, visibility, activeTag, activeType, activeInputInCanvas, canvasFocused }) {
+  if (!documentFocused || visibility !== 'visible') return false;
+  if (key === 'CTRL+A' && profileEditActive && !profileSaved && !profileSelectAllUsed) {
+    return activeTag === 'input' && activeType !== 'password' && activeInputInCanvas;
+  }
+  return canvasFocused;
+}
+
 async function readGatewayPassword() {
   const buffers = [];
   for await (const chunk of process.stdin) {
@@ -131,7 +148,7 @@ class Cdp {
   close(error = new Error('CDP closed')) { if (this.closed) return; this.closed = true; for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); } this.pending.clear(); }
 }
 
-async function waitFor(fn, ms, label) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await delay(100); } throw new Error(`Timed out waiting for ${label}`); }
+export async function waitFor(fn, ms, label) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn(); if (v) return v; await delay(100); } throw new Error(`Timed out waiting for ${label}`); }
 async function evaluate(cdp, expression) { const out = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }); if (out.exceptionDetails) throw new Error('Page state evaluation failed'); return out.result?.value; }
 async function click(cdp, x, y, count = 1, button = 'left') {
   if (!['left', 'right'].includes(button) || (button === 'right' && count !== 1)) throw new Error('Right mouse input must be a single click');
@@ -148,6 +165,10 @@ function sessionAt(observer, index) { return observer.sessionKeys()[index] ?? nu
 
 async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
   let baselineHash = null;
+  let profileContextMenuOpen = false;
+  let profileEditActive = false;
+  let profileSaved = false;
+  let profileSelectAllUsed = false;
   const waitCondition = (condition) => {
     observer.assertHealthy();
     const sessions = observer.sessionKeys();
@@ -172,7 +193,11 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
     }
   };
   for (const a of actions) {
-    if (a.type === 'click') await click(cdp, a.x, a.y, a.clickCount ?? 1, a.button ?? 'left');
+    if (a.type === 'click') {
+      await click(cdp, a.x, a.y, a.clickCount ?? 1, a.button ?? 'left');
+      if ((a.button ?? 'left') === 'right' && !profileSaved && !observer.profileCommitted) profileContextMenuOpen = true;
+      else if ((a.button ?? 'left') === 'left' && profileContextMenuOpen && !profileSaved && !observer.profileCommitted) { profileEditActive = true; profileContextMenuOpen = false; }
+    }
     else if (a.type === 'pointer') {
       const onCanvas = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),e=document.elementFromPoint(${Number(a.x)},${Number(a.y)});return !!c&&!!r&&r.width>0&&r.height>0&&${Number(a.x)}>=r.left&&${Number(a.x)}<=r.right&&${Number(a.y)}>=r.top&&${Number(a.y)}<=r.bottom&&e===c})()`);
       if (!onCanvas) throw new Error('RDP pointer action must hit the visible application canvas at its measured coordinate');
@@ -182,12 +207,16 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
     } else if (a.type === 'text') await cdp.send('Input.insertText', { text: a.value });
     else if (a.type === 'profile-name') { await cdp.send('Input.insertText', { text: evidence.marker }); }
     else if (a.type === 'gateway-password') {
-      if (!secrets.gateway) throw new Error('Gateway password is unavailable');
-      await cdp.send('Input.insertText', { text: secrets.gateway }); secrets.gateway = '';
+      let password = takeGatewayPassword(secrets);
+      try { await cdp.send('Input.insertText', { text: password }); }
+      finally { password = ''; }
     } else if (a.type === 'key') {
-      const canvasFocused = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas');return document.hasFocus()&&document.visibilityState==='visible'&&document.activeElement===c})()`);
-      if (!canvasFocused) throw new Error('RDP keyboard action requires the visible application canvas to have focus');
+      const focus = await evaluate(cdp, `(()=>{const e=document.activeElement,c=document.querySelector('#canvas'),r=e?.getBoundingClientRect(),b=c?.getBoundingClientRect(),s=e?getComputedStyle(e):null;return {documentFocused:document.hasFocus(),visibility:document.visibilityState,activeTag:e?.tagName?.toLowerCase()??null,activeType:e?.getAttribute?.('type')??null,activeInputInCanvas:!!e&&!!c&&e.tagName==='INPUT'&&!!r&&!!b&&r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&r.left>=b.left&&r.top>=b.top&&r.right<=b.right&&r.bottom<=b.bottom,canvasFocused:!!c&&document.activeElement===c}})()`);
+      if (!keyboardFocusAllowed({ key: a.key, ...focus, profileEditActive, profileSaved: profileSaved || observer.profileCommitted, profileSelectAllUsed })) {
+        throw new Error(a.key === 'CTRL+A' && profileEditActive ? 'Profile editor select-all requires the visible focused non-password input within the application canvas' : 'RDP keyboard action requires the visible application canvas to have focus');
+      }
       if (a.key === 'CTRL+A') {
+        if (profileEditActive && !profileSaved && !observer.profileCommitted) profileSelectAllUsed = true;
         await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 });
         await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
@@ -199,7 +228,10 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', code: 'ControlLeft' });
       } else { const key = { ENTER: 'Enter', TAB: 'Tab', ESCAPE: 'Escape', BACKSPACE: 'Backspace' }[a.key]; const code = { Enter: 'Enter', Tab: 'Tab', Escape: 'Escape', Backspace: 'Backspace' }[key]; await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ENTER: 13, TAB: 9, ESCAPE: 27, BACKSPACE: 8 }[a.key] }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code }); }
     } else if (a.type === 'wait') await delay(a.ms);
-    else if (a.type === 'wait-for') await waitFor(() => waitCondition(a.condition), a.timeoutMs, a.condition);
+    else if (a.type === 'wait-for') {
+      await waitFor(() => waitCondition(a.condition), a.timeoutMs, a.condition);
+      if (a.condition === 'profile-saved') { profileSaved = true; profileEditActive = false; profileContextMenuOpen = false; }
+    }
     else if (a.type === 'screenshot') {
       const hasPassword = await evaluate(cdp, `Array.from(document.querySelectorAll('input[type="password"]')).some((e)=>e.value.length>0)`);
       if (hasPassword) throw new Error(`Refusing ${a.name} screenshot while a password field contains text`);
@@ -242,7 +274,7 @@ async function stopProcess(proc) {
 async function main() {
   const config = parseArgs(process.argv.slice(2)); if (config.help) { console.log(help()); return; }
   const actions = actionsFrom(await readFile(config.actionsFile, 'utf8'));
-  const secrets = { gateway: await readGatewayPassword() };
+  const secrets = await readGatewayPassword();
   const parent = path.dirname(config.outDir); await mkdir(parent, { recursive: true, mode: 0o700 });
   const realParent = await realpath(parent); config.outDir = path.join(realParent, path.basename(config.outDir));
   if (!path.relative(ROOT, config.outDir).startsWith('..')) throw new Error('evidence must be outside the source tree');
@@ -283,7 +315,8 @@ async function main() {
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: config.base.href });
-    await waitFor(async () => evaluate(cdp, 'document.readyState === "complete"'), 15_000, 'page load');
+    await waitFor(() => evaluate(cdp, `(()=>{const root=document.documentElement,p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');if(root.dataset.browserState!=='login-required'||!p||!b||p.disabled||b.disabled||p.hidden||b.hidden)return false;const visible=e=>{const s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0&&r.width>0&&r.height>0};return visible(p)&&visible(b)})()`), 20_000, 'visible gateway login form');
+    evidence.checks.loginFormVisible = true;
     const viewport = await evaluate(cdp, '({innerWidth,innerHeight,devicePixelRatio,hasFocus:document.hasFocus(),visibility:document.visibilityState})');
     if (viewport.innerWidth !== 1280 || viewport.innerHeight !== 800 || viewport.devicePixelRatio !== 1) throw new Error('Chromium CSS viewport must be exactly 1280x800 at DPR 1');
     evidence.viewport = viewport;

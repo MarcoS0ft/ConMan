@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, parseArgs } from './browser-rdp-e2e.mjs';
+import { actionsFrom, keyboardFocusAllowed, parseArgs, takeGatewayPassword, waitFor } from './browser-rdp-e2e.mjs';
 
 function flow() {
   return [
@@ -54,4 +54,39 @@ test('driver requires explicit preseeded profile and credential IDs', () => {
   assert.throws(() => parseArgs(['--base-url', 'http://localhost:8787', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/flow.json', '--marker', 'RDP_PROFILE']), /Missing --connection-id/);
   const parsed = parseArgs(['--base-url', 'https://localhost:8787', '--tls-cert', '/tmp/test-cert.pem', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/flow.json', '--marker', 'RDP_PROFILE', '--connection-id', '123', '--credential-id', '456']);
   assert.equal(parsed.connectionId, '123'); assert.equal(parsed.credentialId, '456');
+});
+
+test('profile editor permits only pre-save select-all on a visible focused non-password input', () => {
+  const editor = { key: 'CTRL+A', profileEditActive: true, profileSaved: false, profileSelectAllUsed: false, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, activeInputInCanvas: true, canvasFocused: false };
+  assert.equal(keyboardFocusAllowed(editor), true);
+  assert.equal(keyboardFocusAllowed({ ...editor, activeType: 'password' }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, activeInputInCanvas: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, profileSaved: true }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, profileSelectAllUsed: true }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, documentFocused: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...editor, visibility: 'hidden' }), false);
+});
+
+test('RDP keyboard actions remain restricted to the visible focused canvas', () => {
+  const rdp = { key: 'ENTER', profileEditActive: false, profileSaved: true, profileSelectAllUsed: true, documentFocused: true, visibility: 'visible', activeTag: 'input', activeType: null, activeInputInCanvas: true, canvasFocused: false };
+  assert.equal(keyboardFocusAllowed(rdp), false);
+  assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true }), true);
+  assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true, documentFocused: false }), false);
+  assert.equal(keyboardFocusAllowed({ ...rdp, canvasFocused: true, visibility: 'hidden' }), false);
+});
+
+test('driver readiness wait awaits asynchronous page predicates', async () => {
+  let checks = 0;
+  const result = await waitFor(async () => ++checks >= 2, 500, 'test page state');
+  assert.equal(result, true);
+  assert.equal(checks, 2);
+});
+
+test('gateway password handoff gives CDP a one-shot string and clears its source', () => {
+  const secrets = { gateway: 'non-secret-test-marker' };
+  const value = takeGatewayPassword(secrets);
+  assert.equal(typeof value, 'string');
+  assert.equal(value, 'non-secret-test-marker');
+  assert.equal(secrets.gateway, '');
+  assert.throws(() => takeGatewayPassword(secrets), /unavailable/);
 });
