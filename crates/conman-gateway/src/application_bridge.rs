@@ -3558,6 +3558,128 @@ mod tests {
     }
 
     #[test]
+    fn dropping_notification_writer_cancels_only_its_registered_session_generation() {
+        let app = LocalApplication::new();
+        let observed_cancellations = Rc::clone(&app.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(49, app).unwrap();
+        let disconnected_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(501),
+            socket_instance: 51,
+            lease_generation: 5,
+        };
+        let live_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(502),
+            socket_instance: 52,
+            lease_generation: 5,
+        };
+        let disconnected_writer = sender
+            .register_notification_writer(disconnected_owner)
+            .expect("register disconnected socket writer");
+        let live_writer = sender
+            .register_notification_writer(live_owner)
+            .expect("register sibling socket writer");
+        let disconnected_session = SessionId(701);
+        let disconnected_generation = 12;
+        let disconnected_wire = cm_web_protocol::CanonicalUuid(Uuid::from_u128(511));
+        let live_session = SessionId(702);
+        let live_generation = 13;
+        let live_wire = cm_web_protocol::CanonicalUuid(Uuid::from_u128(512));
+        let disconnected_key = TerminalSessionKey {
+            auth_session_id: disconnected_owner.auth_session_id,
+            socket_instance: disconnected_owner.socket_instance,
+            lease_generation: disconnected_owner.lease_generation,
+            wire_session_id: disconnected_wire.clone(),
+            session_generation: disconnected_generation,
+        };
+        let live_key = TerminalSessionKey {
+            auth_session_id: live_owner.auth_session_id,
+            socket_instance: live_owner.socket_instance,
+            lease_generation: live_owner.lease_generation,
+            wire_session_id: live_wire.clone(),
+            session_generation: live_generation,
+        };
+        {
+            let sessions = sender.session_registry();
+            let mut sessions = lock(&sessions);
+            sessions
+                .register(
+                    &disconnected_wire,
+                    disconnected_session,
+                    disconnected_generation,
+                    disconnected_owner,
+                )
+                .expect("register exact disconnected session generation");
+            sessions
+                .register(&live_wire, live_session, live_generation, live_owner)
+                .expect("register sibling live session");
+        }
+        {
+            let mut terminal = lock(&owner.terminal_stream);
+            terminal
+                .register(disconnected_key.clone(), disconnected_session)
+                .expect("register disconnected terminal stream");
+            terminal
+                .register(live_key.clone(), live_session)
+                .expect("register sibling terminal stream");
+        }
+
+        drop(disconnected_writer);
+        owner.pump_after(PumpReport::default());
+
+        assert_eq!(
+            observed_cancellations.borrow().as_slice(),
+            &[(disconnected_session, disconnected_generation)],
+            "the owner pump cancels the exact registered generation only"
+        );
+        {
+            let sessions = sender.session_registry();
+            let sessions = lock(&sessions);
+            assert_eq!(
+                sessions.resolve(
+                    &disconnected_wire,
+                    disconnected_generation,
+                    disconnected_owner,
+                    true,
+                ),
+                Err(crate::session_registry::RegistryError::Inactive)
+            );
+            assert_eq!(
+                sessions.resolve(
+                    &disconnected_wire,
+                    disconnected_generation + 1,
+                    disconnected_owner,
+                    true,
+                ),
+                Err(crate::session_registry::RegistryError::NotFound),
+                "a different session generation is not addressable"
+            );
+            assert!(
+                sessions
+                    .resolve(&live_wire, live_generation, live_owner, true)
+                    .is_ok()
+            );
+        }
+        {
+            let mut terminal = lock(&owner.terminal_stream);
+            terminal
+                .unregister(&disconnected_key)
+                .expect("disconnect closed the exact terminal stream");
+            assert_eq!(
+                terminal.unregister(&live_key),
+                Err(crate::streaming::terminal::TerminalStreamError::NotReady),
+                "the sibling owner's terminal stream remains live"
+            );
+        }
+        assert!(!live_writer.receiver.is_closed());
+        let sessions = sender.session_registry();
+        assert!(
+            lock(&sessions)
+                .resolve(&live_wire, live_generation, live_owner, true)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn notification_writer_registry_has_a_fixed_socket_ceiling() {
         let mut writers = NotificationWriters::new();
         let mut registrations = Vec::new();
