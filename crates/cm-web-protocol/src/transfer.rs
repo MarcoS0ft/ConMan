@@ -21,6 +21,8 @@ pub const MAX_BINARY_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_TRANSFER_CHUNKS: u32 = 64;
 pub const MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_TERMINAL_SNAPSHOT_CHUNKS: u32 = 256;
+pub const MAX_RDP_FRAME_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_RDP_FRAME_CHUNKS: u32 = 256;
 const BINARY_MAGIC: [u8; 4] = *b"CMW2";
 const FLAG_DATA_NON_FINAL: u8 = 0x00;
 const FLAG_DATA_FINAL: u8 = 0x01;
@@ -38,6 +40,7 @@ pub enum TransferKindDto {
     SecretSshPassphrase,
     WorkspaceSnapshot,
     TerminalSnapshot,
+    RdpFrame,
 }
 
 impl TransferKindDto {
@@ -45,6 +48,7 @@ impl TransferKindDto {
         match self {
             Self::Import | Self::Export | Self::WorkspaceSnapshot => 16 * 1024 * 1024,
             Self::TerminalSnapshot => crate::MAX_TERMINAL_SNAPSHOT_BYTES,
+            Self::RdpFrame => crate::MAX_RDP_FRAME_BYTES,
             Self::ClipboardText => 1024 * 1024,
             Self::SecretPassword | Self::SecretSshKey | Self::SecretSshPassphrase => 64 * 1024,
         }
@@ -60,6 +64,7 @@ impl TransferKindDto {
             Self::SecretSshPassphrase => 0x06,
             Self::WorkspaceSnapshot => 0x07,
             Self::TerminalSnapshot => 0x08,
+            Self::RdpFrame => 0x09,
         }
     }
 
@@ -73,6 +78,7 @@ impl TransferKindDto {
             0x06 => Ok(Self::SecretSshPassphrase),
             0x07 => Ok(Self::WorkspaceSnapshot),
             0x08 => Ok(Self::TerminalSnapshot),
+            0x09 => Ok(Self::RdpFrame),
             _ => Err(BinaryRecordError::UnknownKind),
         }
     }
@@ -80,6 +86,7 @@ impl TransferKindDto {
     pub const fn max_chunk_bytes(self) -> usize {
         match self {
             Self::TerminalSnapshot => MAX_TERMINAL_SNAPSHOT_CHUNK_BYTES,
+            Self::RdpFrame => MAX_RDP_FRAME_CHUNK_BYTES,
             _ => MAX_BINARY_PAYLOAD_BYTES,
         }
     }
@@ -87,6 +94,7 @@ impl TransferKindDto {
     pub const fn max_chunks(self) -> u32 {
         match self {
             Self::TerminalSnapshot => MAX_TERMINAL_SNAPSHOT_CHUNKS,
+            Self::RdpFrame => MAX_RDP_FRAME_CHUNKS,
             _ => MAX_TRANSFER_CHUNKS,
         }
     }
@@ -108,7 +116,7 @@ impl TransferKindDto {
     const fn allows_download(self) -> bool {
         matches!(
             self,
-            Self::Export | Self::WorkspaceSnapshot | Self::TerminalSnapshot
+            Self::Export | Self::WorkspaceSnapshot | Self::TerminalSnapshot | Self::RdpFrame
         )
     }
 
@@ -431,6 +439,7 @@ pub enum TransferConsumer {
     SecretSshPassphrase,
     WorkspaceSnapshot,
     TerminalSurface,
+    RdpSurface,
 }
 
 impl TransferConsumer {
@@ -454,6 +463,7 @@ impl TransferConsumer {
                 )
                 | (Self::WorkspaceSnapshot, TransferKindDto::WorkspaceSnapshot)
                 | (Self::TerminalSurface, TransferKindDto::TerminalSnapshot)
+                | (Self::RdpSurface, TransferKindDto::RdpFrame)
         )
     }
 
@@ -465,6 +475,7 @@ impl TransferConsumer {
                 | Self::RdpClipboardPublish
                 | Self::RemoteClipboardOffer
                 | Self::TerminalSurface
+                | Self::RdpSurface
         )
     }
 }
@@ -1010,6 +1021,54 @@ impl TransferRegistry {
             .ok_or(TransferError::ProtocolViolation)?;
         if entry.permit.kind != TransferKindDto::TerminalSnapshot
             || entry.permit.consumer != TransferConsumer::TerminalSurface
+            || entry.permit.direction != TransferDirection::GatewayToBrowser
+            || entry.permit.lease_generation != lease_generation
+            || entry.permit.session.as_ref() != Some(session)
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        if entry.state != PermitState::AckPending {
+            return Err(TransferError::NotReady);
+        }
+        if now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS {
+            return Err(TransferError::Expired);
+        }
+        let payload = entry.payload.as_ref().ok_or(TransferError::NotReady)?;
+        Ok(inspect(payload.as_bytes(), payload.capacity()))
+    }
+
+    /// Inspect an RDP frame while its gateway-to-browser transfer is complete
+    /// and awaiting the presentation-gated ACK. The closure borrows registry
+    /// owned bytes; captured socket, epoch, lease, session, permit, and deadline
+    /// authority are checked before inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_rdp_surface<T>(
+        &self,
+        socket: TransferSocketId,
+        transfer_id: &CanonicalUuid,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        session: &TransferSessionBinding,
+        now_ms: u64,
+        inspect: impl FnOnce(&[u8], usize) -> T,
+    ) -> Result<T, TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if socket_state.context.endpoint != TransferEndpoint::Browser
+            || &socket_state.context.gateway_epoch != gateway_epoch
+            || socket_state.context.lease_generation != lease_generation
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let index = self
+            .find_permit(socket, transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.permit.kind != TransferKindDto::RdpFrame
+            || entry.permit.consumer != TransferConsumer::RdpSurface
             || entry.permit.direction != TransferDirection::GatewayToBrowser
             || entry.permit.lease_generation != lease_generation
             || entry.permit.session.as_ref() != Some(session)
@@ -2703,6 +2762,109 @@ mod tests {
                 TransferDirection::GatewayToBrowser
             )
             .is_ok()
+        );
+        assert_eq!(
+            TransferKindDto::RdpFrame.max_total_bytes(),
+            16 * 1024 * 1024
+        );
+        assert_eq!(TransferKindDto::RdpFrame.max_chunk_bytes(), 64 * 1024);
+        assert_eq!(TransferKindDto::RdpFrame.max_chunks(), 256);
+        assert_eq!(TransferKindDto::RdpFrame.wire_value(), 0x09);
+        assert_eq!(
+            TransferKindDto::from_wire_value(0x09),
+            Ok(TransferKindDto::RdpFrame)
+        );
+    }
+
+    #[test]
+    fn rdp_surface_inspection_requires_exact_ack_pending_authority() {
+        let epoch = id("000000000001");
+        let session = TransferSessionBinding {
+            session_id: id("000000000002"),
+            generation: 9,
+        };
+        let transfer = id("000000000003");
+        let mut registry = TransferRegistry::new();
+        let socket = registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: epoch.clone(),
+                lease_generation: 4,
+            })
+            .unwrap();
+        registry
+            .register_permit(
+                socket,
+                TransferPermit {
+                    transfer_id: transfer.clone(),
+                    kind: TransferKindDto::RdpFrame,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::RdpSurface,
+                    request_id: None,
+                    lease_generation: 4,
+                    session: Some(session.clone()),
+                },
+                100,
+            )
+            .unwrap();
+        let payload = b"frame";
+        let header = BinaryRecordHeader {
+            kind: TransferKindDto::RdpFrame,
+            record_type: BinaryRecordType::Data { final_chunk: true },
+            record_seq: 0,
+            gateway_epoch: epoch.clone(),
+            transfer_id: transfer.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            total_bytes: payload.len() as u32,
+        };
+        let mut message =
+            encode_binary_record_header(&header, payload, TransferDirection::GatewayToBrowser)
+                .unwrap()
+                .to_vec();
+        message.extend_from_slice(payload);
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut message,
+                101,
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+        let mut inspected = false;
+        assert_eq!(
+            registry.inspect_rdp_surface(
+                socket,
+                &transfer,
+                &epoch,
+                4,
+                &session,
+                102,
+                |bytes, capacity| {
+                    inspected = true;
+                    assert_eq!(bytes, payload);
+                    assert!(capacity >= bytes.len());
+                },
+            ),
+            Ok(())
+        );
+        assert!(inspected);
+        let wrong_session = TransferSessionBinding {
+            session_id: id("000000000004"),
+            generation: 9,
+        };
+        assert_eq!(
+            registry.inspect_rdp_surface(
+                socket,
+                &transfer,
+                &epoch,
+                4,
+                &wrong_session,
+                102,
+                |_, _| (),
+            ),
+            Err(TransferError::AuthorityChanged)
         );
     }
 

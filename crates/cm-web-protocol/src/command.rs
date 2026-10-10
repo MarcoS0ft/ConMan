@@ -53,6 +53,11 @@ pub enum CommandDto {
         cols: u16,
         rows: u16,
     },
+    ResyncRdpFrame {
+        frame_epoch: DecimalU64,
+        frame_sequence: DecimalU64,
+        reason: RdpResyncReasonDto,
+    },
     SetViewport {
         offset: u32,
     },
@@ -158,6 +163,14 @@ pub enum ImportWarningCodeDto {
 pub enum SearchDirectionDto {
     Forward,
     Backward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpResyncReasonDto {
+    BaselineMismatch,
+    DecodeFailure,
+    PresentationTimeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +654,7 @@ impl CommandEnvelope {
             | C::AttachSession {}
             | C::SessionInput { .. }
             | C::ResizeSession { .. }
+            | C::ResyncRdpFrame { .. }
             | C::SetViewport { .. }
             | C::SearchTerminal { .. }
             | C::ClipboardPasteText { .. }
@@ -695,6 +709,17 @@ fn validate_command(command: &CommandDto) -> Result<(), crate::ProtocolError> {
         } => validate_connection(connection),
         C::SessionInput { input, .. } => validate_session_input(input),
         C::SearchTerminal { query, .. } => check_string(query, 4096),
+        C::ResyncRdpFrame {
+            frame_epoch,
+            frame_sequence,
+            ..
+        } => {
+            if frame_epoch.0 == 0 || frame_sequence.0 == 0 {
+                Err(crate::ProtocolError::InvalidRequest)
+            } else {
+                Ok(())
+            }
+        }
         C::RespondChallenge {
             response: ChallengeResponseDto::KeyboardInteractive { transfer_ids },
             ..
@@ -890,5 +915,38 @@ mod tests {
                 Err(crate::ProtocolError::InvalidRequest)
             );
         }
+    }
+
+    #[test]
+    fn rdp_resync_is_session_scoped_and_requires_nonzero_stream_position() {
+        let uuid = CanonicalUuid(uuid::Uuid::from_u128(1));
+        let envelope =
+            |session_id, session_generation, frame_epoch, frame_sequence| CommandEnvelope {
+                request_id: CanonicalUuid(uuid::Uuid::from_u128(2)),
+                gateway_epoch: uuid.clone(),
+                lease_generation: DecimalU64(3),
+                session_id: RequiredNullable(session_id),
+                session_generation: RequiredNullable(session_generation),
+                expected_revision: RequiredNullable(None),
+                idempotency_id: RequiredNullable(None),
+                command: CommandDto::ResyncRdpFrame {
+                    frame_epoch: DecimalU64(frame_epoch),
+                    frame_sequence: DecimalU64(frame_sequence),
+                    reason: RdpResyncReasonDto::BaselineMismatch,
+                },
+            };
+        assert!(
+            envelope(Some(uuid.clone()), Some(DecimalU64(4)), 1, 2)
+                .validate()
+                .is_ok()
+        );
+        assert_eq!(
+            envelope(Some(uuid.clone()), Some(DecimalU64(4)), 0, 2).validate(),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            envelope(None, None, 1, 2).validate(),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
     }
 }

@@ -187,6 +187,23 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
         NotificationDto::TerminalSurface {
             surface_sequence, ..
         } if surface_sequence.0 == 0 => Err(ProtocolError::InvalidRequest),
+        NotificationDto::RdpFrame {
+            frame_epoch,
+            frame_sequence,
+            base_sequence,
+            ..
+        } => {
+            if frame_epoch.0 == 0
+                || frame_sequence.0 == 0
+                || base_sequence
+                    .0
+                    .is_some_and(|base| base.0 == 0 || base.0 >= frame_sequence.0)
+            {
+                Err(ProtocolError::InvalidRequest)
+            } else {
+                Ok(())
+            }
+        }
         NotificationDto::ChallengeIssued { challenge } => {
             if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
                 return Err(ProtocolError::InvalidRequest);
@@ -360,9 +377,9 @@ fn nesting_exceeds_limit(input: &[u8], maximum: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{DecimalU64, NotificationDto};
+    use crate::{DecimalU64, NotificationDto, NotificationEnvelope};
 
-    use super::{ProtocolError, validate_notification};
+    use super::{ProtocolError, parse_command, parse_notification, validate_notification};
 
     fn notification(sequence: u64) -> NotificationDto {
         NotificationDto::TerminalSurface {
@@ -380,5 +397,83 @@ mod tests {
             Err(ProtocolError::InvalidRequest)
         );
         assert_eq!(validate_notification(&notification(1)), Ok(()));
+    }
+
+    #[test]
+    fn rdp_frame_notification_requires_valid_epoch_sequence_and_base() {
+        let base = NotificationDto::RdpFrame {
+            session_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            session_generation: DecimalU64(7),
+            frame_epoch: DecimalU64(2),
+            frame_sequence: DecimalU64(4),
+            base_sequence: crate::RequiredNullable(Some(DecimalU64(3))),
+            transfer_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap(),
+        };
+        assert_eq!(validate_notification(&base), Ok(()));
+        let invalid = NotificationDto::RdpFrame {
+            session_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            session_generation: DecimalU64(7),
+            frame_epoch: DecimalU64(2),
+            frame_sequence: DecimalU64(4),
+            base_sequence: crate::RequiredNullable(Some(DecimalU64(4))),
+            transfer_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap(),
+        };
+        assert_eq!(
+            validate_notification(&invalid),
+            Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn rdp_frame_announcement_resync_and_reply_correlate_stream_position() {
+        let session: crate::CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap();
+        let transfer: crate::CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        let epoch: crate::CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000003\"").unwrap();
+        let notification = NotificationDto::RdpFrame {
+            session_id: session.clone(),
+            session_generation: DecimalU64(4),
+            frame_epoch: DecimalU64(5),
+            frame_sequence: DecimalU64(6),
+            base_sequence: crate::RequiredNullable(Some(DecimalU64(3))),
+            transfer_id: transfer,
+        };
+        let envelope = crate::CommandEnvelope {
+            request_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000004\"").unwrap(),
+            gateway_epoch: epoch,
+            lease_generation: DecimalU64(7),
+            session_id: crate::RequiredNullable(Some(session)),
+            session_generation: crate::RequiredNullable(Some(DecimalU64(4))),
+            expected_revision: crate::RequiredNullable(None),
+            idempotency_id: crate::RequiredNullable(None),
+            command: crate::CommandDto::ResyncRdpFrame {
+                frame_epoch: DecimalU64(5),
+                frame_sequence: DecimalU64(6),
+                reason: crate::RdpResyncReasonDto::BaselineMismatch,
+            },
+        };
+        let reply = crate::ResultDto::RdpFrameResync {
+            outcome: crate::RdpFrameResyncOutcomeDto::KeyframeQueued,
+        };
+        let notification_json = crate::serialize_control(&NotificationEnvelope {
+            gateway_epoch: serde_json::from_str("\"00000000-0000-4000-8000-000000000003\"")
+                .unwrap(),
+            lease_generation: DecimalU64(7),
+            notification: notification.clone(),
+        })
+        .unwrap();
+        let command_json = crate::serialize_control(&envelope).unwrap();
+        let reply_json = crate::serialize_control(&reply).unwrap();
+        assert_eq!(
+            parse_notification(&notification_json).unwrap().notification,
+            notification
+        );
+        assert_eq!(parse_command(&command_json).unwrap(), envelope);
+        assert_eq!(
+            serde_json::from_slice::<crate::ResultDto>(&reply_json).unwrap(),
+            reply
+        );
     }
 }

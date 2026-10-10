@@ -43,6 +43,9 @@ pub enum ResultDto {
         cols: u16,
         rows: u16,
     },
+    RdpFrameResync {
+        outcome: RdpFrameResyncOutcomeDto,
+    },
     ViewportSet {},
     Search {
         value: crate::command::SearchResultsDto,
@@ -59,6 +62,14 @@ pub enum ResultDto {
     MutationOutcome {
         value: MutationOutcomeDto,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpFrameResyncOutcomeDto {
+    KeyframeQueued,
+    AlreadyPending,
+    Stale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +169,15 @@ pub enum NotificationDto {
         session_id: CanonicalUuid,
         session_generation: DecimalU64,
         surface_sequence: DecimalU64,
+        transfer_id: CanonicalUuid,
+    },
+    RdpFrame {
+        session_id: CanonicalUuid,
+        session_generation: DecimalU64,
+        frame_epoch: DecimalU64,
+        frame_sequence: DecimalU64,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        base_sequence: RequiredNullable<DecimalU64>,
         transfer_id: CanonicalUuid,
     },
     ChallengeIssued {

@@ -5,6 +5,7 @@ pub mod command;
 pub mod error;
 pub mod primitive;
 pub mod protocol;
+pub mod rdp;
 pub mod result;
 pub mod terminal;
 pub mod transfer;
@@ -17,6 +18,7 @@ pub use primitive::{
     deserialize_required_nullable,
 };
 pub use protocol::*;
+pub use rdp::*;
 pub use result::*;
 pub use terminal::*;
 pub use transfer::*;
