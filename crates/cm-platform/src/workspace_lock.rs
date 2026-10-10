@@ -3,6 +3,8 @@
 //! The persistent lock file is never removed. Kernel ownership is held by the
 //! opened file handle and is released when its owner drops that handle.
 
+#![allow(unsafe_code)] // libc ownership checks below are narrow and documented.
+
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,12 +72,11 @@ impl WorkspaceGuard {
         if canonical != canonical_workspace {
             return Err(WorkspaceLockError::NonCanonicalWorkspace);
         }
-        if !fs::metadata(&canonical)
-            .map_err(WorkspaceLockError::Io)?
-            .is_dir()
-        {
+        let workspace_metadata = fs::metadata(&canonical).map_err(WorkspaceLockError::Io)?;
+        if !workspace_metadata.is_dir() {
             return Err(WorkspaceLockError::NotDirectory);
         }
+        validate_directory_owner(&workspace_metadata).map_err(WorkspaceLockError::UnsafePath)?;
 
         let private_dir = canonical.join(".conman");
         match fs::create_dir(&private_dir) {
@@ -133,6 +134,26 @@ fn validate_private_dir(path: &Path) -> Result<(), WorkspaceLockError> {
             "workspace .conman path is not a directory",
         )));
     }
+    validate_directory_owner(&metadata).map_err(WorkspaceLockError::UnsafePath)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_directory_owner(metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid reads the effective user ID and has no preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != effective_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "workspace directory is not owned by the effective user",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_directory_owner(_metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
@@ -163,6 +184,8 @@ fn set_private_dir_permissions(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -234,6 +257,79 @@ mod tests {
             WorkspaceGuard::acquire(&alias),
             Err(WorkspaceLockError::NonCanonicalWorkspace)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_ordinary_workspace_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = TempDir::new();
+        let canonical = fs::canonicalize(workspace.path()).unwrap();
+        for mode in [0o755, 0o2775] {
+            fs::set_permissions(&canonical, fs::Permissions::from_mode(mode)).unwrap();
+            let guard = WorkspaceGuard::acquire(&canonical).unwrap();
+            assert_eq!(
+                fs::metadata(&canonical).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+            drop(guard);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_foreign_owned_private_directory_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = TempDir::new();
+        let canonical = fs::canonicalize(workspace.path()).unwrap();
+        let private = canonical.join(".conman");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        let original = fs::metadata(&private).unwrap();
+        // SAFETY: geteuid reads the effective user ID and has no preconditions.
+        let foreign = unsafe { libc::geteuid() }.saturating_add(1);
+        let private_c = std::ffi::CString::new(private.as_os_str().as_bytes()).unwrap();
+        // SAFETY: this changes ownership only on the unique disposable test directory.
+        if unsafe { libc::chown(private_c.as_ptr(), foreign, foreign) } == 0 {
+            assert!(matches!(
+                WorkspaceGuard::acquire(&canonical),
+                Err(WorkspaceLockError::UnsafePath(_))
+            ));
+            assert_eq!(
+                fs::metadata(&private).unwrap().permissions().mode() & 0o7777,
+                0o755
+            );
+            // SAFETY: restore ownership of this unique test directory for cleanup.
+            assert_eq!(
+                unsafe { libc::chown(private_c.as_ptr(), original.uid(), original.gid(),) },
+                0
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_foreign_owned_workspace() {
+        let workspace = TempDir::new();
+        let canonical = fs::canonicalize(workspace.path()).unwrap();
+        let original = fs::metadata(&canonical).unwrap();
+        let canonical_c = std::ffi::CString::new(canonical.as_os_str().as_bytes()).unwrap();
+        // SAFETY: geteuid reads the effective user ID and has no preconditions.
+        let foreign = unsafe { libc::geteuid() }.saturating_add(1);
+        // SAFETY: this changes ownership only on the unique disposable test workspace.
+        if unsafe { libc::chown(canonical_c.as_ptr(), foreign, foreign) } == 0 {
+            assert!(matches!(
+                WorkspaceGuard::acquire(&canonical),
+                Err(WorkspaceLockError::UnsafePath(_))
+            ));
+            // SAFETY: restore ownership of this unique test workspace for cleanup.
+            assert_eq!(
+                unsafe { libc::chown(canonical_c.as_ptr(), original.uid(), original.gid(),) },
+                0
+            );
+        }
     }
 
     #[cfg(unix)]

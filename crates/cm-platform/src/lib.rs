@@ -23,6 +23,8 @@ pub mod console;
 mod error;
 #[cfg(target_os = "linux")]
 pub mod linux_update;
+#[cfg(target_os = "linux")]
+pub mod private_state;
 mod safe_lock;
 pub mod secure_temp;
 pub mod single_instance;
