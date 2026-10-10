@@ -1186,6 +1186,7 @@ component ConnectionRow inherits Rectangle {
 component CredTreeRow inherits Rectangle {
     in property <CredRow> data;
     in property <bool> reorder-pending: false;
+    in property <bool> credential-delete-supported: false;
     // keyboard-navigation cursor highlight.
     in property <bool> highlighted: false;
     // position within the flattened folder tree, supplied by the `for` loop.
@@ -1409,7 +1410,7 @@ component CredTreeRow inherits Rectangle {
                 clicked => { root.activated(); }
                 hover-changed(h) => { root.edit-cred-hover = h; }
             }
-            delete-cred-btn := IconButton {
+            if data.is-folder || root.credential-delete-supported : delete-cred-btn := IconButton {
                 glyph: "\u{EA81}";
                 size: Theme.icon-btn; glyph-size: Theme.icon-xs;
                 glyph-color: Theme.color-error;
@@ -1453,7 +1454,7 @@ component CredTreeRow inherits Rectangle {
                 activated => { root.move-down(); }
             }
             MenuSeparator {}
-            MenuItem {
+            if data.is-folder || root.credential-delete-supported : MenuItem {
                 title: "Delete";
                 activated => { root.delete-clicked(); }
             }
@@ -2114,6 +2115,11 @@ export component AppWindow inherits Window {
 
     // Shared C1 workspace lifecycle and mutation settlement state.
     in property <bool> workspace-loading: false;
+    // Shared browser UI opts into password-only credential editing. Native
+    // legacy windows leave this false and retain their SSH-key editor.
+    in property <bool> shared-browser-credential-mode: false;
+    in property <bool> workspace-saved-credentials-supported: false;
+    in property <bool> workspace-secret-store-supported: false;
     in property <bool> workspace-writable: false;
     in property <bool> workspace-control-transfer-supported: false;
     in property <bool> workspace-control-request-available: false;
@@ -2747,7 +2753,12 @@ export component AppWindow inherits Window {
                                 enabled: credentials[cred-tree-focus.kb-idx].can-move-down && !root.cred-folder-reorder-pending;
                                 activated => { root.reorder-cred-folder(credentials[cred-tree-focus.kb-idx].id, 1); }
                             }
-                            if cred-tree-focus.kb-idx >= 0 && cred-tree-focus.kb-idx < credentials.length : MenuItem {
+                            if cred-tree-focus.kb-idx >= 0 && cred-tree-focus.kb-idx < credentials.length
+                                && (credentials[cred-tree-focus.kb-idx].is-folder
+                                    || !root.shared-browser-credential-mode
+                                    || (root.workspace-saved-credentials-supported
+                                        && root.workspace-secret-store-supported
+                                        && credentials[cred-tree-focus.kb-idx].kind == "Password")) : MenuItem {
                                 title: "Delete";
                                 activated => {
                                     root.delete-cred-row(
@@ -2791,6 +2802,10 @@ export component AppWindow inherits Window {
                                 for cred[idx] in credentials: cred-row := CredTreeRow {
                                     data: cred;
                                     reorder-pending: root.cred-folder-reorder-pending;
+                                    credential-delete-supported: !root.shared-browser-credential-mode
+                                        || (root.workspace-saved-credentials-supported
+                                            && root.workspace-secret-store-supported
+                                            && cred.kind == "Password");
                                     row-index: idx;
                                     row-count: credentials.length;
                                     highlighted: idx == cred-tree-focus.kb-idx;
@@ -3725,6 +3740,10 @@ export component AppWindow inherits Window {
         cred-editor-dialog := CredEditor {
             form <=> root.cred-form;
             folder-name-list: root.folder-name-list;
+            shared-browser-mode: root.shared-browser-credential-mode;
+            saved-credentials-supported: root.workspace-saved-credentials-supported;
+            secret-store-supported: root.workspace-secret-store-supported;
+            secret-mutations-supported: root.workspace-saved-credentials-supported && root.workspace-secret-store-supported;
             save-pending: root.cred-save-pending;
             mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.cred-save-error;

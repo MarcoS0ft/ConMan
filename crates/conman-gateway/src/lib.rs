@@ -9,6 +9,7 @@ pub mod runtime;
 pub(crate) mod session_registry;
 pub(crate) mod wire_mapping;
 
+mod secret_upload;
 mod streaming;
 
 pub(crate) mod application_bridge;

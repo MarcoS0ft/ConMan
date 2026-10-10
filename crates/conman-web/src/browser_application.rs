@@ -364,6 +364,15 @@ struct MappedCommand {
     session_generation: Option<u64>,
     outcome_for: Option<RequestId>,
     challenge_id: Option<CanonicalUuid>,
+    secret_upload: Option<cm_core::Secret>,
+}
+
+struct PendingSecretUpload {
+    transfer_id: CanonicalUuid,
+    secret: cm_core::Secret,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    created_ms: u64,
 }
 
 struct Shared {
@@ -371,6 +380,8 @@ struct Shared {
     by_wire_id: HashMap<CanonicalUuid, PendingRequest>,
     by_idempotency: HashMap<RequestId, CanonicalUuid>,
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
+    secret_uploads: HashMap<CanonicalUuid, PendingSecretUpload>,
+    secret_store_available: bool,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
@@ -457,6 +468,8 @@ impl BrowserApplication {
                 by_wire_id: HashMap::with_capacity(MAX_PENDING),
                 by_idempotency: HashMap::with_capacity(MAX_PENDING),
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
+                secret_uploads: HashMap::with_capacity(MAX_PENDING),
+                secret_store_available: bootstrap.capabilities.contains(&Capability::SecretStore),
                 session_ids,
                 close_only_session_ids,
                 rdp_session_ids,
@@ -1412,6 +1425,10 @@ impl BrowserApplication {
     }
 
     fn receive_reply(&self, reply: ReplyEnvelope) -> Result<(), WireAdapterError> {
+        self.shared
+            .borrow_mut()
+            .secret_uploads
+            .remove(&reply.request_id);
         reply
             .validate()
             .map_err(|_| WireAdapterError::InvalidControlMessage)?;
@@ -1678,6 +1695,29 @@ impl BrowserApplication {
                     ))
             {
                 return Err(WireAdapterError::StaleConnection);
+            }
+        }
+        if let NotificationDto::SecretUploadReady {
+            request_id,
+            transfer_id,
+            kind,
+        } = &envelope.notification
+        {
+            return self.send_secret_upload(
+                request_id.clone(),
+                transfer_id.clone(),
+                *kind,
+                envelope.gateway_epoch.clone(),
+                envelope.lease_generation.0,
+            );
+        }
+        if let NotificationDto::ControlChanged { control } = &envelope.notification {
+            let loses_authority = application_mapping::control(*control)
+                != ApplicationControl::ControlledByThisApplication;
+            let advances_lease =
+                envelope.lease_generation.0 > self.shared.borrow().lease_generation;
+            if loses_authority || advances_lease {
+                self.settle_pending_secret_uploads();
             }
         }
         let mut shared = self.shared.borrow_mut();
@@ -1983,10 +2023,169 @@ impl BrowserApplication {
                     .enqueue_notification(AppNotification::ApplicationFailure { reason });
                 shared.closed = true;
             }
+            NotificationDto::SecretUploadReady { .. } => unreachable!("handled above"),
             // Surface and clipboard records have no browser-owned consumer yet.
             _ => return Err(WireAdapterError::UnsupportedNotification),
         }
         Ok(())
+    }
+
+    fn send_secret_upload(
+        &self,
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        kind: TransferKindDto,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> Result<(), WireAdapterError> {
+        let now_ms = self.transport.now_ms();
+        let upload = {
+            let mut shared = self.shared.borrow_mut();
+            let current = kind == TransferKindDto::SecretPassword
+                && self.transport.ready()
+                && shared
+                    .secret_uploads
+                    .get(&request_id)
+                    .is_some_and(|pending| {
+                        pending.transfer_id == transfer_id
+                            && pending.gateway_epoch == gateway_epoch
+                            && pending.lease_generation == lease_generation
+                            && shared.gateway_epoch == gateway_epoch
+                            && shared.lease_generation == lease_generation
+                            && shared.control == ApplicationControl::ControlledByThisApplication
+                            && now_ms.saturating_sub(pending.created_ms)
+                                < cm_web_protocol::PERMIT_TTL_MS
+                            && shared
+                                .by_wire_id
+                                .get(&request_id)
+                                .is_some_and(|request| request.lease_generation == lease_generation)
+                    });
+            if !current {
+                shared.secret_uploads.remove(&request_id);
+                drop(shared);
+                let _ = self
+                    .transfers
+                    .borrow_mut()
+                    .close_connection(self.socket, now_ms);
+                self.transport.close();
+                return Err(WireAdapterError::StaleConnection);
+            }
+            shared
+                .secret_uploads
+                .remove(&request_id)
+                .ok_or(WireAdapterError::UnknownRequest)?
+        };
+        let (bytes, retention) = upload.secret.into_transfer_parts();
+        let payload = cm_web_protocol::TransferPayload::from_secret_parts(bytes, retention);
+        let outbound_permit = TransferPermit {
+            transfer_id: transfer_id.clone(),
+            kind,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::SecretPassword,
+            request_id: Some(request_id),
+            lease_generation,
+            session: None,
+        };
+        let now_ms = self.transport.now_ms();
+        let mut transfers = self.transfers.borrow_mut();
+        if transfers
+            .queue_secret_outbound(self.socket, outbound_permit, payload, now_ms)
+            .is_err()
+        {
+            let _ = transfers.close_connection(self.socket, now_ms);
+            self.transport.close();
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        loop {
+            let record = match transfers.prepare_outbound_record(
+                self.socket,
+                transfer_id.clone(),
+                self.transport.now_ms(),
+            ) {
+                Ok(record) => record,
+                Err(cm_web_protocol::TransferError::NotReady) => break,
+                Err(_) => {
+                    let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                    self.transport.close();
+                    return Err(WireAdapterError::InvalidTransfer);
+                }
+            };
+            if !self
+                .transport
+                .send_binary(transfers.outbound_record_bytes(&record))
+            {
+                let _ = transfers.outbound_record_failed(record, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+            if transfers
+                .outbound_record_sent(record, self.transport.now_ms())
+                .is_err()
+            {
+                let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expire_secret_uploads(&self, now_ms: u64) {
+        let expired = {
+            let shared = self.shared.borrow();
+            shared
+                .secret_uploads
+                .iter()
+                .filter_map(|(wire_id, pending)| {
+                    (now_ms.saturating_sub(pending.created_ms) >= cm_web_protocol::PERMIT_TTL_MS)
+                        .then(|| {
+                            shared
+                                .by_wire_id
+                                .get(wire_id)
+                                .map(|request| request.local_id)
+                        })
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+        };
+        self.settle_secret_requests(expired);
+    }
+
+    fn settle_pending_secret_uploads(&self) {
+        let requests = {
+            let shared = self.shared.borrow();
+            shared
+                .secret_uploads
+                .keys()
+                .filter_map(|wire_id| {
+                    shared
+                        .by_wire_id
+                        .get(wire_id)
+                        .map(|request| request.local_id)
+                })
+                .collect::<Vec<_>>()
+        };
+        self.settle_secret_requests(requests);
+    }
+
+    fn settle_secret_requests(&self, requests: Vec<RequestId>) {
+        for id in requests {
+            let idempotency_owner = self
+                .shared
+                .borrow()
+                .by_wire_id
+                .values()
+                .find(|pending| pending.local_id == id)
+                .and_then(|pending| pending.outcome_for);
+            self.finish_request(id, Err(AppError::TransportUncertain { request_id: id }));
+            // This path is terminal: a later readiness notification or reply
+            // cannot safely resume the mutation under the old authority.
+            let mut shared = self.shared.borrow_mut();
+            shared.by_idempotency.remove(&id);
+            if let Some(owner) = idempotency_owner {
+                shared.by_idempotency.remove(&owner);
+            }
+        }
     }
 
     fn finish_request(&self, id: RequestId, result: Result<AppResult, AppError>) {
@@ -1995,7 +2194,10 @@ impl BrowserApplication {
             .by_wire_id
             .iter()
             .find_map(|(wire_id, pending)| (pending.local_id == id).then_some(wire_id.clone()))
-            .and_then(|wire_id| shared.by_wire_id.remove(&wire_id));
+            .and_then(|wire_id| {
+                shared.secret_uploads.remove(&wire_id);
+                shared.by_wire_id.remove(&wire_id)
+            });
         if let Some(pending) = completed {
             let uncertain = matches!(&result, Err(AppError::TransportUncertain { .. }));
             let in_progress = matches!(
@@ -2036,6 +2238,7 @@ impl BrowserApplication {
             rdp_session_ids,
             challenge_ids,
             control,
+            secret_store_available,
         ) = {
             let shared = self.shared.borrow();
             (
@@ -2048,6 +2251,7 @@ impl BrowserApplication {
                 shared.rdp_session_ids.clone(),
                 shared.challenge_ids.clone(),
                 shared.control,
+                shared.secret_store_available,
             )
         };
         if let AppCommand::SessionInput {
@@ -2088,6 +2292,26 @@ impl BrowserApplication {
         } else {
             None
         };
+        let secret_transfer_id = if command_replaces_password(&command) {
+            if !secret_store_available {
+                self.finish_request(
+                    id,
+                    Err(AppError::CapabilityUnavailable {
+                        capability: Capability::SecretStore,
+                    }),
+                );
+                return;
+            }
+            match self.transport.random_uuid() {
+                Some(value) => Some(value),
+                None => {
+                    self.finish_request(id, Err(AppError::ResourceLimit));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let MappedCommand {
             command,
             expected_revision,
@@ -2095,7 +2319,14 @@ impl BrowserApplication {
             session_generation,
             outcome_for,
             challenge_id: mapped_challenge_id,
-        } = match wire_command(command, &original_idempotency, &session_ids, &challenge_ids) {
+            secret_upload,
+        } = match wire_command(
+            command,
+            &original_idempotency,
+            &session_ids,
+            &challenge_ids,
+            secret_transfer_id.clone(),
+        ) {
             Ok(mapped) => mapped,
             Err(error) => {
                 self.finish_request(id, Err(error));
@@ -2140,7 +2371,7 @@ impl BrowserApplication {
             return;
         }
         self.shared.borrow_mut().by_wire_id.insert(
-            wire_id,
+            wire_id.clone(),
             PendingRequest {
                 local_id: id,
                 kind: if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
@@ -2157,6 +2388,18 @@ impl BrowserApplication {
                 lease_generation: lease,
             },
         );
+        if let Some(secret) = secret_upload {
+            self.shared.borrow_mut().secret_uploads.insert(
+                wire_id.clone(),
+                PendingSecretUpload {
+                    transfer_id: secret_transfer_id.expect("password replace has transfer ID"),
+                    secret,
+                    gateway_epoch: envelope.gateway_epoch.clone(),
+                    lease_generation: lease,
+                    created_ms: self.transport.now_ms(),
+                },
+            );
+        }
         if let Some(key) = idempotency_id {
             self.shared.borrow_mut().by_idempotency.insert(id, key);
         }
@@ -2260,6 +2503,7 @@ fn wire_command(
     outcomes: &HashMap<RequestId, CanonicalUuid>,
     session_ids: &HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     challenge_ids: &HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
+    secret_transfer_id: Option<CanonicalUuid>,
 ) -> Result<MappedCommand, AppError> {
     let mut session_id = None;
     let mut session_generation = None;
@@ -2285,6 +2529,7 @@ fn wire_command(
             session_generation: None,
             outcome_for: None,
             challenge_id: None,
+            secret_upload: None,
         }),
         AppCommand::RequestControl => Ok(MappedCommand {
             command: CommandDto::RequestControl {},
@@ -2293,6 +2538,7 @@ fn wire_command(
             session_generation: None,
             outcome_for: None,
             challenge_id: None,
+            secret_upload: None,
         }),
         AppCommand::QueryOutcome {
             original_request_id,
@@ -2308,18 +2554,21 @@ fn wire_command(
                 session_generation: None,
                 outcome_for: Some(original_request_id),
                 challenge_id: None,
+                secret_upload: None,
             })
         }
-        AppCommand::Mutate { meta, operation } => Ok(MappedCommand {
-            command: CommandDto::Mutate {
-                operation: mutation_to_wire(operation)?,
-            },
-            expected_revision: Some(DecimalU64(meta.expected_revision.0)),
-            session_id: None,
-            session_generation: None,
-            outcome_for: None,
-            challenge_id: None,
-        }),
+        AppCommand::Mutate { meta, operation } => {
+            let (operation, secret) = mutation_to_wire(operation, secret_transfer_id)?;
+            Ok(MappedCommand {
+                command: CommandDto::Mutate { operation },
+                expected_revision: Some(DecimalU64(meta.expected_revision.0)),
+                session_id: None,
+                session_generation: None,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: secret,
+            })
+        }
         AppCommand::OpenSession { target, size } => {
             use cm_core::SessionTarget as T;
             let target = match target {
@@ -2345,6 +2594,7 @@ fn wire_command(
                 session_generation: None,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::CloseSession {
@@ -2359,6 +2609,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::DetachSession {
@@ -2373,6 +2624,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::AttachSession {
@@ -2387,6 +2639,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::ResizeSession {
@@ -2403,6 +2656,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::SetViewport {
@@ -2418,6 +2672,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
         AppCommand::RespondChallenge {
@@ -2463,6 +2718,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: Some(wire_challenge),
+                secret_upload: None,
             })
         }
         AppCommand::Bootstrap => Err(AppError::ServiceStopping),
@@ -2616,6 +2872,7 @@ fn wire_command(
                 session_generation,
                 outcome_for: None,
                 challenge_id: None,
+                secret_upload: None,
             })
         }
     }
@@ -2681,8 +2938,12 @@ fn allocate_session_id(shared: &mut Shared) -> Result<SessionId, WireAdapterErro
     Ok(SessionId(id))
 }
 
-fn mutation_to_wire(operation: WorkspaceMutation) -> Result<WorkspaceMutationDto, AppError> {
-    Ok(match operation {
+fn mutation_to_wire(
+    operation: WorkspaceMutation,
+    secret_transfer_id: Option<CanonicalUuid>,
+) -> Result<(WorkspaceMutationDto, Option<cm_core::Secret>), AppError> {
+    let mut secret_owner = None;
+    let operation = match operation {
         WorkspaceMutation::UpsertConnection {
             value,
             secret_intent,
@@ -2739,24 +3000,38 @@ fn mutation_to_wire(operation: WorkspaceMutation) -> Result<WorkspaceMutationDto
         WorkspaceMutation::UpsertCredential {
             value,
             secret_intent,
-        } => WorkspaceMutationDto::UpsertCredential {
-            value: CredentialDto {
-                id: DecimalI64(value.id.get()),
-                name: value.name,
-                kind: match value.kind {
-                    cm_core::CredentialKind::Password => {
-                        cm_web_protocol::CredentialKindDto::Password
-                    }
-                    cm_core::CredentialKind::SshKey => cm_web_protocol::CredentialKindDto::SshKey,
-                    cm_core::CredentialKind::SshKeyWithPassphrase => {
-                        cm_web_protocol::CredentialKindDto::SshKeyWithPassphrase
-                    }
+        } => {
+            if matches!(&secret_intent.password, cm_core::SecretChange::Replace(_))
+                && value.kind != cm_core::CredentialKind::Password
+            {
+                return Err(AppError::CapabilityUnavailable {
+                    capability: Capability::SecretStore,
+                });
+            }
+            let (secret_intent, owner) =
+                credential_secret_to_wire(secret_intent, secret_transfer_id.clone())?;
+            secret_owner = owner;
+            WorkspaceMutationDto::UpsertCredential {
+                value: CredentialDto {
+                    id: DecimalI64(value.id.get()),
+                    name: value.name,
+                    kind: match value.kind {
+                        cm_core::CredentialKind::Password => {
+                            cm_web_protocol::CredentialKindDto::Password
+                        }
+                        cm_core::CredentialKind::SshKey => {
+                            cm_web_protocol::CredentialKindDto::SshKey
+                        }
+                        cm_core::CredentialKind::SshKeyWithPassphrase => {
+                            cm_web_protocol::CredentialKindDto::SshKeyWithPassphrase
+                        }
+                    },
+                    folder_id: RequiredNullable(value.folder_id.map(|id| DecimalI64(id.get()))),
+                    username: RequiredNullable(value.username),
                 },
-                folder_id: RequiredNullable(value.folder_id.map(|id| DecimalI64(id.get()))),
-                username: RequiredNullable(value.username),
-            },
-            secret_intent: credential_secret_to_wire(secret_intent)?,
-        },
+                secret_intent,
+            }
+        }
         WorkspaceMutation::DeleteCredential { id } => WorkspaceMutationDto::DeleteCredential {
             id: DecimalI64(id.get()),
         },
@@ -2792,12 +3067,47 @@ fn mutation_to_wire(operation: WorkspaceMutation) -> Result<WorkspaceMutationDto
                 capability: Capability::Import,
             });
         }
-    })
+    };
+    Ok((operation, secret_owner))
+}
+
+fn command_replaces_password(command: &AppCommand) -> bool {
+    matches!(
+        command,
+        AppCommand::Mutate {
+            operation: WorkspaceMutation::UpsertCredential {
+                secret_intent: cm_core::CredentialSecretIntent {
+                    password: cm_core::SecretChange::Replace(_),
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    )
 }
 
 fn credential_secret_to_wire(
     intent: cm_core::CredentialSecretIntent,
-) -> Result<CredentialSecretIntentDto, AppError> {
+    transfer_id: Option<CanonicalUuid>,
+) -> Result<(CredentialSecretIntentDto, Option<cm_core::Secret>), AppError> {
+    let (password, owner) = match intent.password {
+        cm_core::SecretChange::Keep => (SecretChangeDto::Keep {}, None),
+        cm_core::SecretChange::Clear => (SecretChangeDto::Clear {}, None),
+        cm_core::SecretChange::Replace(secret) => {
+            if secret.expose().len() > 64 * 1024 {
+                return Err(AppError::ResourceLimit);
+            }
+            (
+                SecretChangeDto::Replace {
+                    transfer_id: transfer_id.ok_or(AppError::CapabilityUnavailable {
+                        capability: Capability::SecretStore,
+                    })?,
+                },
+                Some(secret),
+            )
+        }
+    };
     let convert = |value| match value {
         cm_core::SecretChange::Keep => Ok(SecretChangeDto::Keep {}),
         cm_core::SecretChange::Clear => Ok(SecretChangeDto::Clear {}),
@@ -2805,11 +3115,14 @@ fn credential_secret_to_wire(
             capability: Capability::SecretStore,
         }),
     };
-    Ok(CredentialSecretIntentDto {
-        password: convert(intent.password)?,
-        ssh_key: convert(intent.ssh_key)?,
-        ssh_passphrase: convert(intent.ssh_passphrase)?,
-    })
+    Ok((
+        CredentialSecretIntentDto {
+            password,
+            ssh_key: convert(intent.ssh_key)?,
+            ssh_passphrase: convert(intent.ssh_passphrase)?,
+        },
+        owner,
+    ))
 }
 
 fn mutation_result(source: MutationResultDto) -> Result<MutationResult, WireAdapterError> {
@@ -3036,19 +3349,19 @@ mod tests {
 
     use cm_core::application::{
         AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
-        ApplicationMailbox, RequestId, WorkspaceRevision,
+        ApplicationMailbox, RequestId, WorkspaceMutation, WorkspaceRevision,
     };
     use cm_core::{FrameUpdate, RdpInputEvent, StreamStagingBudget};
     use cm_ui::{RdpPresentationObserver, TerminalPresentationObserver};
     use cm_web_protocol::{
         BinaryRecordHeader, BinaryRecordType, CanonicalUuid, ChallengeDto as WireChallenge,
         ChallengeKindDto as WireChallengeKind, ChallengeResponseDto, CommandDto, CommandEnvelope,
-        CredentialRefDto, DecimalI64, DecimalU64, ErrorDetailsDto, ErrorDto, NotificationDto,
-        NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto, ReplyEnvelope, RequiredNullable,
-        ResultDto, RetryHint, SecretOwnerDto, SecretPurposeDto, TransferConsumer,
-        TransferDirection, TransferEndpoint, TransferKindDto, TransferPermit, TransferProgress,
-        TransferRegistry, TransferSocketContext, WireErrorCode, encode_binary_record_header,
-        parse_binary_record,
+        CredentialRefDto, CredentialSecretIntentDto, DecimalI64, DecimalU64, ErrorDetailsDto,
+        ErrorDto, NotificationDto, NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto,
+        ReplyEnvelope, RequiredNullable, ResultDto, RetryHint, SecretChangeDto, SecretOwnerDto,
+        SecretPurposeDto, TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto,
+        TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
+        WorkspaceMutationDto, encode_binary_record_header, parse_binary_record,
     };
 
     use super::{
@@ -3206,6 +3519,7 @@ mod tests {
             &outcomes,
             &HashMap::new(),
             &HashMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -3341,6 +3655,7 @@ mod tests {
             &HashMap::new(),
             &sessions,
             &HashMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -3361,6 +3676,7 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
+                None
             ),
             Err(AppError::StaleSession)
         ));
@@ -3373,6 +3689,7 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
+                None
             ),
             Err(AppError::StaleSession)
         ));
@@ -3505,6 +3822,7 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
+                None,
             )
             .unwrap()
         };
@@ -3639,6 +3957,7 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
+                None,
             )
         };
         assert!(matches!(
@@ -3750,6 +4069,7 @@ mod tests {
             &HashMap::new(),
             &sessions,
             &challenges,
+            None,
         )
         .unwrap();
         assert_eq!(mapped.session_id, Some(wire_session));
@@ -3768,6 +4088,7 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &challenges,
+                None
             ),
             Err(AppError::StaleSession)
         ));
@@ -3893,6 +4214,303 @@ mod tests {
             socket,
             budget,
         }
+    }
+
+    fn password_replace_command(secret: &str) -> AppCommand {
+        AppCommand::Mutate {
+            meta: cm_core::application::MutationMeta {
+                expected_revision: WorkspaceRevision(0),
+            },
+            operation: WorkspaceMutation::UpsertCredential {
+                value: cm_core::Credential {
+                    id: cm_core::CredentialId::new(9),
+                    name: "primary".to_owned(),
+                    kind: cm_core::CredentialKind::Password,
+                    folder_id: None,
+                    username: Some("operator".to_owned()),
+                },
+                secret_intent: cm_core::CredentialSecretIntent {
+                    password: cm_core::SecretChange::Replace(cm_core::Secret::from_string(
+                        secret.to_owned(),
+                    )),
+                    ssh_key: cm_core::SecretChange::Keep,
+                    ssh_passphrase: cm_core::SecretChange::Keep,
+                },
+            },
+        }
+    }
+
+    fn enable_secret_mutations(fixture: &TestApplication) {
+        let mut shared = fixture.app.shared.borrow_mut();
+        shared.secret_store_available = true;
+        shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+    }
+
+    fn start_password_replace(fixture: &TestApplication, secret: &str) -> CommandEnvelope {
+        enable_secret_mutations(fixture);
+        fixture
+            .app
+            .submit(password_replace_command(secret))
+            .unwrap();
+        let sent = fixture.transport.sent_text.borrow();
+        serde_json::from_slice(sent.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn password_replace_waits_for_exact_ready_and_sends_one_secret_transfer() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let secret = "browser-secret-marker";
+        let command = start_password_replace(&fixture, secret);
+        let sent_text = fixture.transport.sent_text.borrow();
+        let json = std::str::from_utf8(sent_text.last().unwrap()).unwrap();
+        assert!(!json.contains(secret));
+        drop(sent_text);
+        let transfer_id = match command.command {
+            CommandDto::Mutate {
+                operation:
+                    WorkspaceMutationDto::UpsertCredential {
+                        secret_intent:
+                            CredentialSecretIntentDto {
+                                password: SecretChangeDto::Replace { transfer_id },
+                                ..
+                            },
+                        ..
+                    },
+            } => transfer_id,
+            _ => panic!("expected password replacement mutation"),
+        };
+        assert_eq!(fixture.app.shared.borrow().secret_uploads.len(), 1);
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 0);
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch,
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::SecretUploadReady {
+                    request_id: command.request_id.clone(),
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::SecretPassword,
+                },
+            })
+            .unwrap();
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 1);
+        let sent = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        );
+        let parsed =
+            cm_web_protocol::parse_binary_record(&sent[0], TransferDirection::BrowserToGateway)
+                .unwrap();
+        assert_eq!(parsed.header.transfer_id, transfer_id);
+        assert_eq!(parsed.header.kind, TransferKindDto::SecretPassword);
+        drop(sent);
+        let acknowledgement = BinaryRecordHeader {
+            kind: TransferKindDto::SecretPassword,
+            record_type: BinaryRecordType::Ack,
+            record_seq: 0,
+            gateway_epoch: command.gateway_epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let mut acknowledgement =
+            encode_binary_record_header(&acknowledgement, &[], TransferDirection::GatewayToBrowser)
+                .unwrap()
+                .to_vec();
+        assert_eq!(
+            fixture.transfers.borrow_mut().receive_binary(
+                fixture.socket,
+                TransferDirection::GatewayToBrowser,
+                &mut acknowledgement,
+                1,
+            ),
+            Ok(TransferProgress::Acknowledged)
+        );
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 0);
+        assert!(
+            fixture
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: command.gateway_epoch,
+                    lease_generation: command.lease_generation,
+                    notification: NotificationDto::SecretUploadReady {
+                        request_id: command.request_id,
+                        transfer_id,
+                        kind: TransferKindDto::SecretPassword,
+                    },
+                })
+                .is_err()
+        );
+        assert_eq!(fixture.transport.sent_binary.borrow().len(), 1);
+    }
+
+    #[test]
+    fn wrong_ready_rejection_expiry_and_authority_change_never_send_secret() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let command = start_password_replace(&fixture, "do-not-send");
+        let transfer_id = fixture
+            .app
+            .shared
+            .borrow()
+            .secret_uploads
+            .get(&command.request_id)
+            .unwrap()
+            .transfer_id
+            .clone();
+        let wrong: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        assert!(
+            fixture
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: epoch.clone(),
+                    lease_generation: DecimalU64(3),
+                    notification: NotificationDto::SecretUploadReady {
+                        request_id: command.request_id.clone(),
+                        transfer_id: wrong,
+                        kind: TransferKindDto::SecretPassword,
+                    },
+                })
+                .is_err()
+        );
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+
+        let rejected = test_application(idempotency_id(), epoch.clone());
+        let failed = start_password_replace(&rejected, "rejected-secret");
+        rejected
+            .app
+            .receive_reply(ReplyEnvelope {
+                request_id: failed.request_id,
+                gateway_epoch: failed.gateway_epoch,
+                lease_generation: failed.lease_generation,
+                result: RequiredNullable(None),
+                error: RequiredNullable(Some(ErrorDto {
+                    code: cm_web_protocol::WireErrorCode::SecretStoreUnavailable,
+                    message: "unavailable".into(),
+                    retry: cm_web_protocol::RetryHint::Never,
+                    details: RequiredNullable(None),
+                })),
+            })
+            .unwrap();
+        assert!(rejected.app.shared.borrow().secret_uploads.is_empty());
+        assert!(rejected.transport.sent_binary.borrow().is_empty());
+
+        let expired = test_application(idempotency_id(), epoch.clone());
+        let _ = start_password_replace(&expired, "expired-secret");
+        expired
+            .app
+            .expire_secret_uploads(cm_web_protocol::PERMIT_TTL_MS);
+        assert!(expired.app.shared.borrow().secret_uploads.is_empty());
+        assert!(expired.app.shared.borrow().by_wire_id.is_empty());
+        assert!(expired.app.shared.borrow().by_idempotency.is_empty());
+        assert!(expired.transport.sent_binary.borrow().is_empty());
+        assert!(matches!(
+            expired.app.try_recv(),
+            Some(AppEvent::Completed {
+                result: Err(AppError::TransportUncertain { .. }),
+                ..
+            })
+        ));
+        assert!(expired.app.try_recv().is_none());
+
+        let changed = test_application(idempotency_id(), epoch.clone());
+        let changed_command = start_password_replace(&changed, "authority-secret");
+        changed
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(4),
+                notification: NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::Available,
+                },
+            })
+            .unwrap();
+        assert!(changed.app.shared.borrow().secret_uploads.is_empty());
+        assert!(changed.app.shared.borrow().by_wire_id.is_empty());
+        assert!(changed.app.shared.borrow().by_idempotency.is_empty());
+        assert!(matches!(
+            changed.app.try_recv(),
+            Some(AppEvent::Completed {
+                result: Err(AppError::TransportUncertain { .. }),
+                ..
+            })
+        ));
+        assert!(
+            changed
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: changed_command.gateway_epoch,
+                    lease_generation: DecimalU64(4),
+                    notification: NotificationDto::SecretUploadReady {
+                        request_id: changed_command.request_id,
+                        transfer_id,
+                        kind: TransferKindDto::SecretPassword,
+                    },
+                })
+                .is_err()
+        );
+        assert!(changed.transport.sent_binary.borrow().is_empty());
+        assert!(matches!(
+            changed.app.try_recv(),
+            Some(AppEvent::Notification(AppNotification::ControlChanged {
+                control: cm_core::application::ApplicationControl::Available,
+            }))
+        ));
+        assert!(changed.app.try_recv().is_none());
+    }
+
+    #[test]
+    fn secret_store_capability_gate_precedes_json_and_transfer_creation() {
+        let fixture = test_application(idempotency_id(), idempotency_id());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ControlledByThisApplication;
+        fixture
+            .app
+            .submit(password_replace_command("gated-secret"))
+            .unwrap();
+        assert!(fixture.transport.sent_text.borrow().is_empty());
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                result: Err(AppError::CapabilityUnavailable {
+                    capability: cm_core::application::Capability::SecretStore,
+                }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn credential_keep_and_clear_intents_remain_metadata_only() {
+        let (intent, owner) = super::credential_secret_to_wire(
+            cm_core::CredentialSecretIntent {
+                password: cm_core::SecretChange::Keep,
+                ssh_key: cm_core::SecretChange::Clear,
+                ssh_passphrase: cm_core::SecretChange::Keep,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            intent,
+            CredentialSecretIntentDto {
+                password: SecretChangeDto::Keep {},
+                ssh_key: SecretChangeDto::Clear {},
+                ssh_passphrase: SecretChangeDto::Keep {},
+            }
+        );
+        assert!(owner.is_none());
     }
 
     #[test]

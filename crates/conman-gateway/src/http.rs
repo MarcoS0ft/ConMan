@@ -43,12 +43,12 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     application_bridge::{
-        AdmissionError, BridgeSender, DispatchFailure, DispatchGuard, MutationAdmission,
-        RdpFrameStreamRegistry, RequestOwnerKey,
+        AdmissionError, BridgeSender, BridgeSubmission, DispatchFailure, DispatchGuard,
+        MutationAdmission, RdpFrameStreamRegistry, RequestOwnerKey, ReservedMutation,
     },
     assets::VerifiedPackage,
     auth::{
@@ -884,6 +884,8 @@ async fn websocket_session(
     }
     let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
         HashMap::with_capacity(8);
+    let mut secret_uploads: HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload> =
+        HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
     let mut terminal_send_order = VecDeque::with_capacity(8);
     let mut rdp_transfers: HashMap<CanonicalUuid, PendingRdpTransfer> = HashMap::with_capacity(1);
     let mut rdp_send_order = VecDeque::with_capacity(1);
@@ -908,6 +910,28 @@ async fn websocket_session(
                 let changed_generation = *lease_changes.borrow();
                 if changed_generation == lease_generation {
                     continue;
+                }
+                if !secret_uploads.is_empty() {
+                    // A pending password upload was authorized for the exact
+                    // old lease. Tear it down with its socket and reservation.
+                    for upload in secret_uploads.values() {
+                        if !send_wire_reply(
+                            &mut socket,
+                            &upload.envelope.request_id,
+                            &state.gateway_epoch,
+                            upload.lease_generation,
+                            None,
+                            Some(wire_error(
+                                WireErrorCode::LeaseRevoked,
+                                "request authority is no longer valid",
+                            )),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    break;
                 }
                 let (current_generation, control_state) = authority.current_context();
                 if current_generation != changed_generation
@@ -976,22 +1000,53 @@ async fn websocket_session(
                     transfer_socket,
                     &mut rdp_transfers,
                     &mut rdp_send_order,
+                    &mut secret_uploads,
                     text.as_bytes(),
                 ).await {
                             break;
                         }
                     }
                     Message::Binary(bytes) => {
-                        let mut bytes = bytes.to_vec();
+                        // Reuse the received allocation when Bytes is uniquely
+                        // owned; otherwise one bounded copy gives the parser
+                        // its mutable record buffer. Always wipe that owned
+                        // buffer after the transfer registry has copied DATA.
+                        let mut bytes = match bytes.try_into_mut() {
+                            Ok(bytes) => bytes,
+                            Err(shared) => Bytes::copy_from_slice(&shared)
+                                .try_into_mut()
+                                .expect("fresh WebSocket record allocation is unique"),
+                        };
                         let parsed = parse_binary_record(&bytes, TransferDirection::BrowserToGateway)
                             .ok()
-                            .map(|record| (record.header.transfer_id, record.header.record_type));
+                            .map(|record| (record.header.transfer_id, record.header.record_type, record.header.kind));
                         let outcome = state.transfers.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .receive_binary(transfer_socket, TransferDirection::BrowserToGateway, &mut bytes, monotonic_ms());
+                        bytes.as_mut().zeroize();
                         match outcome {
+                            Ok(TransferProgress::AcceptedChunk { .. }) => {
+                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, TransferKindDto::SecretPassword)) = parsed else { break; };
+                                if !secret_uploads.contains_key(&transfer_id) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Ok(TransferProgress::AckRequired) => {
+                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, TransferKindDto::SecretPassword)) = parsed else { break; };
+                                if !handle_secret_upload_data(
+                                    &mut socket,
+                                    &state,
+                                    &authority,
+                                    transfer_socket,
+                                    &mut secret_uploads,
+                                    transfer_id,
+                                ).await {
+                                    break;
+                                }
+                            }
                             Ok(TransferProgress::Acknowledged) => {
-                                let Some((transfer_id, BinaryRecordType::Ack)) = parsed else { break; };
+                                let Some((transfer_id, BinaryRecordType::Ack, _)) = parsed else { break; };
                                 if let Some(pending) = rdp_transfers.remove(&transfer_id) {
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
                                         break;
@@ -1037,7 +1092,23 @@ async fn websocket_session(
                                 let _ = terminal.unregister(&pending.key);
                             }
                             Ok(TransferProgress::Cancelled) => {
-                                let Some((transfer_id, BinaryRecordType::Cancel)) = parsed else { break; };
+                                let Some((transfer_id, BinaryRecordType::Cancel, _)) = parsed else { break; };
+                                if let Some(pending) = secret_uploads.remove(&transfer_id) {
+                                    if !send_wire_reply(
+                                        &mut socket,
+                                        &pending.envelope.request_id,
+                                        &state.gateway_epoch,
+                                        pending.lease_generation,
+                                        None,
+                                        Some(wire_error(
+                                            WireErrorCode::InvalidRequest,
+                                            "secret upload was cancelled",
+                                        )),
+                                    ).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(pending) = rdp_transfers.remove(&transfer_id) {
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
                                         break;
@@ -1098,6 +1169,7 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
+                    &mut secret_uploads,
                 ).await {
                     break;
                 }
@@ -1126,6 +1198,7 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
+                    &mut secret_uploads,
                 ).await {
                     break;
                 }
@@ -1258,6 +1331,7 @@ async fn handle_command_text(
     transfer_socket: cm_web_protocol::TransferSocketId,
     rdp_transfers: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
     rdp_send_order: &mut VecDeque<CanonicalUuid>,
+    secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
     input: &[u8],
 ) -> bool {
     if input.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
@@ -1297,6 +1371,33 @@ async fn handle_command_text(
             lease_generation,
             None,
             Some(error),
+        )
+        .await;
+    }
+    if crate::secret_upload::password_transfer_id(&envelope).is_some() {
+        return start_secret_upload(
+            socket,
+            state,
+            authority,
+            authenticated_socket,
+            transfer_socket,
+            secret_uploads,
+            envelope,
+            lease_generation,
+        )
+        .await;
+    }
+    if crate::secret_upload::is_inline_password_upload(&envelope) {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::CapabilityUnavailable,
+                "inline secrets are unsupported",
+            )),
         )
         .await;
     }
@@ -1899,6 +2000,588 @@ async fn handle_command_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn start_secret_upload(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    envelope: CommandEnvelope,
+    lease_generation: u64,
+) -> bool {
+    let request_id = envelope.request_id.clone();
+    if !crate::secret_upload::can_admit_pending(pending.len()) {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::ResourceLimit,
+                "too many pending uploads",
+            )),
+        )
+        .await;
+    }
+    let Some(transfer_id) = crate::secret_upload::password_transfer_id(&envelope) else {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "invalid secret upload request",
+            )),
+        )
+        .await;
+    };
+    if pending.contains_key(&transfer_id) {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "transfer is already pending",
+            )),
+        )
+        .await;
+    }
+    let (Some(idempotency_id), Some(_expected_revision)) = (
+        envelope.idempotency_id.0.as_ref(),
+        envelope.expected_revision.0.as_ref(),
+    ) else {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "invalid mutation request",
+            )),
+        )
+        .await;
+    };
+    let descriptor = match serde_json::to_vec(&(&envelope.command, &envelope.expected_revision)) {
+        Ok(value) => Sha256::digest(value).into(),
+        Err(_) => return false,
+    };
+    let key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        lease_generation,
+        request_id.0,
+    );
+    let dispatch_guard = external_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: None,
+    });
+    let admission = match state.bridge.try_reserve_mutation(
+        key,
+        MutationAdmission {
+            auth_session: authority.auth_session_id.as_uuid(),
+            idempotency_id: idempotency_id.0,
+            descriptor,
+            now_ms: monotonic_ms(),
+            dispatch_guard: dispatch_guard.clone(),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let code = admission_error_code(error);
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(code, "secret mutation could not be admitted")),
+            )
+            .await;
+        }
+    };
+    let reservation = match admission {
+        ReservedMutation::Reserved(value) => *value,
+        // An earlier request with this idempotency tuple owns the operation.
+        // This request has no upload permit, so terminate it instead of
+        // leaving its browser waiter open.
+        ReservedMutation::InFlight => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(in_flight_secret_mutation_error()),
+            )
+            .await;
+        }
+        ReservedMutation::Existing(original_request_id) => {
+            let submission = match state.bridge.try_admit_guarded(
+                key,
+                AppCommand::QueryOutcome {
+                    original_request_id,
+                },
+                dispatch_guard,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    return send_wire_reply(
+                        socket,
+                        &request_id,
+                        &state.gateway_epoch,
+                        lease_generation,
+                        None,
+                        Some(wire_error(
+                            admission_error_code(error),
+                            "mutation outcome could not be queried",
+                        )),
+                    )
+                    .await;
+                }
+            };
+            return send_mutation_submission(socket, state, authority, request_id, submission)
+                .await;
+        }
+    };
+    if let Err(failure) = reservation.validate_authority() {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                dispatch_failure_code(failure),
+                "request authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+    let pending_upload = match crate::secret_upload::PendingSecretUpload::new(
+        envelope,
+        lease_generation,
+        Instant::now(),
+        reservation,
+    ) {
+        Some(value) => value,
+        None => return false,
+    };
+    let permit = pending_upload.permit();
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .register_permit(transfer_socket, permit, monotonic_ms())
+        .is_err()
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::ResourceLimit,
+                "secret upload is unavailable",
+            )),
+        )
+        .await;
+    }
+    let ready = crate::wire_mapping::map_secret_upload_ready(
+        pending_upload.envelope.request_id.clone(),
+        transfer_id.clone(),
+    );
+    let Some(notification) = ready else {
+        return false;
+    };
+    let envelope = NotificationEnvelope {
+        gateway_epoch: state.gateway_epoch.clone(),
+        lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+        notification,
+    };
+    let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    if send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    pending.insert(transfer_id, pending_upload);
+    true
+}
+
+fn admission_error_code(error: AdmissionError) -> WireErrorCode {
+    match error {
+        AdmissionError::WrongEpoch => WireErrorCode::StaleEpoch,
+        AdmissionError::WrongRequestKind | AdmissionError::IdempotencyConflict => {
+            WireErrorCode::InvalidRequest
+        }
+        AdmissionError::Duplicate | AdmissionError::Capacity => WireErrorCode::RateLimited,
+        AdmissionError::ResourceLimit => WireErrorCode::ResourceLimit,
+        AdmissionError::Closed => WireErrorCode::ServiceStopping,
+    }
+}
+
+fn in_flight_secret_mutation_error() -> ErrorDto {
+    wire_error(
+        WireErrorCode::RateLimited,
+        "matching mutation is already in progress",
+    )
+}
+
+fn dispatch_failure_code(failure: DispatchFailure) -> WireErrorCode {
+    match failure {
+        DispatchFailure::Unauthorized => WireErrorCode::Unauthenticated,
+        DispatchFailure::NotController => WireErrorCode::LeaseRevoked,
+        DispatchFailure::StaleSession => WireErrorCode::StaleSession,
+        DispatchFailure::Disconnected => WireErrorCode::ServiceStopping,
+    }
+}
+
+async fn send_mutation_submission(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    request_id: CanonicalUuid,
+    mut submission: BridgeSubmission,
+) -> bool {
+    let _delivery = submission.delivery;
+    let received = tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
+    let Ok(Some(response)) = received else {
+        return false;
+    };
+    let (result, session_wire_id, receipt) = match response.into_completion() {
+        Ok(value) => value,
+        Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                authority.current_context().0,
+                None,
+                Some(wire_error(
+                    dispatch_failure_code(failure),
+                    "request authority is no longer valid",
+                )),
+            )
+            .await;
+        }
+        Err(crate::application_bridge::BridgeFailure::Submit(error)) => {
+            let code = match error {
+                cm_core::application::SubmitError::QueueFull => WireErrorCode::RateLimited,
+                cm_core::application::SubmitError::Closed => WireErrorCode::ServiceStopping,
+                cm_core::application::SubmitError::RequestIdsExhausted
+                | cm_core::application::SubmitError::ResourceLimit => WireErrorCode::ResourceLimit,
+            };
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                authority.current_context().0,
+                None,
+                Some(wire_error(code, "application is unavailable")),
+            )
+            .await;
+        }
+    };
+    let result = match *result {
+        Ok(value) => value,
+        Err(error) => {
+            let error = crate::wire_mapping::map_error(error, request_id.clone());
+            let sent = send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                authority.current_context().0,
+                None,
+                Some(error),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+    let transfer_id = match crate::runtime::wire_uuid_from_random() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let (lease_generation, control_state) = authority.current_context();
+    let reply_result: cm_web_protocol::ResultDto = match crate::wire_mapping::map_result(
+        result,
+        crate::wire_mapping::ResultContext {
+            build_id: state.package.build_id().clone(),
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation,
+            control_state,
+            transfer_id: Some(transfer_id),
+            delivery: crate::wire_mapping::ResultDelivery::Reply,
+            session_wire_id,
+            original_request_id: request_id.clone(),
+        },
+    ) {
+        Ok(crate::wire_mapping::MappedResult::Inline(result)) => result,
+        Ok(_) => {
+            let sent = send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::InternalContractError,
+                    "request failed",
+                )),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+        Err(error) => {
+            let error = mapping_error(error, request_id.clone());
+            let sent = send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(error),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+    let sent = send_wire_reply(
+        socket,
+        &request_id,
+        &state.gateway_epoch,
+        lease_generation,
+        Some(reply_result),
+        None,
+    )
+    .await;
+    if sent {
+        receipt.written();
+    }
+    sent
+}
+
+async fn handle_secret_upload_data(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    transfer_id: CanonicalUuid,
+) -> bool {
+    let Some(upload) = pending.remove(&transfer_id) else {
+        return false;
+    };
+    let request_id = upload.envelope.request_id.clone();
+    let current_lease = authority.current_context().0;
+    if current_lease != upload.lease_generation {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::LeaseRevoked,
+                "request authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+
+    let (ack, ack_bytes) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ack = match transfers.prepare_ack(transfer_socket, transfer_id.clone(), monotonic_ms())
+        {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&ack));
+        (ack, bytes)
+    };
+    if send_ws_message(socket, Message::Binary(ack_bytes))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let completed = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transfers.outbound_record_sent(ack, monotonic_ms()).is_err() {
+            return false;
+        }
+        match transfers.acknowledge_received(transfer_socket, transfer_id.clone(), monotonic_ms()) {
+            Ok(value) => value,
+            Err(_) => return false,
+        }
+    };
+    let validated_result = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers.validate_completed(completed, None)
+    };
+    let validated = match validated_result {
+        Ok(value) => value,
+        Err(_) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                upload.lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::LeaseRevoked,
+                    "secret upload authority expired",
+                )),
+            )
+            .await;
+        }
+    };
+    if validated.transfer_id() != &transfer_id
+        || validated.request_id() != Some(&request_id)
+        || validated.kind() != TransferKindDto::SecretPassword
+        || validated.consumer() != TransferConsumer::SecretPassword
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            upload.lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "secret upload does not match request",
+            )),
+        )
+        .await;
+    }
+    let payload = match validated.into_secret_payload() {
+        Ok(value) => value,
+        Err(_) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                upload.lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::LeaseRevoked,
+                    "secret upload authority expired",
+                )),
+            )
+            .await;
+        }
+    };
+    let (bytes, retention) = payload.into_secret_parts();
+    let password = cm_core::Secret::new_with_retention(bytes, retention);
+
+    if let Err(failure) = upload.reservation.validate_authority() {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            upload.lease_generation,
+            None,
+            Some(wire_error(
+                dispatch_failure_code(failure),
+                "request authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+    let (lease_generation, control_state) = authority.current_context();
+    let mapped = match crate::wire_mapping::map_secret_password_command(
+        upload.envelope,
+        crate::wire_mapping::CommandContext {
+            expected_epoch: state.gateway_epoch.clone(),
+            current_lease_generation: lease_generation,
+            control_state,
+            socket_instance: authority.socket_instance,
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            resolved_session: None,
+            challenge_id: None,
+            query_request_id: None,
+        },
+        password,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(mapping_error(error, request_id.clone())),
+            )
+            .await;
+        }
+    };
+    if mapped.envelope.request_id != request_id
+        || mapped.socket_instance != authority.socket_instance
+        || mapped.auth_session_id != authority.auth_session_id.as_uuid()
+    {
+        return false;
+    }
+    let submission = match upload.reservation.submit(mapped.command) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    admission_error_code(error),
+                    "secret mutation could not be admitted",
+                )),
+            )
+            .await;
+        }
+    };
+    send_mutation_submission(socket, state, authority, request_id, submission).await
+}
+
 fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
     matches!(
         command,
@@ -2173,7 +2856,34 @@ async fn service_terminal_tick(
     owner: Option<SessionOwner>,
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
+    secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
 ) -> bool {
+    let expired_secret_ids: Vec<_> = secret_uploads
+        .iter()
+        .filter_map(|(id, upload)| upload.is_expired(Instant::now()).then_some(id.clone()))
+        .collect();
+    if !expired_secret_ids.is_empty() {
+        for id in expired_secret_ids {
+            if let Some(upload) = secret_uploads.remove(&id)
+                && !send_wire_reply(
+                    socket,
+                    &upload.envelope.request_id,
+                    &state.gateway_epoch,
+                    upload.lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "secret upload expired",
+                    )),
+                )
+                .await
+            {
+                return false;
+            }
+        }
+        close_transfer_socket(state, transfer_socket);
+        return false;
+    }
     let Ok(recoveries) =
         expire_socket_transfers(state, transfer_socket, owner, pending, send_order)
     else {
@@ -3299,6 +4009,14 @@ mod authority_tests {
         sync::atomic::AtomicBool,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn in_flight_secret_mutation_gets_a_terminal_retry_later_error() {
+        let error = in_flight_secret_mutation_error();
+        assert_eq!(error.code, WireErrorCode::RateLimited);
+        assert_eq!(error.retry, cm_web_protocol::RetryHint::Never);
+        assert_eq!(error.details, RequiredNullable(None));
+    }
 
     #[test]
     fn rdp_record_copy_refuses_budget_exhaustion_before_returning_send_bytes() {

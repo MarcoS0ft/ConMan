@@ -116,6 +116,16 @@ impl IdempotencyTable {
         self.entries.remove(&key);
     }
 
+    fn remove_unassigned(&mut self, key: IdempotencyKey, descriptor: [u8; 32]) {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.descriptor == descriptor && entry.request_id.is_none())
+        {
+            self.entries.remove(&key);
+        }
+    }
+
     fn lookup(&mut self, key: IdempotencyKey, now_ms: u64) -> Option<RequestId> {
         self.prune(now_ms);
         self.entries.get(&key).and_then(|entry| entry.request_id)
@@ -127,12 +137,131 @@ struct IdempotencyReservation {
     key: IdempotencyKey,
 }
 
+/// Admission reservation held while a browser completes an authorized
+/// password upload. It owns every bridge credit needed by the eventual
+/// mutation; dropping it before submission releases those credits and its
+/// unassigned idempotency slot.
+pub(crate) struct MutationReservation {
+    bridge: BridgeSender,
+    key: RequestOwnerKey,
+    idempotency: Option<IdempotencyReservation>,
+    descriptor: [u8; 32],
+    command_reservation: Option<ByteReservation>,
+    result_reservation: Option<ByteReservation>,
+    frame_reservation: Option<SlotReservation>,
+    credit: Option<RequestCredit>,
+    dispatch_guard: Option<DispatchGuard>,
+}
+
+impl std::fmt::Debug for MutationReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MutationReservation([bounded, request-bound])")
+    }
+}
+
+impl MutationReservation {
+    /// Revalidate captured auth/lease authority before exposing a secret
+    /// upload permit. The owner thread repeats this check at native dispatch.
+    pub(crate) fn validate_authority(&self) -> Result<(), DispatchFailure> {
+        self.dispatch_guard
+            .as_ref()
+            .expect("reservation retains dispatch guard")
+            .validate()
+    }
+
+    /// Submit the single fully constructed mutation using the resources
+    /// reserved before the browser was told to upload its secret.
+    pub(crate) fn submit(
+        mut self,
+        command: AppCommand,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        if !matches!(command, AppCommand::Mutate { .. }) {
+            return Err(AdmissionError::WrongRequestKind);
+        }
+        let command_bytes = command
+            .capacity_bytes()
+            .map_err(|_| AdmissionError::ResourceLimit)?;
+        if command_bytes > SECRET_MUTATION_COMMAND_BYTES {
+            return Err(AdmissionError::ResourceLimit);
+        }
+        let binding = next_binding().ok_or(AdmissionError::Capacity)?;
+        let delivery_live = Arc::new(AtomicBool::new(true));
+        let (reply, response) = mpsc::channel(1);
+        let request = BridgeRequest {
+            key: self.key,
+            binding,
+            delivery_live: Arc::clone(&delivery_live),
+            open_session: false,
+            command,
+            credit: self.credit.take().expect("reservation owns request credit"),
+            command_reservation: self
+                .command_reservation
+                .take()
+                .expect("reservation owns command bytes"),
+            result_reservation: self
+                .result_reservation
+                .take()
+                .expect("reservation owns result bytes"),
+            frame_reservation: self
+                .frame_reservation
+                .take()
+                .expect("reservation owns frame slot"),
+            idempotency: self.idempotency,
+            dispatch_guard: self.dispatch_guard.take(),
+            control_claim: None,
+            rdp_resync: None,
+            reply,
+        };
+        match self.bridge.ingress.try_send(request) {
+            Ok(()) => {
+                // The bridge request now owns the unassigned idempotency
+                // entry; C1 acceptance assigns its request ID as usual.
+                self.idempotency.take();
+                self.bridge.wake.notify_one();
+                Ok(BridgeSubmission {
+                    response,
+                    delivery: DeliveryHandle {
+                        issuer: self.bridge.issuer,
+                        key: self.key,
+                        binding,
+                        delivery_live,
+                        receipt_sender: self.bridge.receipt_sender.clone(),
+                        wake: Arc::clone(&self.bridge.wake),
+                        armed: true,
+                    },
+                })
+            }
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                drop(request);
+                Err(AdmissionError::Capacity)
+            }
+            Err(mpsc::error::TrySendError::Closed(request)) => {
+                drop(request);
+                Err(AdmissionError::Closed)
+            }
+        }
+    }
+}
+
+impl Drop for MutationReservation {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.idempotency.take() {
+            self.bridge
+                .idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_unassigned(reservation.key, self.descriptor);
+        }
+    }
+}
+
 const REQUEST_CREDITS: usize = 64;
 const BRIDGE_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 const GATEWAY_RESULT_BYTES: usize = 32 * 1024 * 1024;
 const GATEWAY_FRAME_SLOTS: usize = 64;
 const FRAME_SLOT_BYTES: usize = 1024 * 1024;
 const WORKSPACE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+const SECRET_MUTATION_COMMAND_BYTES: usize = 80 * 1024;
 const OWNER_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 const WAKE_TURN_BUDGET: usize = 64;
 const MAX_NOTIFICATION_WRITERS: usize = 16;
@@ -253,6 +382,13 @@ pub(crate) struct MutationAdmission {
     pub(crate) descriptor: [u8; 32],
     pub(crate) now_ms: u64,
     pub(crate) dispatch_guard: DispatchGuard,
+}
+
+#[derive(Debug)]
+pub(crate) enum ReservedMutation {
+    Reserved(Box<MutationReservation>),
+    Existing(RequestId),
+    InFlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,6 +948,102 @@ impl BridgeSender {
                 Err(error)
             }
         }
+    }
+
+    /// Reserve idempotency and all bounded bridge resources for a saved
+    /// password mutation before its browser transfer is announced. The
+    /// reservation fixes its maximum command allocation internally.
+    pub(crate) fn try_reserve_mutation(
+        &self,
+        key: RequestOwnerKey,
+        admission: MutationAdmission,
+    ) -> Result<ReservedMutation, AdmissionError> {
+        let MutationAdmission {
+            auth_session,
+            idempotency_id,
+            descriptor,
+            now_ms,
+            dispatch_guard,
+        } = admission;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AdmissionError::Closed);
+        }
+        if key.epoch() != self.epoch {
+            return Err(AdmissionError::WrongEpoch);
+        }
+        if !matches!(key, RequestOwnerKey::Wire { .. }) {
+            return Err(AdmissionError::WrongRequestKind);
+        }
+
+        let idempotency_key = IdempotencyKey {
+            auth_session,
+            id: idempotency_id,
+        };
+        let idempotency = {
+            let mut table = self
+                .idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match table.reserve(idempotency_key, descriptor, now_ms) {
+                IdempotencyLookup::New => IdempotencyReservation {
+                    key: idempotency_key,
+                },
+                IdempotencyLookup::Existing(request_id) => {
+                    return Ok(ReservedMutation::Existing(request_id));
+                }
+                IdempotencyLookup::InFlight => return Ok(ReservedMutation::InFlight),
+                IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
+                IdempotencyLookup::DescriptorMismatch => {
+                    return Err(AdmissionError::IdempotencyConflict);
+                }
+            }
+        };
+
+        let reserved = (|| {
+            let credit = self.credits.acquire(key)?;
+            let command_reservation = self
+                .command_pool
+                .reserve(SECRET_MUTATION_COMMAND_BYTES)
+                .ok_or(AdmissionError::ResourceLimit)?;
+            let result_reservation = self
+                .result_pool
+                .reserve(
+                    result_reservation_bytes(ResultClass::Standard)
+                        .ok_or(AdmissionError::ResourceLimit)?,
+                )
+                .ok_or(AdmissionError::ResourceLimit)?;
+            let frame_reservation = self
+                .frame_pool
+                .reserve()
+                .ok_or(AdmissionError::ResourceLimit)?;
+            Ok::<_, AdmissionError>((
+                credit,
+                command_reservation,
+                result_reservation,
+                frame_reservation,
+            ))
+        })();
+        let (credit, command_reservation, result_reservation, frame_reservation) = match reserved {
+            Ok(value) => value,
+            Err(error) => {
+                self.idempotency
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_unassigned(idempotency.key, descriptor);
+                return Err(error);
+            }
+        };
+        Ok(ReservedMutation::Reserved(Box::new(MutationReservation {
+            bridge: self.clone(),
+            key,
+            idempotency: Some(idempotency),
+            descriptor,
+            command_reservation: Some(command_reservation),
+            result_reservation: Some(result_reservation),
+            frame_reservation: Some(frame_reservation),
+            credit: Some(credit),
+            dispatch_guard: Some(dispatch_guard),
+        })))
     }
 
     fn try_admit_inner(
@@ -3713,6 +3945,220 @@ mod tests {
             table.reserve(key, descriptor, 600_010),
             IdempotencyLookup::New
         );
+    }
+
+    fn reserve_secret_mutation(
+        sender: &BridgeSender,
+        request: u128,
+        idempotency: u128,
+    ) -> Result<ReservedMutation, AdmissionError> {
+        sender.try_reserve_mutation(
+            key(sender.epoch, request),
+            MutationAdmission {
+                auth_session: Uuid::from_u128(23),
+                idempotency_id: Uuid::from_u128(idempotency),
+                descriptor: [idempotency as u8; 32],
+                now_ms: 10,
+                dispatch_guard: DispatchGuard::new(|| Ok(())),
+            },
+        )
+    }
+
+    fn saved_password_upload_envelope() -> cm_web_protocol::CommandEnvelope {
+        let id = |value| cm_web_protocol::CanonicalUuid(Uuid::from_u128(value));
+        cm_web_protocol::CommandEnvelope {
+            request_id: id(1),
+            gateway_epoch: id(92),
+            lease_generation: cm_web_protocol::DecimalU64(3),
+            session_id: cm_web_protocol::RequiredNullable(None),
+            session_generation: cm_web_protocol::RequiredNullable(None),
+            expected_revision: cm_web_protocol::RequiredNullable(Some(
+                cm_web_protocol::DecimalU64(4),
+            )),
+            idempotency_id: cm_web_protocol::RequiredNullable(Some(id(101))),
+            command: cm_web_protocol::CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertCredential {
+                    value: cm_web_protocol::CredentialDto {
+                        id: cm_web_protocol::DecimalI64(6),
+                        name: "saved password".to_owned(),
+                        kind: cm_web_protocol::CredentialKindDto::Password,
+                        folder_id: cm_web_protocol::RequiredNullable(None),
+                        username: cm_web_protocol::RequiredNullable(None),
+                    },
+                    secret_intent: cm_web_protocol::CredentialSecretIntentDto {
+                        password: cm_web_protocol::SecretChangeDto::Replace { transfer_id: id(8) },
+                        ssh_key: cm_web_protocol::SecretChangeDto::Keep {},
+                        ssh_passphrase: cm_web_protocol::SecretChangeDto::Keep {},
+                    },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn expiring_pending_secret_upload_drops_bridge_and_idempotency_credits() {
+        let app = LocalApplication::new();
+        let (sender, _owner) = bridge_channel(92, app).unwrap();
+        let ReservedMutation::Reserved(reservation) =
+            reserve_secret_mutation(&sender, 1, 101).unwrap()
+        else {
+            panic!("new mutation must be reserved");
+        };
+        let now = tokio::time::Instant::now();
+        let pending = crate::secret_upload::PendingSecretUpload::new(
+            saved_password_upload_envelope(),
+            3,
+            now,
+            *reservation,
+        )
+        .expect("saved password replacement matches the upload lane");
+        assert!(
+            !pending.is_expired(now + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS - 1))
+        );
+        assert!(pending.is_expired(now + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS)));
+        assert_eq!(
+            pending.permit().request_id,
+            Some(cm_web_protocol::CanonicalUuid(Uuid::from_u128(1)))
+        );
+        assert_eq!(sender.command_pool.used(), SECRET_MUTATION_COMMAND_BYTES);
+        drop(pending);
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+        assert_eq!(
+            sender.resolve_idempotency(Uuid::from_u128(23), Uuid::from_u128(101), 11),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_secret_upload_authority_is_rejected_before_ready_and_releases_reservation() {
+        let app = LocalApplication::new();
+        let (sender, _owner) = bridge_channel(94, app).unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&active);
+        let ReservedMutation::Reserved(reservation) = sender
+            .try_reserve_mutation(
+                key(94, 1),
+                MutationAdmission {
+                    auth_session: Uuid::from_u128(23),
+                    idempotency_id: Uuid::from_u128(103),
+                    descriptor: [103; 32],
+                    now_ms: 10,
+                    dispatch_guard: DispatchGuard::new(move || {
+                        if check.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(DispatchFailure::NotController)
+                        }
+                    }),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("new mutation must reserve bridge resources");
+        };
+        assert_eq!(reservation.validate_authority(), Ok(()));
+        active.store(false, Ordering::Release);
+        assert_eq!(
+            reservation.validate_authority(),
+            Err(DispatchFailure::NotController)
+        );
+        drop(reservation);
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+        assert_eq!(
+            sender.resolve_idempotency(Uuid::from_u128(23), Uuid::from_u128(103), 11),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_secret_mutation_reserves_bridge_credits_before_transfer_and_drop_releases_them() {
+        let app = LocalApplication::new();
+        let (sender, _owner) = bridge_channel(92, app).unwrap();
+        let ReservedMutation::Reserved(reservation) =
+            reserve_secret_mutation(&sender, 1, 101).unwrap()
+        else {
+            panic!("new mutation must own the reserved bridge slot");
+        };
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        assert_eq!(sender.command_pool.used(), SECRET_MUTATION_COMMAND_BYTES);
+        assert_eq!(
+            sender.result_pool.used(),
+            result_reservation_bytes(ResultClass::Standard).unwrap()
+        );
+        assert_eq!(sender.frame_pool.used(), FRAME_SLOT_BYTES);
+        assert!(matches!(
+            reserve_secret_mutation(&sender, 2, 101),
+            Ok(ReservedMutation::InFlight)
+        ));
+
+        drop(reservation);
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+        assert_eq!(
+            sender.resolve_idempotency(Uuid::from_u128(23), Uuid::from_u128(101), 11),
+            None
+        );
+        assert!(matches!(
+            reserve_secret_mutation(&sender, 3, 101),
+            Ok(ReservedMutation::Reserved(_))
+        ));
+    }
+
+    #[test]
+    fn reserved_secret_mutation_is_consumed_once_into_normal_bridge_ingress() {
+        let app = LocalApplication::new();
+        let native_app = app.clone();
+        let (sender, mut owner) = bridge_channel(93, app).unwrap();
+        let ReservedMutation::Reserved(reservation) =
+            reserve_secret_mutation(&sender, 1, 102).unwrap()
+        else {
+            panic!("new mutation must be reserved");
+        };
+        let reserved_command = sender.command_pool.used();
+        let command = AppCommand::Mutate {
+            meta: cm_core::MutationMeta {
+                expected_revision: cm_core::WorkspaceRevision(0),
+            },
+            operation: cm_core::WorkspaceMutation::DeleteCredential {
+                id: cm_core::CredentialId::new(7),
+            },
+        };
+        assert!(command.capacity_bytes().unwrap() <= reserved_command);
+        let mut submission = (*reservation).submit(command).unwrap();
+        assert_eq!(sender.command_pool.used(), reserved_command);
+        owner.process_wake_turn();
+        assert!(
+            sender
+                .resolve_idempotency(Uuid::from_u128(23), Uuid::from_u128(102), 11)
+                .is_some()
+        );
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        let mut backend = ImmediateBackend;
+        native_app
+            .complete_one(&mut backend)
+            .expect("C1 command accepted");
+        owner.pump_after(PumpReport::default());
+        let response = submission.response.try_recv().unwrap();
+        let (result, session_wire_id, receipt) = response.into_completion().unwrap();
+        assert_eq!(*result, Ok(AppResult::SessionClosed));
+        assert!(session_wire_id.is_none());
+        assert_eq!(lock(&sender.credits.active).len(), 1);
+        receipt.written();
+        owner.process_wake_turn();
+        assert!(lock(&sender.credits.active).is_empty());
+        assert_eq!(sender.command_pool.used(), 0);
+        assert_eq!(sender.result_pool.used(), 0);
+        assert_eq!(sender.frame_pool.used(), 0);
+        drop(submission.delivery);
+        drop(native_app);
     }
 
     #[test]

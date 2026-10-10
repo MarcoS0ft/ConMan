@@ -11,7 +11,7 @@ import { Theme } from "../theme.slint";
 import {
     FormField, PrimaryButton, SecondaryButton, SegmentedControl
 } from "../components.slint";
-import { ComboBox } from "std-widgets.slint";
+import { CheckBox, ComboBox } from "std-widgets.slint";
 
 // ── CredFormData ───────────────────────────────────────────────────────────
 // Data bag for the credential editor.
@@ -31,6 +31,7 @@ export struct CredFormData {
     selected-folder-idx: int,
     secret: string,
     passphrase: string,
+    clear-secret: bool,
 }
 
 // ── CredEditor ─────────────────────────────────────────────────────────────
@@ -46,6 +47,10 @@ export component CredEditor inherits Rectangle {
     in property <[string]> folder-name-list;
     in property <bool> save-pending: false;
     in property <bool> mutation-blocked: false;
+    in property <bool> shared-browser-mode: false;
+    in property <bool> saved-credentials-supported: false;
+    in property <bool> secret-store-supported: false;
+    in property <bool> secret-mutations-supported: false;
     in property <string> save-error: "";
     callback save();
     callback cancel();
@@ -87,7 +92,7 @@ export component CredEditor inherits Rectangle {
         }
 
         // ── Kind ──────────────────────────────────────────────────────
-        VerticalLayout {
+        if !root.shared-browser-mode : VerticalLayout {
             spacing: Theme.space-2;
             Text {
                 text: "Type";
@@ -112,16 +117,40 @@ export component CredEditor inherits Rectangle {
         }
 
         // ── Secret (Password kind: password field) ───────────────────
-        if root.form.kind == 0 : cred-secret-field := FormField {
+        if root.form.kind == 0 && (!root.shared-browser-mode || root.secret-mutations-supported) : cred-secret-field := FormField {
             label: "Password";
             placeholder: "••••••••";
             password: true;
             text <=> root.form.secret;
-            edited(_) => { root.form-edited(); }
+            edited(_) => { root.form.clear-secret = false; root.form-edited(); }
+        }
+
+        if root.shared-browser-mode && root.form.kind == 0 && root.secret-mutations-supported && root.form.id != "" : CheckBox {
+            text: "Clear saved password";
+            checked <=> root.form.clear-secret;
+            toggled => { root.form-edited(); }
+        }
+
+        if root.shared-browser-mode && !root.secret-mutations-supported : Text {
+            text: root.form.id == ""
+                ? "Password changes are unavailable in this browser."
+                : "Password changes are unavailable. You can update credential details; the saved password will be kept.";
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+
+        if root.shared-browser-mode && !root.secret-mutations-supported && root.form.kind != 0 : Text {
+            text: "Secret changes for SSH credentials are unavailable here. Credential details can still be updated.";
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
         }
 
         // ── SSH Key path ──────────────────────────────────────────────
-        if root.form.kind == 1 || root.form.kind == 2 : cred-key-path-field := FormField {
+        if !root.shared-browser-mode && (root.form.kind == 1 || root.form.kind == 2) : cred-key-path-field := FormField {
             label: "Private Key Path";
             placeholder: "~/.ssh/id_ed25519";
             text <=> root.form.secret;
@@ -129,7 +158,7 @@ export component CredEditor inherits Rectangle {
         }
 
         // ── Passphrase (SSH Key+PP kind) ─────────────────────────────
-        if root.form.kind == 2 : cred-passphrase-field := FormField {
+        if !root.shared-browser-mode && root.form.kind == 2 : cred-passphrase-field := FormField {
             label: "Passphrase";
             placeholder: "key passphrase (optional)";
             password: true;
@@ -175,7 +204,9 @@ export component CredEditor inherits Rectangle {
             }
             cred-save-btn := PrimaryButton {
                 text: root.save-pending ? "Saving…" : "Save";
-                enabled: root.form.name != "" && !root.save-pending && !root.mutation-blocked;
+                enabled: root.form.name != "" && !root.save-pending && !root.mutation-blocked
+                    && (!root.shared-browser-mode || (root.form.id != ""
+                        || (root.saved-credentials-supported && root.secret-store-supported && root.form.secret != "")));
                 clicked => { root.save(); }
             }
         }

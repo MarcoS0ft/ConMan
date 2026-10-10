@@ -22,9 +22,14 @@ changes.
 The development tree also includes an experimental WebAssembly browser client
 and a headless `conman-gateway`. The gateway owns sessions and network access;
 the desktop application does not need to run alongside it. Initial web support
-covers saved SSH connections and one fixed-size RDP session using an existing
-password credential. Browser secret editing, RDP resizing and clipboard
-redirection remain pending. See the [browser build and test guide](spikes/p13-browser-tools/README.md)
+covers saved SSH connections and one fixed-size RDP session using a saved
+password credential. The browser UI also supports bounded saved Password
+credential creation, replacement, clearing, and deletion. These operations
+use the headless gateway's operating-system credential store; on Linux, the
+gateway needs durable private state and an available, unlocked Secret Service
+provider. RDP resizing, clipboard redirection, and SSH-key credential editing
+are not supported in the browser. Chromium qualification for the credential
+workflow is still pending. See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.
 
 ## Downloads

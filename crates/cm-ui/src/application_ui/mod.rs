@@ -151,6 +151,9 @@ pub fn attach_application_ui(
     window.set_workspace_load_error(SharedString::default());
     window.set_workspace_refresh_required(false);
     window.set_workspace_control_transfer_supported(false);
+    window.set_shared_browser_credential_mode(true);
+    window.set_workspace_saved_credentials_supported(false);
+    window.set_workspace_secret_store_supported(false);
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
     sessions::wire(window, &state);

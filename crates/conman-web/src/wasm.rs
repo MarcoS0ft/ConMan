@@ -269,6 +269,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         {
             app.cancel_rdp_surface(&header.transfer_id);
         }
+        if progress != TransferProgress::AckRequired {
+            return Ok(false);
+        }
         if progress == TransferProgress::AckRequired {
             if header.kind == TransferKindDto::RdpFrame {
                 let app = runtime
@@ -558,6 +561,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                         if let Some(runtime) = slot.borrow_mut().as_mut() {
                             if let Some(controller) = runtime.controller.as_mut() {
                                 controller.poll();
+                            }
+                            if let Some(app) = runtime.application.as_ref() {
+                                app.expire_secret_uploads(JsTransport.now_ms());
                             }
                             let expired =
                                 runtime.transfers.borrow_mut().expire(JsTransport.now_ms());

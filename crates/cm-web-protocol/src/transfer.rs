@@ -604,6 +604,19 @@ impl TransferPayload {
         }
     }
 
+    /// Takes a Core-owned zeroizing allocation and its opaque retention guard
+    /// without copying bytes. This is the reverse half of
+    /// [`TransferPayload::into_secret_parts`].
+    pub fn from_secret_parts(
+        bytes: Zeroizing<Vec<u8>>,
+        retention: Option<Box<dyn Send + Sync + 'static>>,
+    ) -> Self {
+        Self {
+            bytes,
+            _retention: retention,
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
@@ -2254,6 +2267,32 @@ impl fmt::Debug for PreparedTransferRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DropSignal(Arc<AtomicUsize>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn secret_parts_round_trip_without_copy_and_keep_retention_until_drop() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let bytes = Zeroizing::new(b"secret-payload".to_vec());
+        let allocation = bytes.as_ptr();
+        let payload =
+            TransferPayload::from_secret_parts(bytes, Some(Box::new(DropSignal(dropped.clone()))));
+        assert_eq!(payload.as_bytes().as_ptr(), allocation);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        let (bytes, retention) = payload.into_secret_parts();
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(bytes.as_slice(), b"secret-payload");
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(retention);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
 
     fn id(value: &str) -> CanonicalUuid {
         serde_json::from_str(&format!("\"00000000-0000-4000-8000-{value}\"")).unwrap()

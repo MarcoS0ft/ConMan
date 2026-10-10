@@ -1,0 +1,254 @@
+//! Gateway-local state for the two-stage saved-password mutation.
+//!
+//! The JSON command contains metadata and a transfer ID only. Its bridge
+//! reservation is acquired before `SecretUploadReady` is written; the secret
+//! enters only through a request-bound WIRE2 transfer.
+
+use std::fmt;
+
+use tokio::time::Instant;
+
+use crate::application_bridge::MutationReservation;
+use cm_web_protocol::{
+    CanonicalUuid, CommandDto, CommandEnvelope, CredentialKindDto, InlineSecretIntentDto,
+    SecretChangeDto, TransferConsumer, TransferDirection, TransferKindDto, TransferPermit,
+};
+
+// Initial browser upload flow exposes one secret mutation at a time. Besides
+// matching the browser contract, this keeps expiry/socket teardown from
+// stranding unrelated uploads on the same socket.
+pub(crate) const MAX_PENDING_PER_SOCKET: usize = 1;
+
+pub(crate) fn can_admit_pending(current: usize) -> bool {
+    current < MAX_PENDING_PER_SOCKET
+}
+
+pub(crate) struct PendingSecretUpload {
+    pub(crate) envelope: CommandEnvelope,
+    pub(crate) transfer_id: CanonicalUuid,
+    pub(crate) lease_generation: u64,
+    pub(crate) expires_at: Instant,
+    pub(crate) reservation: MutationReservation,
+}
+
+impl fmt::Debug for PendingSecretUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingSecretUpload([password payload and request redacted])")
+    }
+}
+
+impl PendingSecretUpload {
+    pub(crate) fn new(
+        envelope: CommandEnvelope,
+        lease_generation: u64,
+        now: Instant,
+        reservation: MutationReservation,
+    ) -> Option<Self> {
+        let transfer_id = password_transfer_id(&envelope)?;
+        Some(Self {
+            envelope,
+            transfer_id,
+            lease_generation,
+            expires_at: now + std::time::Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+            reservation,
+        })
+    }
+
+    pub(crate) fn permit(&self) -> TransferPermit {
+        TransferPermit {
+            transfer_id: self.transfer_id.clone(),
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::SecretPassword,
+            request_id: Some(self.envelope.request_id.clone()),
+            lease_generation: self.lease_generation,
+            session: None,
+        }
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+/// Return the only transfer shape admitted by this lane: a saved Password
+/// credential upsert replacing its password and preserving key fields.
+pub(crate) fn password_transfer_id(envelope: &CommandEnvelope) -> Option<CanonicalUuid> {
+    if envelope.validate().is_err() {
+        return None;
+    }
+    let CommandDto::Mutate { operation } = &envelope.command else {
+        return None;
+    };
+    let cm_web_protocol::WorkspaceMutationDto::UpsertCredential {
+        value,
+        secret_intent,
+    } = operation
+    else {
+        return None;
+    };
+    if value.kind != CredentialKindDto::Password
+        || !matches!(&secret_intent.ssh_key, SecretChangeDto::Keep {})
+        || !matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Keep {})
+    {
+        return None;
+    }
+    match &secret_intent.password {
+        SecretChangeDto::Replace { transfer_id } => Some(transfer_id.clone()),
+        SecretChangeDto::Keep {} | SecretChangeDto::Clear {} => None,
+    }
+}
+
+pub(crate) fn is_inline_password_upload(envelope: &CommandEnvelope) -> bool {
+    matches!(
+        &envelope.command,
+        CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                secret_intent: InlineSecretIntentDto::Replace { .. },
+                ..
+            }
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_web_protocol::{
+        CanonicalUuid, CommandDto, CommandEnvelope, CredentialDto, CredentialSecretIntentDto,
+        DecimalI64, DecimalU64, RequiredNullable, SecretChangeDto, WorkspaceMutationDto,
+    };
+
+    fn id(n: u128) -> CanonicalUuid {
+        CanonicalUuid(uuid::Uuid::from_u128(n))
+    }
+
+    fn envelope(
+        kind: CredentialKindDto,
+        password: SecretChangeDto,
+        ssh_key: SecretChangeDto,
+        ssh_passphrase: SecretChangeDto,
+    ) -> CommandEnvelope {
+        CommandEnvelope {
+            request_id: id(1),
+            gateway_epoch: id(2),
+            lease_generation: DecimalU64(3),
+            session_id: RequiredNullable(None),
+            session_generation: RequiredNullable(None),
+            expected_revision: RequiredNullable(Some(DecimalU64(4))),
+            idempotency_id: RequiredNullable(Some(id(5))),
+            command: CommandDto::Mutate {
+                operation: WorkspaceMutationDto::UpsertCredential {
+                    value: CredentialDto {
+                        id: DecimalI64(6),
+                        name: "Saved password".into(),
+                        kind,
+                        folder_id: RequiredNullable(None),
+                        username: RequiredNullable(None),
+                    },
+                    secret_intent: CredentialSecretIntentDto {
+                        password,
+                        ssh_key,
+                        ssh_passphrase,
+                    },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn only_saved_password_replace_is_admitted() {
+        let valid = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Keep {},
+            SecretChangeDto::Keep {},
+        );
+        assert_eq!(password_transfer_id(&valid), Some(id(9)));
+
+        let ssh_key_replace = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Replace {
+                transfer_id: id(10),
+            },
+            SecretChangeDto::Keep {},
+        );
+        assert_eq!(password_transfer_id(&ssh_key_replace), None);
+
+        let ssh_credential = envelope(
+            CredentialKindDto::SshKey,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Keep {},
+            SecretChangeDto::Keep {},
+        );
+        assert_eq!(password_transfer_id(&ssh_credential), None);
+    }
+
+    #[test]
+    fn permit_binds_password_upload_to_original_request_and_lease() {
+        let envelope = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Keep {},
+            SecretChangeDto::Keep {},
+        );
+        let transfer_id = password_transfer_id(&envelope).unwrap();
+        assert_eq!(transfer_id, id(9));
+        // The pending owner constructs the permit only after bridge reservation
+        // and authority checks; the fields here are the immutable contract.
+        let permit = TransferPermit {
+            transfer_id,
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::SecretPassword,
+            request_id: Some(envelope.request_id.clone()),
+            lease_generation: envelope.lease_generation.0,
+            session: None,
+        };
+        assert_eq!(permit.request_id, Some(id(1)));
+        assert_eq!(permit.lease_generation, 3);
+        assert_eq!(permit.kind.max_total_bytes(), 64 * 1024);
+    }
+
+    #[test]
+    fn password_permit_rejects_stale_lease_and_reused_transfer_id() {
+        let mut registry = cm_web_protocol::TransferRegistry::new();
+        let epoch = id(20);
+        let socket = registry
+            .open_connection(cm_web_protocol::TransferSocketContext {
+                endpoint: cm_web_protocol::TransferEndpoint::Gateway,
+                gateway_epoch: epoch,
+                lease_generation: 3,
+            })
+            .unwrap();
+        let permit = |lease_generation, request_id| TransferPermit {
+            transfer_id: id(21),
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::SecretPassword,
+            request_id: Some(id(request_id)),
+            lease_generation,
+            session: None,
+        };
+        assert_eq!(
+            registry.register_permit(socket, permit(2, 1), 0),
+            Err(cm_web_protocol::TransferError::InvalidPermit),
+            "permit lease must match the authenticated transfer socket"
+        );
+        registry.register_permit(socket, permit(3, 1), 0).unwrap();
+        assert_eq!(
+            registry.register_permit(socket, permit(3, 2), 0),
+            Err(cm_web_protocol::TransferError::DuplicateTransferId),
+            "a completed or pending transfer ID cannot be rebound to another request"
+        );
+    }
+
+    #[test]
+    fn pending_password_upload_capacity_is_one_per_socket() {
+        assert!(can_admit_pending(0));
+        assert!(!can_admit_pending(1));
+        assert!(!can_admit_pending(2));
+        assert_eq!(MAX_PENDING_PER_SOCKET, 1);
+    }
+}

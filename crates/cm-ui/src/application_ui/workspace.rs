@@ -834,6 +834,16 @@ fn wire_new_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
         let Some(ws) = state.borrow().workspace.clone() else {
             return;
         };
+        if ui.get_shared_browser_credential_mode()
+            && !ui.get_workspace_saved_credentials_supported()
+        {
+            super::push_toast(
+                &ui,
+                &state,
+                "Saved credentials are unavailable in this browser.",
+            );
+            return;
+        }
         ui.set_cred_form(CredFormData {
             id: SharedString::default(),
             name: "New Credential".into(),
@@ -845,6 +855,7 @@ fn wire_new_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
             selected_folder_idx: folder_index(folder, &ws.credential_folders),
             secret: SharedString::default(),
             passphrase: SharedString::default(),
+            clear_secret: false,
         });
         begin_editor(&state, &ui, super::state::EditorKind::Credential);
         ui.set_cred_editor_open(true);
@@ -1348,6 +1359,7 @@ fn wire_edit_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
             selected_folder_idx: folder_index(c.folder_id, &ws.credential_folders),
             secret: SharedString::default(),
             passphrase: SharedString::default(),
+            clear_secret: false,
         });
         begin_editor(&state, &ui, super::state::EditorKind::Credential);
         ui.set_cred_editor_open(true);
@@ -1395,33 +1407,38 @@ fn wire_credential_save(ui: &crate::AppWindow, shared: &SharedUiState) {
         };
         let secret = form.secret.to_string();
         let passphrase = form.passphrase.to_string();
+        let browser_mode = ui.get_shared_browser_credential_mode();
+        let secret_store = ui.get_workspace_secret_store_supported();
+        let secret_intent = match credential_secret_intent(
+            id,
+            kind,
+            CredentialSecretCapabilities {
+                browser_mode,
+                saved_credentials: ui.get_workspace_saved_credentials_supported(),
+                secret_store,
+            },
+            CredentialSecretInput {
+                clear_secret: form.clear_secret,
+                password: secret,
+                passphrase,
+            },
+        ) {
+            Ok(intent) => intent,
+            Err(message) => {
+                super::push_toast(&ui, &state, message);
+                return;
+            }
+        };
         let mut clear_form = form.clone();
         clear_form.secret = SharedString::default();
         clear_form.passphrase = SharedString::default();
-        let change = |v: String| {
-            if v.is_empty() {
-                SecretChange::Keep
-            } else {
-                SecretChange::Replace(cm_core::Secret::from_string(v))
-            }
-        };
-        let (password, ssh_key, ssh_passphrase) = match kind {
-            CredentialKind::Password => (change(secret), SecretChange::Clear, SecretChange::Clear),
-            CredentialKind::SshKey => (SecretChange::Clear, change(secret), SecretChange::Clear),
-            CredentialKind::SshKeyWithPassphrase => {
-                (SecretChange::Clear, change(secret), change(passphrase))
-            }
-        };
+        clear_form.clear_secret = false;
         if submit_editor_mutation(
             &ui,
             &state,
             WorkspaceMutation::UpsertCredential {
                 value,
-                secret_intent: CredentialSecretIntent {
-                    password,
-                    ssh_key,
-                    ssh_passphrase,
-                },
+                secret_intent,
             },
             editor_ticket(&state, super::state::EditorKind::Credential),
         )
@@ -1430,6 +1447,100 @@ fn wire_credential_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             ui.set_cred_form(clear_form);
         }
     });
+}
+
+#[derive(Clone, Copy)]
+struct CredentialSecretCapabilities {
+    browser_mode: bool,
+    saved_credentials: bool,
+    secret_store: bool,
+}
+
+struct CredentialSecretInput {
+    clear_secret: bool,
+    password: String,
+    passphrase: String,
+}
+
+fn credential_secret_intent(
+    id: CredentialId,
+    kind: CredentialKind,
+    capabilities: CredentialSecretCapabilities,
+    input: CredentialSecretInput,
+) -> Result<CredentialSecretIntent, &'static str> {
+    let CredentialSecretCapabilities {
+        browser_mode,
+        saved_credentials,
+        secret_store,
+    } = capabilities;
+    let CredentialSecretInput {
+        clear_secret,
+        password: secret,
+        passphrase,
+    } = input;
+    let keep = || CredentialSecretIntent {
+        password: SecretChange::Keep,
+        ssh_key: SecretChange::Keep,
+        ssh_passphrase: SecretChange::Keep,
+    };
+    if browser_mode {
+        if id.get() == 0 && !saved_credentials {
+            return Err("Saved credentials are unavailable in this browser.");
+        }
+        if id.get() == 0 && kind != CredentialKind::Password {
+            return Err("The browser credential editor only creates password credentials.");
+        }
+        if id.get() == 0 && (!secret_store || secret.is_empty()) {
+            return Err(if secret_store {
+                "Enter a password to create this credential."
+            } else {
+                "Password storage is unavailable in this browser."
+            });
+        }
+        let wants_secret_change = clear_secret || !secret.is_empty();
+        if wants_secret_change
+            && (!saved_credentials
+                || !secret_store
+                || id.get() == 0
+                || kind != CredentialKind::Password)
+        {
+            return Err("Password changes are unavailable for this credential.");
+        }
+        if !saved_credentials || !secret_store || kind != CredentialKind::Password {
+            return Ok(keep());
+        }
+        let password = if clear_secret {
+            SecretChange::Clear
+        } else if secret.is_empty() {
+            SecretChange::Keep
+        } else {
+            SecretChange::Replace(cm_core::Secret::from_string(secret))
+        };
+        return Ok(CredentialSecretIntent {
+            password,
+            ssh_key: SecretChange::Keep,
+            ssh_passphrase: SecretChange::Keep,
+        });
+    }
+    let change = |value: String| {
+        if value.is_empty() {
+            SecretChange::Keep
+        } else {
+            SecretChange::Replace(cm_core::Secret::from_string(value))
+        }
+    };
+    let (password, ssh_key, ssh_passphrase) = match kind {
+        CredentialKind::Password => (change(secret), SecretChange::Clear, SecretChange::Clear),
+        CredentialKind::SshKey => (SecretChange::Clear, change(secret), SecretChange::Clear),
+        CredentialKind::SshKeyWithPassphrase => {
+            (SecretChange::Clear, change(secret), change(passphrase))
+        }
+    };
+    Ok(CredentialSecretIntent {
+        password,
+        ssh_key,
+        ssh_passphrase,
+    })
 }
 
 fn wire_delete_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
@@ -1468,9 +1579,41 @@ fn wire_delete_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
             let Ok(id) = crate::domain_ui_id::parse_credential_id(raw.as_str()) else {
                 return;
             };
+            if ui.get_shared_browser_credential_mode() {
+                let kind = state
+                    .borrow()
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.credentials.iter().find(|credential| credential.id == id))
+                    .map(|credential| credential.kind);
+                if !kind.is_some_and(|kind| {
+                    browser_credential_delete_supported(
+                        true,
+                        ui.get_workspace_saved_credentials_supported(),
+                        ui.get_workspace_secret_store_supported(),
+                        kind,
+                    )
+                }) {
+                    super::push_toast(
+                        &ui,
+                        &state,
+                        "Only password credentials can be deleted in this browser when password storage is available.",
+                    );
+                    return;
+                }
+            }
             submit_mutation(&ui, &state, WorkspaceMutation::DeleteCredential { id });
         }
     });
+}
+
+fn browser_credential_delete_supported(
+    browser_mode: bool,
+    saved_credentials: bool,
+    secret_store: bool,
+    kind: CredentialKind,
+) -> bool {
+    !browser_mode || (saved_credentials && secret_store && kind == CredentialKind::Password)
 }
 
 fn now_secs() -> i64 {
@@ -1712,5 +1855,213 @@ mod tests {
             profile_settings(&profile_form(), ConnectionKind::LocalTerminal, Some(&ssh),).unwrap(),
             ConnectionSettings::Local(LocalSettings::default())
         );
+    }
+
+    #[test]
+    fn browser_credential_secret_intent_is_keep_replace_clear_and_fail_closed() {
+        let existing = CredentialId::new(72);
+        let kept = credential_secret_intent(
+            existing,
+            CredentialKind::Password,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: false,
+                password: String::new(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(kept.password, SecretChange::Keep));
+        assert!(matches!(kept.ssh_key, SecretChange::Keep));
+
+        let replaced = credential_secret_intent(
+            existing,
+            CredentialKind::Password,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: false,
+                password: "new value".into(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(replaced.password, SecretChange::Replace(_)));
+        assert!(matches!(replaced.ssh_key, SecretChange::Keep));
+
+        let cleared = credential_secret_intent(
+            existing,
+            CredentialKind::Password,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: true,
+                password: String::new(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(cleared.password, SecretChange::Clear));
+
+        let metadata_only = credential_secret_intent(
+            existing,
+            CredentialKind::Password,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: false,
+                secret_store: false,
+            },
+            CredentialSecretInput {
+                clear_secret: false,
+                password: String::new(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(metadata_only.password, SecretChange::Keep));
+        assert!(
+            credential_secret_intent(
+                existing,
+                CredentialKind::Password,
+                CredentialSecretCapabilities {
+                    browser_mode: true,
+                    saved_credentials: false,
+                    secret_store: true,
+                },
+                CredentialSecretInput {
+                    clear_secret: false,
+                    password: "attempted mutation".into(),
+                    passphrase: String::new(),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            credential_secret_intent(
+                CredentialId::UNSAVED,
+                CredentialKind::Password,
+                CredentialSecretCapabilities {
+                    browser_mode: true,
+                    saved_credentials: true,
+                    secret_store: true,
+                },
+                CredentialSecretInput {
+                    clear_secret: false,
+                    password: String::new(),
+                    passphrase: String::new(),
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_delete_requires_password_and_both_storage_capabilities() {
+        assert!(!browser_credential_delete_supported(
+            true,
+            true,
+            true,
+            CredentialKind::SshKey,
+        ));
+        assert!(!browser_credential_delete_supported(
+            true,
+            true,
+            false,
+            CredentialKind::Password,
+        ));
+        assert!(!browser_credential_delete_supported(
+            true,
+            false,
+            true,
+            CredentialKind::Password,
+        ));
+        assert!(browser_credential_delete_supported(
+            true,
+            true,
+            true,
+            CredentialKind::Password,
+        ));
+        assert!(browser_credential_delete_supported(
+            false,
+            false,
+            false,
+            CredentialKind::SshKey,
+        ));
+    }
+
+    #[test]
+    fn accepted_browser_password_save_clears_the_captured_form_secret() {
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow::new");
+        let controller = super::super::attach_application_ui(
+            &ui,
+            super::super::CommonApplicationUiConfig {
+                application: application.clone(),
+                terminal_presentation_observer: Rc::new(
+                    super::super::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
+                stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("bootstrap is accepted");
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(cm_core::application::WorkspaceRevision(1));
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.workspace = Some(cm_core::application::WorkspaceDto {
+                revision: cm_core::application::WorkspaceRevision(1),
+                connections: vec![],
+                groups: vec![],
+                credentials: vec![],
+                credential_folders: vec![],
+            });
+            state.open_editor(super::super::state::EditorKind::Credential);
+        }
+        ui.set_workspace_saved_credentials_supported(true);
+        ui.set_workspace_secret_store_supported(true);
+        wire_credential_save(&ui, &controller.state);
+        ui.set_cred_form(CredFormData {
+            id: "55".into(),
+            name: "Web credential".into(),
+            kind: 0,
+            username: "user".into(),
+            folder_id: "".into(),
+            selected_folder_idx: 0,
+            secret: "captured password".into(),
+            passphrase: "".into(),
+            clear_secret: false,
+        });
+
+        ui.invoke_cred_save();
+
+        assert!(ui.get_cred_form().secret.is_empty());
+        let _bootstrap = application.0.borrow_mut().take_command();
+        let (_, command) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("credential mutation");
+        let AppCommand::Mutate {
+            operation: WorkspaceMutation::UpsertCredential { secret_intent, .. },
+            ..
+        } = command
+        else {
+            panic!("expected credential mutation");
+        };
+        assert!(matches!(secret_intent.password, SecretChange::Replace(_)));
     }
 }

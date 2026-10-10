@@ -556,10 +556,17 @@ fn settle_editor_failure(
         return;
     };
     super::set_editor_pending(ui, ticket.kind, false);
-    if current_generation == ticket.edit_generation {
-        super::set_editor_error(ui, ticket.kind, message);
+    let message = if ticket.kind == super::state::EditorKind::Credential
+        && ui.get_shared_browser_credential_mode()
+    {
+        format!("{message} If you were changing a password, enter it again before retrying.")
     } else {
-        super::push_toast(ui, shared, message);
+        message.to_owned()
+    };
+    if current_generation == ticket.edit_generation {
+        super::set_editor_error(ui, ticket.kind, &message);
+    } else {
+        super::push_toast(ui, shared, &message);
     }
 }
 
@@ -576,6 +583,7 @@ fn close_editor(ui: &crate::AppWindow, kind: super::state::EditorKind) {
             let mut form = ui.get_cred_form();
             form.secret = "".into();
             form.passphrase = "".into();
+            form.clear_secret = false;
             ui.set_cred_form(form);
             ui.set_cred_editor_open(false);
         }
@@ -594,6 +602,12 @@ fn install_bootstrap(
     let control_transfer_supported = value
         .capabilities
         .contains(&cm_core::application::Capability::ControlTransfer);
+    let saved_credentials_supported = value
+        .capabilities
+        .contains(&cm_core::application::Capability::SavedCredentials);
+    let secret_store_supported = value
+        .capabilities
+        .contains(&cm_core::application::Capability::SecretStore);
     let writable;
     {
         let mut state = shared.borrow_mut();
@@ -609,6 +623,8 @@ fn install_bootstrap(
             && state.control == Some(ApplicationControl::ControlledByThisApplication);
     }
     ui.set_workspace_control_transfer_supported(control_transfer_supported);
+    ui.set_workspace_saved_credentials_supported(saved_credentials_supported);
+    ui.set_workspace_secret_store_supported(secret_store_supported);
     ui.set_workspace_writable(writable);
     super::workspace::install_workspace_models(ui, &workspace);
     super::preferences::install_preferences(ui, &preferences, shared);
@@ -1659,6 +1675,33 @@ mod tests {
             .enqueue_completion(request, result)
             .unwrap();
         drain_events_with_observer(app, state, &ui.as_weak(), Some(observer));
+    }
+
+    #[test]
+    fn shared_credential_failure_requires_password_reentry() {
+        let (ui, app, state) = setup();
+        ui.set_shared_browser_credential_mode(true);
+        let request = app.submit(AppCommand::Bootstrap).unwrap();
+        let _ = app.mailbox.borrow_mut().take_command();
+        let ticket = state.borrow_mut().open_editor(EditorKind::Credential);
+        state
+            .borrow_mut()
+            .editor_mut(EditorKind::Credential)
+            .as_mut()
+            .unwrap()
+            .pending = Some(request);
+        settle_editor_failure(
+            &ui,
+            &state,
+            request,
+            Some(ticket),
+            "Workspace change failed.",
+        );
+        assert!(
+            ui.get_cred_save_error()
+                .to_string()
+                .contains("enter it again before retrying")
+        );
     }
 
     #[test]

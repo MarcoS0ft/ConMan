@@ -86,6 +86,7 @@ fn wire_new_cred(ctx: &Ctx) {
                 selected_folder_idx,
                 secret: SharedString::from(""),
                 passphrase: SharedString::from(""),
+                clear_secret: false,
             };
             ui.set_cred_form(form);
             ui.set_cred_editor_open(true);
@@ -168,6 +169,7 @@ fn wire_edit_cred(ctx: &Ctx) {
                 selected_folder_idx,
                 secret: SharedString::from(""),
                 passphrase: SharedString::from(""),
+                clear_secret: false,
             };
             drop(st);
             ui.set_cred_form(form);
