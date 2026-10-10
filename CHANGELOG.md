@@ -35,8 +35,7 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   by DisplayControl readiness and bounded to 1920 × 1080. Resize acceptance
   confirms command admission; acknowledged native frames confirm the actual
   dimensions. Chromium passed pane-size and display-scale changes, visible
-  keyboard/pointer input afterward, and fresh reopen. Initial sizing on session
-  open remains under qualification.
+  keyboard/pointer input afterward, initial pane sizing, and fresh reopen.
 
 ### Fixed
 
