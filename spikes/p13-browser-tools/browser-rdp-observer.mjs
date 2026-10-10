@@ -11,7 +11,59 @@ const MAX_PENDING = 8;
 const MAX_BUFFERED = 32 * 1024 * 1024;
 const MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
 const MAX_CONTROL_BYTES = 1024 * 1024;
+const MAX_COMMAND_DIAGNOSTICS = 32;
+const MAX_PENDING_COMMAND_DIAGNOSTICS = 16;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const COMMAND_DIAGNOSTIC_TYPES = new Set(['open_session', 'close_session']);
+const COMMAND_SUCCESS_TYPES = new Set(['session_opened', 'session_closed']);
+const COMMAND_ERROR_CODES = new Set(['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error']);
+const SESSION_FAILURE_REASONS = new Set(['setup', 'authentication', 'trust_rejected', 'destination_denied', 'timeout', 'disconnected', 'resource_limit', 'cancelled']);
+
+export class SafeCommandDiagnostics {
+  #records = [];
+  #pending = new Map();
+  #sendCount = 0;
+  #counts = { open_session: 0, close_session: 0 };
+  #truncated = false;
+
+  sent({ commandType, requestId, sessionId = null, generation = null, targetConnectionId = null }) {
+    if (!COMMAND_DIAGNOSTIC_TYPES.has(commandType) || !UUID_RE.test(requestId ?? '') || (sessionId !== null && !UUID_RE.test(sessionId)) || (generation !== null && !/^\d{1,20}$/.test(generation)) || (targetConnectionId !== null && !/^[1-9]\d{0,18}$/.test(targetConnectionId))) return false;
+    this.#sendCount = Math.min(1_000_000, this.#sendCount + 1);
+    this.#counts[commandType] = Math.min(1_000_000, this.#counts[commandType] + 1);
+    if (this.#records.length >= MAX_COMMAND_DIAGNOSTICS || this.#pending.size >= MAX_PENDING_COMMAND_DIAGNOSTICS || this.#pending.has(requestId)) {
+      this.#truncated = true;
+      return false;
+    }
+    const record = { requestId, commandType, sessionId, generation, targetConnectionId, reply: null };
+    this.#records.push(record);
+    this.#pending.set(requestId, record);
+    return true;
+  }
+
+  replied(requestId, envelope) {
+    const record = this.#pending.get(requestId);
+    if (!record) return false;
+    this.#pending.delete(requestId);
+    if (envelope?.result && typeof envelope.result === 'object') {
+      const resultType = envelope.result.type;
+      record.reply = COMMAND_SUCCESS_TYPES.has(resultType) ? { successType: resultType } : { unrecognizedResult: true };
+    } else if (envelope?.error && typeof envelope.error === 'object') {
+      const code = envelope.error.code;
+      const reason = envelope.error.details?.type === 'session_failed' ? envelope.error.details.reason : null;
+      record.reply = {
+        errorCode: COMMAND_ERROR_CODES.has(code) ? code : null,
+        detailReason: SESSION_FAILURE_REASONS.has(reason) ? reason : null,
+      };
+    } else {
+      record.reply = { missing: true };
+    }
+    return true;
+  }
+
+  snapshot() {
+    return { sendCount: this.#sendCount, counts: { ...this.#counts }, truncated: this.#truncated, records: this.#records.map((record) => ({ ...record, reply: record.reply && { ...record.reply } })) };
+  }
+}
 
 function uuidBytes(bytes) {
   const hex = Buffer.from(bytes).toString('hex');
@@ -105,6 +157,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const openRequests = new Map();
   const closeRequests = new Map();
   const challengeRequests = new Map();
+  const commandDiagnostics = new SafeCommandDiagnostics();
   const inputRequests = new Map();
   const inputEvidence = new Map();
   let wireOrdinal = 0;
@@ -148,7 +201,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     get profileUsesCredential() { return profileUsesCredential; },
     get bufferedBytes() { return buffered; },
     get evidence() {
-      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
     socketCreated(requestId, url, origin) {
       try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
@@ -223,11 +276,12 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
             challengeRequests.set(requestId, { challengeId: item.challenge_id, sessionKey: challenge.sessionKey, accepted: response === 'accept_rdp_certificate' });
           }
         }
-        if (direction === 'out' && item.type === 'close_session' && typeof item.session_id === 'string') {
-          const key = observeSession(item.session_id, item.session_generation);
-          if (key && sessions.has(key) && typeof envelope.request_id === 'string') {
+        if (direction === 'out' && item.type === 'close_session') {
+          const key = observeSession(envelope.session_id, envelope.session_generation);
+          if (typeof envelope.request_id === 'string' && UUID_RE.test(envelope.request_id) && UUID_RE.test(envelope.session_id ?? '') && decimal(envelope.session_generation) !== null) {
             if (closeRequests.size >= 16 || closeRequests.has(envelope.request_id)) return fail('RDP close request bound or identity invalid');
-            closeRequests.set(envelope.request_id, key);
+            if (!commandDiagnostics.sent({ commandType: 'close_session', requestId: envelope.request_id, sessionId: envelope.session_id, generation: envelope.session_generation })) return fail('RDP close diagnostic bound or identity invalid');
+            closeRequests.set(envelope.request_id, key && sessions.has(key) ? key : null);
           }
         }
         if (direction === 'out' && item.type === 'session_input' && item.input?.type === 'rdp' && typeof envelope.request_id === 'string') {
@@ -288,10 +342,12 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           const target = envelope.command.target;
           if (target?.type === 'saved' && profileConnectionId === connectionId && target.connection_id === connectionId && profileVisible && profileUsesCredential) {
             if (openRequests.size >= 16 || openRequests.has(envelope.request_id)) return fail('RDP open request bound or identity invalid');
+            if (!commandDiagnostics.sent({ commandType: 'open_session', requestId: envelope.request_id, targetConnectionId: target.connection_id })) return fail('RDP open diagnostic bound or identity invalid');
             openRequests.set(envelope.request_id, target.connection_id);
           }
         }
         if (direction === 'in' && typeof envelope.request_id === 'string' && openRequests.has(envelope.request_id)) {
+          commandDiagnostics.replied(envelope.request_id, envelope);
           const result = envelope.result;
           if (result?.type === 'session_opened' && result.value?.kind === 'rdp') {
             const v = result.value, key = observeSession(v.id, v.generation);
@@ -300,9 +356,12 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           }
           openRequests.delete(envelope.request_id);
         }
-        if (direction === 'in' && typeof envelope.request_id === 'string' && closeRequests.has(envelope.request_id) && envelope.result?.type === 'session_closed') {
-          const key = closeRequests.get(envelope.request_id), session = sessions.get(key);
-          if (session && !session.closed) { session.closed = true; this.counts.sessionClosed++; }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && closeRequests.has(envelope.request_id)) {
+          commandDiagnostics.replied(envelope.request_id, envelope);
+          if (envelope.result?.type === 'session_closed') {
+            const key = closeRequests.get(envelope.request_id), session = key && sessions.get(key);
+            if (session && !session.closed) { session.closed = true; this.counts.sessionClosed++; }
+          }
           closeRequests.delete(envelope.request_id);
         }
       }

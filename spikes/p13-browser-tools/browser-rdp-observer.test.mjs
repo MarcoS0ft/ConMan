@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRdpObserver, decodeRdpRecord, inspectCmrf } from './browser-rdp-observer.mjs';
+import { createRdpObserver, decodeRdpRecord, inspectCmrf, SafeCommandDiagnostics } from './browser-rdp-observer.mjs';
 
 const epoch = '11111111-1111-4111-8111-111111111111';
 const sessionId = '22222222-2222-4222-8222-222222222222';
@@ -28,6 +28,12 @@ function ackRecord({ kind = 9, sequence = 0, id = transferId } = {}) {
   const bytes = Buffer.alloc(60); bytes.write('CMW2'); bytes[4] = kind; bytes[5] = 4; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); return bytes;
 }
 function textRecord(value) { return JSON.stringify(value); }
+function commandEnvelope({ requestId, session = null, generation = null, command }) {
+  return { request_id: requestId, gateway_epoch: gatewayEpoch, lease_generation: '1', session_id: session, session_generation: generation, expected_revision: null, idempotency_id: null, command };
+}
+function replyEnvelope({ requestId, result = null, error = null }) {
+  return { request_id: requestId, gateway_epoch: gatewayEpoch, lease_generation: '1', result, error };
+}
 function prepareObserver() {
   const observer = createRdpObserver({ connectionId, credentialId }); observer.profileMarker = 'RDP_PROFILE_TEST';
   assert.equal(observer.socketCreated('ws1', 'wss://localhost/api/v1/ws', 'wss://localhost'), true);
@@ -39,8 +45,8 @@ function prepareObserver() {
   observer.pushText('in', textRecord({ request_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', result: { type: 'mutation_committed', result: { type: 'connection_id', id: connectionId } } }));
   const snapshot = Buffer.from(JSON.stringify({ workspace: { connections: [{ id: connectionId, name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: 'win11-target', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }], credentials: [{ id: credentialId, kind: 'password', name: 'fixture credential', username: 'fixture-user' }] } }));
   observer.pushBinary('in', record({ kind: 7, sequence: 1, id: '55555555-5555-4555-8555-555555555555', body: snapshot }));
-  observer.pushText('out', textRecord({ request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId } } }));
-  observer.pushText('in', textRecord({ request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' } } } }));
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { cols: 80, rows: 24 } } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' } } } })));
   return observer;
 }
 function notify(observer, { id = transferId, frame = '1', base = null, epochValue = '7' } = {}) {
@@ -53,7 +59,7 @@ function issueCertificateChallenge(observer, { id = '99999999-9999-4999-8999-999
   observer.pushText('in', textRecord({ notification: { type: 'challenge_issued', challenge: { challenge_id: id, session_id: session, session_generation: generation, kind: { type: 'rdp_certificate' } } } }));
 }
 function respondToChallenge(observer, { challengeId = '99999999-9999-4999-8999-999999999999', requestId = 'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaab', session = sessionId, generation = '1', accepted = false } = {}) {
-  observer.pushText('out', textRecord({ request_id: requestId, session_id: session, session_generation: generation, command: { type: 'respond_challenge', challenge_id: challengeId, response: { type: accepted ? 'accept_rdp_certificate' : 'reject_rdp_certificate' } } }));
+  observer.pushText('out', textRecord(commandEnvelope({ requestId, session, generation, command: { type: 'respond_challenge', challenge_id: challengeId, response: { type: accepted ? 'accept_rdp_certificate' : 'reject_rdp_certificate' } } })));
   return requestId;
 }
 
@@ -82,8 +88,8 @@ test('RDP delta names the last ACKed base and follows admitted pointer and keybo
   observer.pushBinary('out', ackRecord({ sequence: 1, id: keyframeId }));
 
   const requestId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  observer.pushText('out', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move' }, { type: 'key_down' }] } } }));
-  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'session_input_accepted' } }));
+  observer.pushText('out', textRecord(commandEnvelope({ requestId, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move' }, { type: 'key_down' }] } } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted' } })));
   assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 1, pointer: 1, keyboard: 1 });
 
   const deltaId = '88888888-8888-4888-8888-888888888888';
@@ -169,17 +175,19 @@ test('SessionFailed marks failure while only its correlated close result marks c
   assert.equal(observer.hasFailedSession(`${sessionId}/1`), true);
   assert.equal(observer.session(`${sessionId}/1`)?.closed, false);
   const closeRequest = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  observer.pushText('out', textRecord({ request_id: closeRequest, command: { type: 'close_session', session_id: sessionId, session_generation: '1' } }));
-  observer.pushText('in', textRecord({ request_id: closeRequest, result: { type: 'session_closed' } }));
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: closeRequest, session: sessionId, generation: '1', command: { type: 'close_session' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: closeRequest, result: { type: 'session_closed' } })));
   assert.equal(observer.session(`${sessionId}/1`)?.failed, true);
   assert.equal(observer.session(`${sessionId}/1`)?.closed, true);
+  const close = observer.evidence.commandDiagnostics.records.find((entry) => entry.commandType === 'close_session');
+  assert.deepEqual(close, { requestId: closeRequest, commandType: 'close_session', sessionId, generation: '1', targetConnectionId: null, reply: { successType: 'session_closed' } });
 });
 
 test('certificate decision counts only after the exact session challenge gets ChallengeResponded', () => {
   const observer = prepareObserver(); issueCertificateChallenge(observer);
   const requestId = respondToChallenge(observer);
   assert.equal(observer.counts.challengeRejected, 0);
-  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'challenge_responded' } }));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'challenge_responded' } })));
   assert.equal(observer.error, null);
   assert.equal(observer.counts.challengeRejected, 1);
 
@@ -187,7 +195,7 @@ test('certificate decision counts only after the exact session challenge gets Ch
   const acceptId = 'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaac';
   respondToChallenge(observer, { challengeId: 'aaaaaaaa-cccc-4aaa-8aaa-aaaaaaaaaaac', requestId: acceptId, accepted: true });
   assert.equal(observer.counts.challengeAccepted, 0);
-  observer.pushText('in', textRecord({ request_id: acceptId, result: { type: 'challenge_responded' } }));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: acceptId, result: { type: 'challenge_responded' } })));
   assert.equal(observer.counts.challengeAccepted, 1);
 });
 
@@ -204,13 +212,49 @@ test('certificate decision with wrong session or generation fails closed without
 test('challenge errors and missing results never count as resolved certificate decisions', () => {
   const errorObserver = prepareObserver(); issueCertificateChallenge(errorObserver);
   const errorId = respondToChallenge(errorObserver);
-  errorObserver.pushText('in', textRecord({ request_id: errorId, error: { code: 'validation_failed' } }));
+  errorObserver.pushText('in', textRecord(replyEnvelope({ requestId: errorId, error: { code: 'validation_failed' } })));
   assert.match(errorObserver.error, /lacked its exact correlated ChallengeResponded/);
   assert.equal(errorObserver.counts.challengeRejected, 0);
 
   const missingObserver = prepareObserver(); issueCertificateChallenge(missingObserver);
   const missingId = respondToChallenge(missingObserver);
-  missingObserver.pushText('in', textRecord({ request_id: missingId, notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'setup' } } }));
+  missingObserver.pushText('in', textRecord({ ...replyEnvelope({ requestId: missingId }), notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'setup' } } }));
   assert.match(missingObserver.error, /lacked its exact correlated ChallengeResponded/);
   assert.equal(missingObserver.counts.challengeRejected, 0);
+});
+
+test('safe command diagnostics correlate open/close requests and retain only canonical fields', () => {
+  const observer = prepareObserver();
+  const openId = 'bbbbbbbb-cccc-4bbb-8bbb-bbbbbbbbbbbc';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: openId, command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { cols: 80, rows: 24 } } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: openId, result: { type: 'session_opened', value: { id: gatewayEpoch, generation: '2', kind: 'rdp', status: { type: 'connecting' } } } })));
+  const closeId = 'bbbbbbbb-cccc-4bbb-8bbb-bbbbbbbbbbbd';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: closeId, session: sessionId, generation: '1', command: { type: 'close_session' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: closeId, error: { code: 'session_failed', message: 'PRIVATE RAW ERROR TEXT', details: { type: 'session_failed', reason: 'setup', private: 'DO_NOT_KEEP' } } })));
+  const evidence = observer.evidence.commandDiagnostics;
+  assert.equal(evidence.sendCount, 3);
+  assert.equal(evidence.records[1].commandType, 'open_session');
+  assert.equal(evidence.records[1].targetConnectionId, connectionId);
+  assert.deepEqual(evidence.records[1].reply, { successType: 'session_opened' });
+  assert.deepEqual(evidence.records[2], { requestId: closeId, commandType: 'close_session', sessionId, generation: '1', targetConnectionId: null, reply: { errorCode: 'session_failed', detailReason: 'setup' } });
+  assert.equal(JSON.stringify(evidence).includes('PRIVATE RAW ERROR TEXT'), false);
+  assert.equal(JSON.stringify(evidence).includes('DO_NOT_KEEP'), false);
+  assert.equal(observer.session(`${sessionId}/1`)?.closed, false);
+});
+
+test('safe command diagnostics are bounded and unknown error text stays discarded', () => {
+  const diagnostics = new SafeCommandDiagnostics();
+  const requestIds = [];
+  for (let index = 0; index < 17; index++) {
+    const requestId = `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`;
+    if (diagnostics.sent({ commandType: 'close_session', requestId, sessionId, generation: '1' })) requestIds.push(requestId);
+  }
+  diagnostics.replied(requestIds[0], { error: { code: 'unrecognized_private_code', message: 'SECRET STRING', details: { type: 'session_failed', reason: 'invented_reason' } } });
+  const evidence = diagnostics.snapshot();
+  assert.equal(evidence.sendCount, 17);
+  assert.equal(evidence.records.length, 16);
+  assert.equal(evidence.truncated, true);
+  assert.deepEqual(evidence.records[0].reply, { errorCode: null, detailReason: null });
+  assert.equal(JSON.stringify(evidence).includes('SECRET STRING'), false);
+  assert.equal(JSON.stringify(evidence).includes('invented_reason'), false);
 });
