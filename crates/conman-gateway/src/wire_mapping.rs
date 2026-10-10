@@ -1569,8 +1569,8 @@ mod tests {
                     },
                     secret_intent: CredentialSecretIntentDto {
                         password: cm_web_protocol::SecretChangeDto::Replace { transfer_id },
-                        ssh_key: cm_web_protocol::SecretChangeDto::Keep {},
-                        ssh_passphrase: cm_web_protocol::SecretChangeDto::Keep {},
+                        ssh_key: cm_web_protocol::SecretChangeDto::Clear {},
+                        ssh_passphrase: cm_web_protocol::SecretChangeDto::Clear {},
                     },
                 },
             },
@@ -1597,8 +1597,8 @@ mod tests {
             panic!("uploaded bytes must move into the password intent");
         };
         assert_eq!(secret.expose(), b"private-password");
-        assert!(matches!(ssh_key, SecretChange::Keep));
-        assert!(matches!(ssh_passphrase, SecretChange::Keep));
+        assert!(matches!(ssh_key, SecretChange::Clear));
+        assert!(matches!(ssh_passphrase, SecretChange::Clear));
     }
 
     #[test]

@@ -3987,8 +3987,8 @@ mod tests {
                     },
                     secret_intent: cm_web_protocol::CredentialSecretIntentDto {
                         password: cm_web_protocol::SecretChangeDto::Replace { transfer_id: id(8) },
-                        ssh_key: cm_web_protocol::SecretChangeDto::Keep {},
-                        ssh_passphrase: cm_web_protocol::SecretChangeDto::Keep {},
+                        ssh_key: cm_web_protocol::SecretChangeDto::Clear {},
+                        ssh_passphrase: cm_web_protocol::SecretChangeDto::Clear {},
                     },
                 },
             },

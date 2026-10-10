@@ -1492,10 +1492,22 @@ fn credential_secret_intent(
         password: secret,
         passphrase,
     } = input;
-    let keep = || CredentialSecretIntent {
-        password: SecretChange::Keep,
-        ssh_key: SecretChange::Keep,
-        ssh_passphrase: SecretChange::Keep,
+    let keep = || match kind {
+        CredentialKind::Password => CredentialSecretIntent {
+            password: SecretChange::Keep,
+            ssh_key: SecretChange::Clear,
+            ssh_passphrase: SecretChange::Clear,
+        },
+        CredentialKind::SshKey => CredentialSecretIntent {
+            password: SecretChange::Clear,
+            ssh_key: SecretChange::Keep,
+            ssh_passphrase: SecretChange::Clear,
+        },
+        CredentialKind::SshKeyWithPassphrase => CredentialSecretIntent {
+            password: SecretChange::Clear,
+            ssh_key: SecretChange::Keep,
+            ssh_passphrase: SecretChange::Keep,
+        },
     };
     if browser_mode {
         if id.get() == 0 && !saved_credentials {
@@ -1515,7 +1527,6 @@ fn credential_secret_intent(
         if wants_secret_change
             && (!saved_credentials
                 || !secret_store
-                || id.get() == 0
                 || kind != CredentialKind::Password)
         {
             return Err("Password changes are unavailable for this credential.");
@@ -1532,8 +1543,8 @@ fn credential_secret_intent(
         };
         return Ok(CredentialSecretIntent {
             password,
-            ssh_key: SecretChange::Keep,
-            ssh_passphrase: SecretChange::Keep,
+            ssh_key: SecretChange::Clear,
+            ssh_passphrase: SecretChange::Clear,
         });
     }
     let change = |value: String| {
@@ -1890,7 +1901,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(kept.password, SecretChange::Keep));
-        assert!(matches!(kept.ssh_key, SecretChange::Keep));
+        assert!(matches!(kept.ssh_key, SecretChange::Clear));
+        assert!(matches!(kept.ssh_passphrase, SecretChange::Clear));
 
         let replaced = credential_secret_intent(
             existing,
@@ -1908,7 +1920,27 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(replaced.password, SecretChange::Replace(_)));
-        assert!(matches!(replaced.ssh_key, SecretChange::Keep));
+        assert!(matches!(replaced.ssh_key, SecretChange::Clear));
+        assert!(matches!(replaced.ssh_passphrase, SecretChange::Clear));
+
+        let created = credential_secret_intent(
+            CredentialId::UNSAVED,
+            CredentialKind::Password,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: false,
+                password: "initial value".into(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(created.password, SecretChange::Replace(_)));
+        assert!(matches!(created.ssh_key, SecretChange::Clear));
+        assert!(matches!(created.ssh_passphrase, SecretChange::Clear));
 
         let cleared = credential_secret_intent(
             existing,
@@ -2014,8 +2046,22 @@ mod tests {
     }
 
     #[test]
-    fn accepted_browser_password_save_clears_the_captured_form_secret() {
+    fn accepted_browser_password_save_clears_secret_for_new_and_existing_credentials() {
         i_slint_backend_testing::init_no_event_loop();
+        assert_accepted_browser_password_save(CredentialId::UNSAVED, vec![]);
+        assert_accepted_browser_password_save(
+            CredentialId::new(55),
+            vec![Credential {
+                id: CredentialId::new(55),
+                name: "Web credential".into(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: Some("user".into()),
+            }],
+        );
+    }
+
+    fn assert_accepted_browser_password_save(id: CredentialId, credentials: Vec<Credential>) {
         let application = Rc::new(TestApplication::default());
         let ui = crate::AppWindow::new().expect("AppWindow::new");
         let controller = super::super::attach_application_ui(
@@ -2040,16 +2086,24 @@ mod tests {
                 revision: cm_core::application::WorkspaceRevision(1),
                 connections: vec![],
                 groups: vec![],
-                credentials: vec![],
+                credentials,
                 credential_folders: vec![],
             });
             state.open_editor(super::super::state::EditorKind::Credential);
         }
+        ui.set_shared_browser_credential_mode(true);
+        ui.set_workspace_writable(true);
         ui.set_workspace_saved_credentials_supported(true);
         ui.set_workspace_secret_store_supported(true);
+        ui.set_cred_editor_open(true);
         wire_credential_save(&ui, &controller.state);
         ui.set_cred_form(CredFormData {
-            id: "55".into(),
+            id: (if id.is_unsaved() {
+                String::new()
+            } else {
+                id.get().to_string()
+            })
+                .into(),
             name: "Web credential".into(),
             kind: 0,
             username: "user".into(),
@@ -2062,7 +2116,6 @@ mod tests {
 
         ui.invoke_cred_save();
 
-        assert!(ui.get_cred_form().secret.is_empty());
         let _bootstrap = application.0.borrow_mut().take_command();
         let (_, command) = application
             .0
@@ -2070,12 +2123,17 @@ mod tests {
             .take_command()
             .expect("credential mutation");
         let AppCommand::Mutate {
-            operation: WorkspaceMutation::UpsertCredential { secret_intent, .. },
+            operation: WorkspaceMutation::UpsertCredential {
+                value,
+                secret_intent,
+            },
             ..
         } = command
         else {
             panic!("expected credential mutation");
         };
+        assert_eq!(value.id, id);
         assert!(matches!(secret_intent.password, SecretChange::Replace(_)));
+        assert!(ui.get_cred_form().secret.is_empty());
     }
 }

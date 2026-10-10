@@ -72,7 +72,7 @@ impl PendingSecretUpload {
 }
 
 /// Return the only transfer shape admitted by this lane: a saved Password
-/// credential upsert replacing its password and preserving key fields.
+/// credential upsert replacing its password and clearing unused key fields.
 pub(crate) fn password_transfer_id(envelope: &CommandEnvelope) -> Option<CanonicalUuid> {
     if envelope.validate().is_err() {
         return None;
@@ -88,8 +88,8 @@ pub(crate) fn password_transfer_id(envelope: &CommandEnvelope) -> Option<Canonic
         return None;
     };
     if value.kind != CredentialKindDto::Password
-        || !matches!(&secret_intent.ssh_key, SecretChangeDto::Keep {})
-        || !matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Keep {})
+        || !matches!(&secret_intent.ssh_key, SecretChangeDto::Clear {})
+        || !matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Clear {})
     {
         return None;
     }
@@ -161,10 +161,18 @@ mod tests {
         let valid = envelope(
             CredentialKindDto::Password,
             SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Clear {},
+            SecretChangeDto::Clear {},
+        );
+        assert_eq!(password_transfer_id(&valid), Some(id(9)));
+
+        let noncanonical_keep = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
             SecretChangeDto::Keep {},
             SecretChangeDto::Keep {},
         );
-        assert_eq!(password_transfer_id(&valid), Some(id(9)));
+        assert_eq!(password_transfer_id(&noncanonical_keep), None);
 
         let ssh_key_replace = envelope(
             CredentialKindDto::Password,
@@ -172,15 +180,33 @@ mod tests {
             SecretChangeDto::Replace {
                 transfer_id: id(10),
             },
-            SecretChangeDto::Keep {},
+            SecretChangeDto::Clear {},
         );
         assert_eq!(password_transfer_id(&ssh_key_replace), None);
+
+        let passphrase_replace = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Clear {},
+            SecretChangeDto::Replace {
+                transfer_id: id(11),
+            },
+        );
+        assert_eq!(password_transfer_id(&passphrase_replace), None);
+
+        let key_keep = envelope(
+            CredentialKindDto::Password,
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Keep {},
+            SecretChangeDto::Clear {},
+        );
+        assert_eq!(password_transfer_id(&key_keep), None);
 
         let ssh_credential = envelope(
             CredentialKindDto::SshKey,
             SecretChangeDto::Replace { transfer_id: id(9) },
-            SecretChangeDto::Keep {},
-            SecretChangeDto::Keep {},
+            SecretChangeDto::Clear {},
+            SecretChangeDto::Clear {},
         );
         assert_eq!(password_transfer_id(&ssh_credential), None);
     }
@@ -190,8 +216,8 @@ mod tests {
         let envelope = envelope(
             CredentialKindDto::Password,
             SecretChangeDto::Replace { transfer_id: id(9) },
-            SecretChangeDto::Keep {},
-            SecretChangeDto::Keep {},
+            SecretChangeDto::Clear {},
+            SecretChangeDto::Clear {},
         );
         let transfer_id = password_transfer_id(&envelope).unwrap();
         assert_eq!(transfer_id, id(9));

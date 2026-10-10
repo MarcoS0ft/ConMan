@@ -1858,7 +1858,7 @@ fn add_credential_secret_intent(
     let changes = [&value.password, &value.ssh_key, &value.ssh_passphrase];
     if changes
         .iter()
-        .filter(|change| !matches!(change, SecretChange::Keep))
+        .filter(|change| matches!(change, SecretChange::Replace(_)))
         .count()
         > 2
     {
@@ -3011,6 +3011,24 @@ mod tests {
         id
     }
 
+    fn credential_upsert(secret_intent: CredentialSecretIntent) -> AppCommand {
+        AppCommand::Mutate {
+            meta: MutationMeta {
+                expected_revision: WorkspaceRevision(0),
+            },
+            operation: WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id: CredentialId::UNSAVED,
+                    name: "Password credential".to_owned(),
+                    kind: crate::CredentialKind::Password,
+                    folder_id: None,
+                    username: Some("operator".to_owned()),
+                },
+                secret_intent,
+            },
+        }
+    }
+
     #[test]
     fn completion_credit_is_held_until_completion_is_consumed() {
         let mut mailbox = ApplicationMailbox::default();
@@ -3077,6 +3095,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn credential_command_capacity_counts_only_replace_payloads() {
+        let mut mailbox = ApplicationMailbox::default();
+        let canonical = credential_upsert(CredentialSecretIntent {
+            password: SecretChange::Replace(Secret::new(vec![b'p'; 32])),
+            ssh_key: SecretChange::Clear,
+            ssh_passphrase: SecretChange::Clear,
+        });
+        let canonical_bytes = canonical.capacity_bytes().unwrap();
+        let accepted_id = mailbox.accept(canonical).expect("canonical password shape");
+        assert_eq!(accepted_id.get(), 1);
+        assert_eq!(
+            mailbox.accepted[&accepted_id].command_bytes,
+            canonical_bytes
+        );
+        assert!(canonical_bytes <= INGRESS_BYTES);
+
+        let metadata = credential_upsert(CredentialSecretIntent {
+            password: SecretChange::Keep,
+            ssh_key: SecretChange::Clear,
+            ssh_passphrase: SecretChange::Clear,
+        });
+        let metadata_bytes = metadata.capacity_bytes().unwrap();
+        let metadata_id = mailbox
+            .accept(metadata)
+            .expect("metadata-only update has no secret capacity");
+        assert_eq!(metadata_id.get(), 2);
+        assert_eq!(mailbox.accepted[&metadata_id].command_bytes, metadata_bytes);
+        assert!(metadata_bytes <= canonical_bytes);
+
+        let excessive = credential_upsert(CredentialSecretIntent {
+            password: SecretChange::Replace(Secret::new(vec![b'p'; 16])),
+            ssh_key: SecretChange::Replace(Secret::new(vec![b'k'; 16])),
+            ssh_passphrase: SecretChange::Replace(Secret::new(vec![b'x'; 16])),
+        });
+        assert_eq!(mailbox.accept(excessive), Err(SubmitError::ResourceLimit));
+        assert_eq!(mailbox.accept(AppCommand::Bootstrap).unwrap().get(), 3);
     }
 
     #[test]

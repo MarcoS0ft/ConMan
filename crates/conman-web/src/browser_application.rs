@@ -4233,8 +4233,8 @@ mod tests {
                     password: cm_core::SecretChange::Replace(cm_core::Secret::from_string(
                         secret.to_owned(),
                     )),
-                    ssh_key: cm_core::SecretChange::Keep,
-                    ssh_passphrase: cm_core::SecretChange::Keep,
+                    ssh_key: cm_core::SecretChange::Clear,
+                    ssh_passphrase: cm_core::SecretChange::Clear,
                 },
             },
         }
@@ -4273,7 +4273,8 @@ mod tests {
                         secret_intent:
                             CredentialSecretIntentDto {
                                 password: SecretChangeDto::Replace { transfer_id },
-                                ..
+                                ssh_key: SecretChangeDto::Clear {},
+                                ssh_passphrase: SecretChangeDto::Clear {},
                             },
                         ..
                     },
@@ -4492,12 +4493,12 @@ mod tests {
     }
 
     #[test]
-    fn credential_keep_and_clear_intents_remain_metadata_only() {
+    fn password_keep_and_unused_ssh_intents_remain_metadata_only() {
         let (intent, owner) = super::credential_secret_to_wire(
             cm_core::CredentialSecretIntent {
                 password: cm_core::SecretChange::Keep,
                 ssh_key: cm_core::SecretChange::Clear,
-                ssh_passphrase: cm_core::SecretChange::Keep,
+                ssh_passphrase: cm_core::SecretChange::Clear,
             },
             None,
         )
@@ -4507,7 +4508,7 @@ mod tests {
             CredentialSecretIntentDto {
                 password: SecretChangeDto::Keep {},
                 ssh_key: SecretChangeDto::Clear {},
-                ssh_passphrase: SecretChangeDto::Keep {},
+                ssh_passphrase: SecretChangeDto::Clear {},
             }
         );
         assert!(owner.is_none());

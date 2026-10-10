@@ -35,6 +35,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 - Preserve password input purpose in the browser's hidden Slint input, and
   clear that input when its field loses focus.
+- Allow new browser password credentials through the shared editor and align
+  unused credential purposes across the UI, wire validation and gateway.
 
 ## [0.2.0] - 2026-10-07
 

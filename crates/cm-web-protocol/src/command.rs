@@ -762,37 +762,51 @@ fn validate_mutation(value: &WorkspaceMutationDto) -> Result<(), crate::Protocol
             if let Some(username) = &value.username.0 {
                 check_string(username, 256)?;
             }
-            let changed = [
-                &secret_intent.password,
-                &secret_intent.ssh_key,
-                &secret_intent.ssh_passphrase,
-            ]
-            .into_iter()
-            .filter(|value| !matches!(value, SecretChangeDto::Keep {}))
-            .count();
-            if changed > 2 {
-                return Err(crate::ProtocolError::ResourceLimit);
-            }
-            let no_replace =
-                |value: &SecretChangeDto| !matches!(value, SecretChangeDto::Replace { .. });
-            let kind_valid = match value.kind {
-                CredentialKindDto::Password => {
-                    no_replace(&secret_intent.ssh_key) && no_replace(&secret_intent.ssh_passphrase)
-                }
-                CredentialKindDto::SshKey => {
-                    no_replace(&secret_intent.password) && no_replace(&secret_intent.ssh_passphrase)
-                }
-                CredentialKindDto::SshKeyWithPassphrase => no_replace(&secret_intent.password),
-            };
-            if !kind_valid {
-                return Err(crate::ProtocolError::InvalidRequest);
-            }
-            Ok(())
+            validate_credential_secret_intent(value.kind, secret_intent)
         }
         WorkspaceMutationDto::UpsertCredentialFolder { value } => check_string(&value.name, 256),
         WorkspaceMutationDto::SetPreferences { .. } => Ok(()),
         _ => Ok(()),
     }
+}
+
+fn validate_credential_secret_intent(
+    kind: CredentialKindDto,
+    intent: &CredentialSecretIntentDto,
+) -> Result<(), crate::ProtocolError> {
+    let is_clear = |change: &SecretChangeDto| matches!(change, SecretChangeDto::Clear {});
+    let replacement = |change: &SecretChangeDto| match change {
+        SecretChangeDto::Replace { transfer_id } => Some(transfer_id.clone()),
+        SecretChangeDto::Keep {} | SecretChangeDto::Clear {} => None,
+    };
+
+    let (first_transfer, second_transfer) = match kind {
+        CredentialKindDto::Password => {
+            if !is_clear(&intent.ssh_key) || !is_clear(&intent.ssh_passphrase) {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            (replacement(&intent.password), None)
+        }
+        CredentialKindDto::SshKey => {
+            if !is_clear(&intent.password) || !is_clear(&intent.ssh_passphrase) {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            (replacement(&intent.ssh_key), None)
+        }
+        CredentialKindDto::SshKeyWithPassphrase => {
+            if !is_clear(&intent.password) {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            (
+                replacement(&intent.ssh_key),
+                replacement(&intent.ssh_passphrase),
+            )
+        }
+    };
+    if first_transfer.is_some() && first_transfer == second_transfer {
+        return Err(crate::ProtocolError::InvalidRequest);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_connection(value: &ConnectionDto) -> Result<(), crate::ProtocolError> {
@@ -882,6 +896,93 @@ mod tests {
             value: ssh_connection(source),
             secret_intent: intent,
         })
+    }
+
+    fn credential_intent(
+        kind: CredentialKindDto,
+        password: SecretChangeDto,
+        ssh_key: SecretChangeDto,
+        ssh_passphrase: SecretChangeDto,
+    ) -> Result<(), crate::ProtocolError> {
+        validate_mutation(&WorkspaceMutationDto::UpsertCredential {
+            value: CredentialDto {
+                id: DecimalI64(0),
+                name: "Credential".to_owned(),
+                kind,
+                folder_id: RequiredNullable(None),
+                username: RequiredNullable(Some("operator".to_owned())),
+            },
+            secret_intent: CredentialSecretIntentDto {
+                password,
+                ssh_key,
+                ssh_passphrase,
+            },
+        })
+    }
+
+    fn clear() -> SecretChangeDto {
+        SecretChangeDto::Clear {}
+    }
+
+    fn keep() -> SecretChangeDto {
+        SecretChangeDto::Keep {}
+    }
+
+    fn replace(id: u128) -> SecretChangeDto {
+        SecretChangeDto::Replace {
+            transfer_id: CanonicalUuid(uuid::Uuid::from_u128(id)),
+        }
+    }
+
+    #[test]
+    fn credential_secret_intent_requires_unused_purposes_to_be_clear() {
+        assert_eq!(
+            credential_intent(CredentialKindDto::Password, replace(1), clear(), clear(),),
+            Ok(())
+        );
+        assert_eq!(
+            credential_intent(CredentialKindDto::Password, keep(), keep(), clear(),),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            credential_intent(CredentialKindDto::Password, replace(1), replace(2), clear(),),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            credential_intent(CredentialKindDto::SshKey, clear(), replace(2), clear(),),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn credential_secret_intent_requires_unique_supported_transfer_ids() {
+        assert_eq!(
+            credential_intent(
+                CredentialKindDto::SshKeyWithPassphrase,
+                clear(),
+                replace(3),
+                replace(4),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            credential_intent(
+                CredentialKindDto::SshKeyWithPassphrase,
+                clear(),
+                replace(3),
+                replace(3),
+            ),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            credential_intent(
+                CredentialKindDto::SshKeyWithPassphrase,
+                keep(),
+                clear(),
+                replace(4),
+            ),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
     }
 
     #[test]
