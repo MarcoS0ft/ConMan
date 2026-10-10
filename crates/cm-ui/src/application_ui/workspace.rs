@@ -599,14 +599,14 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             }
         };
         let password = form.inline_password.to_string();
-        let secret_intent = if password.is_empty() {
-            if id == ConnectionId::UNSAVED {
-                InlineSecretIntent::Clear
-            } else {
-                InlineSecretIntent::Keep
-            }
-        } else {
+        let secret_intent = if !password.is_empty() {
             InlineSecretIntent::Replace(cm_core::Secret::from_string(password))
+        } else if id == ConnectionId::UNSAVED && connection.credential_source.is_none() {
+            // Clear is valid only for a genuinely source-less new profile.
+            // Object-backed profiles have no inline secret to clear.
+            InlineSecretIntent::Clear
+        } else {
+            InlineSecretIntent::Keep
         };
         let correlation = editor_ticket(&state, super::state::EditorKind::Profile);
         let accepted = submit_editor_mutation(
@@ -1791,6 +1791,88 @@ mod tests {
             .row_data(0)
             .expect("loading feedback toast");
         assert_eq!(toast.message.as_str(), "The workspace is still loading.");
+    }
+
+    #[test]
+    fn new_profile_with_saved_credential_uses_keep_and_is_accepted() {
+        use cm_core::application::{ApplicationControl, InlineSecretIntent, WorkspaceMutation};
+        use cm_core::{Credential, CredentialId};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow::new");
+        let controller = super::super::attach_application_ui(
+            &ui,
+            super::super::CommonApplicationUiConfig {
+                application: application.clone(),
+                terminal_presentation_observer: Rc::new(
+                    super::super::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
+                stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("bootstrap is accepted");
+        let _bootstrap = application.0.borrow_mut().take_command();
+        let credential_id = CredentialId::new(55);
+        controller.state.borrow_mut().workspace = Some(WorkspaceDto {
+            revision: cm_core::application::WorkspaceRevision(7),
+            connections: vec![],
+            groups: vec![],
+            credentials: vec![Credential {
+                id: credential_id,
+                name: "Saved login".into(),
+                kind: cm_core::CredentialKind::Password,
+                folder_id: None,
+                username: Some("alice".into()),
+            }],
+            credential_folders: vec![],
+        });
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(cm_core::application::WorkspaceRevision(7));
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+
+        ui.invoke_new_connection("".into());
+        let mut form = ui.get_profile_form();
+        form.id = "".into();
+        form.name = "Object-backed profile".into();
+        form.kind = 1;
+        form.host = "gateway.example".into();
+        form.port = "3389".into();
+        form.username = "alice".into();
+        form.selected_cred_idx = 1;
+        form.cred_mode = 0;
+        form.inline_password = "".into();
+        ui.set_profile_form(form);
+
+        ui.invoke_profile_save();
+
+        assert_eq!(application.0.borrow().accepted_count(), 2);
+        let (_, command) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("profile mutation accepted by Application");
+        let AppCommand::Mutate { operation, .. } = command else {
+            panic!("expected profile mutation, got {command:?}");
+        };
+        let WorkspaceMutation::UpsertConnection {
+            value,
+            secret_intent,
+            ..
+        } = operation
+        else {
+            panic!("expected connection upsert, got {operation:?}");
+        };
+        assert_eq!(
+            value.credential_source,
+            Some(CredentialSource::Object(credential_id))
+        );
+        assert!(matches!(secret_intent, InlineSecretIntent::Keep));
     }
 
     fn profile_form() -> ConnProfile {

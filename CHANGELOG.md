@@ -37,6 +37,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   clear that input when its field loses focus.
 - Allow new browser password credentials through the shared editor and align
   unused credential purposes across the UI, wire validation and gateway.
+- Save new browser connection profiles with a selected saved credential without
+  sending an invalid inline-secret clear request.
 
 ## [0.2.0] - 2026-10-07
 
