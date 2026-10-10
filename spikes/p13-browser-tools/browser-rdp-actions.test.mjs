@@ -1,0 +1,57 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { actionsFrom, parseArgs } from './browser-rdp-e2e.mjs';
+
+function flow() {
+  return [
+    { type: 'gateway-password' }, { type: 'click', x: 10, y: 10 },
+    { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 10000 },
+    { type: 'click', x: 100, y: 100, button: 'right' }, { type: 'click', x: 130, y: 140 },
+    { type: 'key', key: 'CTRL+A' }, { type: 'profile-name' }, { type: 'click', x: 700, y: 700 },
+    { type: 'wait-for', condition: 'profile-saved', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'profile-visible', timeoutMs: 10000 },
+    { type: 'click', x: 100, y: 100, clickCount: 2 },
+    { type: 'wait-for', condition: 'first-session-opened', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'first-certificate', timeoutMs: 10000 },
+    { type: 'screenshot', name: 'certificate-reject' }, { type: 'click', x: 500, y: 400 },
+    { type: 'wait-for', condition: 'first-trust-rejected', timeoutMs: 10000 },
+    { type: 'click', x: 100, y: 100, clickCount: 2 },
+    { type: 'wait-for', condition: 'second-session-opened', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'second-certificate', timeoutMs: 10000 },
+    { type: 'screenshot', name: 'certificate-accept' }, { type: 'click', x: 500, y: 400 },
+    { type: 'wait-for', condition: 'session-connected', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'keyframe-acked', timeoutMs: 10000 },
+    { type: 'screenshot', name: 'rdp-before-input' }, { type: 'pointer', x: 400, y: 400, action: 'click' },
+    { type: 'key', key: 'ENTER' }, { type: 'wait-for', condition: 'delta-acked', timeoutMs: 10000 },
+    { type: 'screenshot', name: 'rdp-after-input' }, { type: 'wait-for', condition: 'session-closed', timeoutMs: 10000 },
+    { type: 'click', x: 100, y: 100, clickCount: 2 },
+    { type: 'wait-for', condition: 'reopened-session', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'reopened-connected', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'reopened-keyframe-acked', timeoutMs: 10000 },
+    { type: 'screenshot', name: 'rdp-reopened' },
+  ];
+}
+
+test('RDP action flow uses right-click context menu, left Edit, and left double-click opens', () => {
+  const parsed = actionsFrom(JSON.stringify(flow()));
+  assert.equal(parsed.find((a) => a.button === 'right').clickCount ?? 1, 1);
+  assert.equal(parsed.filter((a) => a.clickCount === 2).every((a) => (a.button ?? 'left') === 'left'), true);
+});
+
+test('RDP action flow rejects a left-only profile edit path', () => {
+  const actions = flow();
+  actions[3].button = 'left';
+  assert.throws(() => actionsFrom(JSON.stringify(actions)), /right-click \+ left Edit/);
+});
+
+test('right-click double-click is invalid and cannot open a saved RDP session', () => {
+  const actions = flow();
+  actions[10].button = 'right'; actions[10].clickCount = 2;
+  assert.throws(() => actionsFrom(JSON.stringify(actions)), /invalid action/);
+});
+
+test('driver requires explicit preseeded profile and credential IDs', () => {
+  assert.throws(() => parseArgs(['--base-url', 'http://localhost:8787', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/flow.json', '--marker', 'RDP_PROFILE']), /Missing --connection-id/);
+  const parsed = parseArgs(['--base-url', 'https://localhost:8787', '--tls-cert', '/tmp/test-cert.pem', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/flow.json', '--marker', 'RDP_PROFILE', '--connection-id', '123', '--credential-id', '456']);
+  assert.equal(parsed.connectionId, '123'); assert.equal(parsed.credentialId, '456');
+});

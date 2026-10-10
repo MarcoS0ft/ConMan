@@ -1,0 +1,366 @@
+// Bounded, payload-minimizing observer for real WIRE2 RDP frame traffic.
+// It validates CMW2/CMRF structure and identity correlation; it does not
+// decode PNGs or claim that the application rendered them.
+import { createHash } from 'node:crypto';
+
+const CMW2_HEADER = 60;
+const MAX_FRAME = 16 * 1024 * 1024;
+const MAX_CHUNK = 64 * 1024;
+const MAX_CHUNKS = 256;
+const MAX_PENDING = 8;
+const MAX_BUFFERED = 32 * 1024 * 1024;
+const MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
+const MAX_CONTROL_BYTES = 1024 * 1024;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function uuidBytes(bytes) {
+  const hex = Buffer.from(bytes).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function decodeRdpRecord(value) {
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
+  if (bytes.length < CMW2_HEADER || bytes.length > CMW2_HEADER + 256 * 1024 || bytes.toString('ascii', 0, 4) !== 'CMW2') return null;
+  if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(bytes[4]) || bytes.readUInt16LE(6) !== CMW2_HEADER || bytes.readUInt32LE(8) !== bytes.length - CMW2_HEADER) return null;
+  const kind = bytes[4];
+  const flag = bytes[5];
+  if (![0, 1, 2, 4].includes(flag)) return null;
+  const chunkIndex = bytes.readUInt32LE(48), chunkCount = bytes.readUInt32LE(52), totalBytes = bytes.readUInt32LE(56);
+  const payload = bytes.subarray(CMW2_HEADER);
+  if (kind !== 0x09) {
+    if (payload.length > 256 * 1024) return null;
+    if (flag === 0 || flag === 1) {
+      if (!chunkCount || chunkCount > 64 || chunkIndex >= chunkCount || totalBytes > MAX_WORKSPACE_BYTES || (kind === 0x07 && totalBytes === 0)) return null;
+      const chunkMax = 256 * 1024, count = Math.max(1, Math.ceil(totalBytes / chunkMax));
+      if (chunkCount !== count || (flag === 1) !== (chunkIndex + 1 === chunkCount)) return null;
+      const expected = chunkIndex + 1 === chunkCount ? totalBytes - chunkMax * (chunkCount - 1) : chunkMax;
+      if (payload.length !== expected) return null;
+    } else if (payload.length || chunkIndex || chunkCount || totalBytes) return null;
+    return { kind, flag, recordSequence: bytes.readUInt32LE(12), gatewayEpoch: uuidBytes(bytes.subarray(16, 32)), transferId: uuidBytes(bytes.subarray(32, 48)), chunkIndex, chunkCount, totalBytes, payload };
+  }
+  if (flag === 0 || flag === 1) {
+    if (!chunkCount || chunkCount > MAX_CHUNKS || chunkIndex >= chunkCount || totalBytes < 60 || totalBytes > MAX_FRAME) return null;
+    const chunkMax = bytes[4] === 0x09 ? MAX_CHUNK : 256 * 1024;
+    const expectedCount = Math.max(1, Math.ceil(totalBytes / chunkMax));
+    if (chunkCount !== expectedCount || (flag === 1) !== (chunkIndex + 1 === chunkCount)) return null;
+    const expectedLength = chunkIndex + 1 === chunkCount ? totalBytes - chunkMax * (chunkCount - 1) : chunkMax;
+    if (payload.length !== expectedLength) return null;
+  } else if (payload.length || chunkIndex || chunkCount || totalBytes) return null;
+  return {
+    kind, flag, recordSequence: bytes.readUInt32LE(12), gatewayEpoch: uuidBytes(bytes.subarray(16, 32)),
+    transferId: uuidBytes(bytes.subarray(32, 48)), chunkIndex, chunkCount, totalBytes, payload,
+  };
+}
+
+export function inspectCmrf(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 60 || bytes.length > MAX_FRAME || bytes.toString('ascii', 0, 4) !== 'CMRF') return null;
+  if (bytes.readUInt16LE(4) !== 1 || bytes.readUInt16LE(6) !== 48 || bytes.readUInt16LE(10) || bytes.readUInt16LE(42)) return null;
+  const flags = bytes.readUInt16LE(8);
+  if (flags & ~1) return null;
+  const epoch = bytes.readBigUInt64LE(12), sequence = bytes.readBigUInt64LE(20), rawBase = bytes.readBigUInt64LE(28);
+  const width = bytes.readUInt16LE(36), height = bytes.readUInt16LE(38), rectCount = bytes.readUInt16LE(40), pngBytes = bytes.readUInt32LE(44);
+  if (!epoch || !sequence || !width || width > 1920 || !height || height > 1080 || !rectCount || rectCount > 510) return null;
+  const delta = (flags & 1) !== 0;
+  if (delta !== (rawBase !== 0n) || (delta && rawBase >= sequence)) return null;
+  const cols = Math.ceil(width / 64), rows = Math.ceil(height / 64);
+  if (!delta && rectCount !== cols * rows) return null;
+  let offset = 48, sum = 0, previous = -1;
+  const tiles = [];
+  for (let i = 0; i < rectCount; i++) {
+    if (offset + 14 > bytes.length) return null;
+    const tag = bytes[offset], reserved = bytes[offset + 1];
+    const x = bytes.readUInt16LE(offset + 2), y = bytes.readUInt16LE(offset + 4);
+    const w = bytes.readUInt16LE(offset + 6), h = bytes.readUInt16LE(offset + 8), len = bytes.readUInt32LE(offset + 10);
+    if (tag !== 1 || reserved !== 0 || !w || !h || x % 64 || y % 64) return null;
+    const tileX = x / 64, tileY = y / 64, index = tileY * cols + tileX;
+    const expectedW = Math.min(64, width - x), expectedH = Math.min(64, height - y);
+    if (x >= width || y >= height || w !== expectedW || h !== expectedH || index <= previous || len < 33 || len > 20 * 1024) return null;
+    const end = offset + 14 + len;
+    if (end > bytes.length) return null;
+    const png = bytes.subarray(offset + 14, end);
+    if (png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || png.readUInt32BE(8) !== 13 || png.toString('ascii', 12, 16) !== 'IHDR' || png.readUInt32BE(16) !== w || png.readUInt32BE(20) !== h || png[24] !== 8 || png[25] !== 6 || png[26] !== 0 || png[27] !== 0 || png[28] !== 0) return null;
+    previous = index; sum += len;
+    tiles.push({ x, y, width: w, height: h, pngBytes: len });
+    offset = end;
+  }
+  if (offset + 12 !== bytes.length || sum !== pngBytes) return null;
+  if (bytes[offset] !== 0xff || bytes[offset + 1] || bytes[offset + 2] || bytes[offset + 3] || bytes.readUInt16LE(offset + 4) !== rectCount || bytes.readUInt16LE(offset + 6) || bytes.readUInt32LE(offset + 8) !== pngBytes) return null;
+  return { streamEpoch: epoch.toString(), frameSequence: sequence.toString(), baseSequence: delta ? rawBase.toString() : null, width, height, rectangleCount: rectCount, keyframe: !delta, tiles };
+}
+
+function decimal(v) { return typeof v === 'string' && /^\d{1,20}$/.test(v) ? v : null; }
+function sessionKey(id, generation) { return `${id}/${generation}`; }
+
+export function createRdpObserver({ connectionId, credentialId } = {}) {
+  const validId = (value) => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
+  if (!validId(connectionId) || !validId(credentialId)) throw new Error('expected positive connectionId and credentialId');
+  const counts = { rdpNotifications: 0, rdpDataRecords: 0, rdpAcks: 0, challengeIssued: 0, challengeRejected: 0, challengeAccepted: 0, sessionOpened: 0, sessionClosed: 0, connected: 0 };
+  const pending = new Map();
+  const notifications = new Map();
+  const assembled = new Map();
+  const sessions = new Map();
+  const challenges = new Map();
+  const workspacePartial = new Map();
+  const profileMutationRequests = new Map();
+  const openRequests = new Map();
+  const closeRequests = new Map();
+  const inputRequests = new Map();
+  const inputEvidence = new Map();
+  let wireOrdinal = 0;
+  let profileConnectionId = null, profileCommitted = false, profileVisible = false, profileUsesCredential = false;
+  let targetHostMatched = false, profileUsername = null, profileMutationOrdinal = null;
+  const wsIds = new Set();
+  const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
+  let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, error = null, buffered = 0, recordSequence = { in: null, out: null };
+  const fail = (message) => { error ??= message; };
+  const observeSession = (id, generation) => {
+    if (!UUID_RE.test(id ?? '') || decimal(generation) === null) return null;
+    return sessionKey(id.toLowerCase(), generation);
+  };
+  const bindFrame = (transferId, meta) => {
+    if (!UUID_RE.test(transferId ?? '') || pending.size >= MAX_PENDING && !pending.has(transferId)) return fail('RDP transfer binding bound exceeded');
+    const prior = notifications.get(transferId);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(meta)) return fail('RDP transfer notification identity changed');
+    notifications.set(transferId, meta);
+    const payload = pending.get(transferId)?.completeData;
+    if (payload) validateBoundFrame(transferId, meta, payload);
+  };
+  const validateBoundFrame = (id, meta, payload) => {
+    const parsed = inspectCmrf(payload.bytes);
+    if (!parsed) return fail('CMRF payload invalid');
+    if (meta.sessionKey !== payload.sessionKey || meta.epoch !== parsed.streamEpoch || meta.sequence !== parsed.frameSequence || meta.base !== parsed.baseSequence) return fail('CMRF header disagrees with RDP notification/session');
+    const p = pending.get(id);
+    if (p) buffered = Math.max(0, buffered - p.bytes);
+    pending.delete(id); notifications.delete(id);
+    assembled.set(id, { ...meta, ...parsed, payloadSha256: createHash('sha256').update(payload.bytes).digest('hex'), bytes: payload.bytes.length, presented: false, acked: false });
+    if (assembled.size > 32) { const first = assembled.keys().next().value; assembled.delete(first); }
+  };
+  return {
+    counts,
+    get error() { return error; },
+    get activeWs() { return authenticated ? activeRequestId : null; },
+    get transportRequestId() { return activeRequestId; },
+    get profileConnectionId() { return profileConnectionId; },
+    get profileVisible() { return profileVisible; },
+    get targetHostMatched() { return targetHostMatched; },
+    get profileCommitted() { return profileCommitted; },
+    get profileUsesCredential() { return profileUsesCredential; },
+    get bufferedBytes() { return buffered; },
+    get evidence() {
+      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+    },
+    socketCreated(requestId, url, origin) {
+      try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
+      if (wsIds.size >= 8) return fail('Observed WebSocket bound exceeded'), false;
+      wsIds.add(requestId); return true;
+    },
+    socketHandshake(requestId, status) { if (!wsIds.has(requestId)) return false; if (status !== 101 || activeRequestId !== null) return fail('Authenticated WIRE2 socket handshake invalid'), false; activeRequestId = requestId; authenticated = false; authRequestSent = false; gatewayEpoch = null; recordSequence = { in: null, out: null }; return true; },
+    socketClosed(requestId) { if (activeRequestId === requestId) { activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; } },
+    pushText(direction, payload) {
+      if (error || payload.length > MAX_CONTROL_BYTES) return;
+      let root; try { root = JSON.parse(payload); } catch { return; }
+      const textOrdinal = ++wireOrdinal;
+      if (direction === 'out' && activeRequestId !== null && !authenticated) {
+        const auth = Array.isArray(root) ? root[0] : root;
+        if (typeof auth?.ticket === 'string' && auth.ticket.length >= 32 && typeof auth.build_id === 'string' && Number.isInteger(auth.schema)) authRequestSent = true;
+      }
+      if (direction === 'in' && activeRequestId !== null && !authenticated) {
+        const bootstrap = (Array.isArray(root) ? root : [root]).find((value) => value?.bootstrap)?.bootstrap;
+        if (authRequestSent && bootstrap && UUID_RE.test(bootstrap.gateway_epoch ?? '') && decimal(bootstrap.lease_generation) !== null && UUID_RE.test(bootstrap.workspace_transfer_id ?? '') && Number.isInteger(bootstrap.schema) && typeof bootstrap.build_id === 'string') { authenticated = true; gatewayEpoch = bootstrap.gateway_epoch.toLowerCase(); }
+      }
+      if (!authenticated) return;
+      for (const envelope of Array.isArray(root) ? root : [root]) {
+        const visit = (item) => {
+        if (!item || typeof item !== 'object' || error) return;
+        if (direction === 'in' && item.type === 'rdp_frame') {
+          const n = item;
+          const session = observeSession(n.session_id, n.session_generation);
+          const epoch = decimal(n.frame_epoch), sequence = decimal(n.frame_sequence);
+          const base = n.base_sequence === null ? null : decimal(n.base_sequence);
+          if (!session || epoch === null || sequence === null || (n.base_sequence !== null && base === null)) return fail('RDP notification fields invalid');
+          const sessionState = sessions.get(session);
+          if (!sessionState || sessionState.closed) return fail('RDP frame notification belongs to an unopened or closed session');
+          const priorEpoch = streamEpochs.get(session), priorSequence = latestFrameSequences.get(session);
+          if (priorEpoch !== undefined && priorEpoch !== epoch) return fail('RDP stream epoch changed within one live session');
+          if (priorSequence !== undefined && BigInt(sequence) <= BigInt(priorSequence)) return fail('RDP frame sequence did not advance');
+          if (base !== null && latestAcknowledgedSequences.get(`${session}:${epoch}`) !== base) return fail('RDP delta notification does not name the last acknowledged base');
+          streamEpochs.set(session, epoch); latestFrameSequences.set(session, sequence);
+          this.counts.rdpNotifications++;
+          bindFrame(n.transfer_id, { sessionKey: session, sessionId: n.session_id, generation: n.session_generation, epoch, sequence, base, wireOrdinal: textOrdinal, inputOrdinal: inputEvidence.get(session)?.accepted ?? 0 });
+        }
+        if (direction === 'in' && item.type === 'challenge_issued') {
+          const c = item.challenge;
+          const key = observeSession(c?.session_id, c?.session_generation);
+          if (c?.kind?.type === 'rdp_certificate' && key && sessions.has(key)) {
+            if (!UUID_RE.test(c.challenge_id ?? '') || challenges.size >= 32 || challenges.has(c.challenge_id)) return fail('RDP certificate challenge identity or bound invalid');
+            challenges.set(c.challenge_id, { sessionKey: key, resolved: false }); this.counts.challengeIssued++;
+          }
+        }
+        if (direction === 'in' && item.type === 'session_changed') {
+          const key = observeSession(item.session_id, item.session_generation);
+          const prior = key && sessions.get(key);
+          if (prior && prior.connectionId === connectionId && item.status?.type === 'connected' && !prior.closed) { prior.connected = true; this.counts.connected++; }
+        }
+        if (direction === 'in' && item.type === 'session_failed') {
+          const key = observeSession(item.session_id, item.session_generation);
+          if (key && item.reason === 'trust_rejected') { const s = sessions.get(key); if (s) s.closed = true; }
+        }
+        if (direction === 'out' && item.type === 'respond_challenge' && typeof item.challenge_id === 'string') {
+          const challenge = challenges.get(item.challenge_id), response = item.response?.type;
+          if (challenge && !challenge.resolved && ['accept_rdp_certificate', 'reject_rdp_certificate'].includes(response)) { challenge.resolved = true; challenge.accepted = response === 'accept_rdp_certificate'; if (challenge.accepted) this.counts.challengeAccepted++; else this.counts.challengeRejected++; }
+        }
+        if (direction === 'out' && item.type === 'close_session' && typeof item.session_id === 'string') {
+          const key = observeSession(item.session_id, item.session_generation);
+          if (key && sessions.has(key) && typeof envelope.request_id === 'string') {
+            if (closeRequests.size >= 16 || closeRequests.has(envelope.request_id)) return fail('RDP close request bound or identity invalid');
+            closeRequests.set(envelope.request_id, key);
+          }
+        }
+        if (direction === 'out' && item.type === 'session_input' && item.input?.type === 'rdp' && typeof envelope.request_id === 'string') {
+          const key = observeSession(envelope.session_id, envelope.session_generation);
+          if (key && sessions.has(key)) {
+            if (inputRequests.size >= 64 || inputRequests.has(envelope.request_id)) return fail('RDP input request bound or identity invalid');
+            const kinds = Array.isArray(item.input.events) ? item.input.events.map((event) => event?.type).filter((type) => ['key_down', 'key_up', 'mouse_move', 'mouse_down', 'mouse_up', 'mouse_wheel'].includes(type)) : [];
+            inputRequests.set(envelope.request_id, { key, kinds });
+          }
+        }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && envelope.result?.type === 'session_input_accepted') {
+          const request = inputRequests.get(envelope.request_id);
+          if (request) {
+            const record = inputEvidence.get(request.key) ?? { accepted: 0, pointer: 0, keyboard: 0 };
+            record.accepted++;
+            if (request.kinds.some((kind) => kind.startsWith('mouse_'))) record.pointer++;
+            if (request.kinds.some((kind) => kind.startsWith('key_'))) record.keyboard++;
+            inputEvidence.set(request.key, record); inputRequests.delete(envelope.request_id);
+          }
+        }
+        for (const child of Object.values(item)) if (child && typeof child === 'object') visit(child);
+        };
+        visit(envelope);
+        if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'mutate'
+          && envelope.command.operation?.type === 'upsert_connection') {
+          const operation = envelope.command.operation, c = operation.value;
+          if (c?.id === connectionId && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
+            const hostMatched = c.settings.value?.port === 3389 && ['win11-target', '10.200.0.103'].includes(String(c.settings.value?.host).toLowerCase());
+            const source = c.credential_source;
+            const usesCredential = source?.kind === 'object' && source.value === credentialId;
+            const keepsSecret = operation.secret_intent?.type === 'keep';
+            if (!hostMatched || !usesCredential || !keepsSecret) return fail('Profile edit must retain the preseeded target RDP credential with Keep intent');
+            targetHostMatched = true;
+            if (profileMutationRequests.size >= 8 || profileMutationRequests.has(envelope.request_id)) return fail('Profile mutation observer bound exceeded');
+            profileMutationRequests.set(envelope.request_id, true);
+          }
+        }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && profileMutationRequests.has(envelope.request_id)) {
+          const result = envelope.result;
+          if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId) {
+            profileConnectionId = result.result.id; profileCommitted = true; profileMutationOrdinal = textOrdinal;
+          } else {
+            fail('Existing RDP profile metadata mutation did not commit the expected connection ID');
+          }
+          profileMutationRequests.delete(envelope.request_id);
+        }
+        if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'open_session') {
+          const target = envelope.command.target;
+          if (target?.type === 'saved' && profileConnectionId === connectionId && target.connection_id === connectionId && profileVisible && profileUsesCredential) {
+            if (openRequests.size >= 16 || openRequests.has(envelope.request_id)) return fail('RDP open request bound or identity invalid');
+            openRequests.set(envelope.request_id, target.connection_id);
+          }
+        }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && openRequests.has(envelope.request_id)) {
+          const result = envelope.result;
+          if (result?.type === 'session_opened' && result.value?.kind === 'rdp') {
+            const v = result.value, key = observeSession(v.id, v.generation);
+            if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
+            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', closed: false }); this.counts.sessionOpened++; }
+          }
+          openRequests.delete(envelope.request_id);
+        }
+        if (direction === 'in' && typeof envelope.request_id === 'string' && closeRequests.has(envelope.request_id) && envelope.result?.type === 'session_closed') {
+          const key = closeRequests.get(envelope.request_id), session = sessions.get(key);
+          if (session && !session.closed) { session.closed = true; this.counts.sessionClosed++; }
+          closeRequests.delete(envelope.request_id);
+        }
+      }
+    },
+    pushBinary(direction, bytes) {
+      if (error) return;
+      if (!authenticated || activeRequestId === null) return fail('WIRE2 binary record arrived without the current authenticated socket');
+      const r = decodeRdpRecord(bytes); if (!r) return;
+      if (recordSequence[direction] !== null && r.recordSequence !== recordSequence[direction] + 1) return fail(`WIRE2 ${direction} record sequence invalid`);
+      recordSequence[direction] = r.recordSequence;
+      if (r.gatewayEpoch !== gatewayEpoch) return fail('WIRE2 binary record gateway epoch changed');
+      const binaryOrdinal = ++wireOrdinal;
+      if (r.kind === 0x07 && direction === 'in' && (r.flag === 0 || r.flag === 1)) {
+        let part = workspacePartial.get(r.transferId);
+        if (!part) { if (workspacePartial.size >= 2 || buffered + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), bytes: 0, startedAfterProfileMutation: profileMutationOrdinal !== null && binaryOrdinal > profileMutationOrdinal }; workspacePartial.set(r.transferId, part); }
+        if (part.count !== r.chunkCount || part.total !== r.totalBytes || part.chunks[r.chunkIndex]) return fail('Workspace snapshot chunk identity invalid');
+        part.chunks[r.chunkIndex] = r.payload; part.bytes += r.payload.length; buffered += r.payload.length;
+        if (part.chunks.every(Boolean)) {
+          const data = Buffer.concat(part.chunks, part.bytes); workspacePartial.delete(r.transferId); buffered = Math.max(0, buffered - part.bytes);
+          if (profileCommitted && part.startedAfterProfileMutation) {
+            try {
+              const decoded = new TextDecoder('utf-8', { fatal: true }).decode(data), snap = JSON.parse(decoded), conns = snap?.workspace?.connections;
+              if (Array.isArray(conns)) {
+                const profile = conns.find((c) => c?.id === connectionId && c.name === this.profileMarker && c.kind === 'rdp');
+                if (profile) {
+                  profileVisible = true;
+                  const source = profile.credential_source;
+                  const credential = snap.workspace.credentials?.find((c) => c?.id === credentialId && c.kind === 'password' && typeof c.username === 'string' && c.username.trim().length > 0);
+                  if (source?.kind === 'object' && source.value === credentialId && credential) {
+                    profileUsesCredential = true;
+                    profileUsername = credential.username;
+                  }
+                }
+              }
+            } catch {}
+          }
+        }
+        return;
+      }
+      if (r.kind !== 0x09) return;
+      if (direction === 'in' && (r.flag === 0 || r.flag === 1)) {
+        this.counts.rdpDataRecords++;
+        let p = pending.get(r.transferId);
+        if (!p) {
+          if (pending.size >= MAX_PENDING || buffered + r.totalBytes > MAX_BUFFERED) return fail('RDP transfer observer bound exceeded');
+          p = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), bytes: 0, recordEpoch: r.gatewayEpoch, sessionKey: null }; pending.set(r.transferId, p);
+        }
+        if (p.count !== r.chunkCount || p.total !== r.totalBytes || p.recordEpoch !== r.gatewayEpoch || p.chunks[r.chunkIndex]) return fail('RDP chunk metadata or uniqueness invalid');
+        p.chunks[r.chunkIndex] = r.payload; p.bytes += r.payload.length; buffered += r.payload.length;
+        if (p.bytes > p.total || p.bytes > MAX_FRAME) return fail('RDP transfer byte bound exceeded');
+        if (p.chunks.every(Boolean)) {
+          if (p.bytes !== p.total) return fail('RDP transfer byte total mismatch');
+          const data = Buffer.concat(p.chunks, p.bytes); p.completeData = { bytes: data, payload: data, sessionKey: notifications.get(r.transferId)?.sessionKey ?? null };
+          const meta = notifications.get(r.transferId);
+          if (meta) validateBoundFrame(r.transferId, meta, p.completeData);
+        }
+      } else if (direction === 'out' && r.flag === 4) {
+        this.counts.rdpAcks++;
+        const frame = assembled.get(r.transferId);
+        if (!frame || frame.awaitingNotification || frame.acked) return fail('RDP ACK preceded exact correlated reassembly');
+        frame.acked = true;
+        latestAcknowledgedSequences.set(`${frame.sessionKey}:${frame.epoch}`, frame.sequence);
+      }
+    },
+    presentation(sessionId, generation, epoch, sequence, screenshotHash) {
+      const key = observeSession(sessionId, generation);
+      const frame = [...assembled.values()].find((f) => f.sessionKey === key && f.epoch === String(epoch) && f.sequence === String(sequence));
+      if (!frame || !/^[0-9a-f]{64}$/.test(screenshotHash ?? '')) return fail('Presentation evidence did not name a fully assembled frame'), false;
+      frame.presented = true; frame.screenshotSha256 = screenshotHash; return true;
+    },
+    hasAckedKeyframe(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && f.keyframe && f.acked); },
+    hasAckedDelta(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && !f.keyframe && f.acked && [...assembled.values()].some((base) => base.sessionKey === sessionKey && base.epoch === f.epoch && base.sequence === f.base && base.acked)); },
+    profileMarker: null,
+    sessionKeys() { return [...sessions.keys()]; },
+    session(sessionKey) { const value = sessions.get(sessionKey); return value ? { ...value } : null; },
+    challengeCount(sessionKey, accepted) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey && c.resolved && c.accepted === accepted).length; },
+    challengePending(sessionKey) { return [...challenges.values()].some((c) => c.sessionKey === sessionKey && !c.resolved); },
+    challengeIssuedCount(sessionKey) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey).length; },
+    hasFailedSession(sessionKey) { return sessions.get(sessionKey)?.closed === true; },
+    latestFrame(sessionKey) { const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey); return frames.at(-1) ?? null; },
+    inputSummary(sessionKey) { return { ...(inputEvidence.get(sessionKey) ?? { accepted: 0, pointer: 0, keyboard: 0 }) }; },
+    latestAckedFrameAfterInputs(sessionKey, baselineSequence) { const record = inputEvidence.get(sessionKey); const frames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey && f.acked && !f.keyframe && BigInt(f.sequence) > BigInt(baselineSequence) && f.inputOrdinal >= (record?.accepted ?? 0)); return frames.at(-1) ?? null; },
+    assertHealthy() { if (error) throw new Error(error); },
+  };
+}

@@ -1,0 +1,144 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRdpObserver, decodeRdpRecord, inspectCmrf } from './browser-rdp-observer.mjs';
+
+const epoch = '11111111-1111-4111-8111-111111111111';
+const sessionId = '22222222-2222-4222-8222-222222222222';
+const gatewayEpoch = '33333333-3333-4333-8333-333333333333';
+const transferId = '44444444-4444-4444-8444-444444444444';
+const connectionId = '73';
+const credentialId = '74';
+
+function uuidBytes(value) { return Buffer.from(value.replaceAll('-', ''), 'hex'); }
+function png(width = 64, height = 64) {
+  const bytes = Buffer.alloc(33); Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
+  bytes.writeUInt32BE(13, 8); bytes.write('IHDR', 12, 'ascii'); bytes.writeUInt32BE(width, 16); bytes.writeUInt32BE(height, 20); bytes[24] = 8; bytes[25] = 6; return bytes;
+}
+function cmrf({ frame = 1n, base = 0n, streamEpoch = 7n } = {}) {
+  const image = png(), rect = Buffer.alloc(14 + image.length), end = Buffer.alloc(12), out = Buffer.alloc(48 + rect.length + end.length);
+  out.write('CMRF', 0); out.writeUInt16LE(1, 4); out.writeUInt16LE(48, 6); out.writeUInt16LE(base === 0n ? 0 : 1, 8);
+  out.writeBigUInt64LE(streamEpoch, 12); out.writeBigUInt64LE(frame, 20); out.writeBigUInt64LE(base, 28); out.writeUInt16LE(64, 36); out.writeUInt16LE(64, 38); out.writeUInt16LE(1, 40); out.writeUInt32LE(image.length, 44);
+  rect[0] = 1; rect.writeUInt16LE(64, 6); rect.writeUInt16LE(64, 8); rect.writeUInt32LE(image.length, 10); image.copy(rect, 14); rect.copy(out, 48);
+  end[0] = 0xff; end.writeUInt16LE(1, 4); end.writeUInt32LE(image.length, 8); end.copy(out, 48 + rect.length); return out;
+}
+function record({ kind = 9, flag = 1, sequence = 0, id = transferId, body = cmrf() } = {}) {
+  const bytes = Buffer.alloc(60 + body.length); bytes.write('CMW2', 0); bytes[4] = kind; bytes[5] = flag; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(body.length, 8); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); bytes.writeUInt32LE(0, 48); bytes.writeUInt32LE(1, 52); bytes.writeUInt32LE(body.length, 56); body.copy(bytes, 60); return bytes;
+}
+function ackRecord({ kind = 9, sequence = 0, id = transferId } = {}) {
+  const bytes = Buffer.alloc(60); bytes.write('CMW2'); bytes[4] = kind; bytes[5] = 4; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); return bytes;
+}
+function textRecord(value) { return JSON.stringify(value); }
+function prepareObserver() {
+  const observer = createRdpObserver({ connectionId, credentialId }); observer.profileMarker = 'RDP_PROFILE_TEST';
+  assert.equal(observer.socketCreated('ws1', 'wss://localhost/api/v1/ws', 'wss://localhost'), true);
+  assert.equal(observer.socketHandshake('ws1', 101), true);
+  observer.pushText('out', textRecord({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+  observer.pushText('in', textRecord({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: '66666666-6666-4666-8666-666666666666' } }));
+  assert.equal(observer.activeWs, 'ws1');
+  observer.pushText('out', textRecord({ request_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', command: { type: 'mutate', operation: { type: 'upsert_connection', value: { id: connectionId, name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: 'win11-target', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }, secret_intent: { type: 'keep' } } } }));
+  observer.pushText('in', textRecord({ request_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', result: { type: 'mutation_committed', result: { type: 'connection_id', id: connectionId } } }));
+  const snapshot = Buffer.from(JSON.stringify({ workspace: { connections: [{ id: connectionId, name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: 'win11-target', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }], credentials: [{ id: credentialId, kind: 'password', name: 'fixture credential', username: 'fixture-user' }] } }));
+  observer.pushBinary('in', record({ kind: 7, sequence: 1, id: '55555555-5555-4555-8555-555555555555', body: snapshot }));
+  observer.pushText('out', textRecord({ request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId } } }));
+  observer.pushText('in', textRecord({ request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' } } } }));
+  return observer;
+}
+function notify(observer, { id = transferId, frame = '1', base = null, epochValue = '7' } = {}) {
+  observer.pushText('in', textRecord({ notification: { type: 'rdp_frame', session_id: sessionId, session_generation: '1', frame_epoch: epochValue, frame_sequence: frame, base_sequence: base, transfer_id: id } }));
+}
+function acknowledge(observer, sequence = 0, id = transferId) {
+  const bytes = Buffer.alloc(60); bytes.write('CMW2'); bytes[4] = 9; bytes[5] = 4; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(sequence, 12); uuidBytes(gatewayEpoch).copy(bytes, 16); uuidBytes(id).copy(bytes, 32); observer.pushBinary('out', bytes);
+}
+
+test('RDP observer correlates actual notification, complete keyframe, and ACK', () => {
+  const observer = prepareObserver();
+  assert.equal(observer.profileVisible, true);
+  assert.equal(observer.profileUsesCredential, true);
+  assert.equal(observer.evidence.profileUsername, 'fixture-user');
+  notify(observer);
+  const keyframeRecord = record({ sequence: 2 });
+  assert.ok(inspectCmrf(keyframeRecord.subarray(60)));
+  observer.pushBinary('in', keyframeRecord);
+  assert.equal(observer.error, null);
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), false);
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), true);
+  assert.equal(observer.evidence.frames[0].rectangleCount, 1);
+  assert.equal(observer.evidence.frames[0].payloadSha256.length, 64);
+});
+
+test('RDP delta names the last ACKed base and follows admitted pointer and keyboard input', () => {
+  const observer = prepareObserver();
+  const keyframeId = transferId;
+  notify(observer, { id: keyframeId, frame: '1' });
+  observer.pushBinary('in', record({ sequence: 2, id: keyframeId, body: cmrf({ frame: 1n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 1, id: keyframeId }));
+
+  const requestId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  observer.pushText('out', textRecord({ request_id: requestId, session_id: sessionId, session_generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move' }, { type: 'key_down' }] } } }));
+  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'session_input_accepted' } }));
+  assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 1, pointer: 1, keyboard: 1 });
+
+  const deltaId = '88888888-8888-4888-8888-888888888888';
+  notify(observer, { id: deltaId, frame: '2', base: '1' });
+  observer.pushBinary('in', record({ sequence: 3, id: deltaId, body: cmrf({ frame: 2n, base: 1n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 2, id: deltaId }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.hasAckedDelta(`${sessionId}/1`), true);
+  assert.equal(observer.latestAckedFrameAfterInputs(`${sessionId}/1`, '1')?.sequence, '2');
+});
+
+test('RDP delta naming a merely queued frame instead of the last ACK fails closed', () => {
+  const observer = prepareObserver();
+  const keyframeId = transferId;
+  notify(observer, { id: keyframeId, frame: '1' });
+  observer.pushBinary('in', record({ sequence: 2, id: keyframeId, body: cmrf({ frame: 1n }) }));
+  const deltaId = '88888888-8888-4888-8888-888888888888';
+  notify(observer, { id: deltaId, frame: '2', base: '1' });
+  assert.match(observer.error, /last acknowledged base/);
+});
+
+test('RDP observer rejects notification and CMRF header identity mismatch', () => {
+  const observer = prepareObserver();
+  notify(observer, { epochValue: '8' });
+  observer.pushBinary('in', record({ sequence: 2 }));
+  assert.match(observer.error, /header disagrees/);
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), false);
+});
+
+test('RDP ACK before complete correlated assembly fails closed', () => {
+  const observer = prepareObserver();
+  notify(observer);
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.match(observer.error, /ACK preceded/);
+});
+
+test('CMRF parser requires a keyframe to cover every tile and rejects malformed PNG dimensions', () => {
+  assert.equal(inspectCmrf(cmrf())?.keyframe, true);
+  const bad = cmrf(); bad.writeUInt16LE(63, 54); // rect width disagrees with IHDR.
+  assert.equal(inspectCmrf(bad), null);
+  const recordBytes = record(); recordBytes.writeUInt32LE(0, 48);
+  assert.ok(decodeRdpRecord(recordBytes));
+  assert.ok(inspectCmrf(recordBytes.subarray(60)));
+});
+
+test('RDP profile proof rejects a different credential reference and non-Keep secret mutation', () => {
+  for (const [credentialSource, secretIntent] of [
+    [{ kind: 'object', value: '75' }, { type: 'keep' }],
+    [{ kind: 'object', value: credentialId }, { type: 'replace', transfer_id: transferId }],
+    [{ kind: 'inline', value: { username: 'fixture-user', has_secret: true } }, { type: 'keep' }],
+  ]) {
+    const observer = createRdpObserver({ connectionId, credentialId }); observer.profileMarker = 'RDP_PROFILE_TEST';
+    observer.socketCreated('ws1', 'wss://localhost/api/v1/ws', 'wss://localhost'); observer.socketHandshake('ws1', 101);
+    observer.pushText('out', textRecord({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+    observer.pushText('in', textRecord({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: '66666666-6666-4666-8666-666666666666' } }));
+    observer.pushText('out', textRecord({ request_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', command: { type: 'mutate', operation: { type: 'upsert_connection', value: { id: connectionId, name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: 'win11-target', port: 3389 } }, credential_source: credentialSource }, secret_intent: secretIntent } } }));
+    assert.equal(observer.profileCommitted, false);
+    assert.equal(observer.profileUsesCredential, false);
+  }
+});
+
+test('observer requires explicit positive IDs', () => {
+  assert.throws(() => createRdpObserver(), /positive connectionId and credentialId/);
+  assert.throws(() => createRdpObserver({ connectionId: '0', credentialId }), /positive connectionId and credentialId/);
+});

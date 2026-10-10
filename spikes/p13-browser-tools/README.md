@@ -98,6 +98,93 @@ prove secret operations, credential storage, RDP, clipboard, or SSH session
 behavior. A completed run must be paired with its exact server/UI/package
 revisions and a visual review of `workspace-after.png`.
 
+## RDP trust, frame, and input qualification
+
+`browser-rdp-e2e.mjs` is a separate live qualification for the packaged
+Chromium application. It drives trusted CDP pointer and keyboard input through
+the visible profile editor to rename an existing saved RDP profile. Fixture
+setup must preseed that profile and its password credential in the real native
+keyring; this driver never creates, replaces, or reads credential material.
+Pass the exact existing connection and credential IDs with `--connection-id`
+and `--credential-id`. The UI mutation must preserve that object reference and
+use `Keep`, then a later WIRE2 workspace snapshot must show the renamed profile
+bound to that credential and its username metadata. DTO metadata does not prove
+that secret bytes exist: only a correlated RDP `Connected` event for the exact
+saved connection, paired with human review of the Windows desktop screenshots,
+supports credential-use evidence.
+
+The required action sequence rejects the first certificate challenge, reopens
+the saved profile, accepts the second challenge, and closes/reopens a fresh
+session. It correlates the same authenticated WebSocket request through WIRE1
+ticket/bootstrap, exact profile ID + `Keep` mutation + subsequent snapshot,
+saved-row `open_session`, RDP session/generation, CMRF keyframe/delta, and exact
+transfer ACKs. The only secret read from stdin is the gateway password. Do not
+put it in argv, action JSON, environment variables, or logs.
+
+The action file must be measured from the current package screenshot at
+1280×800 CSS pixels and DPR 1. It must include `gateway-password` and
+`profile-name` actions, the `wait-for` conditions listed in the harness, one
+measured edit-profile path followed by three trusted double-clicks on the
+actual saved profile row, and
+explicit trusted clicks to reject then accept the certificate. Between
+`rdp-before-input` and `delta-acked`, include at least one visible-canvas
+pointer action and a keyboard action. The after-input screenshot must differ
+from the pre-input screenshot; the evidence also records admitted pointer/key
+input and an acknowledged delta frame correlated to that session. Capture the
+`certificate-reject`, `certificate-accept`, `rdp-before-input`,
+`rdp-after-input`, and `rdp-reopened` screenshots. Coordinates are fixture
+specific and are not provided as a reusable template.
+
+The profile-edit portion must click the existing profile’s edit control, focus
+the name field, send trusted `CTRL+A`, insert the marker, and click Save before
+the `profile-saved` wait. Keep the target host, port, and selected credential
+unchanged. The profile edit is a context-menu action: right-click the existing
+profile row, then left-click its Edit item. Right-click double-clicks are
+rejected, and all three saved-session opens must be left double-clicks. Example
+action syntax (coordinates are illustrative only):
+
+```json
+[
+  { "type": "click", "x": 180, "y": 220, "button": "right" },
+  { "type": "click", "x": 225, "y": 258, "button": "left" },
+  { "type": "key", "key": "CTRL+A" },
+  { "type": "profile-name" },
+  { "type": "click", "x": 690, "y": 690, "button": "left" }
+]
+```
+
+Run only against the current disposable package and the live fixture owner’s
+loopback certificate and measured action file:
+
+```sh
+P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
+node spikes/p13-browser-tools/browser-rdp-e2e.mjs \
+  --base-url https://localhost:PORT/ \
+  --tls-cert /path/to/task-owned-test-cert.pem \
+  --out-dir /path/to/task-owned/evidence \
+  --actions-file /path/to/task-owned/rdp-flow.json \
+  --marker RDP-UNIQUE-MARKER \
+  --connection-id 123 \
+  --credential-id 456
+```
+
+Provide only the gateway password as one stdin line. IDs must identify the
+preseeded profile and its password credential; fixture setup and Windows-side
+evidence are owned by the live fixture provider. `--out-dir` must be new and
+outside the source tree. The runner uses a fresh private Chromium profile and
+removes only that profile on exit.
+
+The observer is deliberately bounded and secret-minimizing: it reassembles
+WIRE2 CMRF bytes in memory, records structural metadata and payload hashes, and
+discards assembled PNG payloads after ACK correlation. It validates PNG
+signatures and IHDR declarations only; it does not verify PNG CRCs or decode
+pixels. A changed browser screenshot plus correlated inputs/frame/ACK is
+evidence for human review, not a pixel-to-frame decode proof or physical
+display timestamp. It does not measure burst behavior or backpressure. A live
+run must retain its exact package/server revisions, actions file hash, and
+screenshots for review; synthetic observer unit tests do not count as a live
+browser result.
+
 ## SSH challenge and terminal smoke
 
 `browser-ssh-e2e.mjs` extends the live browser proof through the actual SSH
