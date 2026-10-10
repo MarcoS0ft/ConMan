@@ -33,7 +33,7 @@ test('secret upload requires ready, binary record, ACK, and metadata commit in o
   assert.equal(observer.committed(transferId), true);
   const evidence = JSON.stringify(observer.snapshot());
   assert.equal(evidence.includes(secret), false);
-  assert.deepEqual(observer.snapshot().records[0], { transferId, purpose: 'create', binaryRecords: 1, acknowledged: true, committed: true });
+  assert.deepEqual(observer.snapshot().records[0], { requestId, transferId, purpose: 'create', binaryRecords: 1, acknowledged: true, committed: true });
 });
 
 test('unknown transfer, malformed record, wrong kind and premature ACK cannot qualify', () => {
@@ -66,6 +66,25 @@ test('real wire controls classify create versus replace and correlate independen
   assert.equal(observer.binary(ackRecord(), 'in'), true);
   assert.equal(observer.snapshot().records[0].purpose, 'create');
   assert.equal(observer.snapshot().records[0].committed, true);
+});
+
+test('Ready notification transfer UUID must match the command intent for the same request before correlation is consumed', () => {
+  const observer = new SecretUploadObserver();
+  const declaredTransfer = '22222222-2222-4222-8222-222222222222';
+  const wrongTransfer = '33333333-3333-4333-8333-333333333333';
+  const command = { request_id: requestId, command: { type: 'mutate', operation: { type: 'upsert_credential', value: { id: '' }, secret_intent: { password: { type: 'replace', transfer_id: declaredTransfer } } } } };
+  assert.equal(observer.control('out', JSON.stringify(command)), false);
+  const mismatchedReady = { notification: { type: 'secret_upload_ready', request_id: requestId, transfer_id: wrongTransfer, kind: 'secret_password' } };
+  assert.equal(observer.control('in', JSON.stringify(mismatchedReady)), false);
+  assert.equal(observer.snapshot().pending.length, 0);
+  assert.equal(observer.binary(secretRecord(wrongTransfer)), false);
+  const matchingReady = { notification: { ...mismatchedReady.notification, transfer_id: declaredTransfer } };
+  assert.equal(observer.control('in', JSON.stringify(matchingReady)), true);
+  assert.equal(observer.snapshot().pending[0].transferId, declaredTransfer);
+  assert.equal(observer.binary(secretRecord(declaredTransfer)), true);
+  assert.equal(observer.binary(ackRecord(declaredTransfer), 'in'), true);
+  assert.equal(observer.control('in', JSON.stringify({ request_id: requestId, result: { type: 'mutation_committed' } })), true);
+  assert.deepEqual(observer.snapshot().records[0], { requestId, transferId: declaredTransfer, purpose: 'create', binaryRecords: 1, acknowledged: true, committed: true });
 });
 
 test('upload evidence is gated by the authenticated same-origin WebSocket request', () => {

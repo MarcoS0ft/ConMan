@@ -54,6 +54,18 @@ export function gatewayPasswordTargetReady(snapshot, expectedOrigin) {
     && snapshot.passwordDisabled === false && snapshot.passwordEmpty === true;
 }
 
+export function committedCredentialUpload(wire, credentialId, operation, occurrence) {
+  if (!Number.isInteger(occurrence) || occurrence < 1) return false;
+  if (!['create', 'replace'].includes(operation)) return false;
+  if (!wire?.workspace?.credentials?.some((row) => row.id === credentialId)) return false;
+  const mutations = wire?.mutations?.filter((row) => row.operation === operation
+    && row.id === credentialId && row.committed === true) ?? [];
+  const mutation = mutations[occurrence - 1];
+  return Boolean(mutation && wire?.records?.some((row) => row.requestId === mutation.requestId
+    && row.purpose === operation && row.binaryRecords > 0
+    && row.acknowledged === true && row.committed === true));
+}
+
 function help() {
   return `Usage: node browser-credential-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --marker UNIQUE_MARKER --connection-id ID --expected-credential-id RESERVED_ID --credential-name NAME --credential-username USER --workspace ABSOLUTE_PATH --credential-verifier PRIVATE_TOOL [--browser PATH]\n\nReads two hidden stdin lines: gateway password, then target RDP password. A random initial password is generated in memory. All credential creation, replacement, clear, assignment, and deletion occurs through trusted UI actions. The private verifier is invoked only as --credential-verifier and receives its JSON request on stdin.`;
 }
@@ -154,11 +166,11 @@ async function condition(name, secretObserver, rdpObserver, state, config) {
   switch (name) {
     case 'gateway-ready': return secretObserver.activeWs !== null;
     case 'credential-created': return credentialExists && credId && mutation('create');
-    case 'create-upload-committed': return wire.records.some((row) => row.purpose === 'create' && row.acknowledged && row.committed);
-    case 'create-verified': return wire.records.some((row) => row.purpose === 'create' && row.acknowledged && row.committed);
+    case 'create-upload-committed': return committedCredentialUpload(wire, credId, 'create', 1);
+    case 'create-verified': return committedCredentialUpload(wire, credId, 'create', 1);
     case 'credential-replaced': return credentialExists && mutation('replace');
-    case 'replace-upload-committed': return wire.records.some((row) => row.purpose === 'replace' && row.acknowledged && row.committed);
-    case 'replace-verified': return wire.records.some((row) => row.purpose === 'replace' && row.acknowledged && row.committed);
+    case 'replace-upload-committed': return committedCredentialUpload(wire, credId, 'replace', 1);
+    case 'replace-verified': return committedCredentialUpload(wire, credId, 'replace', 1);
     case 'profile-saved': return rdpObserver.profileCommitted && rdpObserver.targetHostMatched && connection?.credentialId === credId;
     case 'profile-visible': return rdpObserver.profileVisible && rdpObserver.profileUsesCredential && connection?.credentialId === credId;
     case 'certificate-pending': return first && (rdpObserver.challengePending(first) || rdpObserver.session(first)?.connected);
@@ -171,8 +183,8 @@ async function condition(name, secretObserver, rdpObserver, state, config) {
     case 'session-closed': return first && rdpObserver.session(first)?.closed;
     case 'credential-cleared': return mutation('clear') && credentialExists;
     case 'clear-verified': return mutation('clear');
-    case 'credential-replaced-again': return credentialExists && wire.records.filter((row) => row.purpose === 'replace').length >= 2;
-    case 'replace-again-verified': return wire.records.filter((row) => row.purpose === 'replace').length >= 2;
+    case 'credential-replaced-again': return committedCredentialUpload(wire, credId, 'replace', 2);
+    case 'replace-again-verified': return committedCredentialUpload(wire, credId, 'replace', 2);
     case 'credential-deleted': return mutation('delete');
     case 'profile-unlinked': return Boolean(rdpObserver.profileUnlinked && connection && connection.credentialId !== credId && wire.mutations.some((row) => row.operation === 'connection_upsert' && row.id === config.connectionId && row.credentialId === null && row.committed));
     case 'delete-verified': return mutation('delete');

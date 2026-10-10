@@ -96,7 +96,7 @@ export class SecretUploadObserver {
   #finalize(transferId, item) {
     if (!item.acknowledged || !item.committed) return false;
     if (this.#records.length >= MAX_RECORDS) { this.#truncated = true; return false; }
-    this.#records.push({ transferId, purpose: item.purpose, binaryRecords: item.binaryCount, acknowledged: item.acknowledged, committed: true });
+    this.#records.push({ requestId: item.requestId, transferId, purpose: item.purpose, binaryRecords: item.binaryCount, acknowledged: item.acknowledged, committed: true });
     this.#ready.delete(transferId);
     return true;
   }
@@ -108,10 +108,12 @@ export class SecretUploadObserver {
     if (direction === 'in' && envelope?.notification?.type === 'secret_upload_ready') {
       const note = envelope.notification;
       if (note.kind !== 'secret_password') return false;
-      const purpose = this.#purposes.get(note.request_id);
-      if (!purpose) return false;
-      this.#purposes.delete(note.request_id);
-      return this.ready({ requestId: note.request_id, transferId: note.transfer_id, purpose });
+      const expected = this.#purposes.get(note.request_id);
+      if (!expected || !UUID.test(note.transfer_id ?? '')
+        || note.transfer_id.toLowerCase() !== expected.transferId) return false;
+      const accepted = this.ready({ requestId: note.request_id, transferId: note.transfer_id, purpose: expected.purpose });
+      if (accepted) this.#purposes.delete(note.request_id);
+      return accepted;
     }
     if (direction === 'out' && envelope?.command?.type === 'mutate' && typeof envelope.request_id === 'string') {
       const operation = envelope.command.operation;
@@ -122,7 +124,7 @@ export class SecretUploadObserver {
         const purpose = intent.type === 'replace' ? (!id || !this.#workspace?.credentials.some((row) => row.id === id) ? 'create' : 'replace') : intent.type;
         if (purpose === 'create' || purpose === 'replace') {
           if (typeof intent.transfer_id !== 'string') return false;
-          this.#purposes.set(envelope.request_id, purpose);
+          this.#purposes.set(envelope.request_id, { purpose, transferId: intent.transfer_id.toLowerCase() });
           while (this.#purposes.size > MAX_PENDING) this.#purposes.delete(this.#purposes.keys().next().value);
         }
         this.#mutations.push({ requestId: envelope.request_id, operation: purpose, id });
