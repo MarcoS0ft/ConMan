@@ -310,6 +310,38 @@ test('multi-chunk workspace snapshot stays reserved until its exact byte total a
   assert.equal(observer.reservedTransferBytes, 0);
 });
 
+test('multi-chunk retained workspace and RDP payloads survive caller buffer zeroing', () => {
+  const workspaceObserver = prepareObserver();
+  const workspace = Buffer.from(JSON.stringify({ workspace: {
+    connections: [{ id: connectionId, name: workspaceObserver.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: 'win11-target', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }],
+    credentials: [{ id: credentialId, kind: 'password', username: 'owned-buffer-user' }], padding: 'x'.repeat(300_000),
+  } }));
+  const workspaceChunks = chunkRecords({ kind: 7, body: workspace, id: '55555555-5555-4555-8555-555555555558', firstSequence: 2, chunkMax: 256 * 1024 });
+  assert.ok(workspaceChunks.length > 1);
+  for (const chunk of workspaceChunks) {
+    workspaceObserver.pushBinary('in', chunk);
+    chunk.fill(0);
+  }
+  assert.equal(workspaceObserver.error, null);
+  assert.equal(workspaceObserver.profileVisible, true);
+  assert.equal(workspaceObserver.profileUsesCredential, true);
+  assert.equal(workspaceObserver.evidence.profileUsername, 'owned-buffer-user');
+
+  const frameObserver = prepareObserver(); notify(frameObserver);
+  const frameChunks = chunkRecords({ kind: 9, body: largeCmrf(), id: transferId, chunkMax: 64 * 1024 });
+  assert.ok(frameChunks.length > 1);
+  for (const chunk of frameChunks) {
+    frameObserver.pushBinary('in', chunk);
+    chunk.fill(0);
+  }
+  assert.equal(frameObserver.error, null);
+  assert.equal(frameObserver.latestFrame(`${sessionId}/1`)?.keyframe, true);
+  assert.equal(frameObserver.bufferedBytes, 0);
+  assert.equal(frameObserver.reservedTransferBytes, 0);
+  frameObserver.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(frameObserver.hasAckedKeyframe(`${sessionId}/1`), true);
+});
+
 test('CMW2 cancel releases only the matching partial transfer and socket close releases remaining buffers', () => {
   const body = largeCmrf(), chunks = chunkRecords({ kind: 9, body, id: transferId, chunkMax: 64 * 1024 });
   const observer = prepareObserver(); notify(observer);

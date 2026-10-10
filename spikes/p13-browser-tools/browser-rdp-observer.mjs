@@ -464,7 +464,9 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (!part) { if (workspacePartial.size >= 2 || reservedBytes + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), receivedCount: 0, bytes: 0, recordEpoch: r.gatewayEpoch, startedAfterProfileMutation: profileMutationOrdinal !== null && binaryOrdinal > profileMutationOrdinal }; workspacePartial.set(r.transferId, part); reservedBytes += r.totalBytes; }
         if (part.count !== r.chunkCount || part.total !== r.totalBytes || part.recordEpoch !== r.gatewayEpoch || part.chunks[r.chunkIndex]) return fail('Workspace snapshot chunk identity invalid');
         if (buffered + r.payload.length > MAX_BUFFERED) return fail('Workspace transfer buffered-byte bound exceeded');
-        part.chunks[r.chunkIndex] = r.payload; part.receivedCount++; part.bytes += r.payload.length; buffered += r.payload.length;
+        // The caller owns the WebSocket Buffer and may zero it immediately
+        // after this synchronous observer call. Retained chunks must own bytes.
+        part.chunks[r.chunkIndex] = Buffer.from(r.payload); part.receivedCount++; part.bytes += r.payload.length; buffered += r.payload.length;
         if (part.bytes > part.total) return fail('Workspace transfer byte bound exceeded');
         if (part.receivedCount === part.count) {
           if (part.bytes !== part.total) return fail('Workspace transfer byte total mismatch');
@@ -501,7 +503,9 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         }
         if (p.count !== r.chunkCount || p.total !== r.totalBytes || p.recordEpoch !== r.gatewayEpoch || p.chunks[r.chunkIndex]) return fail('RDP chunk metadata or uniqueness invalid');
         if (buffered + r.payload.length > MAX_BUFFERED) return fail('RDP transfer buffered-byte bound exceeded');
-        p.chunks[r.chunkIndex] = r.payload; p.receivedCount++; p.bytes += r.payload.length; buffered += r.payload.length;
+        // The caller owns the WebSocket Buffer and may zero it immediately
+        // after this synchronous observer call. Retained chunks must own bytes.
+        p.chunks[r.chunkIndex] = Buffer.from(r.payload); p.receivedCount++; p.bytes += r.payload.length; buffered += r.payload.length;
         if (p.bytes > p.total || p.bytes > MAX_FRAME) return fail('RDP transfer byte bound exceeded');
         if (p.receivedCount === p.count) {
           if (p.bytes !== p.total) return fail('RDP transfer byte total mismatch');
