@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRdpObserver, decodeRdpRecord, inspectCmrf, SafeCommandDiagnostics } from './browser-rdp-observer.mjs';
+import { createRdpObserver, decodeRdpRecord, inspectCmrf, SafeCommandDiagnostics, SafeSessionInputDiagnostics } from './browser-rdp-observer.mjs';
 
 const epoch = '11111111-1111-4111-8111-111111111111';
 const sessionId = '22222222-2222-4222-8222-222222222222';
@@ -111,8 +111,13 @@ test('RDP delta names the last ACKed base and follows admitted pointer and keybo
 
   const requestId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   observer.pushText('out', textRecord(commandEnvelope({ requestId, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move' }, { type: 'key_down' }] } } })));
-  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: '1' } })));
   assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 1, pointer: 1, keyboard: 1 });
+  const inputDiagnostics = observer.evidence.sessionInputDiagnostics;
+  assert.deepEqual(inputDiagnostics.records[0].eventCounts, { mouse_move: 1, key_down: 1 });
+  assert.deepEqual(inputDiagnostics.records[0].reply, { acceptedSequence: '1' });
+  assert.equal(JSON.stringify(inputDiagnostics).includes('scancode'), false);
+  assert.equal(JSON.stringify(inputDiagnostics).includes('x'), false);
 
   const deltaId = '88888888-8888-4888-8888-888888888888';
   notify(observer, { id: deltaId, frame: '2', base: '1' });
@@ -121,6 +126,55 @@ test('RDP delta names the last ACKed base and follows admitted pointer and keybo
   assert.equal(observer.error, null);
   assert.equal(observer.hasAckedDelta(`${sessionId}/1`), true);
   assert.equal(observer.latestAckedFrameAfterInputs(`${sessionId}/1`, '1')?.sequence, '2');
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.sequence, '2');
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.keyframe, false);
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/2`), null);
+});
+
+test('latest visible frame requires its own ACK and a same-epoch keyframe for the exact session', () => {
+  const observer = prepareObserver();
+  notify(observer);
+  observer.pushBinary('in', record({ sequence: 2 }));
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), false);
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`), null);
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.keyframe, true);
+  const deltaId = '88888888-8888-4888-8888-888888888888';
+  notify(observer, { id: deltaId, frame: '2', base: '1' });
+  observer.pushBinary('in', record({ sequence: 3, id: deltaId, body: cmrf({ frame: 2n, base: 1n }) }));
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`), null);
+  observer.pushBinary('out', ackRecord({ sequence: 2, id: deltaId }));
+  assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.sequence, '2');
+});
+
+test('input diagnostics count canonical scroll and only correlate exact accepted replies', () => {
+  const observer = prepareObserver();
+  const requestId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const outbound = (rid) => observer.pushText('out', textRecord(commandEnvelope({ requestId: rid, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'scroll', delta: 120, vertical: true, x: 50, y: 60 }, { type: 'key_up', scancode: 31, extended: false }] } } })));
+  outbound(requestId);
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', result: { type: 'session_input_accepted', sequence: '9' } })));
+  assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 0, pointer: 0, keyboard: 0 });
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: '9' } })));
+  assert.equal(observer.error, null);
+  assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 1, pointer: 1, keyboard: 1 });
+  assert.deepEqual(observer.evidence.sessionInputDiagnostics.records[0].eventCounts, { scroll: 1, key_up: 1 });
+  assert.deepEqual(observer.evidence.sessionInputDiagnostics.records[0].reply, { acceptedSequence: '9' });
+  const serialized = JSON.stringify(observer.evidence.sessionInputDiagnostics);
+  for (const secret of ['scancode', 'delta', 'vertical', 'x', 'y']) assert.equal(serialized.includes(`"${secret}"`), false);
+});
+
+test('input diagnostics retain allowlisted errors and do not count rejected or incomplete replies', () => {
+  const observer = prepareObserver();
+  const send = (requestId) => observer.pushText('out', textRecord(commandEnvelope({ requestId, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'scroll' }] } } })));
+  const failedId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  send(failedId);
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: failedId, error: { code: 'stale_session', message: 'discarded' } })));
+  const missingId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  send(missingId);
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: missingId })));
+  assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 0, pointer: 0, keyboard: 0 });
+  assert.deepEqual(observer.evidence.sessionInputDiagnostics.records.map((record) => record.reply), [{ errorCode: 'stale_session' }, { missing: true }]);
+  assert.equal(JSON.stringify(observer.evidence.sessionInputDiagnostics).includes('discarded'), false);
 });
 
 test('RDP delta naming a merely queued frame instead of the last ACK fails closed', () => {
@@ -373,4 +427,21 @@ test('safe command diagnostics are bounded and unknown error text stays discarde
   assert.deepEqual(evidence.records[0].reply, { errorCode: null, detailReason: null });
   assert.equal(JSON.stringify(evidence).includes('SECRET STRING'), false);
   assert.equal(JSON.stringify(evidence).includes('invented_reason'), false);
+});
+
+test('safe session input diagnostics enforce pending and record bounds', () => {
+  const diagnostics = new SafeSessionInputDiagnostics();
+  const requestIds = Array.from({ length: 34 }, (_, index) => `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`);
+  for (let index = 0; index < 16; index++) assert.equal(diagnostics.sent({ requestId: requestIds[index], sessionId, generation: '1', events: [{ type: 'key_down', scancode: 42 }] }), true);
+  assert.equal(diagnostics.sent({ requestId: requestIds[16], sessionId, generation: '1', events: [] }), false);
+  assert.equal(diagnostics.snapshot().records.length, 16);
+  for (let index = 0; index < 16; index++) {
+    diagnostics.replied(requestIds[index], { result: { type: 'session_input_accepted', sequence: String(index + 1) } });
+    assert.equal(diagnostics.sent({ requestId: requestIds[index + 17], sessionId, generation: '1', events: [] }), true);
+  }
+  const snapshot = diagnostics.snapshot();
+  assert.equal(snapshot.records.length, 32);
+  assert.equal(snapshot.truncated, true);
+  assert.equal(diagnostics.sent({ requestId: requestIds[33], sessionId, generation: '1', events: [] }), false);
+  assert.equal(JSON.stringify(snapshot).includes('scancode'), false);
 });

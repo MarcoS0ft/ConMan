@@ -137,8 +137,13 @@ pointer action and a keyboard action. The after-input screenshot must differ
 from the pre-input screenshot; the evidence also records admitted pointer/key
 input and an acknowledged delta frame correlated to that session. Capture the
 `certificate-reject`, `certificate-accept`, `rdp-before-input`,
-`rdp-after-input`, and `rdp-reopened` screenshots. Coordinates are fixture
-specific and are not provided as a reusable template.
+`rdp-after-input`, and `rdp-reopened` screenshots. The pre-input and reopened
+screenshots bind to the latest acknowledged frame for that exact session. That
+frame may be a delta after startup; it is accepted only when an acknowledged
+keyframe for the same session, stream epoch, and dimensions is retained, and
+the latest assembled frame itself is acknowledged. This prevents a screenshot
+from being labeled with an older keyframe after newer unacknowledged output.
+Coordinates are fixture specific and are not provided as a reusable template.
 
 The profile-edit portion must click the existing profile’s edit control, focus
 the name field, send trusted `CTRL+A`, insert the marker, and click Save before

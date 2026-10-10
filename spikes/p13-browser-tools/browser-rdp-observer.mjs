@@ -13,6 +13,9 @@ const MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
 const MAX_CONTROL_BYTES = 1024 * 1024;
 const MAX_COMMAND_DIAGNOSTICS = 32;
 const MAX_PENDING_COMMAND_DIAGNOSTICS = 16;
+const MAX_INPUT_DIAGNOSTICS = 32;
+const MAX_PENDING_INPUT_DIAGNOSTICS = 16;
+const RDP_INPUT_TYPES = new Set(['key_down', 'key_up', 'mouse_move', 'mouse_down', 'mouse_up', 'scroll']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMMAND_DIAGNOSTIC_TYPES = new Set(['open_session', 'close_session']);
 const COMMAND_SUCCESS_TYPES = new Set(['session_opened', 'session_closed']);
@@ -62,6 +65,54 @@ export class SafeCommandDiagnostics {
 
   snapshot() {
     return { sendCount: this.#sendCount, counts: { ...this.#counts }, truncated: this.#truncated, records: this.#records.map((record) => ({ ...record, reply: record.reply && { ...record.reply } })) };
+  }
+}
+
+export class SafeSessionInputDiagnostics {
+  #records = [];
+  #pending = new Map();
+  #seen = new Set();
+  #sendCount = 0;
+  #truncated = false;
+
+  sent({ requestId, sessionId, generation, events }) {
+    if (!UUID_RE.test(requestId ?? '') || !UUID_RE.test(sessionId ?? '') || !/^\d{1,20}$/.test(generation ?? '') || !Array.isArray(events)) return false;
+    if (this.#records.length >= MAX_INPUT_DIAGNOSTICS || this.#pending.size >= MAX_PENDING_INPUT_DIAGNOSTICS || this.#seen.has(requestId)) {
+      this.#truncated = true;
+      return false;
+    }
+    const eventCounts = {};
+    for (const event of events) {
+      const type = event?.type;
+      if (RDP_INPUT_TYPES.has(type)) eventCounts[type] = Math.min(1_000_000, (eventCounts[type] ?? 0) + 1);
+    }
+    const record = { requestId, sessionId, generation, eventCounts, reply: null };
+    this.#records.push(record);
+    this.#pending.set(requestId, record);
+    this.#seen.add(requestId);
+    this.#sendCount = Math.min(1_000_000, this.#sendCount + 1);
+    return true;
+  }
+
+  replied(requestId, envelope) {
+    const record = this.#pending.get(requestId);
+    if (!record) return null;
+    this.#pending.delete(requestId);
+    if (envelope?.result?.type === 'session_input_accepted' && decimal(envelope.result.sequence) !== null) {
+      record.reply = { acceptedSequence: envelope.result.sequence };
+    } else if (envelope?.error && typeof envelope.error === 'object') {
+      const code = envelope.error.code;
+      record.reply = { errorCode: COMMAND_ERROR_CODES.has(code) ? code : null };
+    } else if (envelope?.result && typeof envelope.result === 'object') {
+      record.reply = { unrecognizedResult: true };
+    } else {
+      record.reply = { missing: true };
+    }
+    return { sessionId: record.sessionId, generation: record.generation, eventCounts: { ...record.eventCounts }, reply: { ...record.reply } };
+  }
+
+  snapshot() {
+    return { sendCount: this.#sendCount, truncated: this.#truncated, records: this.#records.map((record) => ({ ...record, eventCounts: { ...record.eventCounts }, reply: record.reply && { ...record.reply } })) };
   }
 }
 
@@ -158,6 +209,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const closeRequests = new Map();
   const challengeRequests = new Map();
   const commandDiagnostics = new SafeCommandDiagnostics();
+  const sessionInputDiagnostics = new SafeSessionInputDiagnostics();
   const inputRequests = new Map();
   const inputEvidence = new Map();
   let wireOrdinal = 0;
@@ -223,7 +275,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     get bufferedBytes() { return buffered; },
     get reservedTransferBytes() { return reservedBytes; },
     get evidence() {
-      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
     socketCreated(requestId, url, origin) {
       try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
@@ -306,22 +358,23 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
             closeRequests.set(envelope.request_id, key && sessions.has(key) ? key : null);
           }
         }
-        if (direction === 'out' && item.type === 'session_input' && item.input?.type === 'rdp' && typeof envelope.request_id === 'string') {
+        if (direction === 'out' && item.type === 'session_input' && item.input?.type === 'rdp') {
           const key = observeSession(envelope.session_id, envelope.session_generation);
           if (key && sessions.has(key)) {
-            if (inputRequests.size >= 64 || inputRequests.has(envelope.request_id)) return fail('RDP input request bound or identity invalid');
-            const kinds = Array.isArray(item.input.events) ? item.input.events.map((event) => event?.type).filter((type) => ['key_down', 'key_up', 'mouse_move', 'mouse_down', 'mouse_up', 'mouse_wheel'].includes(type)) : [];
-            inputRequests.set(envelope.request_id, { key, kinds });
+            if (inputRequests.size >= MAX_PENDING_INPUT_DIAGNOSTICS || !sessionInputDiagnostics.sent({ requestId: envelope.request_id, sessionId: envelope.session_id, generation: envelope.session_generation, events: item.input.events })) return fail('RDP input request bound or identity invalid');
+            inputRequests.set(envelope.request_id, { key });
           }
         }
-        if (direction === 'in' && typeof envelope.request_id === 'string' && envelope.result?.type === 'session_input_accepted') {
+        if (direction === 'in' && typeof envelope.request_id === 'string' && inputRequests.has(envelope.request_id)) {
           const request = inputRequests.get(envelope.request_id);
-          if (request) {
+          const diagnostic = sessionInputDiagnostics.replied(envelope.request_id, envelope);
+          inputRequests.delete(envelope.request_id);
+          if (diagnostic?.reply?.acceptedSequence !== undefined) {
             const record = inputEvidence.get(request.key) ?? { accepted: 0, pointer: 0, keyboard: 0 };
             record.accepted++;
-            if (request.kinds.some((kind) => kind.startsWith('mouse_'))) record.pointer++;
-            if (request.kinds.some((kind) => kind.startsWith('key_'))) record.keyboard++;
-            inputEvidence.set(request.key, record); inputRequests.delete(envelope.request_id);
+            if (Object.keys(diagnostic.eventCounts).some((kind) => kind.startsWith('mouse_') || kind === 'scroll')) record.pointer++;
+            if (Object.keys(diagnostic.eventCounts).some((kind) => kind.startsWith('key_'))) record.keyboard++;
+            inputEvidence.set(request.key, record);
           }
         }
         for (const child of Object.values(item)) if (child && typeof child === 'object') visit(child);
@@ -461,6 +514,12 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       frame.presented = true; frame.screenshotSha256 = screenshotHash; return true;
     },
     hasAckedKeyframe(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && f.keyframe && f.acked); },
+    latestAckedVisibleFrame(sessionKey) {
+      const sessionFrames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey);
+      const latest = sessionFrames.at(-1);
+      if (!latest?.acked || !sessionFrames.some((f) => f.keyframe && f.acked && f.epoch === latest.epoch && f.width === latest.width && f.height === latest.height && BigInt(f.sequence) <= BigInt(latest.sequence))) return null;
+      return latest;
+    },
     hasAckedDelta(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && !f.keyframe && f.acked && [...assembled.values()].some((base) => base.sessionKey === sessionKey && base.epoch === f.epoch && base.sequence === f.base && base.acked)); },
     profileMarker: null,
     sessionKeys() { return [...sessions.keys()]; },

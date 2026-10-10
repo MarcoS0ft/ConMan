@@ -250,10 +250,10 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       await writeFile(path.join(outDir, filename), bytes, { mode: 0o600, flag: 'wx' }); evidence.screenshots[filename] = hash;
       if (a.name === 'rdp-before-input') {
         baselineHash = hash;
-        const sessionKey = sessionAt(observer, 1), frame = observer.latestFrame(sessionKey);
-        if (!frame?.keyframe || !frame.acked) throw new Error('Pre-input screenshot requires the accepted session keyframe ACK');
-        if (!observer.presentation(frame.sessionId, frame.generation, frame.epoch, frame.sequence, hash)) throw new Error('Keyframe screenshot could not be bound to its exact RDP frame');
-        evidence.beforeInputFrame = { sessionId: frame.sessionId, sessionGeneration: frame.generation, frameEpoch: frame.epoch, frameSequence: frame.sequence, acked: frame.acked };
+        const sessionKey = sessionAt(observer, 1), frame = observer.latestAckedVisibleFrame(sessionKey);
+        if (!observer.hasAckedKeyframe(sessionKey) || !frame) throw new Error('Pre-input screenshot requires an acknowledged keyframe and the latest acknowledged same-epoch, same-size frame for the accepted session');
+        if (!observer.presentation(frame.sessionId, frame.generation, frame.epoch, frame.sequence, hash)) throw new Error('Pre-input screenshot could not be bound to its exact acknowledged RDP frame');
+        evidence.beforeInputFrame = { sessionId: frame.sessionId, sessionGeneration: frame.generation, frameEpoch: frame.epoch, frameSequence: frame.sequence, keyframe: frame.keyframe, width: frame.width, height: frame.height, acked: frame.acked };
       }
       if (a.name === 'rdp-after-input') {
         if (!baselineHash || hash === baselineHash) throw new Error('Trusted pointer/key input did not produce a different desktop screenshot');
@@ -266,9 +266,9 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
         evidence.checks.pointerKeyVisibleChange = { screenshotChanged: true, admittedInput: input, afterInputFrame: { frameEpoch: frame.epoch, frameSequence: frame.sequence, baseSequence: frame.base, acknowledged: frame.acked, screenshotSha256: hash } };
       }
       if (a.name === 'rdp-reopened') {
-        const sessionKey = sessionAt(observer, 2), frame = observer.latestFrame(sessionKey);
-        if (!frame?.keyframe || !frame.acked || observer.challengeIssuedCount(sessionKey) !== 0) throw new Error('Reopen screenshot requires a fresh acknowledged keyframe with remembered certificate trust');
-        if (!observer.presentation(frame.sessionId, frame.generation, frame.epoch, frame.sequence, hash)) throw new Error('Reopened keyframe screenshot could not be bound to its exact RDP frame');
+        const sessionKey = sessionAt(observer, 2), frame = observer.latestAckedVisibleFrame(sessionKey);
+        if (!observer.hasAckedKeyframe(sessionKey) || !frame || observer.challengeIssuedCount(sessionKey) !== 0) throw new Error('Reopen screenshot requires an acknowledged keyframe, the latest acknowledged same-epoch, same-size frame, and remembered certificate trust');
+        if (!observer.presentation(frame.sessionId, frame.generation, frame.epoch, frame.sequence, hash)) throw new Error('Reopened screenshot could not be bound to its exact acknowledged RDP frame');
       }
     }
   }
