@@ -29,7 +29,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   the headless gateway's operating-system credential store. Linux requires
   durable private state and an available, unlocked Secret Service provider.
   RDP resizing, clipboard redirection, and SSH-key credential editing remain
-  unavailable; Chromium qualification of the credential workflow is pending.
+  unavailable. Chromium qualification passed password creation, replacement,
+  clearing and deletion, including an RDP connection using the created credential.
 
 ### Fixed
 
