@@ -105,6 +105,13 @@ export function sessionEvidenceKey(session) {
   return `${session.sessionId}/${session.generation}`;
 }
 
+export function postInputDeltaFrame(observer, sessionKey, baselineSequence) {
+  if (!sessionKey || typeof baselineSequence !== 'string') return null;
+  const input = observer.inputSummary(sessionKey);
+  if (!input.pointer || !input.keyboard) return null;
+  return observer.latestAckedFrameAfterInputs(sessionKey, baselineSequence);
+}
+
 export function takeGatewayPassword(secrets) {
   if (!secrets || typeof secrets.gateway !== 'string' || secrets.gateway.length === 0) {
     throw new Error('Gateway password is unavailable');
@@ -191,7 +198,7 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       case 'second-certificate': return accepted && observer.challengePending(accepted);
       case 'session-connected': return accepted && observer.session(accepted)?.connected && observer.challengeCount(accepted, true) > 0;
       case 'keyframe-acked': return accepted && observer.hasAckedKeyframe(accepted);
-      case 'delta-acked': return accepted && observer.hasAckedDelta(accepted);
+      case 'delta-acked': return accepted && postInputDeltaFrame(observer, accepted, evidence.beforeInputFrame?.frameSequence) !== null;
       case 'session-closed': return accepted && observer.session(accepted)?.closed;
       case 'reopened-session': return sessions.length >= 3 && reopened !== accepted;
       case 'reopened-connected': return reopened && observer.session(reopened)?.connected;
@@ -259,9 +266,8 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
         if (!baselineHash || hash === baselineHash) throw new Error('Trusted pointer/key input did not produce a different desktop screenshot');
         const acceptedSession = sessionAt(observer, 1), baselineSequence = evidence.beforeInputFrame?.frameSequence;
         const input = observer.inputSummary(acceptedSession);
-        if (!input.pointer || !input.keyboard) throw new Error('The active RDP session has no admitted pointer and keyboard inputs');
-        const frame = observer.latestAckedFrameAfterInputs(acceptedSession, baselineSequence);
-        if (!frame) throw new Error('No acknowledged post-input delta frame is correlated with the admitted RDP input');
+        const frame = postInputDeltaFrame(observer, acceptedSession, baselineSequence);
+        if (!frame) throw new Error('No acknowledged post-input delta frame follows admitted pointer and keyboard input after the pre-input frame');
         observer.presentation(frame.sessionId, frame.generation, frame.epoch, frame.sequence, hash);
         evidence.checks.pointerKeyVisibleChange = { screenshotChanged: true, admittedInput: input, afterInputFrame: { frameEpoch: frame.epoch, frameSequence: frame.sequence, baseSequence: frame.base, acknowledged: frame.acked, screenshotSha256: hash } };
       }

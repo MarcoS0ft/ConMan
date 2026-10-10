@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { postInputDeltaFrame } from './browser-rdp-e2e.mjs';
 import { createRdpObserver, decodeRdpRecord, inspectCmrf, SafeCommandDiagnostics, SafeSessionInputDiagnostics } from './browser-rdp-observer.mjs';
 
 const epoch = '11111111-1111-4111-8111-111111111111';
@@ -145,6 +146,34 @@ test('latest visible frame requires its own ACK and a same-epoch keyframe for th
   assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`), null);
   observer.pushBinary('out', ackRecord({ sequence: 2, id: deltaId }));
   assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.sequence, '2');
+});
+
+test('startup delta cannot satisfy the post-input wait without later admitted pointer and keyboard input', () => {
+  const observer = prepareObserver();
+  const keyId = transferId;
+  notify(observer, { id: keyId, frame: '1' });
+  observer.pushBinary('in', record({ sequence: 2, id: keyId, body: cmrf({ frame: 1n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 1, id: keyId }));
+  const startupDeltaId = '77777777-7777-4777-8777-777777777777';
+  notify(observer, { id: startupDeltaId, frame: '2', base: '1' });
+  observer.pushBinary('in', record({ sequence: 3, id: startupDeltaId, body: cmrf({ frame: 2n, base: 1n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 2, id: startupDeltaId }));
+  const key = `${sessionId}/1`;
+  assert.equal(observer.hasAckedDelta(key), true);
+  assert.equal(postInputDeltaFrame(observer, key, '1'), null);
+
+  const pointerRequest = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const keyboardRequest = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  for (const [requestId, type] of [[pointerRequest, 'mouse_move'], [keyboardRequest, 'key_down']]) {
+    observer.pushText('out', textRecord(commandEnvelope({ requestId, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type }] } } })));
+    observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: type === 'mouse_move' ? '1' : '2' } })));
+  }
+  assert.equal(postInputDeltaFrame(observer, key, '1'), null);
+  const afterInputId = '88888888-8888-4888-8888-888888888888';
+  notify(observer, { id: afterInputId, frame: '3', base: '2' });
+  observer.pushBinary('in', record({ sequence: 4, id: afterInputId, body: cmrf({ frame: 3n, base: 2n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 3, id: afterInputId }));
+  assert.equal(postInputDeltaFrame(observer, key, '1')?.sequence, '3');
 });
 
 test('input diagnostics count canonical scroll and only correlate exact accepted replies', () => {

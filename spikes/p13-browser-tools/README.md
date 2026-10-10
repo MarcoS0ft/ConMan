@@ -133,9 +133,12 @@ the bounded 1500 ms actor-reap pause after that reply and before the second
 double-click; a delay alone does not prove the backend released the session.
 Between
 `rdp-before-input` and `delta-acked`, include at least one visible-canvas
-pointer action and a keyboard action. The after-input screenshot must differ
-from the pre-input screenshot; the evidence also records admitted pointer/key
-input and an acknowledged delta frame correlated to that session. Capture the
+pointer action and a keyboard action. `delta-acked` waits for both input classes
+to be admitted and a later acknowledged delta whose input ordinal includes
+those admissions; an acknowledged startup delta cannot satisfy this stage. The
+after-input screenshot must differ from the pre-input screenshot; the evidence
+also records admitted pointer/key input and an acknowledged delta frame
+correlated to that session. Capture the
 `certificate-reject`, `certificate-accept`, `rdp-before-input`,
 `rdp-after-input`, and `rdp-reopened` screenshots. The pre-input and reopened
 screenshots bind to the latest acknowledged frame for that exact session. That
