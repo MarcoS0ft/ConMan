@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { postInputDeltaFrame } from './browser-rdp-e2e.mjs';
 import { createRdpObserver, decodeRdpRecord, inspectCmrf, SafeCommandDiagnostics, SafeSessionInputDiagnostics } from './browser-rdp-observer.mjs';
 
+test('credential ID may be bound once after an exact UI commit is observed', () => {
+  const observer = createRdpObserver({ connectionId: '123' });
+  assert.equal(observer.setCredentialId('1099511627776'), true);
+  assert.equal(observer.setCredentialId('789'), false);
+  assert.equal(observer.setCredentialId('0'), false);
+  assert.equal(createRdpObserver({ connectionId: '123' }).setCredentialId('281474976710656'), false);
+  assert.throws(() => createRdpObserver({ connectionId: '123', credentialId: '0' }), /positive connectionId and credentialId/);
+});
+
 const epoch = '11111111-1111-4111-8111-111111111111';
 const sessionId = '22222222-2222-4222-8222-222222222222';
 const gatewayEpoch = '33333333-3333-4333-8333-333333333333';
@@ -348,6 +357,47 @@ test('RDP profile proof rejects a different credential reference and non-Keep se
     assert.equal(observer.profileCommitted, false);
     assert.equal(observer.profileUsesCredential, false);
   }
+});
+
+test('RDP observer binds an empty-ID UI create only to the exact committed reserved connection ID', () => {
+  const fresh = createRdpObserver({ connectionId, credentialId }); fresh.profileMarker = 'RDP_PROFILE_TEST';
+  fresh.socketCreated('ws1', 'wss://localhost/api/v1/ws', 'wss://localhost'); fresh.socketHandshake('ws1', 101);
+  fresh.pushText('out', textRecord({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+  fresh.pushText('in', textRecord({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: '66666666-6666-4666-8666-666666666666' } }));
+  const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  fresh.pushText('out', textRecord({ request_id: requestId, command: { type: 'mutate', operation: { type: 'upsert_connection', value: { id: '', name: fresh.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: '10.200.0.103', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }, secret_intent: { type: 'keep' } } } }));
+  assert.equal(fresh.profileCommitted, false);
+  fresh.pushText('in', textRecord({ request_id: requestId, result: { type: 'mutation_committed', result: { type: 'connection_id', id: connectionId } } }));
+  assert.equal(fresh.profileCommitted, true);
+  assert.equal(fresh.targetHostMatched, true);
+  const snapshot = Buffer.from(JSON.stringify({ workspace: { connections: [{ id: connectionId, name: fresh.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: '10.200.0.103', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }], credentials: [{ id: credentialId, kind: 'password', name: 'fixture credential', username: 'fixture-user' }] } }));
+  fresh.pushBinary('in', record({ kind: 7, sequence: 1, id: '55555555-5555-4555-8555-555555555555', body: snapshot }));
+  assert.equal(fresh.profileVisible, true);
+  assert.equal(fresh.profileUsesCredential, true);
+});
+
+test('RDP observer rejects a new profile commit that returns a different connection ID', () => {
+  const observer = createRdpObserver({ connectionId, credentialId }); observer.profileMarker = 'RDP_PROFILE_TEST';
+  observer.socketCreated('ws1', 'wss://localhost/api/v1/ws', 'wss://localhost'); observer.socketHandshake('ws1', 101);
+  observer.pushText('out', textRecord({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+  observer.pushText('in', textRecord({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: '66666666-6666-4666-8666-666666666666' } }));
+  const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', textRecord({ request_id: requestId, command: { type: 'mutate', operation: { type: 'upsert_connection', value: { id: '', name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: '10.200.0.103', port: 3389 } }, credential_source: { kind: 'object', value: credentialId } }, secret_intent: { type: 'keep' } } } }));
+  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'mutation_committed', result: { type: 'connection_id', id: '74' } } }));
+  assert.match(observer.error, /expected connection ID/);
+  assert.equal(observer.profileCommitted, false);
+});
+
+test('RDP observer permits only a committed credential unlink after sessions are closed', () => {
+  const observer = prepareObserver();
+  const closeRequest = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: closeRequest, session: sessionId, generation: '1', command: { type: 'close_session' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: closeRequest, result: { type: 'session_closed' } })));
+  const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+  observer.pushText('out', textRecord({ request_id: requestId, command: { type: 'mutate', operation: { type: 'upsert_connection', value: { id: connectionId, name: observer.profileMarker, kind: 'rdp', settings: { type: 'rdp', value: { host: '10.200.0.103', port: 3389 } }, credential_source: { kind: 'prompt' } }, secret_intent: { type: 'keep' } } } }));
+  observer.pushText('in', textRecord({ request_id: requestId, result: { type: 'mutation_committed', result: { type: 'connection_id', id: connectionId } } }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.profileUnlinked, true);
 });
 
 test('observer requires explicit positive IDs', () => {

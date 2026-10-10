@@ -196,7 +196,7 @@ function sessionKey(id, generation) { return `${id}/${generation}`; }
 
 export function createRdpObserver({ connectionId, credentialId } = {}) {
   const validId = (value) => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
-  if (!validId(connectionId) || !validId(credentialId)) throw new Error('expected positive connectionId and credentialId');
+  if (!validId(connectionId) || (credentialId !== undefined && !validId(credentialId))) throw new Error('expected positive connectionId and credentialId');
   const counts = { rdpNotifications: 0, rdpDataRecords: 0, rdpAcks: 0, challengeIssued: 0, challengeRejected: 0, challengeAccepted: 0, sessionOpened: 0, sessionClosed: 0, connected: 0 };
   const pending = new Map();
   const notifications = new Map();
@@ -213,7 +213,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const inputRequests = new Map();
   const inputEvidence = new Map();
   let wireOrdinal = 0;
-  let profileConnectionId = null, profileCommitted = false, profileVisible = false, profileUsesCredential = false;
+  let profileConnectionId = null, profileCommitted = false, profileVisible = false, profileUsesCredential = false, profileUnlinked = false;
   let targetHostMatched = false, profileUsername = null, profileMutationOrdinal = null;
   const wsIds = new Set();
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
@@ -263,6 +263,11 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     if (assembled.size > 32) { const first = assembled.keys().next().value; assembled.delete(first); }
   };
   return {
+    setCredentialId(id) {
+      if (credentialId !== undefined || !validId(id) || BigInt(id) < (1n << 40n) || BigInt(id) >= (1n << 48n)) return false;
+      credentialId = id;
+      return true;
+    },
     counts,
     get error() { return error; },
     get activeWs() { return authenticated ? activeRequestId : null; },
@@ -272,10 +277,11 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     get targetHostMatched() { return targetHostMatched; },
     get profileCommitted() { return profileCommitted; },
     get profileUsesCredential() { return profileUsesCredential; },
+    get profileUnlinked() { return profileUnlinked; },
     get bufferedBytes() { return buffered; },
     get reservedTransferBytes() { return reservedBytes; },
     get evidence() {
-      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, profileUnlinked, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
     socketCreated(requestId, url, origin) {
       try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
@@ -393,23 +399,27 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'mutate'
           && envelope.command.operation?.type === 'upsert_connection') {
           const operation = envelope.command.operation, c = operation.value;
-          if (c?.id === connectionId && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
+          if ((c?.id === connectionId || c?.id === '') && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
             const hostMatched = c.settings.value?.port === 3389 && ['win11-target', '10.200.0.103'].includes(String(c.settings.value?.host).toLowerCase());
             const source = c.credential_source;
             const usesCredential = source?.kind === 'object' && source.value === credentialId;
             const keepsSecret = operation.secret_intent?.type === 'keep';
-            if (!hostMatched || !usesCredential || !keepsSecret) return fail('Profile edit must retain the preseeded target RDP credential with Keep intent');
-            targetHostMatched = true;
+            const unlink = profileCommitted && hostMatched && !usesCredential && ['prompt', undefined].includes(source?.kind) && [...sessions.values()].every((session) => session.closed || session.failed);
+            if (!hostMatched || (!unlink && (!usesCredential || !keepsSecret))) return fail('RDP profile must use the exact target credential with Keep intent or a closed-session credential unlink');
+            if (!unlink) targetHostMatched = true;
             if (profileMutationRequests.size >= 8 || profileMutationRequests.has(envelope.request_id)) return fail('Profile mutation observer bound exceeded');
-            profileMutationRequests.set(envelope.request_id, true);
+            profileMutationRequests.set(envelope.request_id, { unlink });
           }
         }
         if (direction === 'in' && typeof envelope.request_id === 'string' && profileMutationRequests.has(envelope.request_id)) {
           const result = envelope.result;
-          if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId) {
+          const request = profileMutationRequests.get(envelope.request_id);
+          if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId && request.unlink) {
+            profileUnlinked = true;
+          } else if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId) {
             profileConnectionId = result.result.id; profileCommitted = true; profileMutationOrdinal = textOrdinal;
           } else {
-            fail('Existing RDP profile metadata mutation did not commit the expected connection ID');
+            fail('RDP profile metadata mutation did not commit the expected connection ID');
           }
           profileMutationRequests.delete(envelope.request_id);
         }

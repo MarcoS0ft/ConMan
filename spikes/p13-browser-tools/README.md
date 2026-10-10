@@ -460,3 +460,48 @@ Run the lifecycle-only acceptance mode with `--flow ssh-lifecycle`; run the
 reload/re-auth recovery extension with `--flow ssh-recovery` and the appended
 steps. Component observer tests validate correlation and rejection rules but
 do not establish live transport recovery.
+
+## Browser credential lifecycle qualification
+
+`browser-credential-e2e.mjs` drives Password credential create, replace,
+clear, replace, and delete through the real visible Credentials UI. It then
+creates the target RDP profile through the visible UI, assigns the created
+credential, proves Connected plus a keyframe ACK for that exact profile, closes
+the session, clears the credential, replaces it with the target password,
+unlinks the profile reference, and deletes the credential. A private native
+verifier checks equality or absence through the `--credential-verifier` stdin
+contract. The RDP connection and credential IDs are checked against fixture
+IDs so the test cannot silently qualify another row.
+
+Provide two newline-separated stdin values in this order: gateway password,
+target RDP password. The initial credential password is generated randomly in
+process memory; the test never tries it against RDP. Secret actions in the
+measured action file use only fixed symbols (`initial-create`, `target-replace`,
+`target-replace-again`), and the driver inserts them only into a visible,
+focused, empty password field. Do not put passwords in action files, arguments,
+environment variables, logs, or screenshots. The WIRE observer reads only
+CMW2 headers for `SecretPassword`; it does not retain, hash, or assemble secret
+payload bytes. Workspace snapshots are reduced to credential IDs/kinds and
+connection object references before evidence is written.
+
+The action file must include the ordered waits `gateway-ready`,
+`credential-created`, `create-upload-committed`, `create-verified`,
+`credential-replaced`, `replace-upload-committed`, `replace-verified`,
+`profile-saved`, `profile-visible`, `certificate-pending`, `challenge-accepted`,
+`session-connected`, `keyframe-acked`,
+`session-closed`, `credential-cleared`, `clear-verified`,
+`credential-replaced-again`, `replace-again-verified`, `profile-unlinked`,
+`credential-deleted`, `delete-verified`, and `metadata-clean`. Include
+`credential-rdp-connected` screenshot after the acknowledged keyframe. Use
+measured coordinates from the actual 1280×800 package UI to open Credentials,
+create/edit/delete the credential, create the RDP profile with the symbolic
+`target-host` (`10.200.0.103`) and `target-port` (`3389`) fields, choose the
+created credential, close the session, and clear the profile reference before
+deletion. Between profile visibility and connection, the action file includes
+one `certificate-accept` coordinate. The runner clicks it only when the exact
+active session has a pending certificate challenge; if the session is already
+connected because trust was previously established, it does not click. The
+`certificate-pending` and `challenge-accepted` waits bracket that conditional
+action. Fixture launch, private verifier, target, and workspace paths remain
+owned by the external test setup. Node tests do not establish live browser or
+Windows visual proof; review the saved desktop screenshot.
