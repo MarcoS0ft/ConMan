@@ -207,7 +207,7 @@ fn delta_encodes_only_changed_tiles_and_identical_frame_is_empty() {
 fn opaque_normalization_preserves_rgb_for_transparent_and_opaque_pixels() {
     let mut frame = FramePixels::new(2, 1, vec![12, 34, 56, 0, 78, 90, 123, 255]).unwrap();
     frame.normalize_opaque();
-    assert_eq!(frame.rgba, [12, 34, 56, 255, 78, 90, 123, 255]);
+    assert_eq!(frame.rgba(), &[12, 34, 56, 255, 78, 90, 123, 255]);
     decode_and_check(&frame);
 }
 

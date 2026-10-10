@@ -19,8 +19,9 @@ use cm_core::{
     CredentialRef, CredentialSource, Density, Group, GroupId, Key as CoreKey,
     KeyEvent as CoreKeyEvent, KeyModifiers as CoreKeyModifiers, LocalSettings,
     MouseAction as CoreMouseAction, MouseButton as CoreMouseButton, MouseEvent as CoreMouseEvent,
-    RdpSettings, SessionInput as CoreSessionInput, SshAuthMethod, SshSettings, TelnetSettings,
-    TerminalSize, TerminalTheme, ThemeMode,
+    RdpInputEvent as CoreRdpInputEvent, RdpMouseButton as CoreRdpMouseButton, RdpSettings,
+    SessionInput as CoreSessionInput, SshAuthMethod, SshSettings, TelnetSettings, TerminalSize,
+    TerminalTheme, ThemeMode,
 };
 use cm_web_protocol::{
     AccentColorDto, AppFieldDto, AuthenticatedDto, BootstrapResultDto, BuildId, BundledFontDto,
@@ -105,6 +106,9 @@ pub(crate) fn map_command(
             }
         },
         CommandDto::RequestControl {} => AppCommand::RequestControl,
+        // This gateway-local operation is intercepted by HTTP and admitted
+        // through the bridge owner. It must never become a Core command.
+        CommandDto::ResyncRdpFrame { .. } => return Err(MappingError::InternalContract),
         CommandDto::Mutate { operation } => AppCommand::Mutate {
             meta: cm_core::MutationMeta {
                 expected_revision: expected_revision
@@ -132,10 +136,14 @@ pub(crate) fn map_command(
                 cm_web_protocol::ChallengeResponseDto::RejectSshHostKey {} => {
                     ChallengeResponse::RejectSshHostKey
                 }
+                cm_web_protocol::ChallengeResponseDto::AcceptRdpCertificate {} => {
+                    ChallengeResponse::AcceptRdpCertificate
+                }
+                cm_web_protocol::ChallengeResponseDto::RejectRdpCertificate {} => {
+                    ChallengeResponse::RejectRdpCertificate
+                }
                 cm_web_protocol::ChallengeResponseDto::Cancel {} => ChallengeResponse::Cancel,
-                cm_web_protocol::ChallengeResponseDto::AcceptRdpCertificate {}
-                | cm_web_protocol::ChallengeResponseDto::RejectRdpCertificate {}
-                | cm_web_protocol::ChallengeResponseDto::Password { .. }
+                cm_web_protocol::ChallengeResponseDto::Password { .. }
                 | cm_web_protocol::ChallengeResponseDto::PrivateKey { .. }
                 | cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { .. } => {
                     return Err(unavailable(Capability::SecretStore));
@@ -273,10 +281,49 @@ fn map_session_input(
         }),
         I::Scroll { offset } => CoreSessionInput::Scroll(offset),
         I::Paste { .. } => return Err(unavailable(Capability::TextClipboard)),
-        I::Rdp { .. } | I::RdpClipboard { .. } => {
-            return Err(unavailable(Capability::Rdp));
-        }
+        I::Rdp { events } => CoreSessionInput::Rdp(events.into_iter().map(map_rdp_input).collect()),
+        I::RdpClipboard { .. } => return Err(unavailable(Capability::TextClipboard)),
     })
+}
+
+fn map_rdp_input(event: cm_web_protocol::RdpInputEventDto) -> CoreRdpInputEvent {
+    use cm_web_protocol::RdpInputEventDto as E;
+    match event {
+        E::KeyDown { scancode, extended } => CoreRdpInputEvent::KeyDown { scancode, extended },
+        E::KeyUp { scancode, extended } => CoreRdpInputEvent::KeyUp { scancode, extended },
+        E::MouseMove { x, y } => CoreRdpInputEvent::MouseMove { x, y },
+        E::MouseDown { button, x, y } => CoreRdpInputEvent::MouseDown {
+            button: map_rdp_mouse_button(button),
+            x,
+            y,
+        },
+        E::MouseUp { button, x, y } => CoreRdpInputEvent::MouseUp {
+            button: map_rdp_mouse_button(button),
+            x,
+            y,
+        },
+        E::Scroll {
+            delta,
+            vertical,
+            x,
+            y,
+        } => CoreRdpInputEvent::Scroll {
+            delta,
+            vertical,
+            x,
+            y,
+        },
+    }
+}
+
+fn map_rdp_mouse_button(button: cm_web_protocol::RdpMouseButtonDto) -> CoreRdpMouseButton {
+    match button {
+        cm_web_protocol::RdpMouseButtonDto::Left => CoreRdpMouseButton::Left,
+        cm_web_protocol::RdpMouseButtonDto::Middle => CoreRdpMouseButton::Middle,
+        cm_web_protocol::RdpMouseButtonDto::Right => CoreRdpMouseButton::Right,
+        cm_web_protocol::RdpMouseButtonDto::X1 => CoreRdpMouseButton::X1,
+        cm_web_protocol::RdpMouseButtonDto::X2 => CoreRdpMouseButton::X2,
+    }
 }
 
 fn map_mutation(
@@ -1556,6 +1603,47 @@ mod tests {
             }
         ));
 
+        let mut rdp_input = envelope(CommandDto::SessionInput {
+            input: cm_web_protocol::SessionInputDto::Rdp {
+                events: vec![
+                    cm_web_protocol::RdpInputEventDto::KeyDown {
+                        scancode: 0x1d,
+                        extended: false,
+                    },
+                    cm_web_protocol::RdpInputEventDto::MouseDown {
+                        button: cm_web_protocol::RdpMouseButtonDto::X2,
+                        x: 640,
+                        y: 480,
+                    },
+                    cm_web_protocol::RdpInputEventDto::Scroll {
+                        delta: -120,
+                        vertical: true,
+                        x: 640,
+                        y: 480,
+                    },
+                ],
+            },
+        });
+        rdp_input.expected_revision = RequiredNullable(None);
+        rdp_input.idempotency_id = RequiredNullable(None);
+        rdp_input.session_id = RequiredNullable(Some(uuid(88)));
+        rdp_input.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        let mapped = map_command(rdp_input, ctx).expect("RDP input events map to Core input");
+        assert!(matches!(
+            mapped.command,
+            AppCommand::SessionInput {
+                session_id: cm_core::application::SessionId(42),
+                session_generation: 7,
+                input: CoreSessionInput::Rdp(events),
+            } if matches!(events.as_slice(), [
+                CoreRdpInputEvent::KeyDown { scancode: 0x1d, extended: false },
+                CoreRdpInputEvent::MouseDown { button: CoreRdpMouseButton::X2, x: 640, y: 480 },
+                CoreRdpInputEvent::Scroll { delta: -120, vertical: true, x: 640, y: 480 },
+            ])
+        ));
+
         let mut challenge = envelope(CommandDto::RespondChallenge {
             challenge_id: uuid(89),
             response: cm_web_protocol::ChallengeResponseDto::AcceptSshHostKey {},
@@ -1575,6 +1663,28 @@ mod tests {
                 session_generation: 7,
                 challenge_id: ChallengeId(123),
                 response: ChallengeResponse::AcceptSshHostKey,
+            }
+        ));
+
+        let mut rdp_challenge = envelope(CommandDto::RespondChallenge {
+            challenge_id: uuid(90),
+            response: cm_web_protocol::ChallengeResponseDto::AcceptRdpCertificate {},
+        });
+        rdp_challenge.expected_revision = RequiredNullable(None);
+        rdp_challenge.idempotency_id = RequiredNullable(None);
+        rdp_challenge.session_id = RequiredNullable(Some(uuid(88)));
+        rdp_challenge.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        ctx.challenge_id = Some(ChallengeId(124));
+        let mapped = map_command(rdp_challenge, ctx).expect("RDP trust decision maps to Core");
+        assert!(matches!(
+            mapped.command,
+            AppCommand::RespondChallenge {
+                session_id: cm_core::application::SessionId(42),
+                session_generation: 7,
+                challenge_id: ChallengeId(124),
+                response: ChallengeResponse::AcceptRdpCertificate,
             }
         ));
     }

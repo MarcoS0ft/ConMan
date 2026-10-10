@@ -1,21 +1,26 @@
-//! Private finite-state PNG frame preparation for the later WSS consumer.
+//! Bounded PNG frame production for RDP and terminal WSS surfaces.
 
 mod frame;
 mod png;
+pub(crate) mod rdp;
 mod state;
 pub(crate) mod terminal;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 const MAX_WIDTH: u16 = 3840;
+#[cfg(test)]
 const MAX_HEIGHT: u16 = 2160;
 const TILE_SIZE: usize = 64;
 const MAX_TILE_PNG_BYTES: usize = 20 * 1024;
+#[cfg(test)]
 const MAX_FRAME_PNG_BYTES: usize = 40 * 1024 * 1024;
 const PNG_STREAM_WORKSPACE_BYTES: usize = 16 * 1024;
 const PNG_CHUNK_BUFFER_BYTES: usize = 4 * 1024;
 const MAX_TILE_COUNT: usize = 2040;
+#[cfg(test)]
 const MAX_TILE_PLAN_BYTES: usize = 24 + 16 * MAX_TILE_COUNT;
 const FRAME_AND_LEASE_HEADERS_BYTES: usize = 256;
 
@@ -49,6 +54,7 @@ pub(super) enum StreamError {
     EncodedFrameTooLarge,
     SequenceExhausted,
     EpochExhausted,
+    #[cfg(test)]
     StaleGeneration,
     InvalidAck,
     ResyncFailures,

@@ -69,6 +69,7 @@ pub(crate) struct TerminalTransferPayload {
 }
 
 impl TerminalTransferPayload {
+    #[cfg(test)]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -116,7 +117,7 @@ struct PendingSurface {
     transfer_id: CanonicalUuid,
     payload: Option<TerminalTransferPayload>,
     /// The C1 receipt is retained until the exact transfer ACK is validated.
-    receipt: Option<NotificationDelivery>,
+    _receipt: Option<NotificationDelivery>,
     /// Clone of the receipt's identity-deduplicated path credit for the exact
     /// immutable surface Arc. It keeps that body charge paired with this
     /// pending surface without reserving the same allocation a second time.
@@ -243,7 +244,7 @@ impl TerminalStreamRegistry {
             sequence,
             transfer_id,
             payload: Some(payload),
-            receipt: Some(delivery),
+            _receipt: Some(delivery),
             _source_credit: source_credit,
             announced_at: None,
             queued: false,
@@ -292,6 +293,7 @@ impl TerminalStreamRegistry {
     /// Whether this exact socket owner must close to settle a transfer whose
     /// cancellation has been requested. A WIRE2 Cancel write alone is not a
     /// settlement; only the transfer registry's release callback clears it.
+    #[cfg(test)]
     pub(crate) fn has_pending_cancel_for_owner(&self, owner: SessionOwner) -> bool {
         self.slots.iter().flatten().any(|slot| {
             slot.key.is_owned_by(owner)

@@ -4,10 +4,9 @@ use std::io::{self, Write};
 use png::{BitDepth, ColorType, DeflateCompression, Encoder, Filter};
 
 use super::frame::{FramePixels, TileRect, tile_rects};
-use super::{
-    FrameKind, MAX_FRAME_PNG_BYTES, MAX_TILE_COUNT, MAX_TILE_PNG_BYTES, PNG_CHUNK_BUFFER_BYTES,
-    StreamError, TilePlan,
-};
+use super::{FrameKind, MAX_TILE_COUNT, PNG_CHUNK_BUFFER_BYTES, StreamError, TilePlan};
+#[cfg(test)]
+use super::{MAX_FRAME_PNG_BYTES, MAX_TILE_PNG_BYTES};
 
 #[derive(Debug)]
 pub(super) struct EncodedTiles {
@@ -53,6 +52,7 @@ impl Write for BoundedFrameWriter<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn encode_tiles(
     frame: &FramePixels,
     baseline: Option<&FramePixels>,
@@ -185,8 +185,19 @@ fn encode_tile(
         let mut writer = encoder.write_header()?;
         {
             let mut stream = writer.stream_writer_with_size(PNG_CHUNK_BUFFER_BYTES)?;
+            let mut normalized_row = [0u8; 64 * 4];
             for row in tile.y..tile.y + tile.height {
-                stream.write_all(frame.tile_row(tile, row))?;
+                let source = frame.tile_row(tile, row);
+                if frame.requires_alpha_normalization() {
+                    let normalized = &mut normalized_row[..source.len()];
+                    normalized.copy_from_slice(source);
+                    for pixel in normalized.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                    stream.write_all(normalized)?;
+                } else {
+                    stream.write_all(source)?;
+                }
             }
             stream.finish()?;
         }

@@ -38,9 +38,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::application_bridge::RdpFrameStreamRegistry;
 use crate::streaming::terminal::TerminalStreamRegistry;
 use crate::{
-    application_bridge::{BridgeSender, bridge_channel_with_terminal_stream, spawn_owner_thread},
+    application_bridge::{BridgeSender, bridge_channel_with_streams, spawn_owner_thread},
     assets::VerifiedPackage,
     auth::{AuthManager, PasswordVerifier, RevocationReason},
     config::GatewayConfig,
@@ -121,6 +122,7 @@ pub(crate) fn spawn_native_owner<F>(
     gateway_epoch: u64,
     stream_staging_budget: StreamStagingBudget,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
+    rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
     factory: F,
 ) -> Result<NativeOwnerHandle, String>
 where
@@ -161,10 +163,11 @@ where
                     }
                 });
             }
-            let (bridge, owner) = match bridge_channel_with_terminal_stream(
+            let (bridge, owner) = match bridge_channel_with_streams(
                 gateway_epoch,
                 service.delivery_source(),
                 terminal_stream,
+                rdp_stream,
             ) {
                 Ok(value) => value,
                 Err(_) => {
@@ -349,11 +352,17 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
         let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(
             stream_staging_budget.clone(),
         )));
+        let rdp_stream = Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
+            stream_staging_budget.clone(),
+        )));
         let mut owner = spawn_native_owner(
             bridge_epoch,
-            stream_staging_budget,
+            stream_staging_budget.clone(),
             Arc::clone(&terminal_stream),
-            move || prepare_guarded_workspace(&workspace, destination_policy, provider_staging_budget),
+            Arc::clone(&rdp_stream),
+            move || {
+                prepare_guarded_workspace(&workspace, destination_policy, provider_staging_budget)
+            },
         )?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
@@ -367,6 +376,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
             terminal_stream,
+            rdp_stream,
             requests: Arc::new(Semaphore::new(crate::http::MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
             // Owner startup has already acquired the workspace, started the
@@ -459,6 +469,8 @@ pub(crate) fn prepare_guarded_workspace(
         None,
         session_trust_paths,
         terminal_staging,
+        cm_session::RdpPointerPolicy::Disabled,
+        cm_session::RdpFramebufferLimits::browser_surface(),
     ));
     initialize_native_keyring();
     let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
@@ -779,12 +791,12 @@ mod backend_adapter_tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use cm_app_service::NativeBackendEvent;
     use cm_core::TerminalSize;
     use cm_core::application::{
         AppCommand, AppNotification, ApplicationFailureKind, ApplicationMailbox, CriticalOverflow,
         OverflowAction, SessionId, SessionTarget,
     };
-    use cm_app_service::NativeBackendEvent;
 
     use super::{BoxedBackend, NativeCommandBackend, NativeSessionAllocation};
 
@@ -850,9 +862,11 @@ mod backend_adapter_tests {
 
         assert!(matches!(
             backend.try_recv_event(),
-            Some(NativeBackendEvent::Notification(AppNotification::ApplicationFailure {
-                reason: ApplicationFailureKind::ServiceStopping
-            }))
+            Some(NativeBackendEvent::Notification(
+                AppNotification::ApplicationFailure {
+                    reason: ApplicationFailureKind::ServiceStopping
+                }
+            ))
         ));
         assert!(backend.try_recv_event().is_none());
 

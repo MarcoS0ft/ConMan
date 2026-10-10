@@ -16,13 +16,20 @@ use std::{
 
 use crate::auth::AuthSessionId;
 use crate::session_registry::{SessionOwner, SessionRegistry};
-use crate::streaming::terminal::{TerminalSessionKey, TerminalStreamRegistry};
+use crate::streaming::{
+    rdp::{
+        RdpAckResult, RdpFrameMetadata, RdpFrameProducer, RdpPrepareOutcome, RdpResyncOutcome,
+        RdpStreamError, RdpStreamOutput,
+    },
+    terminal::{TerminalSessionKey, TerminalStreamRegistry},
+};
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
     AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
     ApplicationDeliverySource, ApplicationSessionStatus, NotificationDelivery, RequestId,
     ResultClass, SessionId, SubmitError,
 };
+use cm_core::{StagingReservation, StreamStagingBudget};
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
@@ -133,6 +140,7 @@ const MAX_NATIVE_SESSION_CANCELLATIONS: usize = 8;
 const NOTIFICATION_QUEUE_CAPACITY: usize = 8;
 const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
 const MAX_CANCELLED_PREOPEN_SESSIONS: usize = REQUEST_CREDITS;
+const MAX_RDP_STREAM_SESSIONS: usize = 8;
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -290,6 +298,11 @@ pub(crate) enum BridgeFailure {
 
 pub(crate) enum BridgeResponse {
     Rejected(Rejection),
+    RdpResync {
+        outcome: cm_web_protocol::RdpFrameResyncOutcomeDto,
+        cancel_transfer_id: Option<cm_web_protocol::CanonicalUuid>,
+        writer_receipt: WriterReceipt,
+    },
     Completed {
         result: Box<Result<AppResult, AppError>>,
         session_wire_id: Option<cm_web_protocol::CanonicalUuid>,
@@ -304,10 +317,37 @@ type Completion = (
 );
 
 impl BridgeResponse {
+    pub(crate) fn into_rdp_resync(
+        self,
+    ) -> Result<
+        (
+            cm_web_protocol::RdpFrameResyncOutcomeDto,
+            Option<cm_web_protocol::CanonicalUuid>,
+            CompletionReceipt,
+        ),
+        BridgeFailure,
+    > {
+        match self {
+            Self::Rejected(Rejection::Submit(error)) => Err(BridgeFailure::Submit(error)),
+            Self::Rejected(Rejection::Dispatch(error)) => Err(BridgeFailure::Dispatch(error)),
+            Self::RdpResync {
+                outcome,
+                cancel_transfer_id,
+                writer_receipt,
+            } => Ok((
+                outcome,
+                cancel_transfer_id,
+                CompletionReceipt(Some(writer_receipt)),
+            )),
+            Self::Completed { .. } => Err(BridgeFailure::Submit(SubmitError::ResourceLimit)),
+        }
+    }
+
     pub(crate) fn into_completion(self) -> Result<Completion, BridgeFailure> {
         match self {
             Self::Rejected(Rejection::Submit(error)) => Err(BridgeFailure::Submit(error)),
             Self::Rejected(Rejection::Dispatch(error)) => Err(BridgeFailure::Dispatch(error)),
+            Self::RdpResync { .. } => Err(BridgeFailure::Submit(SubmitError::ResourceLimit)),
             Self::Completed {
                 result,
                 session_wire_id,
@@ -340,6 +380,9 @@ impl std::fmt::Debug for BridgeResponse {
                 .field("result", &"[redacted]")
                 .field("writer_receipt", &"[bound]")
                 .finish(),
+            Self::RdpResync { .. } => {
+                f.write_str("BridgeResponse::RdpResync([typed, receipt-bound])")
+            }
         }
     }
 }
@@ -357,16 +400,33 @@ struct BridgeRequest {
     idempotency: Option<IdempotencyReservation>,
     dispatch_guard: Option<DispatchGuard>,
     control_claim: Option<OwnerControlClaim>,
+    rdp_resync: Option<OwnerRdpResync>,
     reply: mpsc::Sender<BridgeResponse>,
 }
 
 pub(crate) struct OwnerControlClaim(Box<dyn FnOnce() -> Result<(), DispatchFailure> + Send>);
+
+pub(crate) type OwnerRdpResyncResult = Result<
+    (
+        cm_web_protocol::RdpFrameResyncOutcomeDto,
+        Option<cm_web_protocol::CanonicalUuid>,
+    ),
+    DispatchFailure,
+>;
+
+pub(crate) struct OwnerRdpResync(Box<dyn FnOnce() -> OwnerRdpResyncResult + Send>);
 
 impl OwnerControlClaim {
     pub(crate) fn new(
         claim: impl FnOnce() -> Result<(), DispatchFailure> + Send + 'static,
     ) -> Self {
         Self(Box::new(claim))
+    }
+}
+
+impl OwnerRdpResync {
+    pub(crate) fn new(resync: impl FnOnce() -> OwnerRdpResyncResult + Send + 'static) -> Self {
+        Self(Box::new(resync))
     }
 }
 
@@ -509,7 +569,7 @@ impl NotificationWriters {
         }
     }
 
-    fn register(
+    pub(crate) fn register(
         &mut self,
         owner: SessionOwner,
     ) -> Result<NotificationRegistration, AdmissionError> {
@@ -650,7 +710,7 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, None, None)
+        self.try_admit_inner(key, command, None, None, None, None)
     }
 
     pub(crate) fn try_admit_guarded(
@@ -659,7 +719,7 @@ impl BridgeSender {
         command: AppCommand,
         dispatch_guard: DispatchGuard,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, Some(dispatch_guard), None)
+        self.try_admit_inner(key, command, None, Some(dispatch_guard), None, None)
     }
 
     pub(crate) fn try_admit_control_claim(
@@ -674,6 +734,23 @@ impl BridgeSender {
             None,
             Some(dispatch_guard),
             Some(claim),
+            None,
+        )
+    }
+
+    pub(crate) fn try_admit_rdp_resync(
+        &self,
+        key: RequestOwnerKey,
+        dispatch_guard: DispatchGuard,
+        resync: OwnerRdpResync,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        self.try_admit_inner(
+            key,
+            AppCommand::RequestControl,
+            None,
+            Some(dispatch_guard),
+            None,
+            Some(resync),
         )
     }
 
@@ -725,7 +802,7 @@ impl BridgeSender {
                 IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
             }
         };
-        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard), None) {
+        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard), None, None) {
             Ok(submission) => Ok(IdempotentSubmission::Submitted(submission)),
             Err(error) => {
                 self.idempotency
@@ -744,6 +821,7 @@ impl BridgeSender {
         idempotency: Option<IdempotencyReservation>,
         dispatch_guard: Option<DispatchGuard>,
         control_claim: Option<OwnerControlClaim>,
+        rdp_resync: Option<OwnerRdpResync>,
     ) -> Result<BridgeSubmission, AdmissionError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
@@ -790,6 +868,7 @@ impl BridgeSender {
             idempotency,
             dispatch_guard,
             control_claim,
+            rdp_resync,
             reply,
         };
 
@@ -1194,6 +1273,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     notification_writers: Arc<Mutex<NotificationWriters>>,
     native_session_cancellations: Arc<NativeSessionCancellationQueue>,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
+    rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
     preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
     cancelled_preopen_overflow: bool,
@@ -1223,24 +1303,398 @@ fn terminal_session_key(
     }
 }
 
+struct RdpStreamSlot {
+    key: TerminalSessionKey,
+    core_session_id: SessionId,
+    producer: RdpFrameProducer,
+    latest_receipt: Option<NotificationDelivery>,
+    inflight_receipt: Option<NotificationDelivery>,
+    inflight: Option<(cm_web_protocol::CanonicalUuid, RdpFrameMetadata)>,
+}
+
+/// Fixed-cardinality owner for each exact RDP session's latest source frame,
+/// producer state, and presentation-gated notification receipts.
+pub(crate) struct RdpFrameStreamRegistry {
+    budget: StreamStagingBudget,
+    slots: [Option<RdpStreamSlot>; MAX_RDP_STREAM_SESSIONS],
+    round_robin: usize,
+}
+
+impl RdpFrameStreamRegistry {
+    pub(crate) fn new(budget: StreamStagingBudget) -> Self {
+        Self {
+            budget,
+            slots: std::array::from_fn(|_| None),
+            round_robin: 0,
+        }
+    }
+
+    /// Reserve bytes for one WebSocket record copy from the same path ledger
+    /// that owns the native source, codec, and transfer allocations.
+    pub(crate) fn reserve_record_copy(
+        &self,
+        bytes: usize,
+    ) -> Result<StagingReservation, cm_core::StreamStagingBudgetError> {
+        self.budget.try_reserve(bytes)
+    }
+
+    fn register(
+        &mut self,
+        key: TerminalSessionKey,
+        core_session_id: SessionId,
+    ) -> Result<(), RdpStreamError> {
+        if self.slots.iter().flatten().any(|slot| {
+            slot.core_session_id == core_session_id
+                || (slot.key.wire_session_id == key.wire_session_id
+                    && slot.key.session_generation == key.session_generation)
+        }) {
+            return Err(RdpStreamError::StaleGeneration);
+        }
+        let Some(index) = self.slots.iter().position(Option::is_none) else {
+            return Err(RdpStreamError::ResourceLimit);
+        };
+        let producer =
+            RdpFrameProducer::new(core_session_id, key.session_generation, self.budget.clone());
+        self.slots[index] = Some(RdpStreamSlot {
+            key,
+            core_session_id,
+            producer,
+            latest_receipt: None,
+            inflight_receipt: None,
+            inflight: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn offer(
+        &mut self,
+        key: &TerminalSessionKey,
+        delivery: NotificationDelivery,
+    ) -> Result<(), RdpStreamError> {
+        let (session_id, generation, frame) = match delivery.notification() {
+            AppNotification::RdpFrame {
+                session_id,
+                session_generation,
+                frame,
+            } => (*session_id, *session_generation, Arc::clone(frame)),
+            _ => return Err(RdpStreamError::InvalidDimensions),
+        };
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.key == *key)
+        else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        if slot.core_session_id != session_id || slot.key.session_generation != generation {
+            return Err(RdpStreamError::StaleGeneration);
+        }
+        let credit = delivery.staging_credit();
+        match slot
+            .producer
+            .offer(generation, frame, credit, std::time::Instant::now())?
+        {
+            crate::streaming::rdp::RdpOfferResult::StoredLatest { .. }
+            | crate::streaming::rdp::RdpOfferResult::AwaitingAck
+            | crate::streaming::rdp::RdpOfferResult::RateLimited => {
+                // Newest wins; replacing this receipt releases only the
+                // previous delivery's inline charge while source Arc credit
+                // remains paired with the producer's retained frame.
+                slot.latest_receipt = Some(delivery);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_next(
+        &mut self,
+        owner: SessionOwner,
+        transfer_id: cm_web_protocol::CanonicalUuid,
+        now: std::time::Instant,
+    ) -> Result<Option<RdpFrameAnnouncement>, RdpStreamError> {
+        for step in 0..MAX_RDP_STREAM_SESSIONS {
+            let index = (self.round_robin + step) % MAX_RDP_STREAM_SESSIONS;
+            let Some(slot) = self.slots[index].as_mut() else {
+                continue;
+            };
+            if !key_owned_by(&slot.key, owner) || slot.inflight.is_some() {
+                continue;
+            }
+            let transfer = match slot.producer.prepare_next(now)? {
+                RdpPrepareOutcome::Prepared(transfer) => transfer,
+                RdpPrepareOutcome::Unchanged => {
+                    // prepare_next clears the source frame when it matches the
+                    // acknowledged baseline. Release its matching delivery
+                    // receipt as well, or the inline notification credit stays
+                    // pinned until another frame or session teardown.
+                    drop(slot.latest_receipt.take());
+                    continue;
+                }
+                RdpPrepareOutcome::Deferred | RdpPrepareOutcome::Idle => continue,
+            };
+            let Some(receipt) = slot.latest_receipt.take() else {
+                return Err(RdpStreamError::BudgetMismatch);
+            };
+            let metadata = transfer.metadata;
+            slot.inflight = Some((transfer_id.clone(), metadata));
+            slot.inflight_receipt = Some(receipt);
+            self.round_robin = (index + 1) % MAX_RDP_STREAM_SESSIONS;
+            return Ok(Some(RdpFrameAnnouncement {
+                key: slot.key.clone(),
+                transfer_id,
+                metadata,
+                payload: transfer.into_payload(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Start the ACK timeout only after the final DATA record for this exact
+    /// transfer has been successfully written to the socket.
+    pub(crate) fn mark_transfer_sent(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &cm_web_protocol::CanonicalUuid,
+        metadata: RdpFrameMetadata,
+        now: std::time::Instant,
+    ) -> Result<(), RdpStreamError> {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.key == *key)
+        else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        if slot.inflight.as_ref() != Some(&(transfer_id.clone(), metadata)) {
+            return Err(RdpStreamError::InvalidAck);
+        }
+        slot.producer.mark_transfer_sent(metadata, now)
+    }
+
+    pub(crate) fn acknowledge(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &cm_web_protocol::CanonicalUuid,
+        metadata: RdpFrameMetadata,
+        now: std::time::Instant,
+    ) -> Result<RdpAckResult, RdpStreamError> {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.key == *key)
+        else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        if slot.inflight.as_ref() != Some(&(transfer_id.clone(), metadata)) {
+            return Err(RdpStreamError::InvalidAck);
+        }
+        let result = slot.producer.acknowledge(metadata, now)?;
+        if result == RdpAckResult::Accepted {
+            slot.inflight = None;
+            drop(slot.inflight_receipt.take());
+        }
+        Ok(result)
+    }
+
+    /// Settle a peer cancellation for an exact wire transfer while retaining
+    /// the producer candidate so the following typed resync can target it.
+    pub(crate) fn transfer_cancelled(
+        &mut self,
+        key: &TerminalSessionKey,
+        transfer_id: &cm_web_protocol::CanonicalUuid,
+    ) -> Result<(), RdpStreamError> {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.key == *key)
+        else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        if slot
+            .inflight
+            .as_ref()
+            .is_none_or(|(id, _)| id != transfer_id)
+        {
+            return Err(RdpStreamError::InvalidAck);
+        }
+        slot.inflight = None;
+        if slot.latest_receipt.is_none() {
+            slot.latest_receipt = slot.inflight_receipt.take();
+        } else {
+            drop(slot.inflight_receipt.take());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inflight_transfer_id(
+        &self,
+        key: &TerminalSessionKey,
+    ) -> Option<cm_web_protocol::CanonicalUuid> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.key == *key)
+            .and_then(|slot| slot.inflight.as_ref().map(|(id, _)| id.clone()))
+    }
+
+    pub(crate) fn close(&mut self, key: &TerminalSessionKey) -> bool {
+        let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|slot| slot.key == *key))
+        else {
+            return false;
+        };
+        self.slots[index].take();
+        true
+    }
+
+    pub(crate) fn unregister(&mut self, key: &TerminalSessionKey) -> bool {
+        self.close(key)
+    }
+
+    pub(crate) fn timeout_for_owner(
+        &mut self,
+        owner: SessionOwner,
+        now: std::time::Instant,
+    ) -> Result<Vec<RdpRecoveryAction>, RdpStreamError> {
+        let mut actions = Vec::new();
+        actions
+            .try_reserve_exact(MAX_RDP_STREAM_SESSIONS)
+            .map_err(|_| RdpStreamError::ResourceLimit)?;
+        for index in 0..MAX_RDP_STREAM_SESSIONS {
+            let Some(slot) = self.slots[index].as_mut() else {
+                continue;
+            };
+            if !key_owned_by(&slot.key, owner) {
+                continue;
+            }
+            match slot.producer.timeout(now)? {
+                RdpStreamOutput::Noop => {}
+                RdpStreamOutput::Abort { epoch, sequence } => {
+                    let Some((transfer_id, metadata)) = slot.inflight.take() else {
+                        return Err(RdpStreamError::InvalidAck);
+                    };
+                    if metadata.epoch != epoch || metadata.sequence != sequence {
+                        return Err(RdpStreamError::InvalidAck);
+                    }
+                    if slot.latest_receipt.is_none() {
+                        slot.latest_receipt = slot.inflight_receipt.take();
+                    } else {
+                        drop(slot.inflight_receipt.take());
+                    }
+                    actions.push(RdpRecoveryAction::CancelTransfer {
+                        key: slot.key.clone(),
+                        transfer_id,
+                    });
+                }
+                RdpStreamOutput::Closed => {
+                    let key = slot.key.clone();
+                    let session_id = slot.core_session_id;
+                    let generation = slot.key.session_generation;
+                    self.slots[index].take();
+                    actions.push(RdpRecoveryAction::CancelSession {
+                        key,
+                        session_id,
+                        generation,
+                    });
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    pub(crate) fn request_keyframe(
+        &mut self,
+        key: &TerminalSessionKey,
+        epoch: u64,
+        sequence: u64,
+        reason: cm_web_protocol::RdpResyncReasonDto,
+        now: std::time::Instant,
+    ) -> Result<RdpResyncDispatch, RdpStreamError> {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.key == *key)
+        else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        let outcome = slot
+            .producer
+            .request_keyframe(epoch, sequence, reason, now)?;
+        let (outcome, cancel_transfer_id) = match outcome {
+            RdpResyncOutcome::KeyframeQueued => (
+                cm_web_protocol::RdpFrameResyncOutcomeDto::KeyframeQueued,
+                slot.inflight.as_ref().map(|(id, _)| id.clone()),
+            ),
+            RdpResyncOutcome::AlreadyPending => (
+                cm_web_protocol::RdpFrameResyncOutcomeDto::AlreadyPending,
+                None,
+            ),
+            RdpResyncOutcome::Stale => (cm_web_protocol::RdpFrameResyncOutcomeDto::Stale, None),
+        };
+        Ok(RdpResyncDispatch {
+            outcome,
+            cancel_transfer_id,
+        })
+    }
+}
+
+pub(crate) struct RdpResyncDispatch {
+    pub(crate) outcome: cm_web_protocol::RdpFrameResyncOutcomeDto,
+    pub(crate) cancel_transfer_id: Option<cm_web_protocol::CanonicalUuid>,
+}
+
+fn key_owned_by(key: &TerminalSessionKey, owner: SessionOwner) -> bool {
+    key.auth_session_id == owner.auth_session_id
+        && key.socket_instance == owner.socket_instance
+        && key.lease_generation == owner.lease_generation
+}
+
+pub(crate) struct RdpFrameAnnouncement {
+    pub(crate) key: TerminalSessionKey,
+    pub(crate) transfer_id: cm_web_protocol::CanonicalUuid,
+    pub(crate) metadata: RdpFrameMetadata,
+    pub(crate) payload: cm_web_protocol::TransferPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RdpRecoveryAction {
+    CancelTransfer {
+        key: TerminalSessionKey,
+        transfer_id: cm_web_protocol::CanonicalUuid,
+    },
+    CancelSession {
+        key: TerminalSessionKey,
+        session_id: SessionId,
+        generation: u64,
+    },
+}
+
 #[cfg(test)]
 pub(crate) fn bridge_channel<A: ApplicationDeliverySource>(
     gateway_epoch: u64,
     delivery_source: A,
 ) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
-    bridge_channel_with_terminal_stream(
+    let staging = cm_core::StreamStagingBudget::native_gateway();
+    bridge_channel_with_streams(
         gateway_epoch,
         delivery_source,
-        Arc::new(Mutex::new(TerminalStreamRegistry::new(
-            cm_core::StreamStagingBudget::native_gateway(),
-        ))),
+        Arc::new(Mutex::new(TerminalStreamRegistry::new(staging.clone()))),
+        Arc::new(Mutex::new(RdpFrameStreamRegistry::new(staging))),
     )
 }
 
-pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
+pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
     gateway_epoch: u64,
     delivery_source: A,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
+    rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
 ) -> Result<(BridgeSender, BridgeOwner<A>), AdmissionError> {
     let issuer = NEXT_ISSUER
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -1294,6 +1748,7 @@ pub(crate) fn bridge_channel_with_terminal_stream<A: ApplicationDeliverySource>(
             notification_writers,
             native_session_cancellations,
             terminal_stream,
+            rdp_stream,
             preopen_notifications: std::array::from_fn(|_| None),
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
             cancelled_preopen_overflow: false,
@@ -1511,6 +1966,8 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     let mut stream = lock(&self.terminal_stream);
                     let _ = stream.close(&key);
                     let _ = stream.unregister(&key);
+                    drop(stream);
+                    let _ = lock(&self.rdp_stream).unregister(&key);
                 }
                 continue;
             }
@@ -1539,6 +1996,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             idempotency,
             dispatch_guard,
             control_claim,
+            rdp_resync,
             reply,
         } = request;
         debug_assert_eq!(credit.pool.issuer, self.issuer);
@@ -1596,6 +2054,53 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 result_reservation,
                 frame_reservation,
             ));
+            return;
+        }
+        if let Some(resync) = rdp_resync {
+            let (outcome, cancel_transfer_id) = match (resync.0)() {
+                Ok(value) => value,
+                Err(failure) => {
+                    delivery_live.store(false, Ordering::Release);
+                    let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(failure)));
+                    drop((
+                        credit,
+                        command_reservation,
+                        result_reservation,
+                        frame_reservation,
+                    ));
+                    return;
+                }
+            };
+            let response = BridgeResponse::RdpResync {
+                outcome,
+                cancel_transfer_id,
+                writer_receipt: WriterReceipt {
+                    issuer: self.issuer,
+                    key,
+                    binding,
+                    delivery_live: Arc::clone(&delivery_live),
+                    receipt_sender: self.receipt_sender.clone(),
+                    wake: Arc::clone(&self.wake),
+                },
+            };
+            let previous = self.local_control_pending.insert(
+                key,
+                LocalControlPending {
+                    binding,
+                    delivery_live: Arc::clone(&delivery_live),
+                    _credit: credit,
+                    _result_reservation: result_reservation,
+                    _frame_reservation: frame_reservation,
+                },
+            );
+            debug_assert!(previous.is_none());
+            drop(command_reservation);
+            if let Err(error) = reply.try_send(response) {
+                drop(error.into_inner());
+                if let Some(pending) = self.local_control_pending.remove(&key) {
+                    pending.delivery_live.store(false, Ordering::Release);
+                }
+            }
             return;
         }
         if let Some(claim) = control_claim {
@@ -1758,9 +2263,23 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                             }
                             let terminal_key =
                                 terminal_session_key(*owner, wire_id.clone(), session.generation);
-                            lock(&self.terminal_stream)
+                            if lock(&self.terminal_stream)
                                 .register(terminal_key, session.id)
-                                .is_ok()
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            if session.kind == cm_core::ConnectionKind::Rdp {
+                                let rdp_key = terminal_session_key(
+                                    *owner,
+                                    wire_id.clone(),
+                                    session.generation,
+                                );
+                                return lock(&self.rdp_stream)
+                                    .register(rdp_key, session.id)
+                                    .is_ok();
+                            }
+                            true
                         });
                         if registered {
                             session_wire_id = wire_id.map(|(_, wire_id)| wire_id);
@@ -1971,6 +2490,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         if let Some((owner, wire_id)) = binding {
             let key = terminal_session_key(owner, wire_id, generation);
             let _ = lock(&self.terminal_stream).close(&key);
+            let _ = lock(&self.rdp_stream).close(&key);
         }
     }
 
@@ -2029,6 +2549,29 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 .enqueue(&key, transfer_id, delivery)
                 .is_err()
             {
+                self.cancel_session(session_id, generation);
+            }
+            return;
+        }
+        if let AppNotification::RdpFrame {
+            session_id,
+            session_generation,
+            ..
+        } = delivery.notification()
+        {
+            let (session_id, generation) = (*session_id, *session_generation);
+            let binding = {
+                let sessions = lock(&self.sessions);
+                let owner = sessions.owner_for_core(session_id, generation);
+                let wire_id = sessions.wire_for_core(session_id, generation);
+                owner.zip(wire_id)
+            };
+            let Some((owner, wire_id)) = binding else {
+                self.cancel_session(session_id, generation);
+                return;
+            };
+            let key = terminal_session_key(owner, wire_id, generation);
+            if lock(&self.rdp_stream).offer(&key, delivery).is_err() {
                 self.cancel_session(session_id, generation);
             }
             return;
@@ -2176,6 +2719,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             if let Some((owner, wire_id)) = binding {
                 let key = terminal_session_key(owner, wire_id, generation);
                 let _ = lock(&self.terminal_stream).close(&key);
+                let _ = lock(&self.rdp_stream).close(&key);
             }
         }
         let Some(owner) = owner else {
@@ -2286,10 +2830,14 @@ fn notification_session_key(notification: &AppNotification) -> Option<(SessionId
         AppNotification::ChallengeIssued { challenge } => {
             Some((challenge.session_id, challenge.session_generation))
         }
+        AppNotification::RdpFrame {
+            session_id,
+            session_generation,
+            ..
+        } => Some((*session_id, *session_generation)),
         AppNotification::ApplicationFailure { .. }
         | AppNotification::ControlChanged { .. }
         | AppNotification::TerminalSurface { .. }
-        | AppNotification::RdpFrame { .. }
         | AppNotification::RemoteClipboardOfferedText { .. } => None,
     }
 }
@@ -2338,11 +2886,13 @@ mod tests {
         NativeApplicationDeliverySource, NativeBackendEvent, NativeCommandBackend,
         NativeSessionAllocation, ShutdownProgress,
     };
+    use cm_core::StagedArc;
     use cm_core::application::{
         AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
         ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat, RequestId,
         SessionCancelError, SessionId, SessionRetirement, SubmitError,
     };
+    use cm_core::session::FrameUpdate;
     use cm_platform::{WorkspaceGuard, WorkspaceLockError};
     use std::{
         cell::{Cell, RefCell},
@@ -2355,6 +2905,141 @@ mod tests {
     };
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn rdp_frame_delivery(
+        staging: &StreamStagingBudget,
+        fill: u8,
+    ) -> (
+        cm_core::application::NotificationBudget,
+        NotificationDelivery,
+    ) {
+        let frame = FrameUpdate {
+            width: 64,
+            height: 64,
+            rgba: vec![fill; 64 * 64 * 4],
+        };
+        let credit_bytes = std::mem::size_of::<FrameUpdate>()
+            + 2 * std::mem::size_of::<usize>()
+            + frame.rgba.capacity();
+        let credit = staging.try_reserve(credit_bytes).unwrap().commit();
+        let budget =
+            cm_core::application::NotificationBudget::with_stream_staging_budget(staging.clone());
+        let delivery = budget
+            .prepare_staged_frame(SessionId(7), 9, StagedArc::new(frame, credit))
+            .unwrap();
+        (budget, delivery)
+    }
+
+    fn rdp_stream_key(owner: SessionOwner) -> TerminalSessionKey {
+        TerminalSessionKey {
+            auth_session_id: owner.auth_session_id,
+            socket_instance: owner.socket_instance,
+            lease_generation: owner.lease_generation,
+            wire_session_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xD00D)),
+            session_generation: 9,
+        }
+    }
+
+    #[test]
+    fn cancelled_rdp_transfer_retains_receipt_for_resync_without_new_frame() {
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(1),
+            socket_instance: 2,
+            lease_generation: 3,
+        };
+        let key = rdp_stream_key(owner);
+        let staging = StreamStagingBudget::native_gateway();
+        let mut registry = RdpFrameStreamRegistry::new(staging.clone());
+        registry.register(key.clone(), SessionId(7)).unwrap();
+        let (budget, delivery) = rdp_frame_delivery(&staging, 0x7f);
+        registry.offer(&key, delivery).unwrap();
+        let now = std::time::Instant::now();
+        let transfer_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xA11CE));
+        let announced = registry
+            .prepare_next(owner, transfer_id.clone(), now)
+            .unwrap()
+            .unwrap();
+        let metadata = announced.metadata;
+        drop(announced.payload);
+        assert_eq!(budget.retained_records(), 1);
+
+        let resync = registry
+            .request_keyframe(
+                &key,
+                metadata.epoch,
+                metadata.sequence,
+                cm_web_protocol::RdpResyncReasonDto::DecodeFailure,
+                now,
+            )
+            .unwrap();
+        assert_eq!(resync.cancel_transfer_id, Some(transfer_id.clone()));
+        registry.transfer_cancelled(&key, &transfer_id).unwrap();
+        assert_eq!(budget.retained_records(), 1);
+
+        let replacement = registry
+            .prepare_next(
+                owner,
+                cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xA11CF)),
+                now + std::time::Duration::from_millis(40),
+            )
+            .unwrap()
+            .expect("the retained exact source frame can produce its replacement keyframe");
+        assert_eq!(replacement.metadata.base_sequence, None);
+        assert_eq!(budget.retained_records(), 1);
+    }
+
+    #[test]
+    fn unchanged_rdp_frame_releases_its_notification_receipt() {
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(11),
+            socket_instance: 12,
+            lease_generation: 13,
+        };
+        let key = rdp_stream_key(owner);
+        let staging = StreamStagingBudget::native_gateway();
+        let mut registry = RdpFrameStreamRegistry::new(staging.clone());
+        registry.register(key.clone(), SessionId(7)).unwrap();
+        let (first_budget, first) = rdp_frame_delivery(&staging, 0x42);
+        registry.offer(&key, first).unwrap();
+        let now = std::time::Instant::now();
+        let transfer_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xB00B));
+        let first = registry
+            .prepare_next(owner, transfer_id.clone(), now)
+            .unwrap()
+            .unwrap();
+        let metadata = first.metadata;
+        drop(first.payload);
+        registry
+            .mark_transfer_sent(&key, &transfer_id, metadata, now)
+            .unwrap();
+        assert_eq!(first_budget.retained_records(), 1);
+        assert_eq!(
+            registry
+                .acknowledge(
+                    &key,
+                    &transfer_id,
+                    metadata,
+                    now + std::time::Duration::from_millis(1),
+                )
+                .unwrap(),
+            RdpAckResult::Accepted
+        );
+        assert_eq!(first_budget.retained_records(), 0);
+
+        let (unchanged_budget, unchanged) = rdp_frame_delivery(&staging, 0x42);
+        registry.offer(&key, unchanged).unwrap();
+        assert!(
+            registry
+                .prepare_next(
+                    owner,
+                    cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xB00C)),
+                    now + std::time::Duration::from_millis(40),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unchanged_budget.retained_records(), 0);
+    }
 
     #[test]
     fn native_session_cancellation_queue_is_bounded_and_deduplicated() {
@@ -2560,6 +3245,80 @@ mod tests {
         assert!(session_wire_id.is_none());
         receipt.written();
         owner.pump_after(PumpReport::default());
+        assert!(owner.local_control_pending.is_empty());
+    }
+
+    #[test]
+    fn owner_local_rdp_resync_returns_typed_outcome_without_c1_submission() {
+        let application = LocalApplication::new();
+        let mailbox = Rc::clone(&application.mailbox);
+        let (sender, mut owner) = bridge_channel(470, application).unwrap();
+        let key = RequestOwnerKey::wire(
+            470,
+            471,
+            AuthSessionId::from_uuid(Uuid::from_u128(472)),
+            473,
+            Uuid::from_u128(474),
+        );
+        let transfer_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(475));
+        let dispatched_transfer_id = transfer_id.clone();
+        let mut submission = sender
+            .try_admit_rdp_resync(
+                key,
+                DispatchGuard::new(|| Ok(())),
+                OwnerRdpResync::new(move || {
+                    Ok((
+                        cm_web_protocol::RdpFrameResyncOutcomeDto::KeyframeQueued,
+                        Some(dispatched_transfer_id),
+                    ))
+                }),
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        assert!(mailbox.borrow_mut().take_command().is_none());
+        let response = submission.response.try_recv().unwrap();
+        let (outcome, cancel_transfer_id, receipt) = response.into_rdp_resync().unwrap();
+        assert_eq!(
+            outcome,
+            cm_web_protocol::RdpFrameResyncOutcomeDto::KeyframeQueued
+        );
+        assert_eq!(cancel_transfer_id, Some(transfer_id));
+        receipt.written();
+        owner.pump_after(PumpReport::default());
+        assert!(owner.local_control_pending.is_empty());
+    }
+
+    #[test]
+    fn local_rdp_resync_revalidates_dispatch_before_registry_callback() {
+        let (sender, mut owner) = bridge_channel(476, LocalApplication::new()).unwrap();
+        let callback_ran = Arc::new(AtomicBool::new(false));
+        let callback_observed = Arc::clone(&callback_ran);
+        let key = RequestOwnerKey::wire(
+            476,
+            477,
+            AuthSessionId::from_uuid(Uuid::from_u128(478)),
+            479,
+            Uuid::from_u128(480),
+        );
+        let mut submission = sender
+            .try_admit_rdp_resync(
+                key,
+                DispatchGuard::new(|| Err(DispatchFailure::StaleSession)),
+                OwnerRdpResync::new(move || {
+                    callback_observed.store(true, Ordering::Release);
+                    Ok((
+                        cm_web_protocol::RdpFrameResyncOutcomeDto::KeyframeQueued,
+                        None,
+                    ))
+                }),
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        assert!(!callback_ran.load(Ordering::Acquire));
+        assert!(matches!(
+            submission.response.try_recv().unwrap(),
+            BridgeResponse::Rejected(Rejection::Dispatch(DispatchFailure::StaleSession))
+        ));
         assert!(owner.local_control_pending.is_empty());
     }
 
@@ -3368,6 +4127,7 @@ mod tests {
         let writer_receipt = match response.try_recv().unwrap() {
             BridgeResponse::Completed { writer_receipt, .. } => writer_receipt,
             BridgeResponse::Rejected(_) => panic!("first request should be accepted"),
+            BridgeResponse::RdpResync { .. } => panic!("unexpected RDP resync response"),
         };
         let completed_key = key(9, 1);
         let completed_binding = owner.pending[&completed_key].binding;

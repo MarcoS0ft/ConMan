@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 use crate::{
     application_bridge::{
         AdmissionError, BridgeSender, DispatchFailure, DispatchGuard, MutationAdmission,
-        RequestOwnerKey,
+        RdpFrameStreamRegistry, RequestOwnerKey,
     },
     assets::VerifiedPackage,
     auth::{
@@ -64,7 +64,9 @@ const MAX_HTTP_BODY: usize = 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_HEADER_BUFFER: usize = 16 * 1024;
 const TRANSFER_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(25);
-const TERMINAL_CHUNK_FASTLANE_BURST: usize = 4;
+const STREAM_CHUNK_FASTLANE_BURST: usize = 4;
+const MAX_CONTROL_MESSAGES_BEFORE_MEDIA: usize = 8;
+const STREAM_CHUNK_CREDIT_PER_TICK: usize = 1;
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
@@ -77,6 +79,7 @@ pub(crate) struct HttpState {
     pub lease: Arc<GatewayLease>,
     pub transfers: Arc<Mutex<TransferRegistry>>,
     pub terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
+    pub rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
     pub bridge_epoch: u64,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) connection_permit: Option<ConnectionPermit>,
@@ -93,6 +96,14 @@ struct PendingTerminalTransfer {
     key: TerminalSessionKey,
     remaining_chunks: usize,
     expires_at: Instant,
+}
+
+struct PendingRdpTransfer {
+    key: TerminalSessionKey,
+    metadata: crate::streaming::rdp::RdpFrameMetadata,
+    remaining_chunks: usize,
+    expires_at: Instant,
+    assembly_deadline: Instant,
 }
 
 struct QueuedWorkspaceTransfer {
@@ -874,12 +885,15 @@ async fn websocket_session(
     let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
         HashMap::with_capacity(8);
     let mut terminal_send_order = VecDeque::with_capacity(8);
+    let mut rdp_transfers: HashMap<CanonicalUuid, PendingRdpTransfer> = HashMap::with_capacity(1);
+    let mut rdp_send_order = VecDeque::with_capacity(1);
     let mut maintenance = tokio::time::interval_at(
         Instant::now() + TRANSFER_MAINTENANCE_INTERVAL,
         TRANSFER_MAINTENANCE_INTERVAL,
     );
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut chunk_fastlane_burst = 0usize;
+    let mut control_messages_since_media = 0usize;
     loop {
         tokio::select! {
             biased;
@@ -941,78 +955,29 @@ async fn websocket_session(
                     break;
                 }
             }
-            _ = maintenance.tick() => {
-                chunk_fastlane_burst = 0;
-                if !service_terminal_tick(
-                    &mut socket,
-                    &state,
-                    transfer_socket,
-                    notification_owner,
-                    &mut terminal_transfers,
-                    &mut terminal_send_order,
-                ).await {
-                    break;
-                }
-            }
-            _ = tokio::task::yield_now(), if terminal_chunk_fastlane_allowed(
-                terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0),
-                chunk_fastlane_burst,
-            ) => {
-                chunk_fastlane_burst += 1;
-                if !service_terminal_tick(
-                    &mut socket,
-                    &state,
-                    transfer_socket,
-                    notification_owner,
-                    &mut terminal_transfers,
-                    &mut terminal_send_order,
-                ).await {
-                    break;
-                }
-            }
-            notification = async {
-                match notifications.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let Some(notification) = notification else { break; };
-                let Some(notification_owner) = notification_owner else { break; };
-                let wire_notification = match (&notification.delivery, notification.control_state) {
-                    (Some(delivery), None) => crate::wire_mapping::map_notification(
-                        delivery,
-                        &notification.identity,
-                    ),
-                    (None, Some(control)) => Some(cm_web_protocol::NotificationDto::ControlChanged { control }),
-                    _ => None,
-                };
-                let Some(wire_notification) = wire_notification else {
-                    break;
-                };
-                let envelope = cm_web_protocol::NotificationEnvelope {
-                    gateway_epoch: state.gateway_epoch.clone(),
-                    lease_generation: cm_web_protocol::DecimalU64(notification.lease_generation),
-                    notification: wire_notification,
-                };
-                let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
-                    break;
-                };
-                if notification_owner.lease_generation != notification.lease_generation
-                    || send_ws_message(&mut socket, Message::Text(text.into())).await.is_err()
+            incoming = socket.recv(), if control_message_allowed(control_messages_since_media) => {
+                control_messages_since_media = control_messages_since_media.saturating_add(1);
+                if !terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    && !rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
                 {
-                    break;
+                    chunk_fastlane_burst = 0;
                 }
-                // Keep any native delivery alive through the actual send attempt.
-                drop(notification);
-            }
-            incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break; };
                 match message {
                     Message::Text(text) => {
                         if authenticated.touch().is_err() {
                             break;
                         }
-                        if !handle_command_text(&mut socket, &state, &authority, &authenticated_socket, transfer_socket, text.as_bytes()).await {
+                if !handle_command_text(
+                    &mut socket,
+                    &state,
+                    &authority,
+                    &authenticated_socket,
+                    transfer_socket,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
+                    text.as_bytes(),
+                ).await {
                             break;
                         }
                     }
@@ -1027,6 +992,24 @@ async fn websocket_session(
                         match outcome {
                             Ok(TransferProgress::Acknowledged) => {
                                 let Some((transfer_id, BinaryRecordType::Ack)) = parsed else { break; };
+                                if let Some(pending) = rdp_transfers.remove(&transfer_id) {
+                                    if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
+                                        break;
+                                    }
+                                    let acknowledged = state.rdp_stream.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .acknowledge(
+                                            &pending.key,
+                                            &transfer_id,
+                                            pending.metadata,
+                                            std::time::Instant::now(),
+                                        );
+                                    if !matches!(acknowledged, Ok(crate::streaming::rdp::RdpAckResult::Accepted)) {
+                                        break;
+                                    }
+                                    rdp_send_order.retain(|queued| queued != &transfer_id);
+                                    continue;
+                                }
                                 let Some(pending) = terminal_transfers.remove(&transfer_id) else { break; };
                                 let mut terminal = state.terminal_stream.lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1055,6 +1038,17 @@ async fn websocket_session(
                             }
                             Ok(TransferProgress::Cancelled) => {
                                 let Some((transfer_id, BinaryRecordType::Cancel)) = parsed else { break; };
+                                if let Some(pending) = rdp_transfers.remove(&transfer_id) {
+                                    if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
+                                        break;
+                                    }
+                                    let settled = state.rdp_stream.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .transfer_cancelled(&pending.key, &transfer_id);
+                                    if settled.is_err() { break; }
+                                    rdp_send_order.retain(|queued| queued != &transfer_id);
+                                    continue;
+                                }
                                 if let Some(pending) = terminal_transfers.remove(&transfer_id) {
                                     let mut terminal = state.terminal_stream.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1095,11 +1089,106 @@ async fn websocket_session(
                     Message::Close(_) => break,
                 }
             }
+            _ = maintenance.tick() => {
+                control_messages_since_media = 0;
+                if !service_terminal_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut terminal_transfers,
+                    &mut terminal_send_order,
+                ).await {
+                    break;
+                }
+                if !service_rdp_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
+                ).await {
+                    break;
+                }
+            }
+            _ = tokio::task::yield_now(), if stream_chunk_fastlane_allowed(
+                terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    || rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0),
+                chunk_fastlane_burst,
+            ) => {
+                chunk_fastlane_burst += 1;
+                control_messages_since_media = 0;
+                if !service_terminal_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut terminal_transfers,
+                    &mut terminal_send_order,
+                ).await {
+                    break;
+                }
+                if !service_rdp_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    notification_owner,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
+                ).await {
+                    break;
+                }
+            }
+            notification = async {
+                match notifications.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(notification) = notification else { break; };
+                let Some(notification_owner) = notification_owner else { break; };
+                let wire_notification = match (&notification.delivery, notification.control_state) {
+                    (Some(delivery), None) => crate::wire_mapping::map_notification(
+                        delivery,
+                        &notification.identity,
+                    ),
+                    (None, Some(control)) => Some(cm_web_protocol::NotificationDto::ControlChanged { control }),
+                    _ => None,
+                };
+                let Some(wire_notification) = wire_notification else {
+                    break;
+                };
+                let envelope = cm_web_protocol::NotificationEnvelope {
+                    gateway_epoch: state.gateway_epoch.clone(),
+                    lease_generation: cm_web_protocol::DecimalU64(notification.lease_generation),
+                    notification: wire_notification,
+                };
+                let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+                    break;
+                };
+                if notification_owner.lease_generation != notification.lease_generation
+                    || send_ws_message(&mut socket, Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+                // Keep any native delivery alive through the actual send attempt.
+                drop(notification);
+                control_messages_since_media = 0;
+            }
+
         }
     }
     for pending in terminal_transfers.values() {
         let _ = state
             .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close(&pending.key);
+    }
+    for pending in rdp_transfers.values() {
+        let _ = state
+            .rdp_stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close(&pending.key);
@@ -1158,12 +1247,17 @@ fn authentication_policy_close() -> Message {
     }))
 }
 
+// Keep socket authority, authentication state, transfer-socket identity, and
+// each per-socket RDP queue explicit at this protocol boundary.
+#[allow(clippy::too_many_arguments)]
 async fn handle_command_text(
     socket: &mut WebSocket,
     state: &HttpState,
     authority: &SocketAuthority,
     authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
     transfer_socket: cm_web_protocol::TransferSocketId,
+    rdp_transfers: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    rdp_send_order: &mut VecDeque<CanonicalUuid>,
     input: &[u8],
 ) -> bool {
     if input.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
@@ -1306,6 +1400,202 @@ async fn handle_command_text(
             });
         }
         resolved_session = Some(resolved);
+    }
+    if let cm_web_protocol::CommandDto::ResyncRdpFrame {
+        frame_epoch,
+        frame_sequence,
+        reason,
+    } = &envelope.command
+    {
+        let frame_epoch = *frame_epoch;
+        let frame_sequence = *frame_sequence;
+        let reason = *reason;
+        let Some(session) = resolved_session else {
+            return false;
+        };
+        let Some(check) = session_dispatch_check else {
+            return false;
+        };
+        let guard = external_dispatch_guard(ExternalDispatchContext {
+            auth: state.auth.clone(),
+            lease: Arc::clone(&state.lease),
+            sessions: state.bridge.session_registry(),
+            auth_session_id: authority.auth_session_id,
+            socket_instance: authority.socket_instance,
+            expected_generation: authority.lease_generation,
+            socket_live: Arc::clone(authenticated_socket),
+            owner_required: true,
+            session_check: Some(check),
+        });
+        let key = RequestOwnerKey::wire(
+            state.bridge_epoch,
+            authority.socket_instance,
+            authority.auth_session_id,
+            lease_generation,
+            request_id.0,
+        );
+        let stream = Arc::clone(&state.rdp_stream);
+        let owner = session.owner;
+        let Some(wire_session_id) = envelope.session_id.0.clone() else {
+            return false;
+        };
+        let stream_key = TerminalSessionKey {
+            auth_session_id: owner.auth_session_id,
+            socket_instance: owner.socket_instance,
+            lease_generation: owner.lease_generation,
+            wire_session_id,
+            session_generation: session.generation,
+        };
+        let bridge = state.bridge.clone();
+        let session_id = session.core_id;
+        let generation = session.generation;
+        let cancel_on_failure = Arc::new(Mutex::new(None));
+        let owner_cancel_on_failure = Arc::clone(&cancel_on_failure);
+        let admitted = state.bridge.try_admit_rdp_resync(
+            key,
+            guard,
+            crate::application_bridge::OwnerRdpResync::new(move || {
+                let dispatch = stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .request_keyframe(
+                        &stream_key,
+                        frame_epoch.0,
+                        frame_sequence.0,
+                        reason,
+                        std::time::Instant::now(),
+                    );
+                match dispatch {
+                    Ok(value) => Ok((value.outcome, value.cancel_transfer_id)),
+                    Err(crate::streaming::rdp::RdpStreamError::ResyncFailures) => {
+                        *owner_cancel_on_failure
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = stream
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .inflight_transfer_id(&stream_key);
+                        let _ = bridge.request_session_cancel(owner, session_id, generation);
+                        Err(DispatchFailure::StaleSession)
+                    }
+                    Err(crate::streaming::rdp::RdpStreamError::StaleGeneration) => {
+                        Ok((cm_web_protocol::RdpFrameResyncOutcomeDto::Stale, None))
+                    }
+                    Err(_) => Err(DispatchFailure::StaleSession),
+                }
+            }),
+        );
+        let mut submission = match admitted {
+            Ok(value) => value,
+            Err(error) => {
+                let code = match error {
+                    AdmissionError::WrongEpoch => WireErrorCode::StaleEpoch,
+                    AdmissionError::WrongRequestKind | AdmissionError::IdempotencyConflict => {
+                        WireErrorCode::InvalidRequest
+                    }
+                    AdmissionError::Duplicate
+                    | AdmissionError::Capacity
+                    | AdmissionError::ResourceLimit => WireErrorCode::RateLimited,
+                    AdmissionError::Closed => WireErrorCode::ServiceStopping,
+                };
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(code, "request could not be admitted")),
+                )
+                .await;
+            }
+        };
+        let _delivery = submission.delivery;
+        let received =
+            tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
+        let Ok(Some(response)) = received else {
+            return false;
+        };
+        let (outcome, cancel_transfer_id, receipt) = match response.into_rdp_resync() {
+            Ok(value) => value,
+            Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
+                let cancel_id = cancel_on_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(transfer_id) = cancel_id {
+                    let Some(key) = rdp_transfers
+                        .get(&transfer_id)
+                        .map(|pending| pending.key.clone())
+                    else {
+                        return false;
+                    };
+                    if !send_rdp_cancel(
+                        socket,
+                        state,
+                        transfer_socket,
+                        rdp_transfers,
+                        rdp_send_order,
+                        &key,
+                        &transfer_id,
+                        false,
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                }
+                let code = match failure {
+                    DispatchFailure::Unauthorized => WireErrorCode::Unauthenticated,
+                    DispatchFailure::NotController => WireErrorCode::LeaseRevoked,
+                    DispatchFailure::StaleSession => WireErrorCode::StaleSession,
+                    DispatchFailure::Disconnected => WireErrorCode::ServiceStopping,
+                };
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(code, "request authority is no longer valid")),
+                )
+                .await;
+            }
+            Err(crate::application_bridge::BridgeFailure::Submit(_)) => return false,
+        };
+        if let Some(transfer_id) = cancel_transfer_id {
+            let Some(key) = rdp_transfers
+                .get(&transfer_id)
+                .map(|pending| pending.key.clone())
+            else {
+                return false;
+            };
+            if !send_rdp_cancel(
+                socket,
+                state,
+                transfer_socket,
+                rdp_transfers,
+                rdp_send_order,
+                &key,
+                &transfer_id,
+                true,
+            )
+            .await
+            {
+                return false;
+            }
+        }
+        let sent = send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            Some(ResultDto::RdpFrameResync { outcome }),
+            None,
+        )
+        .await;
+        if sent {
+            receipt.written();
+        }
+        return sent;
     }
     let mapped = crate::wire_mapping::map_command(
         envelope,
@@ -1618,6 +1908,7 @@ fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
             | cm_web_protocol::CommandDto::SessionInput { .. }
             | cm_web_protocol::CommandDto::ResizeSession { .. }
             | cm_web_protocol::CommandDto::SetViewport { .. }
+            | cm_web_protocol::CommandDto::ResyncRdpFrame { .. }
             | cm_web_protocol::CommandDto::SearchTerminal { .. }
             | cm_web_protocol::CommandDto::ClipboardPasteText { .. }
             | cm_web_protocol::CommandDto::RespondChallenge { .. }
@@ -1973,7 +2264,389 @@ async fn service_terminal_tick(
     {
         return false;
     }
-    send_one_terminal_record(socket, state, transfer_socket, pending, send_order).await
+    for _ in 0..STREAM_CHUNK_CREDIT_PER_TICK {
+        if !pending
+            .values()
+            .any(|transfer| transfer.remaining_chunks > 0)
+        {
+            break;
+        }
+        if !send_one_terminal_record(socket, state, transfer_socket, pending, send_order).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn service_rdp_tick(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: Option<SessionOwner>,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if let Some(owner) = owner {
+        let actions = state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout_for_owner(owner, std::time::Instant::now());
+        let Ok(actions) = actions else {
+            return false;
+        };
+        for action in actions {
+            match action {
+                crate::application_bridge::RdpRecoveryAction::CancelTransfer {
+                    key,
+                    transfer_id,
+                } => {
+                    if !send_rdp_cancel(
+                        socket,
+                        state,
+                        transfer_socket,
+                        pending,
+                        send_order,
+                        &key,
+                        &transfer_id,
+                        false,
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                }
+                crate::application_bridge::RdpRecoveryAction::CancelSession {
+                    key,
+                    session_id,
+                    generation,
+                } => {
+                    if let Some(transfer_id) = pending
+                        .iter()
+                        .find_map(|(id, transfer)| (transfer.key == key).then(|| id.clone()))
+                        && !send_rdp_cancel(
+                            socket,
+                            state,
+                            transfer_socket,
+                            pending,
+                            send_order,
+                            &key,
+                            &transfer_id,
+                            false,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                    if !request_terminal_session_cancel(state, owner, session_id, generation) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !send_rdp_announcement(socket, state, transfer_socket, owner, pending, send_order).await
+        {
+            return false;
+        }
+    }
+    for _ in 0..STREAM_CHUNK_CREDIT_PER_TICK {
+        if !pending
+            .values()
+            .any(|transfer| transfer.remaining_chunks > 0)
+        {
+            break;
+        }
+        if !send_one_rdp_record(socket, state, transfer_socket, pending, send_order).await {
+            return false;
+        }
+    }
+    true
+}
+
+// Keep the socket identity, transfer state/order, exact session key, and
+// settlement decision explicit so a cancel cannot be detached from its owner.
+#[allow(clippy::too_many_arguments)]
+async fn send_rdp_cancel(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+    key: &TerminalSessionKey,
+    transfer_id: &CanonicalUuid,
+    settle_candidate: bool,
+) -> bool {
+    if !pending
+        .get(transfer_id)
+        .is_some_and(|transfer| transfer.key == *key)
+    {
+        return false;
+    }
+    let (record, bytes, _copy_credit) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = match transfers.prepare_cancel(
+            transfer_socket,
+            transfer_id.clone(),
+            TransferDirection::GatewayToBrowser,
+        ) {
+            Ok(record) => record,
+            Err(_) => return false,
+        };
+        let rdp_stream = state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (bytes, copy_credit) =
+            match copy_rdp_record_for_send(&rdp_stream, transfers.outbound_record_bytes(&record)) {
+                Ok(value) => value,
+                Err(()) => {
+                    let _ = transfers.outbound_record_failed(record, monotonic_ms());
+                    return false;
+                }
+            };
+        (record, bytes, copy_credit)
+    };
+    let deadline = Instant::now() + WS_MESSAGE_WRITE_DEADLINE;
+    if send_ws_message_before(socket, Message::Binary(bytes), deadline)
+        .await
+        .is_err()
+    {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, monotonic_ms())
+        .is_err()
+    {
+        return false;
+    }
+    if settle_candidate
+        && state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transfer_cancelled(key, transfer_id)
+            .is_err()
+    {
+        return false;
+    }
+    pending.remove(transfer_id);
+    send_order.retain(|queued| queued != transfer_id);
+    true
+}
+
+async fn send_rdp_announcement(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: SessionOwner,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if !pending.is_empty() {
+        return true;
+    }
+    let transfer_id = match crate::runtime::wire_uuid_from_random() {
+        Ok(id) => id,
+        Err(_) => return false,
+    };
+    let announcement = state
+        .rdp_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .prepare_next(owner, transfer_id, std::time::Instant::now());
+    let announcement = match announcement {
+        Ok(Some(value)) => value,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if !owner_matches_key(owner, &announcement.key) {
+        return false;
+    }
+    let metadata = announcement.metadata;
+    let envelope = NotificationEnvelope {
+        gateway_epoch: state.gateway_epoch.clone(),
+        lease_generation: DecimalU64(announcement.key.lease_generation),
+        notification: NotificationDto::RdpFrame {
+            session_id: announcement.key.wire_session_id.clone(),
+            session_generation: DecimalU64(announcement.key.session_generation),
+            frame_epoch: DecimalU64(metadata.epoch),
+            frame_sequence: DecimalU64(metadata.sequence),
+            base_sequence: RequiredNullable(metadata.base_sequence.map(DecimalU64)),
+            transfer_id: announcement.transfer_id.clone(),
+        },
+    };
+    let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    let chunk_count = announcement
+        .payload
+        .as_bytes()
+        .len()
+        .div_ceil(TransferKindDto::RdpFrame.max_chunk_bytes())
+        .max(1);
+    let permit = TransferPermit {
+        transfer_id: announcement.transfer_id.clone(),
+        kind: TransferKindDto::RdpFrame,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::RdpSurface,
+        request_id: None,
+        lease_generation: announcement.key.lease_generation,
+        session: Some(TransferSessionBinding {
+            session_id: announcement.key.wire_session_id.clone(),
+            generation: announcement.key.session_generation,
+        }),
+    };
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue_outbound_owned(
+            transfer_socket,
+            permit,
+            announcement.payload,
+            monotonic_ms(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let announced_at = Instant::now();
+    pending.insert(
+        announcement.transfer_id.clone(),
+        PendingRdpTransfer {
+            key: announcement.key,
+            metadata,
+            remaining_chunks: chunk_count,
+            expires_at: announced_at + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+            assembly_deadline: announced_at + Duration::from_secs(5),
+        },
+    );
+    send_order.push_back(announcement.transfer_id);
+    true
+}
+
+async fn send_one_rdp_record(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    let transfer_id = loop {
+        let Some(id) = send_order.pop_front() else {
+            return true;
+        };
+        if pending
+            .get(&id)
+            .is_some_and(|transfer| transfer.remaining_chunks > 0)
+        {
+            break id;
+        }
+    };
+    let Some(deadline) = pending
+        .get(&transfer_id)
+        .map(|transfer| transfer.expires_at.min(transfer.assembly_deadline))
+    else {
+        return false;
+    };
+    let (record, bytes, _copy_credit) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = match transfers.prepare_outbound_record(
+            transfer_socket,
+            transfer_id.clone(),
+            monotonic_ms(),
+        ) {
+            Ok(record) => record,
+            Err(_) => return false,
+        };
+        let rdp_stream = state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes =
+            match copy_rdp_record_for_send(&rdp_stream, transfers.outbound_record_bytes(&record)) {
+                Ok(value) => value,
+                Err(()) => {
+                    let _ = transfers.outbound_record_failed(record, monotonic_ms());
+                    return false;
+                }
+            };
+        (record, bytes.0, bytes.1)
+    };
+    if send_ws_message_before(socket, Message::Binary(bytes), deadline)
+        .await
+        .is_err()
+    {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, monotonic_ms())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(transfer) = pending.get_mut(&transfer_id) else {
+        return false;
+    };
+    transfer.remaining_chunks = transfer.remaining_chunks.saturating_sub(1);
+    if transfer.remaining_chunks > 0 {
+        send_order.push_back(transfer_id);
+        return true;
+    }
+    let key = transfer.key.clone();
+    let metadata = transfer.metadata;
+    if state
+        .rdp_stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .mark_transfer_sent(&key, &transfer_id, metadata, std::time::Instant::now())
+        .is_err()
+    {
+        return false;
+    }
+    true
+}
+
+fn copy_rdp_record_for_send(
+    rdp_stream: &RdpFrameStreamRegistry,
+    source: &[u8],
+) -> Result<(Bytes, cm_core::StagingCredit), ()> {
+    let mut reservation = rdp_stream
+        .reserve_record_copy(source.len())
+        .map_err(|_| ())?;
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(source.len()).map_err(|_| ())?;
+    owned.extend_from_slice(source);
+    reservation.reconcile(owned.capacity()).map_err(|_| ())?;
+    Ok((Bytes::from(owned), reservation.commit()))
 }
 
 fn expire_socket_transfers(
@@ -2442,8 +3115,18 @@ fn monotonic_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn terminal_chunk_fastlane_allowed(has_pending_chunks: bool, burst: usize) -> bool {
-    has_pending_chunks && burst < TERMINAL_CHUNK_FASTLANE_BURST
+fn owner_matches_key(owner: SessionOwner, key: &TerminalSessionKey) -> bool {
+    owner.auth_session_id == key.auth_session_id
+        && owner.socket_instance == key.socket_instance
+        && owner.lease_generation == key.lease_generation
+}
+
+fn stream_chunk_fastlane_allowed(has_pending_chunks: bool, burst: usize) -> bool {
+    has_pending_chunks && burst < STREAM_CHUNK_FASTLANE_BURST
+}
+
+fn control_message_allowed(messages_since_media: usize) -> bool {
+    messages_since_media < MAX_CONTROL_MESSAGES_BEFORE_MEDIA
 }
 
 struct BoundedJson(Vec<u8>, usize);
@@ -2617,6 +3300,28 @@ mod authority_tests {
     };
     use uuid::Uuid;
 
+    #[test]
+    fn rdp_record_copy_refuses_budget_exhaustion_before_returning_send_bytes() {
+        let budget = StreamStagingBudget::with_limit(4);
+        let registry = RdpFrameStreamRegistry::new(budget.clone());
+        let source = [1_u8, 2, 3, 4, 5];
+        let mut send_calls = 0;
+        let result = copy_rdp_record_for_send(&registry, &source).map(|(bytes, credit)| {
+            send_calls += 1;
+            drop((bytes, credit));
+        });
+        assert!(result.is_err());
+        assert_eq!(send_calls, 0);
+        assert_eq!(budget.used_bytes(), 0);
+
+        let (bytes, credit) = copy_rdp_record_for_send(&registry, &source[..4]).unwrap();
+        assert_eq!(bytes.as_ref(), &source[..4]);
+        assert_eq!(credit.bytes(), 4);
+        assert_eq!(budget.used_bytes(), 4);
+        drop((bytes, credit));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
     #[derive(Clone)]
     struct TestApplication(Rc<RefCell<ApplicationMailbox>>);
 
@@ -2682,15 +3387,25 @@ mod authority_tests {
     }
 
     #[test]
-    fn terminal_chunk_fastlane_yields_after_a_bounded_burst() {
-        for burst in 0..TERMINAL_CHUNK_FASTLANE_BURST {
-            assert!(terminal_chunk_fastlane_allowed(true, burst));
+    fn stream_fastlane_yields_after_a_bounded_burst() {
+        for burst in 0..STREAM_CHUNK_FASTLANE_BURST {
+            assert!(stream_chunk_fastlane_allowed(true, burst));
         }
-        assert!(!terminal_chunk_fastlane_allowed(
+        assert!(!stream_chunk_fastlane_allowed(
             true,
-            TERMINAL_CHUNK_FASTLANE_BURST
+            STREAM_CHUNK_FASTLANE_BURST
         ));
-        assert!(!terminal_chunk_fastlane_allowed(false, 0));
+        assert!(!stream_chunk_fastlane_allowed(false, 0));
+    }
+
+    #[test]
+    fn ready_control_streak_is_bounded_before_stream_service() {
+        let mut messages_since_media = 0;
+        for _ in 0..MAX_CONTROL_MESSAGES_BEFORE_MEDIA {
+            assert!(control_message_allowed(messages_since_media));
+            messages_since_media += 1;
+        }
+        assert!(!control_message_allowed(messages_since_media));
     }
 
     #[test]
@@ -3438,6 +4153,9 @@ mod authority_tests {
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(transfer_registry)),
             terminal_stream: Arc::clone(&terminal_stream),
+            rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
             bridge_epoch: 508,
             requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
@@ -3499,6 +4217,9 @@ mod authority_tests {
             lease: Arc::new(GatewayLease::new()),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
             terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
                 cm_core::StreamStagingBudget::native_gateway(),
             ))),
             bridge_epoch: 11,
