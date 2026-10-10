@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cm_core::{
@@ -11,6 +12,9 @@ use rusqlite::types::ValueRef;
 
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
+use crate::secret_mutation::{
+    SecretCommitError, SecretMutationRepository, SecretMutationTransaction,
+};
 
 /// Maximum ancestor-walk depth when checking for cycles in either tree.
 /// A valid (acyclic) tree of *N* nodes has paths of at most *N* steps; this
@@ -58,6 +62,13 @@ pub struct SqliteRepository {
     /// connection directly or through recursive group deletion also deletes
     /// its connection-scoped inline-secret keychain entry.
     credential_store: Option<Arc<dyn CredentialStore>>,
+    secret_mutation_poisoned: AtomicBool,
+    #[cfg(test)]
+    secret_commit_unknown_after_success: AtomicBool,
+    #[cfg(test)]
+    fail_secret_rollback: AtomicBool,
+    #[cfg(test)]
+    fail_secret_begin_cleanup: AtomicBool,
 }
 
 impl std::fmt::Debug for SqliteRepository {
@@ -107,6 +118,13 @@ impl SqliteRepository {
         Ok(Self {
             conn: Mutex::new(conn),
             credential_store: None,
+            secret_mutation_poisoned: AtomicBool::new(false),
+            #[cfg(test)]
+            secret_commit_unknown_after_success: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_secret_rollback: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_secret_begin_cleanup: AtomicBool::new(false),
         })
     }
 
@@ -127,9 +145,14 @@ impl SqliteRepository {
     pub(super) fn lock(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, RepositoryError> {
-        self.conn
+        let conn = self
+            .conn
             .lock()
-            .map_err(|e| RepositoryError::Backend(format!("mutex poisoned: {e}")))
+            .map_err(|e| RepositoryError::Backend(format!("mutex poisoned: {e}")))?;
+        if self.secret_mutation_poisoned.load(Ordering::Acquire) {
+            return Err(credential_transaction_error());
+        }
+        Ok(conn)
     }
 
     /// Reads only the closed connection-kind tag for a saved connection.
@@ -943,6 +966,188 @@ impl AtomicImportRepository for SqliteRepository {
     }
 }
 
+struct SqliteSecretMutationTransaction<'a> {
+    conn: std::sync::MutexGuard<'a, rusqlite::Connection>,
+    poisoned: &'a AtomicBool,
+    completed: bool,
+    #[cfg(test)]
+    report_unknown_after_commit: bool,
+    #[cfg(test)]
+    fail_rollback: &'a AtomicBool,
+}
+
+impl SqliteSecretMutationTransaction<'_> {
+    fn rollback_and_confirm(&mut self) -> bool {
+        #[cfg(test)]
+        if self.fail_rollback.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        self.conn.execute_batch("ROLLBACK").is_ok() && self.conn.is_autocommit()
+    }
+
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+        tracing::error!("credential metadata transaction could not confirm rollback");
+    }
+}
+
+impl Drop for SqliteSecretMutationTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.completed && !self.conn.is_autocommit() && !self.rollback_and_confirm() {
+            self.poison();
+        }
+    }
+}
+
+impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
+    fn get_credential(&self, id: CredentialId) -> Result<Option<Credential>, RepositoryError> {
+        self.conn
+            .query_row(
+                "SELECT id, folder_id, name, kind, username FROM credentials WHERE id = ?1",
+                [id.get()],
+                map_credential_row,
+            )
+            .optional()
+            .map_err(|_| credential_transaction_error())
+    }
+
+    fn upsert_credential(
+        &mut self,
+        credential: &Credential,
+    ) -> Result<CredentialId, RepositoryError> {
+        let kind = credential_kind_str(credential.kind);
+        if credential.id.is_unsaved() {
+            self.conn
+                .execute(
+                    "INSERT INTO credentials (folder_id, name, kind, username) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        credential.folder_id.map(|id| id.get()),
+                        credential.name,
+                        kind,
+                        credential.username,
+                    ],
+                )
+                .map_err(|_| credential_transaction_error())?;
+            Ok(CredentialId::new(self.conn.last_insert_rowid()))
+        } else {
+            let changed = self
+                .conn
+                .execute(
+                    "UPDATE credentials SET folder_id=?1, name=?2, kind=?3, username=?4 \
+                     WHERE id=?5",
+                    rusqlite::params![
+                        credential.folder_id.map(|id| id.get()),
+                        credential.name,
+                        kind,
+                        credential.username,
+                        credential.id.get(),
+                    ],
+                )
+                .map_err(|_| credential_transaction_error())?;
+            if changed == 0 {
+                return Err(RepositoryError::NotFound);
+            }
+            Ok(credential.id)
+        }
+    }
+
+    fn delete_credential(&mut self, id: CredentialId) -> Result<(), RepositoryError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM credentials WHERE id = ?1", [id.get()])
+            .map_err(|_| credential_transaction_error())?;
+        if changed == 0 {
+            return Err(RepositoryError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn rollback(mut self: Box<Self>) -> Result<(), RepositoryError> {
+        if self.conn.is_autocommit() || self.rollback_and_confirm() {
+            self.completed = true;
+            return Ok(());
+        }
+        self.completed = true;
+        self.poison();
+        Err(credential_transaction_error())
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), SecretCommitError> {
+        if self.conn.execute_batch("COMMIT").is_err() {
+            if self.conn.is_autocommit() {
+                self.completed = true;
+                return Err(SecretCommitError::Unknown);
+            }
+            if self.rollback_and_confirm() {
+                self.completed = true;
+                return Err(SecretCommitError::NotCommitted(
+                    credential_transaction_error(),
+                ));
+            }
+            self.completed = true;
+            self.poison();
+            return Err(SecretCommitError::Unknown);
+        }
+        self.completed = true;
+        if !self.conn.is_autocommit() {
+            self.poison();
+            return Err(SecretCommitError::Unknown);
+        }
+        #[cfg(test)]
+        if self.report_unknown_after_commit {
+            return Err(SecretCommitError::Unknown);
+        }
+        Ok(())
+    }
+}
+
+impl SecretMutationRepository for SqliteRepository {
+    fn begin_secret_mutation(
+        &self,
+    ) -> Result<Box<dyn SecretMutationTransaction + '_>, RepositoryError> {
+        let conn = self.lock()?;
+        let begin_result = conn.execute_batch("BEGIN IMMEDIATE");
+        #[cfg(test)]
+        let injected_begin_failure = self
+            .fail_secret_begin_cleanup
+            .swap(false, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let injected_begin_failure = false;
+        if begin_result.is_err() || injected_begin_failure {
+            // BEGIN cannot commit metadata. If SQLite unexpectedly left a
+            // transaction active, close it before releasing the mutex.
+            if !conn.is_autocommit() {
+                #[cfg(test)]
+                let rollback_ok = !self.fail_secret_rollback.swap(false, Ordering::Relaxed)
+                    && conn.execute_batch("ROLLBACK").is_ok()
+                    && conn.is_autocommit();
+                #[cfg(not(test))]
+                let rollback_ok = conn.execute_batch("ROLLBACK").is_ok() && conn.is_autocommit();
+                if !rollback_ok {
+                    self.secret_mutation_poisoned.store(true, Ordering::Release);
+                }
+            }
+            return Err(credential_transaction_error());
+        }
+        Ok(Box::new(SqliteSecretMutationTransaction {
+            conn,
+            poisoned: &self.secret_mutation_poisoned,
+            completed: false,
+            #[cfg(test)]
+            report_unknown_after_commit: self
+                .secret_commit_unknown_after_success
+                .swap(false, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(test)]
+            fail_rollback: &self.fail_secret_rollback,
+        }))
+    }
+}
+
+fn credential_transaction_error() -> RepositoryError {
+    RepositoryError::Backend("credential metadata transaction failed".to_owned())
+}
+
 // Row mappers
 
 /// Intermediate representation of a `connections` row. Deferred conversion
@@ -1262,6 +1467,264 @@ fn would_create_folder_cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cm_core::{CredentialError, Secret};
+
+    #[derive(Default)]
+    struct CredentialStoreSpy {
+        calls: AtomicUsize,
+    }
+
+    impl CredentialStore for CredentialStoreSpy {
+        fn store(&self, _key: &CredentialRef, _secret: &Secret) -> Result<(), CredentialError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn get(&self, _key: &CredentialRef) -> Result<Option<Secret>, CredentialError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        fn delete(&self, _key: &CredentialRef) -> Result<(), CredentialError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn credential(id: CredentialId, name: &str, username: Option<&str>) -> Credential {
+        Credential {
+            id,
+            name: name.to_owned(),
+            kind: CredentialKind::Password,
+            folder_id: None,
+            username: username.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn secret_mutation_provisional_credential_rolls_back_on_drop() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let provisional = {
+            let mut transaction = repo.begin_secret_mutation().expect("begin secret mutation");
+            let id = transaction
+                .upsert_credential(&credential(CredentialId::UNSAVED, "new", Some("user")))
+                .expect("stage credential");
+            assert!(id.get() > 0);
+            assert_eq!(
+                transaction
+                    .get_credential(id)
+                    .expect("read staged credential"),
+                Some(credential(id, "new", Some("user")))
+            );
+            id
+        };
+
+        assert_eq!(
+            repo.get_credential(provisional)
+                .expect("read after rollback"),
+            None
+        );
+    }
+
+    #[test]
+    fn secret_mutation_explicit_rollback_confirms_autocommit_and_restores_state() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let id = {
+            let mut transaction = repo.begin_secret_mutation().expect("begin transaction");
+            let id = transaction
+                .upsert_credential(&credential(CredentialId::UNSAVED, "provisional", None))
+                .expect("stage credential");
+            transaction.rollback().expect("explicit rollback");
+            id
+        };
+        assert_eq!(repo.get_credential(id).expect("read after rollback"), None);
+        assert!(repo.lock().expect("lock after rollback").is_autocommit());
+    }
+
+    #[test]
+    fn uncertain_secret_rollback_poisons_all_repository_access() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let mut transaction = repo.begin_secret_mutation().expect("begin transaction");
+        transaction
+            .upsert_credential(&credential(CredentialId::UNSAVED, "provisional", None))
+            .expect("stage credential");
+        repo.fail_secret_rollback.store(true, Ordering::Relaxed);
+        assert!(transaction.rollback().is_err());
+
+        assert!(repo.list_credentials().is_err());
+        assert!(repo.get_credential(CredentialId::new(1)).is_err());
+        assert!(
+            repo.upsert_credential(&credential(CredentialId::UNSAVED, "blocked", None))
+                .is_err()
+        );
+        assert!(repo.begin_secret_mutation().is_err());
+    }
+
+    #[test]
+    fn uncertain_drop_rollback_poisons_repository() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let mut transaction = repo.begin_secret_mutation().expect("begin transaction");
+        transaction
+            .upsert_credential(&credential(CredentialId::UNSAVED, "provisional", None))
+            .expect("stage credential");
+        repo.fail_secret_rollback.store(true, Ordering::Relaxed);
+        drop(transaction);
+        assert!(repo.list_credentials().is_err());
+    }
+
+    #[test]
+    fn failed_begin_cleanup_poisons_repository_when_rollback_is_uncertain() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.fail_secret_begin_cleanup
+            .store(true, Ordering::Relaxed);
+        repo.fail_secret_rollback.store(true, Ordering::Relaxed);
+        assert!(repo.begin_secret_mutation().is_err());
+        assert!(repo.list_credentials().is_err());
+        assert!(repo.begin_secret_mutation().is_err());
+    }
+
+    #[test]
+    fn secret_mutation_delete_rollback_restores_credential_foreign_key() {
+        use cm_core::{Group, GroupId};
+
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let credential_id = repo
+            .upsert_credential(&credential(CredentialId::UNSAVED, "saved", None))
+            .expect("insert credential");
+        let group_id = repo
+            .upsert_group(&Group {
+                id: GroupId::UNSAVED,
+                parent_id: None,
+                name: "group".to_owned(),
+                sort: 0,
+                default_credential: Some(credential_id),
+            })
+            .expect("insert referencing group");
+
+        {
+            let mut transaction = repo.begin_secret_mutation().expect("begin secret mutation");
+            transaction
+                .delete_credential(credential_id)
+                .expect("stage delete");
+            assert_eq!(
+                transaction
+                    .get_credential(credential_id)
+                    .expect("read staged delete"),
+                None
+            );
+            transaction.rollback().expect("rollback credential delete");
+        }
+
+        assert!(
+            repo.get_credential(credential_id)
+                .expect("credential after rollback")
+                .is_some()
+        );
+        assert_eq!(
+            repo.get_group(group_id)
+                .expect("read group")
+                .expect("group exists")
+                .default_credential,
+            Some(credential_id)
+        );
+    }
+
+    #[test]
+    fn secret_mutation_existing_metadata_update_commits_without_changing_id_or_kind() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let id = repo
+            .upsert_credential(&credential(CredentialId::UNSAVED, "before", None))
+            .expect("insert credential");
+        let mut transaction = repo.begin_secret_mutation().expect("begin secret mutation");
+        assert_eq!(
+            transaction
+                .upsert_credential(&credential(id, "after", Some("user")))
+                .expect("stage metadata update"),
+            id
+        );
+        transaction.commit().expect("commit metadata update");
+
+        let updated = repo
+            .get_credential(id)
+            .expect("read updated credential")
+            .expect("credential exists");
+        assert_eq!(updated, credential(id, "after", Some("user")));
+        assert_eq!(updated.kind, CredentialKind::Password);
+    }
+
+    #[test]
+    fn secret_mutation_transaction_never_calls_ambient_credential_store() {
+        let spy = Arc::new(CredentialStoreSpy::default());
+        let repo = SqliteRepository::open_in_memory()
+            .expect("open repository")
+            .with_credential_store(spy.clone());
+        let id = {
+            let mut transaction = repo.begin_secret_mutation().expect("begin secret mutation");
+            let id = transaction
+                .upsert_credential(&credential(CredentialId::UNSAVED, "new", None))
+                .expect("stage insert");
+            transaction.commit().expect("commit insert");
+            id
+        };
+        {
+            let mut transaction = repo
+                .begin_secret_mutation()
+                .expect("begin delete transaction");
+            transaction.delete_credential(id).expect("stage delete");
+            transaction.commit().expect("commit delete");
+        }
+        assert_eq!(spy.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn secret_mutation_commit_classifies_confirmed_rollback_and_unknown_outcome() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.lock()
+            .expect("repository lock")
+            .execute_batch("PRAGMA defer_foreign_keys = ON")
+            .expect("defer foreign keys for commit failure");
+        let mut transaction = repo
+            .begin_secret_mutation()
+            .expect("begin transaction with deferred constraints");
+        let invalid = Credential {
+            folder_id: Some(cm_core::CredentialFolderId::new(9999)),
+            ..credential(CredentialId::UNSAVED, "invalid", None)
+        };
+        transaction
+            .upsert_credential(&invalid)
+            .expect("deferred foreign key permits provisional row");
+        assert!(matches!(
+            transaction.commit(),
+            Err(SecretCommitError::NotCommitted(_))
+        ));
+
+        let committed_id = {
+            repo.secret_commit_unknown_after_success
+                .store(true, Ordering::Relaxed);
+            let mut transaction = repo
+                .begin_secret_mutation()
+                .expect("begin unknown-outcome transaction");
+            let id = transaction
+                .upsert_credential(&credential(
+                    CredentialId::UNSAVED,
+                    "possibly committed",
+                    None,
+                ))
+                .expect("stage credential");
+            assert!(matches!(
+                transaction.commit(),
+                Err(SecretCommitError::Unknown)
+            ));
+            id
+        };
+        assert!(
+            repo.get_credential(committed_id)
+                .expect("read after ambiguous commit")
+                .is_some()
+        );
+    }
 
     #[test]
     fn saved_connection_kind_lookup_maps_all_supported_tags_and_missing_ids() {

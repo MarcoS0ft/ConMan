@@ -23,6 +23,7 @@ pub mod import;
 pub mod json_io;
 pub mod migrations;
 pub mod repository;
+mod secret_mutation;
 mod snapshot;
 
 pub use error::StorageError;
@@ -32,4 +33,5 @@ pub use json_io::{
     import, import_from_json,
 };
 pub use repository::{AtomicImportRepository, ImportTransaction, SqliteRepository};
+pub use secret_mutation::{SecretCommitError, SecretMutationRepository, SecretMutationTransaction};
 pub use snapshot::WorkspaceSnapshotError;
