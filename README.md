@@ -25,7 +25,9 @@ the desktop application does not need to run alongside it. Initial web support
 covers saved SSH connections and up to two RDP sessions using saved
 password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
-qualification remains pending. The browser UI also supports bounded saved Password
+qualification remains pending. Sessions have independent tabs, background frame
+updates and authentication prompts; closing one preserves the others.
+The browser UI also supports bounded saved Password
 credential creation, replacement, clearing, and deletion. These operations
 use the headless gateway's operating-system credential store; on Linux, the
 gateway needs durable private state and an available, unlocked Secret Service

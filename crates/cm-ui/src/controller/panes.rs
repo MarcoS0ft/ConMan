@@ -1766,6 +1766,7 @@ pub(super) fn reattach_session(
             title: SharedString::from(tab_title),
             id: num as i32,
             status: SharedString::from(initial_status),
+            image: slint::Image::default(),
             pane_count: 1,
             // A reattached detached session is always a real connection -
             // never the Home tab.

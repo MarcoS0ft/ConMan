@@ -29,6 +29,10 @@ export struct TabItem {
     title: string,
     id: int,
     status: string,
+    // One bounded latest frame per live session. Background-tab images are
+    // published to the Window model for flow-control acknowledgment, but are
+    // not claimed to be visible until that tab is selected.
+    image: image,
     pane-count: int,
     // the Launchpad-fronted "Home"/new-tab-without-a-live-session
     // tab (`Tab::is_empty` in the controller) isn't a connection - it must

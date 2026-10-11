@@ -1,10 +1,15 @@
-//! Single-tab terminal presentation backed only by the common Application port.
+//! Multi-tab session presentation backed only by the common Application port.
 //! Native `Session` objects remain owned by their service; this module retains
 //! only the generation-scoped identity, latest grid, and UI renderer.
 use std::sync::atomic::AtomicIsize;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration as LocalDuration, Instant as LocalInstant};
-use std::{alloc::Layout, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    alloc::Layout,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 #[cfg(target_arch = "wasm32")]
 use web_time::{Duration as LocalDuration, Instant as LocalInstant};
 
@@ -25,7 +30,6 @@ use crate::{AppWindow, KbdPromptRow, TabItem, TerminalRenderer, TerminalTheme};
 
 use super::state::SharedUiState;
 
-const TAB_ROW_ID: i32 = 1;
 const INITIAL_SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 const MAX_TERMINAL_COLS: u16 = 512;
 const MAX_TERMINAL_ROWS: u16 = 256;
@@ -39,7 +43,7 @@ struct SharedVectorHeaderLayout {
     capacity: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SessionKey {
     id: SessionId,
     generation: u64,
@@ -185,13 +189,14 @@ fn render_rdp_frame(
     })
 }
 
-#[derive(Debug)]
 struct ChallengeState {
     id: ChallengeId,
     session: SessionKey,
     deadline: LocalInstant,
     kind: ChallengeUiKind,
     response_submitted: bool,
+    dto: cm_core::application::ChallengeDto,
+    draft: Vec<Secret>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,12 +216,22 @@ enum SessionAction {
     Respond(SessionKey, ChallengeId),
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct SessionUiState {
+    /// The active view stays in `current` so the input/render paths have one
+    /// explicit authority. Inactive views are retained by exact generation.
     current: Option<SessionView>,
+    background: HashMap<SessionKey, SessionView>,
+    tab_order: Vec<SessionKey>,
     challenge: Option<ChallengeState>,
+    pending_challenges: HashMap<SessionKey, ChallengeState>,
+    early_status: HashMap<SessionKey, cm_core::application::ApplicationSessionStatus>,
+    next_tab_row_id: i32,
     pending: HashMap<RequestId, SessionAction>,
     rdp_pointer_capture: Option<RdpPointerCapture>,
+    /// Exact accepted RDP key-down transitions, retained per session so
+    /// changing active tabs can balance all keys without cross-target input.
+    pressed_rdp_keys: HashMap<SessionKey, HashSet<(u8, bool)>>,
 }
 
 pub(super) fn connected_rdp_clipboard_key(
@@ -243,12 +258,363 @@ pub(super) fn connected_rdp_clipboard_key(
 }
 
 impl SessionUiState {
+    fn view(&self, key: SessionKey) -> Option<&SessionView> {
+        self.current
+            .as_ref()
+            .filter(|view| view.key == key)
+            .or_else(|| self.background.get(&key))
+    }
+
+    fn view_mut(&mut self, key: SessionKey) -> Option<&mut SessionView> {
+        if self.current.as_ref().is_some_and(|view| view.key == key) {
+            self.current.as_mut()
+        } else {
+            self.background.get_mut(&key)
+        }
+    }
+
+    fn key_at(&self, index: usize) -> Option<SessionKey> {
+        self.tab_order.get(index).copied()
+    }
+
     pub(super) fn clear_rdp_pointer_capture(&mut self) {
         self.rdp_pointer_capture = None;
     }
+
+    fn allocate_tab_row_id(&mut self, used: &HashSet<i32>) -> i32 {
+        let mut candidate = self.next_tab_row_id.max(1);
+        while used.contains(&candidate) {
+            candidate = candidate
+                .checked_add(1)
+                .filter(|next| *next > 0)
+                .unwrap_or(1);
+        }
+        self.next_tab_row_id = candidate
+            .checked_add(1)
+            .filter(|next| *next > 0)
+            .unwrap_or(1);
+        candidate
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn close_pending(shared: &SharedUiState, key: SessionKey) -> bool {
+    shared
+        .borrow()
+        .sessions
+        .pending
+        .values()
+        .any(|action| matches!(action, SessionAction::Close(pending) if *pending == key))
+}
+
+fn tab_index(shared: &SharedUiState, key: SessionKey) -> Option<usize> {
+    shared
+        .borrow()
+        .sessions
+        .tab_order
+        .iter()
+        .position(|item| *item == key)
+}
+
+fn set_tab_image(ui: &AppWindow, index: usize, image: Image) {
+    if let Some(mut row) = ui.get_tabs().row_data(index) {
+        row.image = image;
+        ui.get_tabs().set_row_data(index, row);
+    }
+}
+
+fn release_session_inputs(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> bool {
+    let authorized = shared.borrow().control
+        == Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+    let pressed: Vec<_> = shared
+        .borrow()
+        .sessions
+        .pressed_rdp_keys
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let had_no_pressed_keys = pressed.is_empty();
+    if !authorized {
+        return had_no_pressed_keys
+            && !shared
+                .borrow()
+                .sessions
+                .rdp_pointer_capture
+                .is_some_and(|capture| capture.key == key);
+    }
+    let releases = pressed
+        .into_iter()
+        .map(|(scancode, extended)| RdpInputEvent::KeyUp { scancode, extended })
+        .collect();
+    let keys_released = submit_rdp_events_for_key(ui, shared, key, releases);
+    let capture = shared
+        .borrow()
+        .sessions
+        .rdp_pointer_capture
+        .filter(|capture| capture.key == key);
+    let mut pointer_released = capture.is_none();
+    if let Some(capture) = capture {
+        pointer_released = submit_rdp_events_for_key(
+            ui,
+            shared,
+            key,
+            crate::input::map_rdp_mouse_at(
+                capture.button,
+                2,
+                capture.last_point.0,
+                capture.last_point.1,
+            ),
+        );
+        if pointer_released {
+            let mut state = shared.borrow_mut();
+            if state.sessions.rdp_pointer_capture == Some(capture) {
+                state.sessions.rdp_pointer_capture = None;
+            }
+        }
+    }
+    (had_no_pressed_keys || keys_released) && pointer_released
+}
+
+fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    let index = tab_index(shared, key);
+    if let Some(index) = index {
+        let mut rows: Vec<_> = ui.get_tabs().iter().collect();
+        if index < rows.len() {
+            rows.remove(index);
+        }
+        // Remove the Slint model's image alias before releasing its Rust credit.
+        ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+    let was_active = current_key(shared) == Some(key);
+    let (retired, removed_active_challenge) = {
+        let mut state = shared.borrow_mut();
+        state
+            .sessions
+            .tab_order
+            .retain(|candidate| *candidate != key);
+        state.sessions.pressed_rdp_keys.remove(&key);
+        let view = if was_active {
+            state.sessions.current.take()
+        } else {
+            state.sessions.background.remove(&key)
+        };
+        let removed_active_challenge = state
+            .sessions
+            .challenge
+            .as_ref()
+            .is_some_and(|c| c.session == key);
+        if removed_active_challenge {
+            state.sessions.challenge = None;
+        }
+        state.sessions.pending_challenges.remove(&key);
+        (view, removed_active_challenge)
+    };
+    if removed_active_challenge {
+        clear_challenge_ui(ui);
+    }
+    if let Some(view) = retired {
+        retire_view(ui, shared, view, was_active);
+    }
+    if !was_active
+        && let Some(active_index) = current_key(shared).and_then(|key| tab_index(shared, key))
+    {
+        ui.set_active_tab(active_index as i32);
+    }
+    if was_active {
+        let next_index = index
+            .unwrap_or(0)
+            .min(ui.get_tabs().row_count().saturating_sub(1));
+        let next = {
+            let mut state = shared.borrow_mut();
+            let key = state.sessions.tab_order.get(next_index).copied();
+            key.and_then(|key| {
+                state
+                    .sessions
+                    .background
+                    .remove(&key)
+                    .map(|view| (key, view))
+            })
+        };
+        if let Some((next_key, view)) = next {
+            shared.borrow_mut().sessions.current = Some(view);
+            ui.set_active_tab(next_index as i32);
+            let state = shared.borrow();
+            let view = state.sessions.current.as_ref().unwrap();
+            ui.set_frame(
+                view.frame
+                    .as_ref()
+                    .map_or_else(Image::default, |frame| frame.image.clone()),
+            );
+            ui.set_rdp_frame(
+                view.rdp_frame
+                    .as_ref()
+                    .map_or_else(Image::default, |frame| frame.rendered.image.clone()),
+            );
+            ui.set_rdp_active(view.kind == ConnectionKind::Rdp);
+            ui.set_session_status(view.status.clone().into());
+            if let Some(row) = ui.get_tabs().row_data(next_index) {
+                ui.set_session_identity(row.title);
+            }
+            set_rdp_surface_key(ui, next_key);
+            drop(state);
+            super::browser_clipboard::refresh(ui, shared);
+            activate_pending_challenge(ui, shared, next_key);
+            ui.invoke_focus_active_session();
+        } else {
+            ui.set_frame(Image::default());
+            ui.set_rdp_frame(Image::default());
+            ui.set_rdp_active(false);
+            ui.set_launchpad_open(true);
+            ui.set_session_status("disconnected".into());
+            ui.set_session_identity(SharedString::default());
+        }
+    }
+    refresh_session_actions(ui, shared);
+}
+
+fn retire_view(ui: &AppWindow, shared: &SharedUiState, mut view: SessionView, active: bool) {
+    view.surface_valid = false;
+    if active {
+        ui.set_frame(Image::default());
+        ui.set_rdp_frame(Image::default());
+        ui.set_rdp_active(false);
+    }
+    drop(view.frame.take());
+    if let Some(rdp) = view.rdp_frame.take() {
+        let RdpPresentedFrame { source, rendered } = rdp;
+        drop(rendered);
+        shared
+            .borrow()
+            .rdp_presentation_observer
+            .retired(view.key.id, view.key.generation, source);
+    }
+    if let Some(snapshot) = view.latest.take() {
+        shared.borrow().terminal_presentation_observer.retired(
+            view.key.id,
+            view.key.generation,
+            snapshot,
+        );
+    }
+}
+
+fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
+    let Ok(index) = usize::try_from(index) else {
+        return;
+    };
+    let (key, old_key, kind) = {
+        let state = shared.borrow();
+        let Some(key) = state.sessions.key_at(index) else {
+            return;
+        };
+        if state
+            .sessions
+            .pending
+            .values()
+            .any(|action| matches!(action, SessionAction::Close(pending) if *pending == key))
+        {
+            return;
+        }
+        let old = state.sessions.current.as_ref().map(|view| view.key);
+        if old == Some(key) {
+            ui.set_active_tab(index as i32);
+            return;
+        }
+        (
+            key,
+            old,
+            state.sessions.current.as_ref().map(|view| view.kind),
+        )
+    };
+    // Balance remote keys and a captured pointer before changing which session
+    // owns the input surface.
+    if let Some(old_key) = old_key
+        && kind == Some(ConnectionKind::Rdp)
+        && !release_session_inputs(ui, shared, old_key)
+    {
+        super::push_toast(
+            ui,
+            shared,
+            "Release held remote input before switching sessions.",
+        );
+        return;
+    }
+    let detached_challenge = {
+        let mut state = shared.borrow_mut();
+        state.sessions.challenge.take()
+    };
+    if let Some(challenge) = detached_challenge
+        && challenge.session != key
+        && !challenge.response_submitted
+    {
+        let mut challenge = challenge;
+        if challenge.kind == ChallengeUiKind::KeyboardInteractive {
+            challenge.draft = ui
+                .get_kbd_prompts()
+                .iter()
+                .map(|row| Secret::from_string(row.value.to_string()))
+                .collect();
+        }
+        shared
+            .borrow_mut()
+            .sessions
+            .pending_challenges
+            .insert(challenge.session, challenge);
+        clear_challenge_ui(ui);
+    }
+    {
+        let mut state = shared.borrow_mut();
+        let Some(next) = state.sessions.background.remove(&key) else {
+            return;
+        };
+        if let Some(current) = state.sessions.current.replace(next) {
+            state.sessions.background.insert(current.key, current);
+        }
+    }
+    ui.set_active_tab(index as i32);
+    let current = shared.borrow();
+    let Some(view) = current.sessions.current.as_ref() else {
+        return;
+    };
+    ui.set_frame(
+        view.frame
+            .as_ref()
+            .map_or_else(Image::default, |frame| frame.image.clone()),
+    );
+    ui.set_rdp_frame(
+        view.rdp_frame
+            .as_ref()
+            .map_or_else(Image::default, |frame| frame.rendered.image.clone()),
+    );
+    ui.set_rdp_active(view.kind == ConnectionKind::Rdp);
+    ui.set_session_identity(
+        ui.get_tabs()
+            .row_data(index)
+            .map_or_else(SharedString::default, |row| row.title),
+    );
+    ui.set_session_status(view.status.clone().into());
+    ui.set_overlay_connecting(view.status == "connecting");
+    ui.set_overlay_error(view.status == "error");
+    set_rdp_surface_key(ui, key);
+    ui.set_launchpad_open(false);
+    drop(current);
+    if let Some(old_key) = old_key {
+        super::browser_clipboard::retire(
+            ui,
+            shared,
+            super::BrowserClipboardSessionKey {
+                session_id: old_key.id,
+                generation: old_key.generation,
+            },
+        );
+    }
+    super::browser_clipboard::refresh(ui, shared);
+    activate_pending_challenge(ui, shared, key);
+    refresh_session_actions(ui, shared);
+    ui.invoke_focus_active_session();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RdpPointerCapture {
     key: SessionKey,
     button: i32,
@@ -262,6 +628,23 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         VecModel::<crate::PaneCell>::default(),
     )));
     ui.set_active_tab(0);
+
+    ui.on_request_tab_select({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            select_session_tab(&ui, &shared, index);
+        }
+    });
+    ui.on_select_tab({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            select_session_tab(&ui, &shared, index);
+        }
+    });
 
     ui.on_row_activated({
         let shared = shared.clone();
@@ -288,20 +671,25 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(row) = usize::try_from(index)
-                .ok()
-                .and_then(|index| ui.get_tabs().row_data(index))
-            else {
+            let Some(index) = usize::try_from(index).ok() else {
                 return;
             };
-            if row.id != TAB_ROW_ID {
+            if ui.get_tabs().row_data(index).is_none() {
                 return;
             }
-            let key = shared.borrow().sessions.current.as_ref().map(|v| v.key);
+            let key = shared.borrow().sessions.key_at(index);
             if let Some(key) = key {
                 if shared.borrow().sessions.pending.values().any(
                     |action| matches!(action, SessionAction::Close(existing) if *existing == key),
                 ) {
+                    return;
+                }
+                if current_key(&shared) == Some(key) && !release_session_inputs(&ui, &shared, key) {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "Release held remote input before closing this session.",
+                    );
                     return;
                 }
                 let submitted = submit_session(
@@ -345,6 +733,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 })
                 .map(|view| view.key);
             let Some(key) = key else { return };
+            if close_pending(&shared, key) {
+                return;
+            }
             for event in crate::input::map_key(text.as_str(), special, mods) {
                 submit_session(
                     &ui,
@@ -429,6 +820,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             else {
                 return;
             };
+            if close_pending(&shared, key) {
+                return;
+            }
             submit_session(
                 &ui,
                 &shared,
@@ -548,6 +942,22 @@ fn session_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
     {
         return None;
     }
+    if state
+        .sessions
+        .pending
+        .values()
+        .any(|action| matches!(action, SessionAction::Close(key) if *key == view.key))
+    {
+        return None;
+    }
+    if state
+        .sessions
+        .pending
+        .values()
+        .any(|action| matches!(action, SessionAction::Close(key) if *key == view.key))
+    {
+        return None;
+    }
     Some(view.key)
 }
 
@@ -566,19 +976,8 @@ fn submit_rdp_session_action(ui: &AppWindow, shared: &SharedUiState, events: Vec
         refresh_session_actions(ui, shared);
         return;
     };
-    let submitted = submit_session(
-        ui,
-        shared,
-        AppCommand::SessionInput {
-            session_id: key.id,
-            session_generation: key.generation,
-            input: cm_core::SessionInput::Rdp(events),
-        },
-        SessionAction::Input(key),
-    );
-    if submitted.is_some() {
-        ui.invoke_focus_active_session();
-    }
+    submit_rdp_events_for_key(ui, shared, key, events);
+    ui.invoke_focus_active_session();
 }
 
 fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
@@ -731,6 +1130,9 @@ fn submit_rdp_events(ui: &AppWindow, shared: &SharedUiState, events: Vec<RdpInpu
             .map(|view| view.key)
     };
     let Some(key) = key else { return };
+    if close_pending(shared, key) {
+        return;
+    }
     submit_rdp_events_for_key(ui, shared, key, events);
 }
 
@@ -739,11 +1141,12 @@ fn submit_rdp_events_for_key(
     shared: &SharedUiState,
     key: SessionKey,
     events: Vec<RdpInputEvent>,
-) {
+) -> bool {
     if events.is_empty() {
-        return;
+        return true;
     }
-    submit_session(
+    let tracked_events = events.clone();
+    let submitted = submit_session(
         ui,
         shared,
         AppCommand::SessionInput {
@@ -753,6 +1156,25 @@ fn submit_rdp_events_for_key(
         },
         SessionAction::Input(key),
     );
+    if submitted.is_some() {
+        let mut state = shared.borrow_mut();
+        let pressed = state.sessions.pressed_rdp_keys.entry(key).or_default();
+        for event in tracked_events {
+            match event {
+                RdpInputEvent::KeyDown { scancode, extended } => {
+                    pressed.insert((scancode, extended));
+                }
+                RdpInputEvent::KeyUp { scancode, extended } => {
+                    pressed.remove(&(scancode, extended));
+                }
+                _ => {}
+            }
+        }
+        if pressed.is_empty() {
+            state.sessions.pressed_rdp_keys.remove(&key);
+        }
+    }
+    submitted.is_some()
 }
 
 fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionId) {
@@ -763,27 +1185,58 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
         .and_then(|w| w.connections.iter().find(|connection| connection.id == id))
         .cloned();
     let Some(connection) = connection else { return };
-    if shared.borrow().sessions.current.is_some()
-        || shared
-            .borrow()
+    let (count, rdp_count, limits) = {
+        let state = shared.borrow();
+        let live: Vec<_> = state
+            .sessions
+            .current
+            .iter()
+            .chain(state.sessions.background.values())
+            .collect();
+        let pending: Vec<_> = state
             .sessions
             .pending
             .values()
-            .any(|action| matches!(action, SessionAction::Open { .. }))
+            .filter_map(|action| match action {
+                SessionAction::Open { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        (
+            live.len() + pending.len(),
+            live.iter()
+                .filter(|view| view.kind == ConnectionKind::Rdp)
+                .count()
+                + pending
+                    .iter()
+                    .filter(|kind| **kind == ConnectionKind::Rdp)
+                    .count(),
+            state.bootstrap.as_ref().map(|bootstrap| {
+                (
+                    bootstrap.limits.max_sessions,
+                    bootstrap.limits.max_rdp_sessions,
+                )
+            }),
+        )
+    };
+    let (max_sessions, max_rdp) = limits.unwrap_or((1, 1));
+    let max_sessions = max_sessions.min(8);
+    let max_rdp = max_rdp.min(2);
+    if count >= max_sessions as usize
+        || (connection.kind == ConnectionKind::Rdp && rdp_count >= max_rdp as usize)
     {
-        super::push_toast(
-            ui,
-            shared,
-            "Wait for the active session request before opening another.",
-        );
+        super::push_toast(ui, shared, "The session limit has been reached.");
         return;
     }
-    ui.set_overlay_error(false);
-    ui.set_overlay_connecting(true);
-    ui.set_launchpad_open(false);
-    ui.set_session_identity(connection.name.clone().into());
-    ui.set_connecting_kind(format!("{:?}", connection.kind).to_lowercase().into());
-    ui.set_session_status("connecting".into());
+    let has_active = current_key(shared).is_some();
+    if !has_active {
+        ui.set_overlay_error(false);
+        ui.set_overlay_connecting(true);
+        ui.set_launchpad_open(false);
+        ui.set_session_identity(connection.name.clone().into());
+        ui.set_connecting_kind(format!("{:?}", connection.kind).to_lowercase().into());
+        ui.set_session_status("connecting".into());
+    }
     let title = connection.name.clone();
     let kind = connection.kind;
     if submit_session(
@@ -796,6 +1249,7 @@ fn open_saved_connection(ui: &AppWindow, shared: &SharedUiState, id: ConnectionI
         SessionAction::Open { title, kind },
     )
     .is_none()
+        && !has_active
     {
         ui.set_session_status("error".into());
         ui.set_overlay_connecting(false);
@@ -880,15 +1334,21 @@ fn publish_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, frame:
         else {
             return;
         };
-        let previous = view.frame.replace(frame);
-        ui.set_frame(image);
-        previous
+        view.frame.replace(frame)
     };
     // AppWindow no longer owns the previous Image before its credit is released.
+    if let Some(index) = tab_index(shared, key) {
+        set_tab_image(ui, index, image.clone());
+    }
+    ui.set_frame(image);
     drop(previous);
 }
 
 fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Option<u32> {
+    let active = current_key(shared) == Some(key);
+    if let Some(index) = tab_index(shared, key) {
+        set_tab_image(ui, index, Image::default());
+    }
     let (snapshot, previous_frame, previous_rdp_frame, offset) = {
         let mut state = shared.borrow_mut();
         if state
@@ -898,11 +1358,7 @@ fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Op
         {
             state.sessions.rdp_pointer_capture = None;
         }
-        let view = state
-            .sessions
-            .current
-            .as_mut()
-            .filter(|view| view.key == key)?;
+        let view = state.sessions.view_mut(key)?;
         view.surface_valid = false;
         (
             view.latest.take(),
@@ -911,9 +1367,11 @@ fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Op
             view.requested_viewport,
         )
     };
-    ui.set_frame(Image::default());
-    ui.set_rdp_frame(Image::default());
-    ui.set_rdp_active(false);
+    if active {
+        ui.set_frame(Image::default());
+        ui.set_rdp_frame(Image::default());
+        ui.set_rdp_active(false);
+    }
     drop(previous_frame);
     if let Some(previous_rdp_frame) = previous_rdp_frame {
         let RdpPresentedFrame { source, rendered } = previous_rdp_frame;
@@ -957,9 +1415,8 @@ fn present_terminal_surface(
         let budget = state.stream_staging_budget.clone();
         let Some(view) = state
             .sessions
-            .current
-            .as_mut()
-            .filter(|view| view.key == key && view.kind != ConnectionKind::Rdp)
+            .view_mut(key)
+            .filter(|view| view.kind != ConnectionKind::Rdp)
         else {
             drop(state);
             shared.borrow().terminal_presentation_observer.retired(
@@ -1005,9 +1462,23 @@ fn present_terminal_surface(
         let old_snapshot = view.latest.replace(surface.clone());
         let old_frame = view.frame.replace(frame);
         view.surface_valid = true;
-        (image, old_frame, old_snapshot)
+        (
+            image,
+            old_frame,
+            old_snapshot,
+            state
+                .sessions
+                .current
+                .as_ref()
+                .is_some_and(|view| view.key == key),
+        )
     };
-    ui.set_frame(rendered.0);
+    if let Some(index) = tab_index(shared, key) {
+        set_tab_image(ui, index, rendered.0.clone());
+    }
+    if rendered.3 {
+        ui.set_frame(rendered.0);
+    }
     drop(rendered.1);
     if let Some(old_snapshot) = rendered.2 {
         shared.borrow().terminal_presentation_observer.retired(
@@ -1032,9 +1503,8 @@ fn present_rdp_frame(
         let state = shared.borrow();
         let Some(view) = state
             .sessions
-            .current
-            .as_ref()
-            .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
+            .view(key)
+            .filter(|view| view.kind == ConnectionKind::Rdp)
         else {
             drop(state);
             shared.borrow().rdp_presentation_observer.retired(
@@ -1084,9 +1554,8 @@ fn present_rdp_frame(
         let mut state = shared.borrow_mut();
         let Some(view) = state
             .sessions
-            .current
-            .as_mut()
-            .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
+            .view_mut(key)
+            .filter(|view| view.kind == ConnectionKind::Rdp)
         else {
             drop(state);
             drop(rendered);
@@ -1111,16 +1580,23 @@ fn present_rdp_frame(
             rendered,
         })
     };
-    ui.set_rdp_frame(image);
-    ui.set_rdp_active(true);
-    if let Some(view) = shared
-        .borrow_mut()
-        .sessions
-        .current
-        .as_mut()
-        .filter(|view| view.key == key && view.kind == ConnectionKind::Rdp)
-    {
-        view.surface_valid = true;
+    let active = {
+        let mut state = shared.borrow_mut();
+        if let Some(view) = state.sessions.view_mut(key) {
+            view.surface_valid = true;
+        }
+        state
+            .sessions
+            .current
+            .as_ref()
+            .is_some_and(|view| view.key == key)
+    };
+    if let Some(index) = tab_index(shared, key) {
+        set_tab_image(ui, index, image.clone());
+    }
+    if active {
+        ui.set_rdp_frame(image);
+        ui.set_rdp_active(true);
     }
     if let Some(previous) = previous {
         let RdpPresentedFrame { source, rendered } = previous;
@@ -1259,35 +1735,46 @@ fn fail_rdp_render_preserving_frame(
     key: SessionKey,
     detail: &str,
 ) {
-    let matched_challenge = {
+    let (matched_challenge, active, index) = {
         let mut state = shared.borrow_mut();
-        let Some(view) = state
+        let active = state
             .sessions
             .current
-            .as_mut()
-            .filter(|view| view.key == key)
-        else {
+            .as_ref()
+            .is_some_and(|view| view.key == key);
+        let index = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|candidate| *candidate == key);
+        let Some(view) = state.sessions.view_mut(key) else {
             return;
         };
         view.status = "error".to_owned();
         view.surface_valid = false;
-        state
+        let matched = state
             .sessions
             .challenge
             .as_ref()
-            .is_some_and(|challenge| challenge.session == key)
+            .is_some_and(|challenge| challenge.session == key);
+        state.sessions.pending_challenges.remove(&key);
+        (matched, active, index)
     };
-    if let Some(mut tab) = ui.get_tabs().row_data(0) {
+    if let Some(mut tab) = index.and_then(|index| ui.get_tabs().row_data(index)) {
         tab.status = "error".into();
-        ui.get_tabs().set_row_data(0, tab);
+        ui.get_tabs().set_row_data(index.unwrap(), tab);
     }
-    ui.set_session_status("error".into());
+    if active {
+        ui.set_session_status("error".into());
+    }
     // Keep the last valid image and its credit visible until the close result
     // retires it. A failed replacement must never blank a good frame.
-    ui.set_overlay_connecting(false);
-    ui.set_overlay_error(true);
-    ui.set_error_reason("RDP frame unavailable".into());
-    ui.set_error_detail(detail.into());
+    if active {
+        ui.set_overlay_connecting(false);
+        ui.set_overlay_error(true);
+        ui.set_error_reason("RDP frame unavailable".into());
+        ui.set_error_detail(detail.into());
+    }
     if matched_challenge {
         clear_challenge(ui, shared);
     }
@@ -1314,9 +1801,12 @@ fn submit_viewport(
     offset: u32,
     force: bool,
 ) {
+    if close_pending(shared, key) {
+        return;
+    }
     let should_submit = {
         let mut state = shared.borrow_mut();
-        let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
+        let Some(view) = state.sessions.view_mut(key) else {
             return;
         };
         if view.requested_viewport == offset && !force {
@@ -1360,10 +1850,17 @@ pub(super) fn handle_completion(
                 id: session.id,
                 generation: session.generation,
             };
+            let initial_status = shared
+                .borrow_mut()
+                .sessions
+                .early_status
+                .remove(&key)
+                .unwrap_or(session.status);
+            let pending_challenge = shared.borrow_mut().sessions.pending_challenges.remove(&key);
             let view = SessionView {
                 key,
                 kind: session.kind,
-                status: status_text(session.status).to_owned(),
+                status: status_text(initial_status).to_owned(),
                 renderer,
                 size: INITIAL_SIZE,
                 target_pixels: (0, 0),
@@ -1375,22 +1872,37 @@ pub(super) fn handle_completion(
                 last_accepted_resize_request: None,
                 surface_valid: false,
             };
-            shared.borrow_mut().sessions.current = Some(view);
-            ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
+            let used_ids: HashSet<_> = ui.get_tabs().iter().map(|row| row.id).collect();
+            let (tab_index, tab_id) = {
+                let mut state = shared.borrow_mut();
+                if let Some(current) = state.sessions.current.replace(view) {
+                    state.sessions.background.insert(current.key, current);
+                }
+                state.sessions.tab_order.push(key);
+                let tab_index = state.sessions.tab_order.len() - 1;
+                (tab_index, state.sessions.allocate_tab_row_id(&used_ids))
+            };
+            let mut rows: Vec<_> = ui.get_tabs().iter().collect();
+            rows.push(TabItem {
                 title: title.clone(),
-                id: TAB_ROW_ID,
-                status: status_text(session.status).into(),
+                id: tab_id,
+                status: status_text(initial_status).into(),
+                image: Image::default(),
                 pane_count: 1,
                 is_home: false,
                 can_duplicate: false,
-            }]))));
-            ui.set_active_tab(0);
+            });
+            ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+            ui.set_active_tab(tab_index as i32);
             ui.set_session_identity(title);
-            ui.set_session_status(status_text(session.status).into());
+            ui.set_session_status(status_text(initial_status).into());
             ui.set_overlay_connecting(
-                session.status == cm_core::application::ApplicationSessionStatus::Connecting,
+                initial_status == cm_core::application::ApplicationSessionStatus::Connecting,
             );
-            ui.set_overlay_error(false);
+            ui.set_overlay_error(matches!(
+                initial_status,
+                cm_core::application::ApplicationSessionStatus::Failed(_)
+            ));
             ui.set_launchpad_open(false);
             ui.set_frame(Image::default());
             ui.set_rdp_frame(Image::default());
@@ -1398,6 +1910,35 @@ pub(super) fn handle_completion(
             ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
             ui.invoke_focus_active_session();
             refresh_session_actions(ui, shared);
+            if session.kind != ConnectionKind::Rdp {
+                // A service can publish the first full grid before its open
+                // completion is dequeued. We deliberately do not retain an
+                // early frame; request a fresh full snapshot after exact-key
+                // attachment instead.
+                submit_viewport(ui, shared, key, 0, true);
+            }
+            if let Some(challenge) = pending_challenge
+                && LocalInstant::now() < challenge.deadline
+            {
+                present_challenge_state(ui, shared, challenge);
+            }
+            if let cm_core::application::ApplicationSessionStatus::Failed(reason) = initial_status {
+                fail_session(ui, shared, key, &session_failure_detail(reason));
+            }
+            let mut state = shared.borrow_mut();
+            if !state
+                .sessions
+                .pending
+                .values()
+                .any(|action| matches!(action, SessionAction::Open { .. }))
+            {
+                let live: HashSet<_> = state.sessions.tab_order.iter().copied().collect();
+                state
+                    .sessions
+                    .pending_challenges
+                    .retain(|key, _| live.contains(key));
+                state.sessions.early_status.clear();
+            }
         }
         (SessionAction::Open { .. }, Ok(AppResult::SessionOpened(session))) => {
             submit_session(
@@ -1425,23 +1966,58 @@ pub(super) fn handle_completion(
             );
         }
         (SessionAction::Open { .. }, Err(error)) => {
-            ui.set_overlay_connecting(false);
-            ui.set_overlay_error(true);
-            ui.set_session_status("error".into());
-            ui.set_error_reason("Session could not be opened".into());
-            ui.set_error_detail(format!("{error:?}").into());
+            let another_open_pending = shared
+                .borrow()
+                .sessions
+                .pending
+                .values()
+                .any(|action| matches!(action, SessionAction::Open { .. }));
+            if !another_open_pending {
+                let mut state = shared.borrow_mut();
+                state.sessions.pending_challenges.clear();
+                state.sessions.early_status.clear();
+            }
+            if current_key(shared).is_none() && !another_open_pending {
+                ui.set_overlay_connecting(false);
+                ui.set_overlay_error(true);
+                ui.set_session_status("error".into());
+                ui.set_error_reason("Session could not be opened".into());
+                ui.set_error_detail(format!("{error:?}").into());
+            } else {
+                super::push_toast(
+                    ui,
+                    shared,
+                    &format!("Session could not be opened: {error:?}"),
+                );
+            }
         }
         (SessionAction::Close(key), Ok(AppResult::SessionClosed))
-            if current_key(shared) == Some(key) =>
+            if shared.borrow().sessions.view(key).is_some() =>
         {
-            clear_session(ui, shared);
+            super::browser_clipboard::retire(
+                ui,
+                shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: key.id,
+                    generation: key.generation,
+                },
+            );
+            close_session_view(ui, shared, key);
         }
         (SessionAction::Close(key), Err(AppError::StaleSession))
-            if current_key(shared) == Some(key) =>
+            if shared.borrow().sessions.view(key).is_some() =>
         {
-            clear_session(ui, shared);
+            super::browser_clipboard::retire(
+                ui,
+                shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: key.id,
+                    generation: key.generation,
+                },
+            );
+            close_session_view(ui, shared, key);
         }
-        (SessionAction::Close(key), other) if current_key(shared) == Some(key) => {
+        (SessionAction::Close(key), other) if shared.borrow().sessions.view(key).is_some() => {
             super::push_toast(
                 ui,
                 shared,
@@ -1450,7 +2026,7 @@ pub(super) fn handle_completion(
             refresh_session_actions(ui, shared);
         }
         (SessionAction::Respond(key, challenge_id), Ok(AppResult::ChallengeResponded)) => {
-            if current_key(shared) == Some(key)
+            if shared.borrow().sessions.view(key).is_some()
                 && shared
                     .borrow()
                     .sessions
@@ -1464,9 +2040,9 @@ pub(super) fn handle_completion(
         (SessionAction::Input(key), Err(AppError::StaleSession))
         | (SessionAction::Resize(key, _), Err(AppError::StaleSession))
         | (SessionAction::Viewport(key, _), Err(AppError::StaleSession))
-            if current_key(shared) == Some(key) =>
+            if shared.borrow().sessions.view(key).is_some() =>
         {
-            clear_session(ui, shared);
+            close_session_view(ui, shared, key);
             super::push_toast(
                 ui,
                 shared,
@@ -1474,26 +2050,15 @@ pub(super) fn handle_completion(
             );
         }
         (SessionAction::Resize(key, size), Ok(AppResult::SessionResized { cols, rows }))
-            if current_key(shared) == Some(key)
+            if shared.borrow().sessions.view(key).is_some()
                 && *cols == size.cols
                 && *rows == size.rows
-                && shared
-                    .borrow()
-                    .sessions
-                    .current
-                    .as_ref()
-                    .is_some_and(|view| {
-                        view.last_accepted_resize_request
-                            .is_none_or(|accepted| request > accepted)
-                    }) =>
+                && shared.borrow().sessions.view(key).is_some_and(|view| {
+                    view.last_accepted_resize_request
+                        .is_none_or(|accepted| request > accepted)
+                }) =>
         {
-            if let Some(view) = shared
-                .borrow_mut()
-                .sessions
-                .current
-                .as_mut()
-                .filter(|view| view.key == key)
-            {
+            if let Some(view) = shared.borrow_mut().sessions.view_mut(key) {
                 view.size = TerminalSize {
                     cols: *cols,
                     rows: *rows,
@@ -1502,19 +2067,18 @@ pub(super) fn handle_completion(
             }
         }
         (SessionAction::Viewport(key, offset), Ok(AppResult::ViewportSet))
-            if current_key(shared) == Some(key)
+            if shared.borrow().sessions.view(key).is_some()
                 && shared
                     .borrow()
                     .sessions
-                    .current
-                    .as_ref()
+                    .view(key)
                     .is_some_and(|v| v.requested_viewport == offset) => {}
         (SessionAction::Input(key), Ok(AppResult::SessionInputAccepted { .. }))
-            if current_key(shared) == Some(key) => {}
+            if shared.borrow().sessions.view(key).is_some() => {}
         (SessionAction::Resize(key, _), Ok(AppResult::SessionResized { .. }))
         | (SessionAction::Viewport(key, _), Ok(AppResult::ViewportSet))
         | (SessionAction::Input(key), Ok(AppResult::SessionInputAccepted { .. }))
-            if current_key(shared) == Some(key) => {}
+            if shared.borrow().sessions.view(key).is_some() => {}
         (_, Err(error)) => {
             super::push_toast(ui, shared, &format!("Session request failed: {error:?}"))
         }
@@ -1539,26 +2103,63 @@ pub(super) fn handle_notification(
                 generation: *session_generation,
             };
             if let cm_core::application::ApplicationSessionStatus::Failed(reason) = status {
-                fail_session(ui, shared, key, &session_failure_detail(*reason));
+                if shared.borrow().sessions.view(key).is_some() {
+                    fail_session(ui, shared, key, &session_failure_detail(*reason));
+                } else if shared
+                    .borrow()
+                    .sessions
+                    .pending
+                    .values()
+                    .any(|a| matches!(a, SessionAction::Open { .. }))
+                {
+                    let mut state = shared.borrow_mut();
+                    if state.sessions.early_status.len() < 8
+                        || state.sessions.early_status.contains_key(&key)
+                    {
+                        state.sessions.early_status.insert(key, *status);
+                    }
+                }
                 return true;
             }
             let mut state = shared.borrow_mut();
-            let Some(view) = state.sessions.current.as_mut().filter(|v| v.key == key) else {
+            let active = state
+                .sessions
+                .current
+                .as_ref()
+                .is_some_and(|view| view.key == key);
+            let Some(view) = state.sessions.view_mut(key) else {
+                if state
+                    .sessions
+                    .pending
+                    .values()
+                    .any(|a| matches!(a, SessionAction::Open { .. }))
+                    && (state.sessions.early_status.len() < 8
+                        || state.sessions.early_status.contains_key(&key))
+                {
+                    state.sessions.early_status.insert(key, *status);
+                }
                 return true;
             };
             if view.status == "error" {
                 return true;
             }
             view.status = status_text(*status).to_owned();
-            if let Some(model) = ui.get_tabs().row_data(0) {
+            let index = state
+                .sessions
+                .tab_order
+                .iter()
+                .position(|candidate| *candidate == key);
+            if let Some(model) = index.and_then(|index| ui.get_tabs().row_data(index)) {
                 let mut row = model;
                 row.status = status_text(*status).into();
-                ui.get_tabs().set_row_data(0, row);
+                ui.get_tabs().set_row_data(index.unwrap(), row);
             }
-            ui.set_session_status(status_text(*status).into());
-            ui.set_overlay_connecting(
-                *status == cm_core::application::ApplicationSessionStatus::Connecting,
-            );
+            if active {
+                ui.set_session_status(status_text(*status).into());
+                ui.set_overlay_connecting(
+                    *status == cm_core::application::ApplicationSessionStatus::Connecting,
+                );
+            }
             drop(state);
             refresh_session_actions(ui, shared);
             true
@@ -1606,17 +2207,30 @@ pub(super) fn handle_notification(
                 id: challenge.session_id,
                 generation: challenge.session_generation,
             };
-            if current_key(shared) != Some(key)
-                || shared
-                    .borrow()
-                    .sessions
-                    .current
-                    .as_ref()
-                    .is_some_and(|view| view.status == "error")
-            {
+            let (live, opening, room) = {
+                let state = shared.borrow();
+                (
+                    state
+                        .sessions
+                        .view(key)
+                        .is_some_and(|view| view.status != "error"),
+                    state
+                        .sessions
+                        .pending
+                        .values()
+                        .any(|action| matches!(action, SessionAction::Open { .. })),
+                    state.sessions.pending_challenges.contains_key(&key)
+                        || state.sessions.pending_challenges.len() < 8,
+                )
+            };
+            if !(live || opening && room) {
                 return true;
             }
-            show_challenge(ui, shared, challenge);
+            if live && current_key(shared) == Some(key) {
+                show_challenge(ui, shared, challenge);
+            } else {
+                store_pending_challenge(shared, key, challenge);
+            }
             true
         }
         AppNotification::ChallengeCancelled {
@@ -1628,15 +2242,7 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            if shared
-                .borrow()
-                .sessions
-                .challenge
-                .as_ref()
-                .is_some_and(|c| c.session == key && c.id == *challenge_id)
-            {
-                clear_challenge(ui, shared);
-            }
+            clear_challenge_for(ui, shared, key, *challenge_id);
             true
         }
         AppNotification::SessionFailed {
@@ -1648,7 +2254,25 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
-            fail_session(ui, shared, key, &session_failure_detail(*reason));
+            if shared.borrow().sessions.view(key).is_some() {
+                fail_session(ui, shared, key, &session_failure_detail(*reason));
+            } else if shared
+                .borrow()
+                .sessions
+                .pending
+                .values()
+                .any(|a| matches!(a, SessionAction::Open { .. }))
+            {
+                let mut state = shared.borrow_mut();
+                if state.sessions.early_status.len() < 8
+                    || state.sessions.early_status.contains_key(&key)
+                {
+                    state.sessions.early_status.insert(
+                        key,
+                        cm_core::application::ApplicationSessionStatus::Failed(*reason),
+                    );
+                }
+            }
             true
         }
         _ => false,
@@ -1656,33 +2280,44 @@ pub(super) fn handle_notification(
 }
 
 fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail: &str) {
-    let matched = {
+    let (matched, active, index) = {
         let mut state = shared.borrow_mut();
-        let Some(view) = state
+        let active = state
             .sessions
             .current
-            .as_mut()
-            .filter(|view| view.key == key)
-        else {
+            .as_ref()
+            .is_some_and(|view| view.key == key);
+        let index = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|candidate| *candidate == key);
+        let Some(view) = state.sessions.view_mut(key) else {
             return;
         };
         view.status = "error".to_owned();
-        state
+        let matched = state
             .sessions
             .challenge
             .as_ref()
-            .is_some_and(|challenge| challenge.session == key)
+            .is_some_and(|challenge| challenge.session == key);
+        state.sessions.pending_challenges.remove(&key);
+        (matched, active, index)
     };
-    if let Some(mut tab) = ui.get_tabs().row_data(0) {
+    if let Some(mut tab) = index.and_then(|index| ui.get_tabs().row_data(index)) {
         tab.status = "error".into();
-        ui.get_tabs().set_row_data(0, tab);
+        ui.get_tabs().set_row_data(index.unwrap(), tab);
     }
-    ui.set_session_status("error".into());
+    if active {
+        ui.set_session_status("error".into());
+    }
     retire_surface(ui, shared, key);
-    ui.set_overlay_connecting(false);
-    ui.set_overlay_error(true);
-    ui.set_error_reason("Session failed".into());
-    ui.set_error_detail(detail.into());
+    if active {
+        ui.set_overlay_connecting(false);
+        ui.set_overlay_error(true);
+        ui.set_error_reason("Session failed".into());
+        ui.set_error_detail(detail.into());
+    }
     if matched {
         clear_challenge(ui, shared);
     }
@@ -1694,7 +2329,6 @@ fn show_challenge(
     shared: &SharedUiState,
     dto: &cm_core::application::ChallengeDto,
 ) {
-    clear_challenge(ui, shared);
     if dto.remaining_ms == 0 || dto.remaining_ms > cm_core::application::MAX_CHALLENGE_TTL_MS {
         return;
     }
@@ -1711,16 +2345,30 @@ fn show_challenge(
             return;
         }
     };
-    shared.borrow_mut().sessions.challenge = Some(ChallengeState {
+    let key = SessionKey {
+        id: dto.session_id,
+        generation: dto.session_generation,
+    };
+    let state = ChallengeState {
         id: dto.challenge_id,
-        session: SessionKey {
-            id: dto.session_id,
-            generation: dto.session_generation,
-        },
+        session: key,
         deadline: LocalInstant::now() + LocalDuration::from_millis(u64::from(dto.remaining_ms)),
         kind: ui_kind,
         response_submitted: false,
-    });
+        dto: dto.clone(),
+        draft: Vec::new(),
+    };
+    if current_key(shared) != Some(key) {
+        store_pending_challenge(shared, key, dto);
+        return;
+    }
+    present_challenge_state(ui, shared, state);
+}
+
+fn present_challenge_state(ui: &AppWindow, shared: &SharedUiState, state: ChallengeState) {
+    let dto = state.dto.clone();
+    shared.borrow_mut().sessions.challenge = Some(state);
+    clear_challenge_ui(ui);
     match &dto.kind {
         ChallengeKind::SshHost {
             host,
@@ -1739,10 +2387,19 @@ fn show_challenge(
             ui.set_kbd_instructions(SharedString::default());
             let rows = prompts
                 .iter()
-                .map(|text| KbdPromptRow {
+                .enumerate()
+                .map(|(index, text)| KbdPromptRow {
                     text: text.clone().into(),
                     echo: false,
-                    value: SharedString::default(),
+                    value: shared
+                        .borrow()
+                        .sessions
+                        .challenge
+                        .as_ref()
+                        .and_then(|challenge| challenge.draft.get(index))
+                        .and_then(|secret| std::str::from_utf8(secret.expose()).ok())
+                        .unwrap_or_default()
+                        .into(),
                 })
                 .collect::<Vec<_>>();
             ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::from(rows))));
@@ -1897,6 +2554,7 @@ fn respond_challenge(
             return;
         }
         challenge.response_submitted = true;
+        challenge.draft.clear();
         (challenge.session, challenge.id)
     };
     let (key, challenge_id) = challenge;
@@ -1941,6 +2599,22 @@ fn challenge_live(ui: &AppWindow, shared: &SharedUiState) -> bool {
 }
 
 pub(super) fn expire_challenge(ui: &AppWindow, shared: &SharedUiState) {
+    let expired_keys: Vec<_> = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .pending_challenges
+            .iter()
+            .filter_map(|(key, challenge)| {
+                (LocalInstant::now() >= challenge.deadline).then_some(*key)
+            })
+            .collect()
+    };
+    let mut state = shared.borrow_mut();
+    for key in expired_keys {
+        state.sessions.pending_challenges.remove(&key);
+    }
+    drop(state);
     let expired = shared
         .borrow()
         .sessions
@@ -1954,6 +2628,31 @@ pub(super) fn expire_challenge(ui: &AppWindow, shared: &SharedUiState) {
 
 fn clear_challenge(ui: &AppWindow, shared: &SharedUiState) {
     shared.borrow_mut().sessions.challenge = None;
+    clear_challenge_ui(ui);
+}
+
+fn clear_challenge_for(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, id: ChallengeId) {
+    let mut state = shared.borrow_mut();
+    if state
+        .sessions
+        .challenge
+        .as_ref()
+        .is_some_and(|c| c.session == key && c.id == id)
+    {
+        state.sessions.challenge = None;
+        drop(state);
+        clear_challenge_ui(ui);
+    } else if state
+        .sessions
+        .pending_challenges
+        .get(&key)
+        .is_some_and(|c| c.id == id)
+    {
+        state.sessions.pending_challenges.remove(&key);
+    }
+}
+
+fn clear_challenge_ui(ui: &AppWindow) {
     ui.set_host_key_open(false);
     ui.set_kbd_open(false);
     ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::<KbdPromptRow>::default())));
@@ -1969,29 +2668,49 @@ fn clear_challenge(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_cert_dialog_stored_fp(SharedString::default());
 }
 
-fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
-    if let Some(key) = current_key(shared) {
-        retire_surface(ui, shared, key);
-    } else {
-        ui.set_frame(Image::default());
+fn store_pending_challenge(
+    shared: &SharedUiState,
+    key: SessionKey,
+    dto: &cm_core::application::ChallengeDto,
+) {
+    if dto.remaining_ms == 0 || dto.remaining_ms > cm_core::application::MAX_CHALLENGE_TTL_MS {
+        return;
     }
+    let kind = match &dto.kind {
+        ChallengeKind::SshHost { .. } => ChallengeUiKind::SshHost,
+        ChallengeKind::RdpCertificate { .. } => ChallengeUiKind::RdpCertificate,
+        ChallengeKind::KeyboardInteractive(_) => ChallengeUiKind::KeyboardInteractive,
+        _ => return,
+    };
     let mut state = shared.borrow_mut();
-    state.sessions.current = None;
-    state.sessions.challenge = None;
-    drop(state);
-    clear_challenge(ui, shared);
-    ui.set_tabs(ModelRc::from(Rc::new(VecModel::<TabItem>::default())));
-    ui.set_pane_cells(ModelRc::from(Rc::new(
-        VecModel::<crate::PaneCell>::default(),
-    )));
-    ui.set_overlay_connecting(false);
-    ui.set_overlay_error(false);
-    ui.set_launchpad_open(true);
-    ui.set_session_status("disconnected".into());
-    ui.set_session_identity(SharedString::default());
-    ui.set_rdp_session_id(SharedString::default());
-    ui.set_rdp_session_generation(SharedString::default());
-    refresh_session_actions(ui, shared);
+    if !state.sessions.pending_challenges.contains_key(&key)
+        && state.sessions.pending_challenges.len() >= 8
+    {
+        return;
+    }
+    state.sessions.pending_challenges.insert(
+        key,
+        ChallengeState {
+            id: dto.challenge_id,
+            session: key,
+            deadline: LocalInstant::now() + LocalDuration::from_millis(u64::from(dto.remaining_ms)),
+            kind,
+            response_submitted: false,
+            dto: dto.clone(),
+            draft: Vec::new(),
+        },
+    );
+}
+
+fn activate_pending_challenge(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    let challenge = shared.borrow_mut().sessions.pending_challenges.remove(&key);
+    if let Some(challenge) = challenge {
+        if LocalInstant::now() < challenge.deadline {
+            present_challenge_state(ui, shared, challenge);
+        }
+    } else {
+        clear_challenge(ui, shared);
+    }
 }
 
 fn set_rdp_surface_key(ui: &AppWindow, key: SessionKey) {
@@ -2100,6 +2819,62 @@ mod tests {
         }
     }
 
+    fn install_test_view(shared: &SharedUiState, view: SessionView) {
+        let key = view.key;
+        let mut state = shared.borrow_mut();
+        state.sessions.current = Some(view);
+        state.sessions.tab_order.push(key);
+    }
+
+    fn test_bootstrap_limits(
+        max_sessions: u8,
+        max_rdp_sessions: u8,
+    ) -> cm_core::application::BootstrapDto {
+        use cm_core::application::{
+            ApplicationControl, BundledFont, Capability, GatewayPreferences,
+        };
+        use cm_core::{AccentColor, Density, TerminalTheme, ThemeMode};
+        cm_core::application::BootstrapDto {
+            workspace_revision: cm_core::application::WorkspaceRevision(1),
+            control: ApplicationControl::ControlledByThisApplication,
+            capabilities: vec![Capability::Rdp],
+            workspace: cm_core::application::WorkspaceDto {
+                revision: cm_core::application::WorkspaceRevision(1),
+                connections: vec![],
+                groups: vec![],
+                credentials: vec![],
+                credential_folders: vec![],
+            },
+            preferences: GatewayPreferences {
+                theme: ThemeMode::Dark,
+                accent_color: AccentColor::Blue,
+                density: Density::Compact,
+                terminal_theme: TerminalTheme::Dark,
+                bundled_font: BundledFont::JetBrainsMonoNerdFontMono,
+                font_size: 14,
+                scrollback_limit: 10_000,
+                always_show_scrollbar: false,
+                plain_copy_paste_shortcuts: false,
+                copy_on_select: false,
+                confirm_close_active_tab: true,
+            },
+            sessions: vec![],
+            limits: cm_core::application::EffectiveLimits {
+                max_sessions,
+                max_rdp_sessions,
+                max_rdp_width: 1920,
+                max_rdp_height: 1080,
+                max_rdp_aggregate_pixels: 4_000_000,
+                max_terminal_cols: 512,
+                max_terminal_rows: 256,
+                max_terminal_history_bytes: 4_000_000,
+                max_import_bytes: 1_000_000,
+                max_clipboard_bytes: 1_000_000,
+                max_secret_bytes: 64_000,
+            },
+        }
+    }
+
     fn rdp_test_ui(
         observer: Rc<RecordingRdpPresentationObserver>,
     ) -> (AppWindow, Rc<TestApplication>, SharedUiState) {
@@ -2199,6 +2974,287 @@ mod tests {
         }));
         assert!(handle_completion(ui, shared, request, &opened));
         SessionKey { id, generation }
+    }
+
+    fn open_test_ssh_session(
+        ui: &AppWindow,
+        app: &TestApplication,
+        shared: &SharedUiState,
+        id: SessionId,
+        generation: u64,
+    ) -> SessionKey {
+        let connection = cm_core::Connection::new(
+            ConnectionId::new(421),
+            None,
+            "Qualification SSH".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings {
+                host: "127.0.0.1".into(),
+                port: 22,
+                username: "tester".into(),
+                auth_method: cm_core::SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            revision: cm_core::application::WorkspaceRevision(1),
+            connections: vec![connection],
+            groups: vec![],
+            credentials: vec![],
+            credential_folders: vec![],
+        });
+        ui.set_connections(ModelRc::from(Rc::new(VecModel::from(vec![
+            crate::ConnRow {
+                id: "421".into(),
+                label: "Qualification SSH".into(),
+                host: "tester@127.0.0.1:22".into(),
+                kind: "SSH".into(),
+                status: "".into(),
+                is_group: false,
+                expanded: false,
+                selected: false,
+                depth: 0,
+            },
+        ]))));
+        ui.invoke_row_activated(0);
+        let (request, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("SSH row submits OpenSession");
+        assert!(
+            matches!(command, AppCommand::OpenSession { target: SessionTarget::Saved(id), .. } if id == ConnectionId::new(421))
+        );
+        let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+            id,
+            generation,
+            kind: ConnectionKind::Ssh,
+            status: cm_core::application::ApplicationSessionStatus::Connected,
+            rdp_resize_ready: false,
+        }));
+        assert!(handle_completion(ui, shared, request, &opened));
+        assert!(matches!(
+            app.0.borrow_mut().take_command().expect("initial SSH viewport request").1,
+            AppCommand::SetViewport { session_id, session_generation, offset: 0 }
+                if session_id == id && session_generation == generation
+        ));
+        SessionKey { id, generation }
+    }
+
+    #[test]
+    fn closing_middle_and_last_tabs_selects_the_correct_survivor() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let a = open_test_rdp_session(&ui, &app, &shared, SessionId(801), 1);
+        let b = open_test_rdp_session(&ui, &app, &shared, SessionId(802), 1);
+        let c = open_test_ssh_session(&ui, &app, &shared, SessionId(803), 1);
+        select_session_tab(&ui, &shared, 1);
+        assert_eq!(current_key(&shared), Some(b));
+
+        ui.invoke_close_tab(1);
+        let (request, command) = app.0.borrow_mut().take_command().expect("middle close");
+        assert!(
+            matches!(command, AppCommand::CloseSession { session_id, .. } if session_id == b.id)
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            request,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(current_key(&shared), Some(c));
+        assert_eq!(ui.get_active_tab(), 1);
+
+        ui.invoke_close_tab(1);
+        let (request, command) = app.0.borrow_mut().take_command().expect("last close");
+        assert!(
+            matches!(command, AppCommand::CloseSession { session_id, .. } if session_id == c.id)
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            request,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(current_key(&shared), Some(a));
+        assert_eq!(ui.get_active_tab(), 0);
+    }
+
+    #[test]
+    fn early_status_and_challenge_attach_only_to_opened_exact_generation() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        let request = app.submit(AppCommand::Bootstrap).unwrap();
+        app.0.borrow_mut().take_command();
+        shared.borrow_mut().sessions.pending.insert(
+            request,
+            SessionAction::Open {
+                title: "Early RDP".into(),
+                kind: ConnectionKind::Rdp,
+            },
+        );
+        let key = SessionKey {
+            id: SessionId(811),
+            generation: 7,
+        };
+        assert!(handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionChanged {
+                session_id: key.id,
+                session_generation: key.generation,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+            },
+        ));
+        let challenge_id = ChallengeId(812);
+        assert!(handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id,
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    remaining_ms: 20_000,
+                    kind: ChallengeKind::RdpCertificate {
+                        host: "early.example.test:3389".into(),
+                        fingerprint: "sha256:early".into(),
+                        changed: false,
+                    },
+                },
+            },
+        ));
+        assert_eq!(shared.borrow().sessions.pending_challenges.len(), 1);
+
+        let opened = Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+            id: key.id,
+            generation: key.generation,
+            kind: ConnectionKind::Rdp,
+            status: cm_core::application::ApplicationSessionStatus::Connecting,
+            rdp_resize_ready: true,
+        }));
+        assert!(handle_completion(&ui, &shared, request, &opened));
+        assert_eq!(current_key(&shared), Some(key));
+        assert_eq!(
+            shared.borrow().sessions.view(key).unwrap().status,
+            "connected"
+        );
+        assert!(ui.get_cert_dialog_open());
+        assert_eq!(
+            shared
+                .borrow()
+                .sessions
+                .challenge
+                .as_ref()
+                .map(|challenge| challenge.id),
+            Some(challenge_id),
+        );
+    }
+
+    #[test]
+    fn rejected_rdp_release_keeps_held_state_and_blocks_close() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(821), 1);
+        shared
+            .borrow_mut()
+            .sessions
+            .pressed_rdp_keys
+            .entry(key)
+            .or_default()
+            .insert((0x1e, false));
+        let capture = RdpPointerCapture {
+            key,
+            button: 1,
+            last_point: (12, 34),
+        };
+        shared.borrow_mut().sessions.rdp_pointer_capture = Some(capture);
+        while app.submit(AppCommand::Bootstrap).is_ok() {}
+
+        ui.invoke_close_tab(0);
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .pressed_rdp_keys
+                .get(&key)
+                .is_some_and(|keys| keys.contains(&(0x1e, false)))
+        );
+        assert_eq!(shared.borrow().sessions.rdp_pointer_capture, Some(capture));
+        while let Some((_, command)) = app.0.borrow_mut().take_command() {
+            assert!(
+                !matches!(command, AppCommand::CloseSession { .. }),
+                "close must wait for admitted release"
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_challenge_and_keyboard_draft_survive_tab_switches() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let a = open_test_rdp_session(&ui, &app, &shared, SessionId(831), 1);
+        let b = open_test_rdp_session(&ui, &app, &shared, SessionId(832), 1);
+        select_session_tab(&ui, &shared, 0);
+        let challenge_id = ChallengeId(833);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id,
+                    session_id: b.id,
+                    session_generation: b.generation,
+                    remaining_ms: 20_000,
+                    kind: ChallengeKind::KeyboardInteractive(vec!["Code".into()]),
+                },
+            },
+        );
+        assert!(
+            !ui.get_kbd_open(),
+            "inactive tab challenge does not steal focus"
+        );
+        select_session_tab(&ui, &shared, 1);
+        assert!(ui.get_kbd_open());
+        ui.invoke_kbd_answer_edited(0, "123456".into());
+        select_session_tab(&ui, &shared, 0);
+        select_session_tab(&ui, &shared, 1);
+        assert_eq!(
+            ui.get_kbd_prompts().row_data(0).unwrap().value.as_str(),
+            "123456"
+        );
+
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeCancelled {
+                session_id: b.id,
+                session_generation: b.generation,
+                challenge_id: ChallengeId(999),
+            },
+        );
+        assert!(
+            ui.get_kbd_open(),
+            "stale cancellation cannot clear the current prompt"
+        );
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeCancelled {
+                session_id: b.id,
+                session_generation: b.generation,
+                challenge_id,
+            },
+        );
+        assert!(!ui.get_kbd_open());
+        assert_eq!(current_key(&shared), Some(b));
+        let _ = a;
     }
 
     #[test]
@@ -2547,6 +3603,148 @@ mod tests {
             height,
             rgba,
         })
+    }
+
+    #[test]
+    fn two_sessions_publish_per_tab_route_input_and_close_independently() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer.clone());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let a = open_test_rdp_session(&ui, &app, &shared, SessionId(801), 31);
+        let budget = shared.borrow().stream_staging_budget.clone();
+        let b = open_test_rdp_session(&ui, &app, &shared, SessionId(802), 32);
+        let frame_b = rdp_frame(2, 2, vec![0x22; 16]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: b.id,
+                session_generation: b.generation,
+                frame: frame_b.clone(),
+            },
+        );
+        let frame_a = rdp_frame(2, 2, vec![0x11; 16]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: a.id,
+                session_generation: a.generation,
+                frame: frame_a.clone(),
+            },
+        );
+        let credit_a = budget.used_bytes() / 2;
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().image.size(),
+            [2, 2].into()
+        );
+        assert_eq!(
+            ui.get_tabs().row_data(1).unwrap().image.size(),
+            [2, 2].into()
+        );
+        assert_eq!(
+            observer.presented.borrow().len(),
+            2,
+            "each tab frame is published and acknowledged once"
+        );
+        assert_eq!(budget.used_bytes(), credit_a * 2);
+
+        ui.invoke_request_tab_select(0);
+        ui.invoke_rdp_key_down("a".into(), 0, 0);
+        let (_, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("active A key command");
+        assert!(
+            matches!(command, AppCommand::SessionInput { session_id, input: cm_core::SessionInput::Rdp(events), .. }
+            if session_id == a.id && events.iter().any(|event| matches!(event, RdpInputEvent::KeyDown { .. })))
+        );
+
+        ui.invoke_request_tab_select(1);
+        let (_, release) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("A key is balanced before focus changes");
+        assert!(
+            matches!(release, AppCommand::SessionInput { session_id, input: cm_core::SessionInput::Rdp(events), .. }
+            if session_id == a.id && events.iter().any(|event| matches!(event, RdpInputEvent::KeyUp { .. })))
+        );
+        ui.invoke_rdp_key_down("b".into(), 0, 0);
+        let (_, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("active B key command");
+        assert!(
+            matches!(command, AppCommand::SessionInput { session_id, .. } if session_id == b.id)
+        );
+
+        ui.invoke_close_tab(1);
+        let (_, release) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("B key is balanced before close");
+        assert!(
+            matches!(release, AppCommand::SessionInput { session_id, input: cm_core::SessionInput::Rdp(events), .. }
+            if session_id == b.id && events.iter().any(|event| matches!(event, RdpInputEvent::KeyUp { .. })))
+        );
+        let (close_id, close) = app.0.borrow_mut().take_command().expect("close B command");
+        assert!(
+            matches!(close, AppCommand::CloseSession { session_id, session_generation }
+            if session_id == b.id && session_generation == b.generation)
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_id,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        assert_eq!(shared.borrow().sessions.current.as_ref().unwrap().key, a);
+        assert_eq!(
+            budget.used_bytes(),
+            credit_a,
+            "closing B releases only B's frame credit"
+        );
+        assert_eq!(observer.retired.borrow().len(), 1);
+        assert_eq!(observer.retired.borrow()[0].session_id, b.id);
+        let stale_b = rdp_frame(2, 2, vec![0x33; 16]);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: b.id,
+                session_generation: b.generation,
+                frame: stale_b.clone(),
+            },
+        );
+        assert_eq!(
+            observer.presented.borrow().len(),
+            2,
+            "closed B cannot publish a stale frame"
+        );
+        assert_eq!(observer.retired.borrow().len(), 2);
+        assert!(Arc::ptr_eq(&observer.retired.borrow()[1].frame, &stale_b));
+        ui.invoke_rdp_key_down("c".into(), 0, 0);
+        let (_, command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("A remains usable after B closes");
+        assert!(
+            matches!(command, AppCommand::SessionInput { session_id, .. } if session_id == a.id)
+        );
+        assert_eq!(
+            observer.presented.borrow().len(),
+            2,
+            "tab selection does not duplicate frame ACKs"
+        );
     }
 
     #[test]
@@ -3199,21 +4397,24 @@ mod tests {
             id: SessionId(770),
             generation: 3,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connecting".into(),
-            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
-            latest: None,
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: INITIAL_SIZE,
-            target_pixels: (0, 0),
-            requested_viewport: 0,
-            surface_valid: false,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connecting".into(),
+                renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+                latest: None,
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: INITIAL_SIZE,
+                target_pixels: (0, 0),
+                requested_viewport: 0,
+                surface_valid: false,
+            },
+        );
 
         let rejected_surface = snapshot("too large for budget");
         handle_notification(
@@ -3266,21 +4467,24 @@ mod tests {
             id: SessionId(772),
             generation: 5,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connecting".into(),
-            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
-            latest: None,
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: INITIAL_SIZE,
-            target_pixels: (0, 0),
-            requested_viewport: 0,
-            surface_valid: false,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connecting".into(),
+                renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+                latest: None,
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: INITIAL_SIZE,
+                target_pixels: (0, 0),
+                requested_viewport: 0,
+                surface_valid: false,
+            },
+        );
         let mut oversized = (*snapshot("wide")).clone();
         oversized.size.cols = MAX_TERMINAL_COLS + 1;
         handle_notification(
@@ -3333,21 +4537,24 @@ mod tests {
             id: SessionId(771),
             generation: 4,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connected".into(),
-            renderer,
-            latest: Some(source.clone()),
-            frame: Some(old_frame),
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: source.size,
-            target_pixels: old_target,
-            requested_viewport: 0,
-            surface_valid: true,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connected".into(),
+                renderer,
+                latest: Some(source.clone()),
+                frame: Some(old_frame),
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: source.size,
+                target_pixels: old_target,
+                requested_viewport: 0,
+                surface_valid: true,
+            },
+        );
         ui.set_frame(old_image);
         assert_eq!(budget.used_bytes(), old_charge);
 
@@ -3395,21 +4602,24 @@ mod tests {
         };
         let renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
         let accepted_pixels = checked_natural_pixel_size(&renderer, source.size).unwrap();
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connected".into(),
-            renderer,
-            latest: Some(source.clone()),
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: source.size,
-            target_pixels: accepted_pixels,
-            requested_viewport: 0,
-            surface_valid: true,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connected".into(),
+                renderer,
+                latest: Some(source.clone()),
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: source.size,
+                target_pixels: accepted_pixels,
+                requested_viewport: 0,
+                surface_valid: true,
+            },
+        );
 
         let first_grid = {
             ui.invoke_surface_resized(640.0, 480.0);
@@ -3586,23 +4796,26 @@ mod tests {
             id: SessionId(501),
             generation: 9,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            // A complete surface may arrive while the lifecycle event is
-            // still Connecting; it is presentable and must release its ACK.
-            status: "connecting".into(),
-            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
-            latest: None,
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: INITIAL_SIZE,
-            target_pixels: (0, 0),
-            requested_viewport: 0,
-            surface_valid: false,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                // A complete surface may arrive while the lifecycle event is
+                // still Connecting; it is presentable and must release its ACK.
+                status: "connecting".into(),
+                renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+                latest: None,
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: INITIAL_SIZE,
+                target_pixels: (0, 0),
+                requested_viewport: 0,
+                surface_valid: false,
+            },
+        );
 
         let first = snapshot("A");
         handle_notification(
@@ -3751,25 +4964,29 @@ mod tests {
             id: SessionId(500),
             generation: 8,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connected".into(),
-            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
-            latest: None,
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: INITIAL_SIZE,
-            target_pixels: (0, 0),
-            requested_viewport: 0,
-            surface_valid: false,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connected".into(),
+                renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+                latest: None,
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: INITIAL_SIZE,
+                target_pixels: (0, 0),
+                requested_viewport: 0,
+                surface_valid: false,
+            },
+        );
         ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
             title: "Failure test".into(),
-            id: TAB_ROW_ID,
+            id: 1,
             status: "connected".into(),
+            image: Image::default(),
             pane_count: 1,
             is_home: false,
             can_duplicate: false,
@@ -3969,6 +5186,18 @@ mod tests {
             rdp_resize_ready: false,
         }));
         assert!(handle_completion(&ui, &shared, open_request, &opened));
+        assert!(matches!(
+            app.0
+                .borrow_mut()
+                .take_command()
+                .expect("fresh terminal snapshot request")
+                .1,
+            AppCommand::SetViewport {
+                session_id: SessionId(71),
+                session_generation: 4,
+                offset: 0
+            }
+        ));
         let surface = snapshot("ready");
         handle_notification(
             &ui,
@@ -4136,8 +5365,9 @@ mod tests {
         wire(&ui, &shared);
         ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
             title: "Current session".into(),
-            id: TAB_ROW_ID,
+            id: 1,
             status: "connected".into(),
+            image: Image::default(),
             pane_count: 1,
             is_home: false,
             can_duplicate: false,
@@ -4148,21 +5378,24 @@ mod tests {
             id: SessionId(u64::MAX),
             generation: 7,
         };
-        shared.borrow_mut().sessions.current = Some(SessionView {
-            key,
-            kind: ConnectionKind::Ssh,
-            status: "connected".into(),
-            renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
-            latest: None,
-            frame: None,
-            rdp_frame: None,
-            latest_resize_request: None,
-            last_accepted_resize_request: None,
-            size: INITIAL_SIZE,
-            target_pixels: (0, 0),
-            requested_viewport: 0,
-            surface_valid: false,
-        });
+        install_test_view(
+            &shared,
+            SessionView {
+                key,
+                kind: ConnectionKind::Ssh,
+                status: "connected".into(),
+                renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
+                latest: None,
+                frame: None,
+                rdp_frame: None,
+                latest_resize_request: None,
+                last_accepted_resize_request: None,
+                size: INITIAL_SIZE,
+                target_pixels: (0, 0),
+                requested_viewport: 0,
+                surface_valid: false,
+            },
+        );
 
         let first = snapshot("A");
         handle_notification(

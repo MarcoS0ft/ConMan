@@ -19,6 +19,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Independent browser session tabs, with background frame updates, per-session
+  authentication prompts, and exact session routing for input and closure.
 - Read-only browser staging usage and peak counters, plus gateway summaries
   after completed native session retirement and stream-binding cleanup.
   These expose allocation credits and teardown evidence separately from RSS.

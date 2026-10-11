@@ -728,3 +728,18 @@ bindings. Its scalar fields are cumulative retirement total, session/terminal/RD
 binding counts, and native staging used/peak/limit. A session-close reply is not
 native retirement proof. Summaries contain no session identities or payloads.
 The measurements supplement independent live workload, RSS and visual review.
+
+
+## Multi-session presentation
+
+The browser UI keeps one active input surface and independent session tabs,
+within the advertised eight-session/two-RDP limits. Each tab retains its latest
+rendered image and exact session generation. Input, resize and clipboard actions
+route to the selected session; authentication decisions and drafts remain bound
+to their own sessions. Closing a tab retires only its image credits and session.
+
+A background frame ACK means the complete decoded image was published into that
+tab's UI model and is ready for selection. It does not establish that the image
+was visible on the active canvas or scanned out by the GPU. Selecting the cached
+image does not ACK the same frame twice. Live visual qualification must select
+each tested tab and review its foreground screenshots separately.

@@ -358,6 +358,7 @@ pub(super) fn push_tab(
         title: SharedString::from(title),
         id: num as i32,
         status: SharedString::from(initial_status),
+        image: slint::Image::default(),
         pane_count: 1,
         // #3: mirrors this exact tab's own `is_empty` - the Home tab
         // (and only the Home tab) is pushed with `is_empty: true`.

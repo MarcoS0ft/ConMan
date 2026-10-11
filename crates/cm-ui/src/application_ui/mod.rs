@@ -26,8 +26,10 @@ const MAX_ACCEPTED: usize = 64;
 type PreferencesObserver = Rc<dyn Fn(&GatewayPreferences)>;
 
 /// Receives a terminal snapshot after the complete local image is published
-/// to the Slint window. This acknowledges UI publication only; it says
-/// nothing about GPU scanout or physical display.
+/// to the Slint window, including its bounded per-session TabItem image when
+/// that session is inactive. This acknowledges model publication and
+/// readiness for selection only; it says nothing about GPU scanout, physical
+/// display, or user visibility.
 pub trait TerminalPresentationObserver {
     fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>);
 
@@ -37,9 +39,11 @@ pub trait TerminalPresentationObserver {
     fn retired(&self, session_id: SessionId, generation: u64, snapshot: Arc<GridSnapshot>);
 }
 
-/// Receives an RDP frame after the complete decoded image is assigned to the
-/// Slint window. This acknowledges UI publication only; it says nothing about
-/// GPU scanout or physical display.
+/// Receives an RDP frame after the complete decoded image is published to the
+/// Slint window, including its bounded per-session TabItem image when that
+/// session is inactive. This acknowledges model publication and readiness for
+/// selection only; it says nothing about GPU scanout, physical display, or
+/// user visibility.
 pub trait RdpPresentationObserver {
     fn presented(&self, session_id: SessionId, generation: u64, frame: &Arc<FrameUpdate>);
 
