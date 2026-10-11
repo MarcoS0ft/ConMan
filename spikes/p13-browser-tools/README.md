@@ -632,13 +632,39 @@ rejection and measures actual accepts on the original endpoint while probing
 a same-port loopback redirect canary. Both listeners remain open through the
 bounded post-failure window. Run the two tests with
 `cargo test -p cm-session --lib rdp::tests::rdp_redirect_peer::`.
+
+An opt-in standalone loopback peer is available through
+`cargo run -p cm-session --features rdp-redirect-test-peer --example rdp-redirect-peer`.
+Its bounded READY record names the initial and monitored redirect endpoints on
+one ephemeral port. After activation and decoded mouse input, it sends the
+scripted redirect and monitors both endpoints until exactly
+`{"command":"STOP"}` plus a newline and stdin EOF. RESULT reports total accepts
+and joined-task flags; success requires one initial connection, zero redials and
+zero redirect-destination connections. The feature is excluded from default
+production builds.
+
+`browser-rdp-redirect-e2e.mjs` qualifies the browser side against that exact
+loopback endpoint. Supply `--rdp-connection-id`, `--rdp-credential-id` and the peer's
+`--rdp-port` along with the gateway URL, a fresh output directory, trusted action
+file and HTTPS certificate. It checks the saved profile endpoint before opening,
+requires Connected, an accepted trusted pointer move, then the exact session's
+failed/setup transition. It captures `redirect-rejected.png` before GUI closure.
+Its outcome is `RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_AND_PEER_REVIEW`; the
+coordinator must review the screenshot, actual peer accept totals/join flags and
+native gateway retirement. The fixture tests one Enhanced Server Redirection
+payload, not every redirection variant.
 This is native approved-address/fail-closed protocol proof; it does not enable
 redirect support or establish browser presentation, soak or multi-session proof.
 
 ## Mixed RDP/SSH ACK fault qualification
 
-`browser-stream-fairness-e2e.mjs` opens exact saved RDP and SSH profiles through
-trusted browser input. It holds one correlated RDP frame ACK for three seconds
+`browser-stream-fairness-e2e.mjs` requires `--scenario normal|ack-hold` and opens
+exact saved RDP and SSH profiles through trusted browser input. The `normal`
+scenario installs no fault hook. It requires one designated accepted RDP key, a
+fresh complete frame and its ordinary ACK, fresh SSH marker output and ACK on the
+same socket, and exact GUI closure of both sessions. Normal evidence is labeled
+`NORMAL_MIXED_MODE`; native actor retirement remains a separate wrapper check.
+The `ack-hold` scenario uses the following fault-injection flow. It holds one correlated RDP frame ACK for three seconds
 while requiring trusted SSH marker input, rendered output and its presentation
 ACK on the same gateway socket. The bounded transport wrapper copies binary
 records and adjusts their global record sequence while the ACK is held; it
@@ -686,7 +712,9 @@ and arms each exact frame before application handlers can send its ACK; the
 driver independently validates completed frames and retry timing. Bounded transfer
 bindings retain each exact frame tuple; retries must be advancing keyframes with
 matching session generations. Failure evidence records fixed hook-error labels and
-bounded sequence, drop-count, and timing scalars. Unrelated WIRE2 records preserve
+bounded sequence, drop-count, and timing scalars. Browser errors retain only fixed
+authenticated-WIRE categories; close diagnostics retain code and reason-byte count
+without reason text or payloads. Unrelated WIRE2 records preserve
 contiguous sequence numbers.
 
 Run with `--base-url`, `--out-dir`, `--actions-file`, `--rdp-connection-id`,
