@@ -355,6 +355,27 @@ test('observer fails closed when more than eight distinct sessions arrive', () =
   assert.throws(() => wire.assertHealthy(), /session bound exceeded/);
 });
 
+test('SSH liveness retains exact connected, terminal, and closed states after open', () => {
+  for (const status of [
+    { type: 'failed', reason: 'setup' },
+    { type: 'disconnected' },
+    { type: 'exited', success: false, code: 1 },
+  ]) {
+    const wire = observeWire(), key = setupSavedTarget(wire);
+    wire.pushText('in', JSON.stringify(notificationEnvelope({ type: 'session_changed', session_id: SESSION_A, session_generation: '1', status: { type: 'connected' } })));
+    wire.pushText('in', JSON.stringify(notificationEnvelope({ type: 'session_changed', session_id: SESSION_A, session_generation: '1', status })));
+    assert.deepEqual(wire.sessionLiveness(key), { status: status.type, closed: false });
+  }
+  const failed = observeWire(), failedKey = setupSavedTarget(failed);
+  failed.pushText('in', JSON.stringify(notificationEnvelope({ type: 'session_failed', session_id: SESSION_A, session_generation: '1', reason: 'timeout' })));
+  assert.deepEqual(failed.sessionLiveness(failedKey), { status: 'failed', closed: false });
+
+  const closed = observeWire(), closedKey = setupSavedTarget(closed);
+  closed.pushText('out', JSON.stringify(commandEnvelope('close-live', { type: 'close_session' }, SESSION_A, '1')));
+  closed.pushText('in', JSON.stringify(replyEnvelope('close-live', { type: 'session_closed' })));
+  assert.deepEqual(closed.sessionLiveness(closedKey), { status: 'closed', closed: true });
+});
+
 test('lifecycle proof binds resize, viewport, close, and reopened marker to exact generations', () => {
   const wire = observeWire();
   const originalKey = setupSavedTarget(wire);

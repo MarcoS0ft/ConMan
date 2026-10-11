@@ -69,41 +69,51 @@ function help() {
   return `Usage: node browser-rdp-two-session-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --coordinates-file PRIVATE.json --connection-id-a ID --credential-id-a ID --expected-host-a HOST --connection-id-b ID --credential-id-b ID --expected-host-b HOST [--browser PATH]\n\nReads only the gateway password from stdin. The fixture must preseed two distinct RDP profiles and credentials and advertise RDP resize and text clipboard. The coordinate file contains measured trusted UI targets and per-session resize geometry. Evidence requires later visual review.`;
 }
 
-async function pointClick(cdp, point, count = 1) { await click(cdp, point.x, point.y, count); }
-async function screenshot(cdp, outDir, name) {
+export async function pointClick(cdp, point, count = 1) { await click(cdp, point.x, point.y, count); }
+export async function screenshot(cdp, outDir, name) {
   const result = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
   const bytes = Buffer.from(result.data, 'base64');
   await writeFile(path.join(outDir, `${name}.png`), bytes, { mode: 0o600, flag: 'wx' });
   return createHash('sha256').update(bytes).digest('hex');
 }
-async function dispatchChord(cdp, key) {
+export async function dispatchChord(cdp, key) {
   const events = trustedKeyEvents(key);
   if (!events) throw new Error('unsupported fixed RDP input chord');
   for (const event of events) await cdp.send('Input.dispatchKeyEvent', event);
 }
-async function dispatchEnter(cdp) {
+export async function dispatchEnter(cdp) {
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
 }
-async function chordAndDrain(cdp, clipboard, sessionKey, chord) {
+export async function chordAndDrain(cdp, clipboard, sessionKey, chord) {
   const before = clipboard.sessionEvidence(sessionKey)?.counts.sessionInputAccepted ?? 0;
   await dispatchChord(cdp, chord);
   await waitForDrainedInput(cdp, clipboard, sessionKey, before);
 }
 
-async function dispatchAscii(cdp, value, clipboardObserver, sessionKey) {
+export async function dispatchAscii(cdp, value, clipboardObserver, sessionKey) {
   for (const char of value) {
     for (const event of trustedAsciiKeyEvents(char)) await cdp.send('Input.dispatchKeyEvent', event);
     await waitFor(() => clipboardObserver.sessionEvidence(sessionKey)?.sessionInput.outstanding === 0, 5000, 'exact RDP input drain');
     await sleep(150);
   }
 }
-async function focusCanvas(cdp, point) {
+export async function dispatchAsciiTrusted(cdp, value) {
+  for (const char of value) {
+    for (const event of trustedAsciiKeyEvents(char)) await cdp.send('Input.dispatchKeyEvent', event);
+    await sleep(150);
+  }
+}
+export async function captureScreenshotHash(cdp) {
+  const result = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  return createHash('sha256').update(Buffer.from(result.data, 'base64')).digest('hex');
+}
+export async function focusCanvas(cdp, point) {
   const focused = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),e=document.elementFromPoint(${point.x},${point.y});if(!c||!r||${point.x}<r.left||${point.x}>r.right||${point.y}<r.top||${point.y}>r.bottom)return false;c.focus?.();return e===c||c.contains(e)})()`);
   if (!focused) throw new Error('trusted RDP input target was not the visible application canvas');
   await pointClick(cdp, point);
 }
-async function waitForDrainedInput(cdp, clipboardObserver, sessionKey, beforeAccepted) {
+export async function waitForDrainedInput(cdp, clipboardObserver, sessionKey, beforeAccepted) {
   await waitFor(() => clipboardObserver.sessionEvidence(sessionKey)?.sessionInput.outstanding === 0
     && clipboardObserver.sessionEvidence(sessionKey)?.counts.sessionInputAccepted > beforeAccepted, 10000, 'exact accepted RDP input');
 }
@@ -161,7 +171,7 @@ async function qualifyPostCloseClipboardA({ cdp, coords, observer, clipboard, ou
   };
 }
 
-async function qualifySession({ label, key, cdp, coords, rdp, clipboard, outDir, evidence }) {
+export async function qualifySession({ label, key, cdp, coords, rdp, clipboard, outDir, evidence }) {
   const session = () => rdp.session(key);
   await pointClick(cdp, coords[`tab${label.toUpperCase()}`]);
   await waitFor(() => session()?.connected && rdp.challengeCount(key, true) >= 0, 90_000, `${label} RDP connected`);
@@ -227,7 +237,7 @@ async function qualifySession({ label, key, cdp, coords, rdp, clipboard, outDir,
   evidence.sessions[label].clipboardCopy = { transferAcked: true, readbackMatched: true };
 }
 
-export async function runTwoSessionQualification({ cdp, observer, clipboardObserver, coords, config, outDir, evidence, secrets }) {
+export async function prepareTwoRdpSessions({ cdp, observer, clipboardObserver, coords, config, evidence, secrets }) {
   const profileA = config.profiles[0], profileB = config.profiles[1];
   await pointClick(cdp, coords.passwordField);
   let password = secrets.gateway;
@@ -254,6 +264,12 @@ export async function runTwoSessionQualification({ cdp, observer, clipboardObser
   evidence.sessions.a = { sessionId: keyA.split('/')[0], generation: keyA.split('/')[1], connectionId: profileA.connectionId, expectedHost: profileA.expectedHost };
   evidence.sessions.b = { sessionId: keyB.split('/')[0], generation: keyB.split('/')[1], connectionId: profileB.connectionId, expectedHost: profileB.expectedHost };
 
+  return { keyA, keyB };
+}
+
+export async function runTwoSessionQualification({ cdp, observer, clipboardObserver, coords, config, outDir, evidence, secrets }) {
+  const { keyA, keyB } = await prepareTwoRdpSessions({ cdp, observer, clipboardObserver, coords, config, evidence, secrets });
+  const profileA = config.profiles[0], profileB = config.profiles[1];
   await qualifySession({ label: 'a', key: keyA, cdp, coords, rdp: observer, clipboard: clipboardObserver, outDir, evidence });
   await qualifySession({ label: 'b', key: keyB, cdp, coords, rdp: observer, clipboard: clipboardObserver, outDir, evidence });
   await pointClick(cdp, coords.closeB);

@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { assertNoBrowserDiagnostics, assertSoakHealth, commandFor, createLineReader, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
+import { asciiKeyboardStroke, dispatchTrustedAscii } from './browser-ssh-e2e.mjs';
+
+function fixture() {
+  return {
+    logout: { x: 12, y: 14 },
+    profiles: ['a', 'b', 'c', 'd', 'e', 'f'].map((label, index) => ({
+      label, connectionId: String(index + 1),
+      expectedHost: `ssh-${label}.example.test`, profileName: `profile-${label}`,
+      open: { x: 20 + index, y: 30 }, challengeAccept: { x: 40, y: 50 },
+      tab: { x: 60 + index, y: 70 }, canvas: { x: 80, y: 90 },
+      close: { x: 100 + index, y: 110 }, markerPrefix: `SOAK${label.toUpperCase()}_`,
+    })),
+  };
+}
+
+test('SSH fixture fixes six distinct exact-session targets and rejects identity reuse', () => {
+  const valid = fixtureFrom(JSON.stringify(fixture()));
+  assert.equal(valid.profiles.length, 6);
+  assert.equal(valid.profiles[5].label, 'f');
+  const duplicate = fixture(); duplicate.profiles[5].connectionId = duplicate.profiles[0].connectionId;
+  assert.throws(() => fixtureFrom(JSON.stringify(duplicate)), /must be unique/);
+  const sameHost = fixture(); sameHost.profiles.forEach((profile) => { profile.expectedHost = 'ssh-shared.example.test'; });
+  assert.equal(fixtureFrom(JSON.stringify(sameHost)).profiles.length, 6);
+  const missing = fixture(); missing.profiles.pop();
+  assert.throws(() => fixtureFrom(JSON.stringify(missing)), /exactly six/);
+});
+
+test('cycle commands keep the expected output marker out of the echoed command', () => {
+  for (const cycle of [0, 1, 30]) {
+    const profile = fixture().profiles[cycle ? 0 : 5];
+    const { output, command } = commandFor(profile, cycle);
+    assert.equal(command.includes(output), false);
+    assert.ok(command.startsWith("printf '%s%s\\n' '"));
+    assert.ok(command.endsWith(`' '${cycle === 0 ? 'INIT' : `C${String(cycle).padStart(2, '0')}`}'`));
+  }
+  assert.throws(() => commandFor({ markerPrefix: "X'; echo leak; #" }, 1), /trusted ASCII contract/);
+});
+
+test('CLI rejects non-loopback transports and requires all eight saved profiles', () => {
+  assert.throws(() => parseArgs(['--base-url', 'http://localhost/', '--out-dir', '/tmp/x',
+    '--coordinates-file', '/tmp/r.json', '--ssh-profiles-file', '/tmp/s.json',
+    '--connection-id-a', '1', '--credential-id-a', '2', '--expected-host-a', 'a',
+    '--connection-id-b', '3', '--credential-id-b', '4', '--expected-host-b', 'b']), /loopback HTTPS/);
+  assert.deepEqual(parseArgs(['--help']), { help: true });
+});
+
+test('trusted SSH ASCII helper emits real key down/up events for the marker alphabet', async () => {
+  assert.equal(asciiKeyboardStroke('_').modifiers, 8);
+  assert.throws(() => asciiKeyboardStroke('\n'), /outside trusted ASCII/);
+  const sent = [];
+  await dispatchTrustedAscii({ send: async (method, event) => sent.push({ method, event }) }, 'A1_');
+  assert.equal(sent.length, 6);
+  assert.deepEqual(sent.map(({ event }) => event.type), ['keyDown', 'keyUp', 'keyDown', 'keyUp', 'keyDown', 'keyUp']);
+  assert.deepEqual(sent.map(({ event }) => event.code), ['KeyA', 'KeyA', 'Digit1', 'Digit1', 'Minus', 'Minus']);
+});
+
+test('bounded stdin reader accepts exactly one newline-terminated GO command', async () => {
+  const stream = new PassThrough();
+  const reader = createLineReader(stream);
+  const done = waitForGo(reader);
+  stream.write('{"command":"GO"}\n');
+  stream.end();
+  await done;
+  reader.close();
+
+  const trailingStream = new PassThrough();
+  const trailingReader = createLineReader(trailingStream);
+  const trailing = waitForGo(trailingReader);
+  trailingStream.write('{"command":"GO"}\nextra');
+  await assert.rejects(trailing, /trailing bytes/);
+  trailingReader.close();
+});
+
+test('bounded stdin reader rejects overflow and unterminated EOF', async () => {
+  const overflowStream = new PassThrough();
+  const overflowReader = createLineReader(overflowStream);
+  const overflow = overflowReader.readLine(1024);
+  overflowStream.write(Buffer.alloc(1153, 65));
+  await assert.rejects(overflow, /fixed limit/);
+  overflowReader.close();
+
+  const eofStream = new PassThrough();
+  const eofReader = createLineReader(eofStream);
+  const eof = eofReader.readLine(128);
+  eofStream.write('{"command":"GO"}');
+  eofStream.end();
+  await assert.rejects(eof, /stdin closed/);
+  eofReader.close();
+});
+
+test('health polling catches an exception during the final idle interval', async () => {
+  let now = 0, healthy = true;
+  await assert.rejects(waitUntilHealthy(1000, () => {
+    if (!healthy) throw new Error('browser runtime or console error occurred during the soak');
+  }, {
+    now: () => now,
+    pause: async (ms) => { now += ms; if (now >= 500) healthy = false; },
+    intervalMs: 250,
+  }), /runtime or console error/);
+});
+
+test('post-logout diagnostics still fail teardown after all sessions are closed', () => {
+  assert.throws(() => assertNoBrowserDiagnostics({ runtimeExceptions: 1, logErrors: 0 }), /browser runtime or console error/);
+  assert.throws(() => assertNoBrowserDiagnostics({ runtimeExceptions: 0, logErrors: 1 }), /browser runtime or console error/);
+  assert.doesNotThrow(() => assertNoBrowserDiagnostics({ runtimeExceptions: 0, logErrors: 0 }));
+});
+
+test('soak health gate rejects failed, disconnected, or exited state for every exact session', () => {
+  const profiles = fixture().profiles;
+  const noop = { assertHealthy() {} };
+  for (const status of ['failed', 'disconnected', 'exited']) {
+    for (const rdpSlot of ['a', 'b']) {
+      const observer = {
+        assertHealthy() {},
+        sessionLiveness: (key) => ({ status: key === `rdp-${rdpSlot}` ? status : 'connected',
+          failed: key === `rdp-${rdpSlot}` && status === 'failed', closed: false }),
+      };
+      const wires = profiles.map((_, index) => ({ assertHealthy() {}, targetSessionKey: `ssh-${index}`,
+        sessionLiveness: () => ({ status: 'connected', closed: false }) }));
+      assert.throws(() => assertSoakHealth({ observer, clipboard: noop, keys: { keyA: 'rdp-a', keyB: 'rdp-b' },
+        fixture: { profiles }, wires, runtimeDiagnostics: { runtimeExceptions: 0, logErrors: 0 } }), new RegExp(`RDP ${rdpSlot} left`));
+    }
+    for (let sshIndex = 0; sshIndex < profiles.length; sshIndex++) {
+      const observer = { assertHealthy() {}, sessionLiveness: () => ({ status: 'connected', failed: false, closed: false }) };
+      const wires = profiles.map((_, index) => ({ assertHealthy() {}, targetSessionKey: `ssh-${index}`,
+        sessionLiveness: () => ({ status: index === sshIndex ? status : 'connected', closed: false }) }));
+      assert.throws(() => assertSoakHealth({ observer, clipboard: noop, keys: { keyA: 'rdp-a', keyB: 'rdp-b' },
+        fixture: { profiles }, wires, runtimeDiagnostics: { runtimeExceptions: 0, logErrors: 0 } }), new RegExp(`SSH ${profiles[sshIndex].label} left`));
+    }
+  }
+});

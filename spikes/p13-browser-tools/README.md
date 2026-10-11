@@ -743,3 +743,38 @@ tab's UI model and is ready for selection. It does not establish that the image
 was visible on the active canvas or scanned out by the GPU. Selecting the cached
 image does not ACK the same frame twice. Live visual qualification must select
 each tested tab and review its foreground screenshots separately.
+
+
+## Eight-session resource soak
+
+`browser-resource-soak-e2e.mjs` opens two saved RDP profiles and six saved
+agent-authenticated SSH profiles in one Chromium page and gateway socket.
+The SSH profiles need distinct IDs, names and marker prefixes; they may share a
+destination. Native credentials and agent keys belong to the private fixture.
+Use the two-RDP arguments/coordinate file above plus `--ssh-profiles-file`.
+Run `node browser-resource-soak-e2e.mjs --help` for the complete CLI.
+
+The strict SSH JSON contains `logout: {x,y}` and six `profiles`, labelled `a`
+through `f`. Each profile has `label`, `connectionId`, `expectedHost`,
+`profileName`, `markerPrefix`, and `{x,y}` points `open`, `challengeAccept`,
+`tab`, `canvas`, and `close`. Saved SSH host and ID must match the observed
+workspace profile. Measure trusted targets for the complete eight-tab fixture.
+Keep fixtures and new evidence directories outside the checkout.
+
+Send the gateway password as the first stdin line. After all eight initial
+input/output checks and both RDP clipboard round trips, the driver emits
+`RESOURCE_SOAK_READY` with its PID. Start the RSS sampler as a sibling process,
+then send one exact newline-terminated JSON line `{"command":"GO"}`. EOF after
+that complete GO is valid; incomplete input and trailing bytes are rejected.
+The driver emits a steady-state start timestamp for sampling-skew review.
+
+The fixed 1,800-second phase performs 30 cycles with fresh exact-session output
+ACKs and checks session and browser health throughout the final idle interval.
+SSH markers are split across command arguments, so command echo alone cannot
+prove execution. Both RDP sessions require accepted input and a new frame.
+After exact closure, it reads browser staging before logout and rechecks browser
+errors afterward. The result is
+`RUN_COMPLETE_AWAITING_RESOURCE_AND_VISUAL_REVIEW`, never a resource PASS.
+Review the frozen pre-run RSS ceilings/growth criteria, both staging ledgers,
+actual gateway retirement summaries and foreground screenshots separately.
+The harness does not establish browser compatibility or high-rate throughput.

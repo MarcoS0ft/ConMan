@@ -392,10 +392,17 @@ export function createRdpObserver({ profiles } = {}) {
         if (direction === 'in' && item.type === 'session_changed') {
           const key = observeSession(item.session_id, item.session_generation);
           const prior = key && sessions.get(key);
-          if (prior && profileFor(prior.connectionId) !== null && item.status?.type === 'connected' && !prior.closed && !prior.failed && !prior.connected) { prior.connected = true; this.counts.connected++; }
-          if (prior && profileFor(prior.connectionId) !== null && item.status?.type === 'failed' && !prior.closed) {
-            prior.failed = true;
-            prior.failureReason = typeof item.status.reason === 'string' ? item.status.reason : null;
+          if (prior && profileFor(prior.connectionId) !== null && SESSION_STATUSES.has(item.status?.type)) {
+            const status = item.status.type;
+            if (['failed', 'disconnected', 'exited'].includes(prior.status) && status === 'connected') return fail('RDP terminal session state changed back to connected');
+            const wasConnected = prior.connected;
+            prior.status = status;
+            prior.connected = status === 'connected';
+            if (status === 'connected' && !wasConnected && !prior.closed && !prior.failed) this.counts.connected++;
+            if (status === 'failed') {
+              prior.failed = true;
+              prior.failureReason = typeof item.status.reason === 'string' ? item.status.reason : null;
+            }
           }
         }
         if (direction === 'in' && item.type === 'session_failed') {
@@ -403,6 +410,7 @@ export function createRdpObserver({ profiles } = {}) {
           const session = key && sessions.get(key);
           if (session && profileFor(session.connectionId) !== null && typeof item.reason === 'string') {
             session.failed = true;
+            session.status = 'failed';
             session.failureReason = item.reason;
           }
         }
@@ -524,7 +532,7 @@ export function createRdpObserver({ profiles } = {}) {
             if (!validSessionDto(v)) return fail('RDP session-opened readiness fields invalid');
             const key = observeSession(v.id, v.generation);
             if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
-            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', failed: v.status?.type === 'failed', failureReason: v.status?.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, resizeReady: v.rdp_resize_ready, closed: false }); this.counts.sessionOpened++; }
+            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), status: v.status.type, connected: v.status.type === 'connected', failed: v.status.type === 'failed', failureReason: v.status.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, resizeReady: v.rdp_resize_ready, closed: false }); this.counts.sessionOpened++; }
           }
           openRequests.delete(envelope.request_id);
         }
@@ -532,7 +540,7 @@ export function createRdpObserver({ profiles } = {}) {
           commandDiagnostics.replied(envelope.request_id, envelope);
           if (envelope.result?.type === 'session_closed') {
             const key = closeRequests.get(envelope.request_id), session = key && sessions.get(key);
-            if (session && !session.closed) { session.closed = true; this.counts.sessionClosed++; }
+            if (session && !session.closed) { session.closed = true; session.status = 'closed'; this.counts.sessionClosed++; }
           }
           closeRequests.delete(envelope.request_id);
         }
@@ -634,6 +642,10 @@ export function createRdpObserver({ profiles } = {}) {
     hasAckedDelta(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && !f.keyframe && f.acked && [...assembled.values()].some((base) => base.sessionKey === sessionKey && base.epoch === f.epoch && base.sequence === f.base && base.acked)); },
 
     sessionKeys() { return [...sessions.keys()]; },
+    sessionLiveness(sessionKey) {
+      const value = sessions.get(sessionKey);
+      return value ? { status: value.status, failed: value.failed, closed: value.closed } : null;
+    },
     sessionKeyForConnection(connectionId) { const entry = [...sessions.entries()].find(([, session]) => session.connectionId === connectionId && !session.closed); return entry?.[0] ?? null; },
     supportsCapability(name) { return bootstrapCapabilities?.has(name) === true; },
     session(sessionKey) { const value = sessions.get(sessionKey); return value ? { ...value } : null; },

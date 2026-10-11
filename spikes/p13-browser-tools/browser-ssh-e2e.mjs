@@ -311,6 +311,7 @@ export function observeWire() {
   const openedSessions = new Set();
   const openedSessionLeaseGenerations = new Map();
   const connectedSessions = new Set();
+  const sessionStatuses = new Map();
   const sessionKeys = new Set();
   const profileMutationRequests = new Set();
   const targetOpenRequests = new Set();
@@ -335,6 +336,7 @@ export function observeWire() {
   let targetSessionKey = null;
   let reopenedSessionKey = null;
   let profileConnectionId = null;
+  let profileHost = null;
   let observerError = null;
   const diagnostics = {
     outgoingCommandKinds: Object.fromEntries([...WIRE_COMMAND_KINDS, 'other'].map((kind) => [kind, 0])),
@@ -479,8 +481,10 @@ export function observeWire() {
     buffers: 0,
     get observerError() { return observerError; },
     get profileConnectionId() { return profileConnectionId; },
+    get profileHost() { return profileHost; },
     get targetSessionKey() { return targetSessionKey; },
     get reopenedSessionKey() { return reopenedSessionKey; },
+    sessionLiveness(key) { return { status: sessionStatuses.get(key) ?? null, closed: closedSessions.has(key) }; },
     get recoveryControlEvidence() { return recoveryControlEvidence(); },
     hasRecoveryControlClaim: () => recoveryControlEvidence().observed,
     hasTargetSessionLease(leaseGeneration) {
@@ -531,7 +535,12 @@ export function observeWire() {
               if (dto?.workspace && Array.isArray(dto.workspace.connections)) {
                 this.counts.workspaceSnapshots++;
                 const profile = dto.workspace.connections.find((connection) => connection?.name === this.profileName);
-                if (profile) { this.counts.profileSnapshots++; setProfileConnectionId(profile.id); }
+                if (profile) {
+                  this.counts.profileSnapshots++; setProfileConnectionId(profile.id);
+                  const host = profile.settings?.type === 'ssh' ? profile.settings.value?.host : null;
+                  if (typeof host !== 'string' || !host.trim() || /[\s/\\]/.test(host) || host.length > 253) failClosed('Saved SSH profile host was invalid');
+                  else profileHost = host.toLowerCase();
+                }
               }
             }
           } catch {}
@@ -710,6 +719,7 @@ export function observeWire() {
             if (closedSessions.size >= MAX_OBSERVER_SESSIONS && !closedSessions.has(request.sessionKey)) failClosed('WIRE closed session bound exceeded');
             else {
               closedSessions.add(request.sessionKey);
+              sessionStatuses.set(request.sessionKey, 'closed');
               for (const [transferId, binding] of terminalTransferSessions) {
                 if (binding.sessionKey === request.sessionKey && closedTransferIds.size < MAX_RETAINED_TRANSFERS) closedTransferIds.add(transferId);
               }
@@ -741,12 +751,14 @@ export function observeWire() {
             if (!observerError) failClosed('Target SSH open result was invalid');
           } else if (targetSessionKey === null) {
             targetSessionKey = key;
+            if (['connecting', 'connected', 'disconnected', 'exited', 'failed'].includes(opened.status?.type)) sessionStatuses.set(key, opened.status.type);
             openedSessionLeaseGenerations.set(key, openLeaseGeneration);
             this.counts.sessionOpened++;
           } else if (targetSessionKey !== key && reopenedSessionKey === null && closedSessions.has(targetSessionKey)) {
             if (key === targetSessionKey) failClosed('Reopened SSH session did not advance its generation');
             else {
               reopenedSessionKey = key;
+              if (['connecting', 'connected', 'disconnected', 'exited', 'failed'].includes(opened.status?.type)) sessionStatuses.set(key, opened.status.type);
               openedSessionLeaseGenerations.set(key, openLeaseGeneration);
               this.counts.reopenedSessions++;
               this.counts.sessionOpened++;
@@ -770,11 +782,24 @@ export function observeWire() {
           hostChallengeIds.set(item.challenge.challenge_id, { sessionKey: key, accepted: prior?.accepted ?? false });
           this.counts.hostKeyChallenges++;
         }
-        if (direction === 'in' && item.type === 'session_changed' && item.status?.type === 'connected') {
+        if (direction === 'in' && item.type === 'session_changed') {
           const key = makeSessionKey(item.session_id, item.session_generation);
-          if (!key) failClosed('Connected session identity was invalid');
-          else if (closedSessions.has(key)) failClosed('Closed SSH session received a connected status');
-          else if (addSession(connectedSessions, key, 'connected session')) this.counts.connectedNotifications++;
+          const status = item.status?.type;
+          if (!key || !['connecting', 'connected', 'disconnected', 'exited', 'failed'].includes(status)) failClosed('SSH session status identity was invalid');
+          else if (sessionStatuses.size >= MAX_OBSERVER_SESSIONS && !sessionStatuses.has(key)) failClosed('WIRE observer session bound exceeded');
+          else if (closedSessions.has(key) && status === 'connected') failClosed('Closed SSH session received a connected status');
+          else {
+            const prior = sessionStatuses.get(key);
+            if (['disconnected', 'exited', 'failed'].includes(prior) && status === 'connected') failClosed('SSH terminal session state changed back to connected');
+            sessionStatuses.set(key, status);
+            if (status === 'connected' && addSession(connectedSessions, key, 'connected session')) this.counts.connectedNotifications++;
+          }
+        }
+        if (direction === 'in' && item.type === 'session_failed') {
+          const key = makeSessionKey(item.session_id, item.session_generation);
+          if (!key) failClosed('SSH failed-session identity was invalid');
+          else if (sessionStatuses.size >= MAX_OBSERVER_SESSIONS && !sessionStatuses.has(key)) failClosed('WIRE observer session bound exceeded');
+          else sessionStatuses.set(key, 'failed');
         }
         if (direction === 'in' && item.type === 'terminal_surface' && typeof item.transfer_id === 'string'
             && typeof item.session_id === 'string') {
@@ -940,7 +965,7 @@ async function installEventDiagnostics(cdp) {
   await evaluate(cdp, `(()=>{if(window.__conmanInputTrace)return true;const events=['pointerdown','pointerup','mousedown','mouseup','focusin','focusout','keydown','keyup','input','beforeinput'];const tags=['canvas','input','textarea','button','div'];const ids=['canvas','gateway-password','login-button'];const category=e=>{if(!e)return 'none';const tag=e.tagName.toLowerCase();return tags.includes(tag)?tag:'other'};const id=e=>e&&ids.includes(e.id)?e.id:'other';const clamp=n=>Number.isFinite(n)?Math.max(-10000,Math.min(10000,Math.round(n*10)/10)):null;const ring=[];window.__conmanInputTrace=ring;for(const type of events)document.addEventListener(type,e=>{const target=e.target;const canvas=document.querySelector('#canvas');ring.push({type,isTrusted:!!e.isTrusted,targetTag:category(target),targetId:id(target),x:clamp(e.clientX),y:clamp(e.clientY),activeTag:category(document.activeElement),canvasFocused:document.activeElement===canvas,documentFocused:document.hasFocus(),visible:document.visibilityState==='visible'});if(ring.length>32)ring.shift()},true);return true})()`);
 }
 
-function asciiKeyboardStroke(char) {
+export function asciiKeyboardStroke(char) {
   if (/^[a-z]$/i.test(char)) return { key: char, code: `Key${char.toUpperCase()}`, text: char, unmodifiedText: char.toLowerCase(), modifiers: char === char.toUpperCase() ? 8 : 0, windowsVirtualKeyCode: char.toUpperCase().charCodeAt(0) };
   if (/^[0-9]$/.test(char)) return { key: char, code: `Digit${char}`, text: char, unmodifiedText: char, modifiers: 0, windowsVirtualKeyCode: char.charCodeAt(0) };
   if (char === ' ') return { key: ' ', code: 'Space', text: ' ', unmodifiedText: ' ', modifiers: 0, windowsVirtualKeyCode: 32 };
@@ -958,7 +983,7 @@ function asciiKeyboardStroke(char) {
   return { key: char, code: keys[0], text: char, unmodifiedText: keys[2], modifiers: keys[3], windowsVirtualKeyCode: keys[1] };
 }
 
-async function dispatchTrustedAscii(cdp, value) {
+export async function dispatchTrustedAscii(cdp, value) {
   for (const char of value) {
     const key = asciiKeyboardStroke(char);
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });

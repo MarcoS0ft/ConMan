@@ -631,7 +631,7 @@ test('typed failed session status requires the exact session identity and does n
   const wrongSession = textRecord({ notification: { type: 'session_changed', session_id: gatewayEpoch, session_generation: '1', status: { type: 'failed', reason: 'setup' } } });
   observer.pushText('in', wrongGeneration);
   observer.pushText('in', wrongSession);
-  assert.deepEqual(observer.session(`${sessionId}/1`), { sessionId, generation: '1', connectionId, connected: false, failed: false, failureReason: null, resizeReady: false, closed: false });
+  assert.deepEqual(observer.session(`${sessionId}/1`), { sessionId, generation: '1', connectionId, status: 'connecting', connected: false, failed: false, failureReason: null, resizeReady: false, closed: false });
   observer.pushText('in', textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'trust_rejected' } } }));
   assert.equal(observer.hasFailedSession(`${sessionId}/1`), true);
   assert.equal(observer.session(`${sessionId}/1`)?.failureReason, 'trust_rejected');
@@ -650,6 +650,23 @@ test('SessionFailed marks failure while only its correlated close result marks c
   assert.equal(observer.session(`${sessionId}/1`)?.closed, true);
   const close = observer.evidence.commandDiagnostics.records.find((entry) => entry.commandType === 'close_session');
   assert.deepEqual(close, { requestId: closeRequest, commandType: 'close_session', sessionId, generation: '1', targetConnectionId: null, reply: { successType: 'session_closed' } });
+});
+
+test('RDP liveness retains exact failed, disconnected, exited, and closed states', () => {
+  for (const status of [
+    { type: 'failed', reason: 'setup' },
+    { type: 'disconnected' },
+    { type: 'exited', success: false, code: 1 },
+  ]) {
+    const observer = prepareObserver();
+    observer.pushText('in', textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status } }));
+    assert.deepEqual(observer.sessionLiveness(`${sessionId}/1`), { status: status.type, failed: status.type === 'failed', closed: false });
+  }
+  const observer = prepareObserver(), closeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac';
+  observer.pushText('in', textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'connected' } } }));
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: closeId, session: sessionId, generation: '1', command: { type: 'close_session' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: closeId, result: { type: 'session_closed' } })));
+  assert.deepEqual(observer.sessionLiveness(`${sessionId}/1`), { status: 'closed', failed: false, closed: true });
 });
 
 test('certificate decision counts only after the exact session challenge gets ChallengeResponded', () => {
