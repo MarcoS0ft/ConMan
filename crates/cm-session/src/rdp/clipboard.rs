@@ -58,6 +58,8 @@ struct ClipboardDiagnostics {
     work_sent: u64,
     local_format_list_ack_ok: u64,
     local_format_list_ack_error: u64,
+    remote_format_data_requests: u64,
+    remote_unicode_text_requests: u64,
     remote_data_responses: u64,
     remote_text_decode_ok: u64,
     remote_text_decode_rejected: u64,
@@ -96,6 +98,8 @@ impl ClipboardDiagnostics {
             work_sent: 0,
             local_format_list_ack_ok: 0,
             local_format_list_ack_error: 0,
+            remote_format_data_requests: 0,
+            remote_unicode_text_requests: 0,
             remote_data_responses: 0,
             remote_text_decode_ok: 0,
             remote_text_decode_rejected: 0,
@@ -139,7 +143,7 @@ impl ClipboardDiagnostics {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(
             stderr,
-            "conman_rdp_clipboard_diagnostics summary={kind} elapsed_secs={} format_lists={} unicode_text_offers={} last_offer_had_unicode_text={} monitor_ready={} set_active_true={} set_active_false={} backend_active={} backend_ready={} channel_disabled={} tx_disabled={} local_credit_present={} local_credit_missing={} local_advertised={} local_rejected={} work_queued={} work_sent={} local_format_list_ack_ok={} local_format_list_ack_error={} remote_data_responses={} remote_text_decode_ok={} remote_text_decode_rejected={}",
+            "conman_rdp_clipboard_diagnostics summary={kind} elapsed_secs={} format_lists={} unicode_text_offers={} last_offer_had_unicode_text={} monitor_ready={} set_active_true={} set_active_false={} backend_active={} backend_ready={} channel_disabled={} tx_disabled={} local_credit_present={} local_credit_missing={} local_advertised={} local_rejected={} work_queued={} work_sent={} local_format_list_ack_ok={} local_format_list_ack_error={} remote_format_data_requests={} remote_unicode_text_requests={} remote_data_responses={} remote_text_decode_ok={} remote_text_decode_rejected={}",
             self.started.elapsed().as_secs(),
             self.format_lists,
             self.unicode_text_offers,
@@ -159,6 +163,8 @@ impl ClipboardDiagnostics {
             self.work_sent,
             self.local_format_list_ack_ok,
             self.local_format_list_ack_error,
+            self.remote_format_data_requests,
+            self.remote_unicode_text_requests,
             self.remote_data_responses,
             self.remote_text_decode_ok,
             self.remote_text_decode_rejected,
@@ -1210,6 +1216,16 @@ impl CliprdrBackend for ClipboardBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.diagnostics.remote_format_data_requests = self
+            .diagnostics
+            .remote_format_data_requests
+            .saturating_add(1);
+        if request.format == CF_UNICODETEXT {
+            self.diagnostics.remote_unicode_text_requests = self
+                .diagnostics
+                .remote_unicode_text_requests
+                .saturating_add(1);
+        }
         if self.format_serve_disabled {
             return;
         }
