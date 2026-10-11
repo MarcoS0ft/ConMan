@@ -117,6 +117,52 @@ struct PendingWorkspaceTransfer {
     expires_at: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum GatewaySocketFailureStage {
+    TerminalTick,
+    RdpTick,
+    WorkspaceTick,
+    ClipboardTick,
+    IncomingBinaryRejected,
+    TerminalAckSettlement,
+    RdpAckSettlement,
+    NotificationFailure,
+    TerminalDataCommit,
+    TerminalCancelPrepare,
+    TerminalCancelWrite,
+    TerminalCancelCommit,
+    TerminalCancelProducerSettle,
+    TerminalRefreshCapacity,
+}
+
+impl GatewaySocketFailureStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TerminalTick => "terminal_tick",
+            Self::RdpTick => "rdp_tick",
+            Self::WorkspaceTick => "workspace_tick",
+            Self::ClipboardTick => "clipboard_tick",
+            Self::IncomingBinaryRejected => "incoming_binary_rejected",
+            Self::TerminalAckSettlement => "terminal_ack_settlement",
+            Self::RdpAckSettlement => "rdp_ack_settlement",
+            Self::NotificationFailure => "notification_failure",
+            Self::TerminalDataCommit => "terminal_data_commit",
+            Self::TerminalCancelPrepare => "terminal_cancel_prepare",
+            Self::TerminalCancelWrite => "terminal_cancel_write",
+            Self::TerminalCancelCommit => "terminal_cancel_commit",
+            Self::TerminalCancelProducerSettle => "terminal_cancel_producer_settle",
+            Self::TerminalRefreshCapacity => "terminal_refresh_capacity",
+        }
+    }
+}
+
+fn report_gateway_socket_failure(reported: &mut bool, stage: GatewaySocketFailureStage) {
+    if !*reported {
+        *reported = true;
+        eprintln!("gateway_socket_failure stage={}", stage.label());
+    }
+}
+
 #[derive(Clone)]
 struct SessionDispatchCheck {
     wire_session_id: CanonicalUuid,
@@ -910,6 +956,7 @@ async fn websocket_session(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut chunk_fastlane_burst = 0usize;
     let mut control_messages_since_media = 0usize;
+    let mut gateway_failure_reported = false;
     loop {
         tokio::select! {
             biased;
@@ -1107,6 +1154,10 @@ async fn websocket_session(
                                 }
                                 if let Some(pending) = rdp_transfers.remove(&transfer_id) {
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
+                                        report_gateway_socket_failure(
+                                            &mut gateway_failure_reported,
+                                            GatewaySocketFailureStage::RdpAckSettlement,
+                                        );
                                         break;
                                     }
                                     let acknowledged = state.rdp_stream.lock()
@@ -1118,6 +1169,10 @@ async fn websocket_session(
                                             std::time::Instant::now(),
                                         );
                                     if !matches!(acknowledged, Ok(crate::streaming::rdp::RdpAckResult::Accepted)) {
+                                        report_gateway_socket_failure(
+                                            &mut gateway_failure_reported,
+                                            GatewaySocketFailureStage::RdpAckSettlement,
+                                        );
                                         break;
                                     }
                                     rdp_send_order.retain(|queued| queued != &transfer_id);
@@ -1130,17 +1185,33 @@ async fn websocket_session(
                                 ) {
                                     continue;
                                 }
-                                let Some(pending) = terminal_transfers.remove(&transfer_id) else { break; };
+                                let Some(pending) = terminal_transfers.remove(&transfer_id) else {
+                                    report_gateway_socket_failure(
+                                        &mut gateway_failure_reported,
+                                        GatewaySocketFailureStage::TerminalAckSettlement,
+                                    );
+                                    break;
+                                };
                                 let mut terminal = state.terminal_stream.lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let recovery = terminal.acknowledged(&pending.key, &transfer_id, std::time::Instant::now());
-                                let Ok(recovery) = recovery else { break; };
+                                let Ok(recovery) = recovery else {
+                                    report_gateway_socket_failure(
+                                        &mut gateway_failure_reported,
+                                        GatewaySocketFailureStage::TerminalAckSettlement,
+                                    );
+                                    break;
+                                };
                                 if let Some(recovery) = recovery {
                                     match recovery {
                                         crate::streaming::terminal::TerminalRecoveryAction::ResyncSurface { session_id, generation } => {
                                             if notification_owner.is_none_or(|owner| {
                                                 !request_terminal_session_refresh(&state, owner, session_id, generation)
                                             }) {
+                                                report_gateway_socket_failure(
+                                                    &mut gateway_failure_reported,
+                                                    GatewaySocketFailureStage::TerminalRefreshCapacity,
+                                                );
                                                 break;
                                             }
                                         }
@@ -1148,10 +1219,20 @@ async fn websocket_session(
                                             if notification_owner.is_none_or(|owner| {
                                                 !request_terminal_session_cancel(&state, owner, session_id, generation)
                                             }) {
+                                                report_gateway_socket_failure(
+                                                    &mut gateway_failure_reported,
+                                                    GatewaySocketFailureStage::TerminalRefreshCapacity,
+                                                );
                                                 break;
                                             }
                                         }
-                                        crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer { .. } => break,
+                                        crate::streaming::terminal::TerminalRecoveryAction::CancelTransfer { .. } => {
+                                            report_gateway_socket_failure(
+                                                &mut gateway_failure_reported,
+                                                GatewaySocketFailureStage::TerminalAckSettlement,
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
                                 let _ = terminal.unregister(&pending.key);
@@ -1244,7 +1325,13 @@ async fn websocket_session(
                                     }
                                 }
                             }
-                            _ => break,
+                            _ => {
+                                report_gateway_socket_failure(
+                                    &mut gateway_failure_reported,
+                                    GatewaySocketFailureStage::IncomingBinaryRejected,
+                                );
+                                break;
+                            }
                         }
                     }
                     Message::Ping(bytes) => {
@@ -1268,7 +1355,12 @@ async fn websocket_session(
                         clipboard_paste: &mut pending_clipboard_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
+                    &mut gateway_failure_reported,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::TerminalTick,
+                    );
                     break;
                 }
                 if !service_rdp_tick(
@@ -1279,6 +1371,10 @@ async fn websocket_session(
                     &mut rdp_transfers,
                     &mut rdp_send_order,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::RdpTick,
+                    );
                     break;
                 }
                 if !service_workspace_tick(
@@ -1288,11 +1384,19 @@ async fn websocket_session(
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::WorkspaceTick,
+                    );
                     break;
                 }
                 if !service_clipboard_tick(
                     &mut socket, &state, transfer_socket, notification_owner, &mut clipboard_offers,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::ClipboardTick,
+                    );
                     break;
                 }
             }
@@ -1317,7 +1421,12 @@ async fn websocket_session(
                         clipboard_paste: &mut pending_clipboard_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
+                    &mut gateway_failure_reported,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::TerminalTick,
+                    );
                     break;
                 }
                 if !service_rdp_tick(
@@ -1328,6 +1437,10 @@ async fn websocket_session(
                     &mut rdp_transfers,
                     &mut rdp_send_order,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::RdpTick,
+                    );
                     break;
                 }
                 if !service_workspace_tick(
@@ -1337,11 +1450,19 @@ async fn websocket_session(
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::WorkspaceTick,
+                    );
                     break;
                 }
                 if !service_clipboard_tick(
                     &mut socket, &state, transfer_socket, notification_owner, &mut clipboard_offers,
                 ).await {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::ClipboardTick,
+                    );
                     break;
                 }
             }
@@ -1351,8 +1472,20 @@ async fn websocket_session(
                     None => std::future::pending().await,
                 }
             } => {
-                let Some(mut notification) = notification else { break; };
-                let Some(notification_owner) = notification_owner else { break; };
+                let Some(mut notification) = notification else {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::NotificationFailure,
+                    );
+                    break;
+                };
+                let Some(notification_owner) = notification_owner else {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::NotificationFailure,
+                    );
+                    break;
+                };
                 let timeout_notification = if notification.stream_timeout.is_some() {
                     match apply_stream_timeout_notification(
                         &notification,
@@ -1363,7 +1496,13 @@ async fn websocket_session(
                         transfer_socket,
                     ) {
                         Some(wire_notification) => Some(wire_notification),
-                        None => break,
+                        None => {
+                            report_gateway_socket_failure(
+                                &mut gateway_failure_reported,
+                                GatewaySocketFailureStage::NotificationFailure,
+                            );
+                            break;
+                        }
                     }
                 } else {
                     None
@@ -1398,6 +1537,10 @@ async fn websocket_session(
                                         monotonic_ms(),
                                     );
                                 if retired.is_err() {
+                                    report_gateway_socket_failure(
+                                        &mut gateway_failure_reported,
+                                        GatewaySocketFailureStage::NotificationFailure,
+                                    );
                                     break;
                                 }
                             }
@@ -1411,13 +1554,25 @@ async fn websocket_session(
                 let wire_notification = if timeout_notification.is_some() {
                     timeout_notification
                 } else if is_clipboard_offer {
-                    let Some(delivery) = notification.delivery.take() else { break; };
+                    let Some(delivery) = notification.delivery.take() else {
+                        report_gateway_socket_failure(
+                            &mut gateway_failure_reported,
+                            GatewaySocketFailureStage::NotificationFailure,
+                        );
+                        break;
+                    };
                     match queue_clipboard_offer(
                         &mut socket, &state, transfer_socket, notification_owner,
                         delivery, &mut clipboard_offers,
                     ).await {
                         Some(value) => Some(value),
-                        None => break,
+                        None => {
+                            report_gateway_socket_failure(
+                                &mut gateway_failure_reported,
+                                GatewaySocketFailureStage::NotificationFailure,
+                            );
+                            break;
+                        }
                     }
                 } else { match (&notification.delivery, notification.control_state) {
                     (Some(delivery), None) => crate::wire_mapping::map_notification(
@@ -1428,6 +1583,10 @@ async fn websocket_session(
                     _ => None,
                 }};
                 let Some(wire_notification) = wire_notification else {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::NotificationFailure,
+                    );
                     break;
                 };
                 let envelope = cm_web_protocol::NotificationEnvelope {
@@ -1436,11 +1595,19 @@ async fn websocket_session(
                     notification: wire_notification,
                 };
                 let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::NotificationFailure,
+                    );
                     break;
                 };
                 if notification_owner.lease_generation != notification.lease_generation
                     || send_ws_message(&mut socket, Message::Text(text.into())).await.is_err()
                 {
+                    report_gateway_socket_failure(
+                        &mut gateway_failure_reported,
+                        GatewaySocketFailureStage::NotificationFailure,
+                    );
                     break;
                 }
                 // Keep any native delivery alive through the actual send attempt.
@@ -3524,6 +3691,9 @@ struct TerminalTickUploadState<'a> {
     clipboard_offers: &'a mut crate::clipboard_transfer::ClipboardOffers,
 }
 
+// Keep the socket, exact owner, transfer bookkeeping, uploads, and per-socket
+// failure latch explicit at the terminal scheduler boundary.
+#[allow(clippy::too_many_arguments)]
 async fn service_terminal_tick(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -3532,6 +3702,7 @@ async fn service_terminal_tick(
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
     upload_state: TerminalTickUploadState<'_>,
+    failure_reported: &mut bool,
 ) -> bool {
     let TerminalTickUploadState {
         secret_uploads,
@@ -3614,6 +3785,10 @@ async fn service_terminal_tick(
                 generation,
             } => {
                 if !request_terminal_session_refresh(state, expired_owner, session_id, generation) {
+                    report_gateway_socket_failure(
+                        failure_reported,
+                        GatewaySocketFailureStage::TerminalRefreshCapacity,
+                    );
                     return false;
                 }
             }
@@ -3622,6 +3797,10 @@ async fn service_terminal_tick(
                 generation,
             } => {
                 if !request_terminal_session_cancel(state, expired_owner, session_id, generation) {
+                    report_gateway_socket_failure(
+                        failure_reported,
+                        GatewaySocketFailureStage::TerminalRefreshCapacity,
+                    );
                     return false;
                 }
             }
@@ -3658,6 +3837,7 @@ async fn service_terminal_tick(
                             send_order,
                             &key,
                             &transfer_id,
+                            failure_reported,
                         )
                         .await
                     {
@@ -3669,6 +3849,10 @@ async fn service_terminal_tick(
                     generation,
                 } => {
                     if !request_terminal_session_refresh(state, owner, session_id, generation) {
+                        report_gateway_socket_failure(
+                            failure_reported,
+                            GatewaySocketFailureStage::TerminalRefreshCapacity,
+                        );
                         return false;
                     }
                 }
@@ -3677,6 +3861,10 @@ async fn service_terminal_tick(
                     generation,
                 } => {
                     if !request_terminal_session_cancel(state, owner, session_id, generation) {
+                        report_gateway_socket_failure(
+                            failure_reported,
+                            GatewaySocketFailureStage::TerminalRefreshCapacity,
+                        );
                         return false;
                     }
                 }
@@ -3696,7 +3884,16 @@ async fn service_terminal_tick(
         {
             break;
         }
-        if !send_one_terminal_record(socket, state, transfer_socket, pending, send_order).await {
+        if !send_one_terminal_record(
+            socket,
+            state,
+            transfer_socket,
+            pending,
+            send_order,
+            failure_reported,
+        )
+        .await
+        {
             return false;
         }
     }
@@ -4577,6 +4774,9 @@ fn request_terminal_session_refresh(
     }
 }
 
+// Keep the socket owner, exact terminal permit, queue, and failure latch paired
+// through the locally-sent CANCEL settlement.
+#[allow(clippy::too_many_arguments)]
 async fn send_terminal_cancel(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -4585,14 +4785,23 @@ async fn send_terminal_cancel(
     send_order: &mut VecDeque<CanonicalUuid>,
     key: &TerminalSessionKey,
     transfer_id: &CanonicalUuid,
+    failure_reported: &mut bool,
 ) -> bool {
     if !pending
         .get(transfer_id)
         .is_some_and(|transfer| transfer.key == *key)
     {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelPrepare,
+        );
         return false;
     }
     let Some(expires_at) = pending.get(transfer_id).map(|transfer| transfer.expires_at) else {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelPrepare,
+        );
         return false;
     };
     let record = {
@@ -4609,7 +4818,13 @@ async fn send_terminal_cancel(
                 let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
                 (record, bytes)
             }
-            Err(_) => return false,
+            Err(_) => {
+                report_gateway_socket_failure(
+                    failure_reported,
+                    GatewaySocketFailureStage::TerminalCancelPrepare,
+                );
+                return false;
+            }
         }
     };
     let (record, bytes) = record;
@@ -4622,6 +4837,10 @@ async fn send_terminal_cancel(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .outbound_record_failed(record, monotonic_ms());
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelWrite,
+        );
         return false;
     }
     settle_sent_terminal_cancel(
@@ -4633,6 +4852,7 @@ async fn send_terminal_cancel(
         send_order,
         key,
         transfer_id,
+        failure_reported,
     )
 }
 
@@ -4652,11 +4872,16 @@ fn settle_sent_terminal_cancel(
     send_order: &mut VecDeque<CanonicalUuid>,
     key: &TerminalSessionKey,
     transfer_id: &CanonicalUuid,
+    failure_reported: &mut bool,
 ) -> bool {
     if !pending
         .get(transfer_id)
         .is_some_and(|transfer| transfer.key == *key)
     {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelCommit,
+        );
         return false;
     }
     if transfers
@@ -4665,6 +4890,10 @@ fn settle_sent_terminal_cancel(
         .outbound_record_sent(record, now_ms)
         .is_err()
     {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelCommit,
+        );
         return false;
     }
     // The registry has now released this exact permit; settle the producer side
@@ -4674,6 +4903,10 @@ fn settle_sent_terminal_cancel(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .transfer_cancelled(key, transfer_id);
     if settled.is_err() {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalCancelProducerSettle,
+        );
         return false;
     }
     let _ = terminal_stream
@@ -4720,6 +4953,7 @@ async fn send_one_terminal_record(
     transfer_socket: cm_web_protocol::TransferSocketId,
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
+    failure_reported: &mut bool,
 ) -> bool {
     let prepared = {
         let mut transfers = state
@@ -4774,6 +5008,10 @@ async fn send_one_terminal_record(
         .outbound_record_sent(record, monotonic_ms())
         .is_err()
     {
+        report_gateway_socket_failure(
+            failure_reported,
+            GatewaySocketFailureStage::TerminalDataCommit,
+        );
         return false;
     }
     let Some(transfer) = pending.get_mut(&transfer_id) else {
@@ -5973,6 +6211,7 @@ mod authority_tests {
             .unwrap();
         // This is the production post-send settlement routine; the test does
         // not fabricate a Browser CANCEL/ACK to confirm our local CANCEL.
+        let mut failure_reported = false;
         assert!(settle_sent_terminal_cancel(
             &transfers,
             &terminal_stream,
@@ -5982,6 +6221,7 @@ mod authority_tests {
             &mut send_order,
             &first_key,
             &first_id,
+            &mut failure_reported,
         ));
         assert!(!pending.contains_key(&first_id));
         assert!(pending.contains_key(&second_id));
