@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Release browser transfer assembly ownership after final DATA while retaining
+  the completed payload until acknowledgement, allowing other sessions to
+  receive updates while a presentation ACK is pending.
 - Queue browser workspace refresh DATA with ongoing media transfers so a
   refresh can wait for the active transfer without closing the socket.
 - Defer browser terminal, RDP, and clipboard DATA while another transfer is

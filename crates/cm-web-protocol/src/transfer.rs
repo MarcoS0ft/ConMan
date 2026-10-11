@@ -1553,6 +1553,9 @@ impl TransferRegistry {
                         }
                     }
                 };
+                if outcome == TransferProgress::AckRequired {
+                    self.release_assembler(permit_index)?;
+                }
                 let sequence =
                     &mut self.socket_mut(socket).expect("socket exists").recv_seq[direction_index];
                 *sequence = sequence
@@ -1615,7 +1618,7 @@ impl TransferRegistry {
             return Err(TransferError::NotReady);
         }
         let entry = self.permits[index].take().expect("permit exists");
-        self.finish_assembly(&entry)?;
+        self.finish_assembly(&entry, index)?;
         self.add_tombstone(transfer_id.clone(), now_ms)?;
         let payload = entry.payload.ok_or(TransferError::ProtocolViolation)?;
         let reservation = entry.reservation.ok_or(TransferError::ProtocolViolation)?;
@@ -1908,39 +1911,31 @@ impl TransferRegistry {
         *sequence = sequence
             .checked_add(1)
             .ok_or(TransferError::ProtocolViolation)?;
-        let data_direction = match record.record_type {
+        match record.record_type {
             BinaryRecordType::Ack => {
                 let entry = self.permits[index].as_mut().expect("permit exists");
                 entry.state = PermitState::AckSentAwaitingConsumer;
-                Some(direction_index(entry.permit.direction))
             }
             BinaryRecordType::Data { .. } => {
                 self.permits[index]
                     .as_mut()
                     .expect("permit exists")
                     .next_chunk += 1;
-                None
             }
-            BinaryRecordType::Cancel => None,
-        };
+            BinaryRecordType::Cancel => {}
+        }
         let send_direction = direction_index(record.direction);
         let socket = self.socket_mut(record.socket).expect("socket exists");
         socket.send_pending[send_direction].store(false, Ordering::Relaxed);
-        if let Some(data_direction) = data_direction {
-            self.active_assemblers[data_direction] =
-                self.active_assemblers[data_direction].saturating_sub(1);
-            if let Some(socket) = self.socket_mut(record.socket) {
-                socket.active[data_direction] = None;
-            }
-        }
         if matches!(
             record.record_type,
             BinaryRecordType::Data { final_chunk: true }
         ) {
             let data_direction = direction_index(record.direction);
-            self.socket_mut(record.socket)
-                .expect("socket exists")
-                .active[data_direction] = None;
+            let socket = self.socket_mut(record.socket).expect("socket exists");
+            if socket.active[data_direction] == Some(index) {
+                socket.active[data_direction] = None;
+            }
             self.permits[index]
                 .as_mut()
                 .expect("permit exists")
@@ -2327,19 +2322,39 @@ impl TransferRegistry {
         })
     }
 
-    fn finish_assembly(&mut self, entry: &PermitEntry) -> Result<(), TransferError> {
-        if entry.state == PermitState::Assembling || entry.state == PermitState::AckPending {
-            let direction = direction_index(entry.permit.direction);
-            self.active_assemblers[direction] = self.active_assemblers[direction].saturating_sub(1);
-            if let Some(socket) = self.socket_mut(entry.socket) {
-                socket.active[direction] = None;
-            }
+    fn release_assembler(&mut self, index: usize) -> Result<(), TransferError> {
+        let (entry_socket, direction) = self.permits[index]
+            .as_ref()
+            .map(|entry| (entry.socket, direction_index(entry.permit.direction)))
+            .ok_or(TransferError::ProtocolViolation)?;
+        let socket_owns_slot = self
+            .socket(entry_socket)
+            .is_some_and(|socket| socket.active[direction] == Some(index));
+        if socket_owns_slot {
+            self.active_assemblers[direction] = self.active_assemblers[direction]
+                .checked_sub(1)
+                .ok_or(TransferError::ProtocolViolation)?;
+            self.socket_mut(entry_socket)
+                .expect("validated socket exists")
+                .active[direction] = None;
+        } else {
+            return Err(TransferError::ProtocolViolation);
         }
-        if entry.active_send {
-            let direction = direction_index(entry.permit.direction);
-            if let Some(socket) = self.socket_mut(entry.socket) {
-                socket.active[direction] = None;
-            }
+        Ok(())
+    }
+
+    fn finish_assembly(&mut self, entry: &PermitEntry, index: usize) -> Result<(), TransferError> {
+        let direction = direction_index(entry.permit.direction);
+        if entry.state == PermitState::Assembling {
+            self.active_assemblers[direction] = self.active_assemblers[direction]
+                .checked_sub(1)
+                .ok_or(TransferError::ProtocolViolation)?;
+        }
+        if (entry.active_send || entry.state == PermitState::Assembling)
+            && let Some(socket) = self.socket_mut(entry.socket)
+            && socket.active[direction] == Some(index)
+        {
+            socket.active[direction] = None;
         }
         Ok(())
     }
@@ -2348,7 +2363,7 @@ impl TransferRegistry {
         let entry = self.permits[index]
             .take()
             .ok_or(TransferError::ProtocolViolation)?;
-        self.finish_assembly(&entry)?;
+        self.finish_assembly(&entry, index)?;
         self.add_tombstone(entry.permit.transfer_id, now_ms)
     }
 
@@ -2599,6 +2614,364 @@ mod tests {
         drop(retention);
         assert_eq!(registry.usage().pending_handoffs, 0);
         assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn pending_ack_does_not_own_direction_after_completion() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        for id in [81, 82] {
+            registry
+                .register_permit(
+                    socket,
+                    test_clipboard_permit(id, TransferDirection::BrowserToGateway),
+                    0,
+                )
+                .unwrap();
+        }
+
+        let mut a = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(81),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 1,
+            },
+            TransferDirection::BrowserToGateway,
+            b"a",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut a, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+
+        let mut b_first = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(82),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            &vec![b'b'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut b_first, 2),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+
+        let ack_a = registry.prepare_ack(socket, test_id(81), 3).unwrap();
+        registry.outbound_record_sent(ack_a, 4).unwrap();
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+        let completed_a = registry
+            .acknowledge_received(socket, test_id(81), 5)
+            .unwrap();
+        drop(completed_a);
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+
+        let mut b_final = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 2,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(82),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut b_final, 6),
+            Ok(TransferProgress::AckRequired)
+        );
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+    }
+
+    #[test]
+    fn cancelling_completed_permit_cannot_clear_new_assembler() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        for id in [83, 84] {
+            registry
+                .register_permit(
+                    socket,
+                    test_clipboard_permit(id, TransferDirection::BrowserToGateway),
+                    0,
+                )
+                .unwrap();
+        }
+        let mut a = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(83),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 1,
+            },
+            TransferDirection::BrowserToGateway,
+            b"a",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut a, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let mut b_first = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(84),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            &vec![b'b'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut b_first, 2),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+
+        let mut cancel_a = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Cancel,
+                record_seq: 2,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(83),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::BrowserToGateway,
+            &[],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut cancel_a,
+                3
+            ),
+            Ok(TransferProgress::Cancelled)
+        );
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+
+        let mut b_final = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 3,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(84),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut b_final, 4),
+            Ok(TransferProgress::AckRequired)
+        );
+    }
+
+    #[test]
+    fn expiring_completed_permit_cannot_clear_new_assembler() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(85, TransferDirection::BrowserToGateway),
+                0,
+            )
+            .unwrap();
+        let mut a = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(85),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 1,
+            },
+            TransferDirection::BrowserToGateway,
+            b"a",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut a, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(86, TransferDirection::BrowserToGateway),
+                PERMIT_TTL_MS - 1_000,
+            )
+            .unwrap();
+        let mut b_first = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(86),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            &vec![b'b'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut b_first,
+                PERMIT_TTL_MS - 1_000
+            ),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+        let expired = registry.expire_socket(socket, PERMIT_TTL_MS).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired.iter().next().unwrap().transfer_id, test_id(85));
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+        let mut b_final = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 2,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(86),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut b_final,
+                PERMIT_TTL_MS + 1
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+    }
+
+    #[test]
+    fn incomplete_assembler_still_rejects_interleaved_data() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        for id in [87, 88] {
+            registry
+                .register_permit(
+                    socket,
+                    test_clipboard_permit(id, TransferDirection::BrowserToGateway),
+                    0,
+                )
+                .unwrap();
+        }
+        let mut a_first = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(87),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            &vec![b'a'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut a_first, 1),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+        let mut b = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(88),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 1,
+            },
+            TransferDirection::BrowserToGateway,
+            b"b",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut b, 2),
+            Err(TransferError::ProtocolViolation)
+        );
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(
+            registry.close_connection(socket, 3),
+            Err(TransferError::UnknownConnection)
+        );
+    }
+
+    #[test]
+    fn closing_socket_releases_incomplete_assembler_count() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(89, TransferDirection::BrowserToGateway),
+                0,
+            )
+            .unwrap();
+        let mut first = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(89),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            &vec![b'a'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut first, 1),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+        assert_eq!(registry.usage().active_assemblers_by_direction, [1, 0]);
+        registry.close_connection(socket, 2).unwrap();
+        assert_eq!(registry.usage().active_assemblers_by_direction, [0, 0]);
     }
 
     #[test]
