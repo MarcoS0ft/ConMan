@@ -1566,6 +1566,8 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     native_session_cancellations: Arc<NativeSessionCancellationQueue>,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
+    native_retirements: u64,
+    last_native_retirement_summary: u64,
     preopen_notifications: [Option<HeldSessionNotification>; MAX_PREOPEN_NOTIFICATIONS],
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
     cancelled_preopen_overflow: bool,
@@ -1690,6 +1692,10 @@ impl RdpFrameStreamRegistry {
             last_diagnostic: None,
             diagnostic_counts: RdpOverloadCounts::default(),
         }
+    }
+
+    fn binding_count(&self) -> usize {
+        self.slots.iter().flatten().count()
     }
 
     /// Reserve bytes for one WebSocket record copy from the same path ledger
@@ -2160,6 +2166,8 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             native_session_cancellations,
             terminal_stream,
             rdp_stream,
+            native_retirements: 0,
+            last_native_retirement_summary: 0,
             preopen_notifications: std::array::from_fn(|_| None),
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
             cancelled_preopen_overflow: false,
@@ -2380,6 +2388,8 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     drop(stream);
                     let _ = lock(&self.rdp_stream).unregister(&key);
                 }
+                self.native_retirements = self.native_retirements.saturating_add(1);
+                self.emit_native_retirement_summary(false);
                 continue;
             }
             if self.flush_one_preopen_notification() {
@@ -2391,6 +2401,36 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         }
         debug_assert!(report.total_operations() <= REQUEST_CREDITS);
         report
+    }
+
+    fn emit_native_retirement_summary(&mut self, final_summary: bool) {
+        if self.native_retirements == 0
+            || self.native_retirements == self.last_native_retirement_summary
+        {
+            return;
+        }
+        let sessions = lock(&self.sessions).len();
+        let terminal = lock(&self.terminal_stream).binding_count();
+        let rdp = lock(&self.rdp_stream);
+        let rdp_bindings = rdp.binding_count();
+        if sessions != 0 || terminal != 0 || rdp_bindings != 0 {
+            return;
+        }
+        let budget = &rdp.budget;
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "native_retirement_summary phase={} total={} session_bindings={} terminal_bindings={} rdp_bindings={} ledger_used={} ledger_peak={} ledger_limit={}",
+            if final_summary { "final" } else { "quiescent" },
+            self.native_retirements,
+            sessions,
+            terminal,
+            rdp_bindings,
+            budget.used_bytes(),
+            budget.peak_bytes(),
+            budget.limit_bytes(),
+        );
+        self.last_native_retirement_summary = self.native_retirements;
     }
 
     fn submit_request(&mut self, request: BridgeRequest, report: &mut BridgePumpReport) {
@@ -3319,6 +3359,7 @@ fn notification_session_key(notification: &AppNotification) -> Option<(SessionId
 
 impl<A: ApplicationDeliverySource> Drop for BridgeOwner<A> {
     fn drop(&mut self) {
+        self.emit_native_retirement_summary(true);
         self.stop_ingress();
         debug_assert!(
             self.pending.is_empty() && self.local_control_pending.is_empty(),
@@ -5764,6 +5805,118 @@ mod tests {
                 .wire_for_core(SessionId(71), 12)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retirement_summary_requires_consumed_retirement_and_all_bindings_empty() {
+        let application = LocalApplication::new();
+        let native_application = application.clone();
+        let retirements = Rc::clone(&application.retirements);
+        let (sender, mut owner) = bridge_channel(481, application).unwrap();
+        let socket_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(482),
+            socket_instance: 483,
+            lease_generation: 484,
+        };
+        let wire_ids = [
+            cm_web_protocol::CanonicalUuid(Uuid::from_u128(485)),
+            cm_web_protocol::CanonicalUuid(Uuid::from_u128(486)),
+        ];
+        let keys = [
+            terminal_session_key(socket_owner, wire_ids[0].clone(), 1),
+            terminal_session_key(socket_owner, wire_ids[1].clone(), 2),
+        ];
+        {
+            let mut sessions = lock(&owner.sessions);
+            let mut terminal = lock(&owner.terminal_stream);
+            let mut rdp = lock(&owner.rdp_stream);
+            for index in 0..2 {
+                let core_id = SessionId(487 + index as u64);
+                let generation = index as u64 + 1;
+                sessions
+                    .register_with_rdp_resize_ready(
+                        &wire_ids[index],
+                        core_id,
+                        generation,
+                        socket_owner,
+                        false,
+                    )
+                    .unwrap();
+                terminal.register(keys[index].clone(), core_id).unwrap();
+                rdp.register(keys[index].clone(), core_id).unwrap();
+            }
+        }
+
+        let ReservedMutation::Reserved(reservation) =
+            reserve_secret_mutation(&sender, 1, 489).unwrap()
+        else {
+            panic!("new request should reserve bridge credits");
+        };
+        let mut submission = (*reservation)
+            .submit(AppCommand::Mutate {
+                meta: cm_core::MutationMeta {
+                    expected_revision: cm_core::WorkspaceRevision(0),
+                },
+                operation: cm_core::WorkspaceMutation::DeleteCredential {
+                    id: cm_core::CredentialId::new(7),
+                },
+            })
+            .unwrap();
+        owner.process_wake_turn();
+        native_application
+            .complete_one(&mut ImmediateBackend)
+            .expect("native application emits SessionClosed result");
+        owner.pump_after(PumpReport::default());
+        let (result, _, receipt) = submission
+            .response
+            .try_recv()
+            .expect("completed request")
+            .into_completion()
+            .unwrap();
+        assert_eq!(*result, Ok(AppResult::SessionClosed));
+        receipt.written();
+        owner.process_wake_turn();
+        drop(submission.delivery);
+        owner.process_wake_turn();
+        assert_eq!(owner.native_retirements, 0);
+
+        let closed_budget = cm_core::application::NotificationBudget::new();
+        let session_closed = closed_budget
+            .prepare(AppNotification::SessionChanged {
+                session_id: SessionId(487),
+                session_generation: 1,
+                status: ApplicationSessionStatus::Disconnected,
+            })
+            .unwrap();
+        owner.consume_event(
+            ApplicationDeliveryEvent::Notification(session_closed),
+            &mut BridgePumpReport::default(),
+        );
+        assert_eq!(owner.native_retirements, 0);
+        owner.emit_native_retirement_summary(false);
+        assert_eq!(owner.last_native_retirement_summary, 0);
+
+        retirements.borrow_mut().push_back(SessionRetirement {
+            session_id: SessionId(487),
+            session_generation: 1,
+        });
+        owner.pump_after(PumpReport::default());
+        assert_eq!(owner.native_retirements, 1);
+        assert_eq!(owner.last_native_retirement_summary, 0);
+        assert_eq!(lock(&owner.sessions).len(), 1);
+        assert_eq!(lock(&owner.terminal_stream).binding_count(), 1);
+        assert_eq!(lock(&owner.rdp_stream).binding_count(), 1);
+
+        retirements.borrow_mut().push_back(SessionRetirement {
+            session_id: SessionId(488),
+            session_generation: 2,
+        });
+        owner.pump_after(PumpReport::default());
+        assert_eq!(owner.native_retirements, 2);
+        assert_eq!(owner.last_native_retirement_summary, 2);
+        assert_eq!(lock(&owner.sessions).len(), 0);
+        assert_eq!(lock(&owner.terminal_stream).binding_count(), 0);
+        assert_eq!(lock(&owner.rdp_stream).binding_count(), 0);
     }
 
     #[test]

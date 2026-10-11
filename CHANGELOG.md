@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Read-only browser staging usage and peak counters, plus gateway summaries
+  after completed native session retirement and stream-binding cleanup.
+  These expose allocation credits and teardown evidence separately from RSS.
 - Bounded gateway RDP overload summaries on stderr, including shared staging
   usage and peak accounting. These counters describe allocations with explicit
   credits; they do not measure total process RSS.

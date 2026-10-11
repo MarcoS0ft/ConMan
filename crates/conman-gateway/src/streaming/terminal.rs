@@ -154,6 +154,10 @@ impl TerminalStreamRegistry {
         }
     }
 
+    pub(crate) fn binding_count(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
     /// Bind one actor-backed native generation to its exact socket/wire key.
     pub(crate) fn register(
         &mut self,

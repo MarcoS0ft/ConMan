@@ -326,7 +326,6 @@ impl SessionRegistry {
         true
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.iter().flatten().count()
     }

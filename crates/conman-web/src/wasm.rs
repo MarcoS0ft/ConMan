@@ -240,6 +240,10 @@ fn js_error(message: &str) -> JsValue {
     JsValue::from_str(message)
 }
 
+fn staging_bytes_u32(bytes: usize) -> Option<u32> {
+    u32::try_from(bytes).ok()
+}
+
 fn reject_rdp_or_close(
     app: &BrowserApplication,
     transfer_id: &CanonicalUuid,
@@ -932,6 +936,50 @@ pub fn socket_closed() {
                 .close_connection(runtime.socket, JsTransport.now_ms());
         }
     });
+}
+
+/// Browser stream staging charged by the authenticated WebSocket runtime.
+/// `None` means there is no live runtime; `Some(0)` is a live, idle runtime.
+#[wasm_bindgen]
+pub fn browser_staging_peak_bytes() -> Option<u32> {
+    RUNTIME.with(|slot| {
+        let runtime = slot.borrow();
+        let budget = &runtime.as_ref()?.stream_budget;
+        staging_bytes_u32(budget.peak_bytes())
+    })
+}
+
+/// Current browser stream staging charged by the authenticated WebSocket
+/// runtime. `None` means there is no live runtime; `Some(0)` is idle.
+#[wasm_bindgen]
+pub fn browser_staging_used_bytes() -> Option<u32> {
+    RUNTIME.with(|slot| {
+        let runtime = slot.borrow();
+        let budget = &runtime.as_ref()?.stream_budget;
+        staging_bytes_u32(budget.used_bytes())
+    })
+}
+
+#[cfg(test)]
+mod staging_budget_export_tests {
+    use super::{browser_staging_peak_bytes, browser_staging_used_bytes, staging_bytes_u32};
+
+    #[test]
+    fn browser_budget_fits_the_exported_scalar_and_conversion_is_checked() {
+        assert_eq!(browser_staging_peak_bytes(), None);
+        assert_eq!(browser_staging_used_bytes(), None);
+        assert_eq!(
+            staging_bytes_u32(cm_core::BROWSER_STREAM_PATH_BUDGET_BYTES),
+            Some(128 * 1024 * 1024)
+        );
+        assert_eq!(staging_bytes_u32(u32::MAX as usize), Some(u32::MAX));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn conversion_rejects_values_above_u32() {
+        assert_eq!(staging_bytes_u32(u64::from(u32::MAX) as usize + 1), None);
+    }
 }
 
 #[wasm_bindgen(

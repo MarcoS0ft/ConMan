@@ -701,7 +701,7 @@ python3 sample-process-rss.py --gateway-pid PID --browser-driver-pid PID \
   --duration-seconds 1800 --interval-seconds 5 --out NEW_PRIVATE_DIR
 ```
 
- It records gateway RSS/HWM, driver RSS and the current
+It records gateway RSS/HWM, driver RSS and the current
 Chromium descendants' aggregate RSS/count in `samples.csv` and `summary.json`.
 Root PID identities are checked using process start times; reused PIDs or
 unreadable live descendants fail the measurement. Output uses private permissions.
@@ -711,3 +711,20 @@ driver's current descendant tree are excluded, and summed process RSS may count
 shared pages more than once. A passing resource soak also needs the frozen RSS
 criteria, staging ledger observations, real input/presentation over the full
 interval and session cleanup. Never infer total RSS from the staging budget.
+
+
+## Staging and native teardown evidence
+
+The packaged generated module `/assets/pkg/conman_web.js` exports read-only
+`browser_staging_peak_bytes()` and `browser_staging_used_bytes()`. They measure
+credited allocations in the shared 128 MiB browser budget, not process RSS.
+An absent authenticated runtime returns `undefined`, distinct from an idle zero.
+Read both after exact session closes and before logout drops the runtime; do not
+call initialization again when importing the already-loaded module.
+
+The gateway emits a fixed `native_retirement_summary` on stderr after consuming
+completed provider/actor retirement events and removing all session and stream
+bindings. Its scalar fields are cumulative retirement total, session/terminal/RDP
+binding counts, and native staging used/peak/limit. A session-close reply is not
+native retirement proof. Summaries contain no session identities or payloads.
+The measurements supplement independent live workload, RSS and visual review.
