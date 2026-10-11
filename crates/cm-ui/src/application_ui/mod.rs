@@ -13,6 +13,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
 
+mod browser_clipboard;
 mod events;
 mod preferences;
 mod sessions;
@@ -55,6 +56,54 @@ pub trait RdpGeometryObserver {
     fn observed(&self, session_id: SessionId, generation: u64, width: f32, height: f32);
 }
 
+/// Exact generation-scoped session identity used by the browser clipboard
+/// gesture port. Clipboard text and credit never cross this UI boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserClipboardSessionKey {
+    pub session_id: SessionId,
+    pub generation: u64,
+}
+
+/// Sanitized clipboard status; payloads and browser exception details stay in
+/// the browser adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserClipboardStatus {
+    PermissionDenied,
+    Unavailable,
+    OperationFailed,
+    PasteAccepted,
+    CopySucceeded,
+}
+
+/// Text-free browser clipboard presentation state for one exact session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserClipboardUiState {
+    pub key: BrowserClipboardSessionKey,
+    pub copy_available: bool,
+    pub status: Option<BrowserClipboardStatus>,
+}
+
+/// Receives text-free presentation changes from the browser clipboard owner.
+pub trait BrowserClipboardUiObserver {
+    /// Called on the Slint/UI thread. Implementations must never include
+    /// clipboard contents or exception text.
+    fn changed(&self, state: BrowserClipboardUiState);
+}
+
+/// Initiates browser clipboard work from a trusted Slint user gesture.
+///
+/// The browser implementation owns clipboard text, staging credits, and
+/// asynchronous request correlation. These methods must start the browser API
+/// synchronously before returning.
+pub trait BrowserClipboardGesturePort {
+    fn paste_from_user_activation(&self, key: BrowserClipboardSessionKey);
+    fn copy_from_user_activation(&self, key: BrowserClipboardSessionKey);
+    /// Immediately retire browser-owned offers and prevent a pending read from
+    /// being submitted for a session that has lost UI authority or lifecycle.
+    fn revoke(&self, key: BrowserClipboardSessionKey);
+    fn set_observer(&self, observer: Rc<dyn BrowserClipboardUiObserver>);
+}
+
 /// Observer used by native compositions that do not need transfer acknowledgements.
 #[derive(Debug, Default)]
 pub struct NoopRdpPresentationObserver;
@@ -74,6 +123,8 @@ pub struct CommonApplicationUiConfig {
     /// Optional browser viewport sampling. `None` keeps native sizing owned
     /// by the existing native session path.
     pub rdp_geometry_observer: Option<Rc<dyn RdpGeometryObserver>>,
+    /// Optional browser gesture port. Native compositions must pass `None`.
+    pub browser_clipboard: Option<Rc<dyn BrowserClipboardGesturePort>>,
     /// Shared accounting ledger for decoded and rendered terminal and RDP images.
     pub stream_staging_budget: StreamStagingBudget,
     pub build_identity: BuildIdentity,
@@ -154,6 +205,7 @@ pub fn attach_application_ui(
     )));
     state.borrow_mut().rdp_presentation_observer = config.rdp_presentation_observer.clone();
     state.borrow_mut().rdp_geometry_observer = config.rdp_geometry_observer.clone();
+    state.borrow_mut().browser_clipboard = config.browser_clipboard.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
@@ -167,6 +219,7 @@ pub fn attach_application_ui(
     window.set_workspace_secret_store_supported(false);
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
+    browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     sessions::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
@@ -308,6 +361,9 @@ impl ApplicationUiController {
             self.preferences_observer.as_deref(),
         );
         if let Some(ui) = self._ui.upgrade() {
+            browser_clipboard::refresh(&ui, &self.state);
+        }
+        if let Some(ui) = self._ui.upgrade() {
             sessions::expire_challenge(&ui, &self.state);
         }
     }
@@ -368,6 +424,7 @@ mod tests {
                 terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
                 rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,
+                browser_clipboard: None,
                 stream_staging_budget: StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: BuildIdentity::default(),
             },

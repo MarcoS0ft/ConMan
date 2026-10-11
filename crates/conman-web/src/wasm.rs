@@ -51,6 +51,75 @@ export function schedule_rdp_resize_frame(callback) {
     callback(window_device_pixel_ratio());
   });
 }
+function clipboard_error_status(error) {
+  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') return 1;
+  if (error?.name === 'NotSupportedError') return 2;
+  return 3;
+}
+export function clipboard_read_text(callback) {
+  const clipboard = globalThis.navigator?.clipboard;
+  if (!clipboard || typeof clipboard.readText !== 'function') {
+    callback(2, new Uint8Array(0));
+    return;
+  }
+  let promise;
+  try { promise = clipboard.readText(); }
+  catch (error) { callback(clipboard_error_status(error), new Uint8Array(0)); return; }
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    callback(3, new Uint8Array(0));
+  }, 30000);
+  Promise.resolve(promise).then(text => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (typeof text !== 'string' || text.length > 1048576 || text.includes('\0')) {
+      callback(3, new Uint8Array(0));
+      return;
+    }
+    const encoded = new Uint8Array(1048576);
+    const result = new TextEncoder().encodeInto(text, encoded);
+    if (result.read !== text.length || result.written > 1048576) {
+      callback(3, new Uint8Array(0));
+      return;
+    }
+    callback(0, encoded.subarray(0, result.written));
+  }, error => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    callback(clipboard_error_status(error), new Uint8Array(0));
+  });
+}
+export function clipboard_write_text(text, callback) {
+  const clipboard = globalThis.navigator?.clipboard;
+  if (!clipboard || typeof clipboard.writeText !== 'function') {
+    callback(2);
+    return;
+  }
+  let promise;
+  try { promise = clipboard.writeText(text); }
+  catch (error) { callback(clipboard_error_status(error)); return; }
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    callback(3);
+  }, 30000);
+  Promise.resolve(promise).then(() => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    callback(0);
+  }, error => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    callback(clipboard_error_status(error));
+  });
+}
 export function close_socket() {
   const socket = globalThis.__conmanWireSocket;
   try { socket?.close(4008); } catch { }
@@ -65,6 +134,47 @@ extern "C" {
     fn monotonic_millis() -> f64;
     fn window_device_pixel_ratio() -> f64;
     fn schedule_rdp_resize_frame(callback: &JsValue);
+    fn clipboard_read_text(callback: &JsValue);
+    fn clipboard_write_text(text: &str, callback: &JsValue);
+}
+
+struct BrowserClipboardAdapter {
+    application: Rc<BrowserApplication>,
+}
+
+impl cm_ui::BrowserClipboardGesturePort for BrowserClipboardAdapter {
+    fn paste_from_user_activation(&self, key: cm_ui::BrowserClipboardSessionKey) {
+        let Some(token) = self.application.begin_clipboard_paste(key) else {
+            return;
+        };
+        let application = self.application.clone();
+        let callback =
+            wasm_bindgen::closure::Closure::once_into_js(move |status: u32, bytes: Vec<u8>| {
+                application.complete_clipboard_read(token, status, bytes);
+            });
+        // The navigator call happens before this trusted Slint callback returns.
+        clipboard_read_text(&callback);
+    }
+
+    fn copy_from_user_activation(&self, key: cm_ui::BrowserClipboardSessionKey) {
+        let Some((token, text)) = self.application.begin_clipboard_copy(key) else {
+            return;
+        };
+        let application = self.application.clone();
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move |status: u32| {
+            application.complete_clipboard_write(token, status);
+        });
+        // writeText starts synchronously in this trusted Slint callback.
+        clipboard_write_text(&text, &callback);
+    }
+
+    fn revoke(&self, key: cm_ui::BrowserClipboardSessionKey) {
+        self.application.revoke_clipboard(key);
+    }
+
+    fn set_observer(&self, observer: Rc<dyn cm_ui::BrowserClipboardUiObserver>) {
+        self.application.set_clipboard_observer(observer);
+    }
 }
 
 type RdpGeometry = (cm_core::SessionId, u64, f32, f32);
@@ -242,6 +352,11 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         } else {
             None
         };
+        let clipboard_app = if header.kind == TransferKindDto::ClipboardText {
+            runtime.application.clone()
+        } else {
+            None
+        };
         if let Some(app) = terminal_app.as_ref()
             && matches!(header.record_type, BinaryRecordType::Data { .. })
             && header.chunk_index == 0
@@ -263,6 +378,17 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             app.close_rdp_transfers();
             transport.close();
             return Err(js_error("The RDP stream budget is exhausted."));
+        }
+        if let Some(app) = clipboard_app.as_ref()
+            && matches!(header.record_type, BinaryRecordType::Data { .. })
+            && header.chunk_index == 0
+            && app
+                .reserve_clipboard_payload(&header.transfer_id, header.total_bytes as usize)
+                .is_err()
+        {
+            app.cancel_clipboard_offer(&header.transfer_id);
+            transport.close();
+            return Err(js_error("The clipboard stream budget is exhausted."));
         }
         let progress_result = runtime.transfers.borrow_mut().receive_binary(
             runtime.socket,
@@ -292,6 +418,11 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             && let Some(app) = rdp_app.as_ref()
         {
             app.cancel_rdp_surface(&header.transfer_id);
+        }
+        if progress == TransferProgress::Cancelled
+            && let Some(app) = clipboard_app.as_ref()
+        {
+            app.cancel_clipboard_offer(&header.transfer_id);
         }
         if progress != TransferProgress::AckRequired {
             return Ok(false);
@@ -487,6 +618,36 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 }
                 return Ok(true);
             }
+            if header.kind == TransferKindDto::ClipboardText {
+                let app = runtime
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| js_error("A clipboard offer arrived before the workspace."))?;
+                let session = app
+                    .clipboard_offer_binding(&header.transfer_id)
+                    .map_err(|_| {
+                        app.cancel_clipboard_offer(&header.transfer_id);
+                        transport.close();
+                        js_error("The clipboard offer binding is stale.")
+                    })?;
+                let installed = runtime.transfers.borrow().inspect_clipboard_offer(
+                    runtime.socket,
+                    &header.transfer_id,
+                    &runtime.current_epoch,
+                    runtime.current_lease,
+                    &session,
+                    now,
+                    |payload, _capacity| {
+                        app.complete_clipboard_offer(&header.transfer_id, payload)
+                            .map_err(|_| cm_web_protocol::TransferError::ProtocolViolation)
+                    },
+                );
+                if installed.is_err() {
+                    app.cancel_clipboard_offer(&header.transfer_id);
+                    transport.close();
+                    return Err(js_error("The clipboard offer could not be retained."));
+                }
+            }
             let mut registry = runtime.transfers.borrow_mut();
             let prepare_now_ms = transport.now_ms();
             let ack = registry
@@ -568,6 +729,10 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     latest: latest_geometry.clone(),
                     callback: resize_callback,
                 });
+                let clipboard_adapter: Rc<dyn cm_ui::BrowserClipboardGesturePort> =
+                    Rc::new(BrowserClipboardAdapter {
+                        application: app.clone(),
+                    });
                 let window =
                     Rc::new(AppWindow::new().map_err(|_| {
                         js_error("The browser workspace window could not be created.")
@@ -586,6 +751,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                         rdp_geometry_observer: Some(
                             geometry_observer as Rc<dyn cm_ui::RdpGeometryObserver>,
                         ),
+                        browser_clipboard: Some(clipboard_adapter),
                         stream_staging_budget: runtime.stream_budget.clone(),
                         build_identity: BuildIdentity {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -621,6 +787,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             }
                             if let Some(app) = runtime.application.as_ref() {
                                 app.expire_secret_uploads(JsTransport.now_ms());
+                                app.expire_clipboard(JsTransport.now_ms());
                             }
                             let expired =
                                 runtime.transfers.borrow_mut().expire(JsTransport.now_ms());

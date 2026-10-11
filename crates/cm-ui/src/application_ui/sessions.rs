@@ -219,6 +219,29 @@ pub(crate) struct SessionUiState {
     rdp_pointer_capture: Option<RdpPointerCapture>,
 }
 
+pub(super) fn connected_rdp_clipboard_key(
+    shared: &SharedUiState,
+) -> Option<super::BrowserClipboardSessionKey> {
+    let state = shared.borrow();
+    let view = state
+        .sessions
+        .current
+        .as_ref()
+        .filter(|view| view.kind == ConnectionKind::Rdp && view.status == "connected")?;
+    if state
+        .sessions
+        .pending
+        .values()
+        .any(|action| matches!(action, SessionAction::Close(key) if *key == view.key))
+    {
+        return None;
+    }
+    Some(super::BrowserClipboardSessionKey {
+        session_id: view.key.id,
+        generation: view.key.generation,
+    })
+}
+
 impl SessionUiState {
     pub(super) fn clear_rdp_pointer_capture(&mut self) {
         self.rdp_pointer_capture = None;
@@ -281,7 +304,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 ) {
                     return;
                 }
-                submit_session(
+                let submitted = submit_session(
                     &ui,
                     &shared,
                     AppCommand::CloseSession {
@@ -290,6 +313,16 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     },
                     SessionAction::Close(key),
                 );
+                if submitted.is_some() {
+                    super::browser_clipboard::retire(
+                        &ui,
+                        &shared,
+                        super::BrowserClipboardSessionKey {
+                            session_id: key.id,
+                            generation: key.generation,
+                        },
+                    );
+                }
             }
         }
     });
@@ -1901,6 +1934,31 @@ mod tests {
     #[derive(Default)]
     struct TestApplication(RefCell<ApplicationMailbox>);
 
+    #[derive(Default)]
+    struct RecordingClipboardPort {
+        calls: RefCell<Vec<(&'static str, super::super::BrowserClipboardSessionKey)>>,
+        revocations: RefCell<Vec<super::super::BrowserClipboardSessionKey>>,
+        observer: RefCell<Option<Rc<dyn super::super::BrowserClipboardUiObserver>>>,
+    }
+
+    impl super::super::BrowserClipboardGesturePort for RecordingClipboardPort {
+        fn paste_from_user_activation(&self, key: super::super::BrowserClipboardSessionKey) {
+            self.calls.borrow_mut().push(("paste", key));
+        }
+
+        fn copy_from_user_activation(&self, key: super::super::BrowserClipboardSessionKey) {
+            self.calls.borrow_mut().push(("copy", key));
+        }
+
+        fn revoke(&self, key: super::super::BrowserClipboardSessionKey) {
+            self.revocations.borrow_mut().push(key);
+        }
+
+        fn set_observer(&self, observer: Rc<dyn super::super::BrowserClipboardUiObserver>) {
+            *self.observer.borrow_mut() = Some(observer);
+        }
+    }
+
     impl Application for TestApplication {
         fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
             let mut mailbox = self.0.borrow_mut();
@@ -2016,6 +2074,137 @@ mod tests {
     }
 
     #[test]
+    fn browser_clipboard_menu_dispatches_exact_gesture_key_and_revokes_late_state() {
+        use super::super::{BrowserClipboardStatus, BrowserClipboardUiState};
+        use cm_core::application::{
+            ApplicationControl, BundledFont, Capability, GatewayPreferences,
+        };
+        use cm_core::{AccentColor, Density, TerminalTheme, ThemeMode};
+
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        let port = Rc::new(RecordingClipboardPort::default());
+        let port_trait: Rc<dyn super::super::BrowserClipboardGesturePort> = port.clone();
+        {
+            let mut state = shared.borrow_mut();
+            state.browser_clipboard = Some(port_trait.clone());
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+            state.bootstrap = Some(cm_core::application::BootstrapDto {
+                workspace_revision: cm_core::application::WorkspaceRevision(1),
+                control: ApplicationControl::ControlledByThisApplication,
+                capabilities: vec![Capability::Rdp, Capability::TextClipboard],
+                workspace: cm_core::application::WorkspaceDto {
+                    revision: cm_core::application::WorkspaceRevision(1),
+                    connections: vec![],
+                    groups: vec![],
+                    credentials: vec![],
+                    credential_folders: vec![],
+                },
+                preferences: GatewayPreferences {
+                    theme: ThemeMode::Dark,
+                    accent_color: AccentColor::Blue,
+                    density: Density::Compact,
+                    terminal_theme: TerminalTheme::Dark,
+                    bundled_font: BundledFont::JetBrainsMonoNerdFontMono,
+                    font_size: 14,
+                    scrollback_limit: 10_000,
+                    always_show_scrollbar: false,
+                    plain_copy_paste_shortcuts: false,
+                    copy_on_select: false,
+                    confirm_close_active_tab: true,
+                },
+                sessions: vec![],
+                limits: cm_core::application::EffectiveLimits {
+                    max_sessions: 4,
+                    max_rdp_sessions: 2,
+                    max_rdp_width: 1920,
+                    max_rdp_height: 1080,
+                    max_rdp_aggregate_pixels: 4_000_000,
+                    max_terminal_cols: 512,
+                    max_terminal_rows: 256,
+                    max_terminal_history_bytes: 4_000_000,
+                    max_import_bytes: 1_000_000,
+                    max_clipboard_bytes: 1_000_000,
+                    max_secret_bytes: 64_000,
+                },
+            });
+        }
+        super::super::browser_clipboard::initialize(&ui, &shared, Some(&port_trait));
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(908), 42);
+        super::super::browser_clipboard::refresh(&ui, &shared);
+        shared
+            .borrow_mut()
+            .bootstrap
+            .as_mut()
+            .expect("bootstrap fixture")
+            .capabilities
+            .retain(|capability| *capability != Capability::TextClipboard);
+        super::super::browser_clipboard::refresh(&ui, &shared);
+        assert!(!ui.get_rdp_clipboard_paste_available());
+        ui.invoke_session_rdp_clipboard_paste();
+        assert!(port.calls.borrow().is_empty());
+        shared
+            .borrow_mut()
+            .bootstrap
+            .as_mut()
+            .expect("bootstrap fixture")
+            .capabilities
+            .push(Capability::TextClipboard);
+        super::super::browser_clipboard::refresh(&ui, &shared);
+        assert!(ui.get_rdp_clipboard_paste_available());
+
+        // Invoking the generated AppWindow callback calls the port immediately
+        // with the captured, exact session generation.
+        ui.invoke_session_rdp_clipboard_paste();
+        let exact_key = super::super::BrowserClipboardSessionKey {
+            session_id: key.id,
+            generation: key.generation,
+        };
+        assert_eq!(port.calls.borrow().as_slice(), &[("paste", exact_key)]);
+
+        port.observer
+            .borrow()
+            .as_ref()
+            .expect("observer installed")
+            .changed(BrowserClipboardUiState {
+                key: exact_key,
+                copy_available: true,
+                status: Some(BrowserClipboardStatus::CopySucceeded),
+            });
+        assert!(ui.get_rdp_clipboard_copy_available());
+        ui.invoke_session_rdp_clipboard_copy();
+        assert_eq!(
+            port.calls.borrow().as_slice(),
+            &[("paste", exact_key), ("copy", exact_key)]
+        );
+
+        // Control loss revokes immediately and stale asynchronous state cannot
+        // restore the Copy action for the old gesture target.
+        shared.borrow_mut().control = Some(ApplicationControl::ReadOnlyOtherApplication);
+        super::super::browser_clipboard::refresh(&ui, &shared);
+        assert_eq!(
+            port.revocations.borrow().as_slice(),
+            &[exact_key, exact_key]
+        );
+        assert!(!ui.get_rdp_clipboard_paste_available());
+        assert!(!ui.get_rdp_clipboard_copy_available());
+        ui.invoke_session_rdp_clipboard_paste();
+        ui.invoke_session_rdp_clipboard_copy();
+        assert_eq!(port.calls.borrow().len(), 2);
+        port.observer
+            .borrow()
+            .as_ref()
+            .expect("observer installed")
+            .changed(BrowserClipboardUiState {
+                key: exact_key,
+                copy_available: true,
+                status: Some(BrowserClipboardStatus::CopySucceeded),
+            });
+        assert!(!ui.get_rdp_clipboard_copy_available());
+    }
+
+    #[test]
     fn rdp_geometry_delivery_is_scoped_to_exact_rust_session_generation() {
         let presentation = Rc::new(RecordingRdpPresentationObserver::default());
         let (ui, app, shared) = rdp_test_ui(presentation);
@@ -2023,7 +2212,8 @@ mod tests {
         {
             let mut state = shared.borrow_mut();
             state.rdp_geometry_observer = Some(geometry.clone());
-            state.control = Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
 
@@ -2083,12 +2273,14 @@ mod tests {
         {
             let mut state = shared.borrow_mut();
             state.rdp_geometry_observer = Some(geometry.clone());
-            state.control = Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
         // The mount-time timer samples after the conditional surface has a
         // layout rectangle, rather than requiring a later user resize.
-        ui.show().expect("AppWindow is shown by the testing backend");
+        ui.show()
+            .expect("AppWindow is shown by the testing backend");
         ui.window().set_size(LogicalSize::new(1280.0, 800.0));
         let key = open_test_rdp_session(&ui, &app, &shared, SessionId(901), 77);
         if let Some(view) = shared.borrow_mut().sessions.current.as_mut() {

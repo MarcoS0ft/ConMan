@@ -1525,9 +1525,7 @@ fn credential_secret_intent(
         }
         let wants_secret_change = clear_secret || !secret.is_empty();
         if wants_secret_change
-            && (!saved_credentials
-                || !secret_store
-                || kind != CredentialKind::Password)
+            && (!saved_credentials || !secret_store || kind != CredentialKind::Password)
         {
             return Err("Password changes are unavailable for this credential.");
         }
@@ -1773,6 +1771,7 @@ mod tests {
                 ),
                 rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,
+                browser_clipboard: None,
                 stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: crate::BuildIdentity::default(),
             },
@@ -1811,6 +1810,7 @@ mod tests {
                 ),
                 rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,
+                browser_clipboard: None,
                 stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: crate::BuildIdentity::default(),
             },
@@ -2157,6 +2157,7 @@ mod tests {
                 ),
                 rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,
+                browser_clipboard: None,
                 stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: crate::BuildIdentity::default(),
             },
@@ -2188,7 +2189,7 @@ mod tests {
             } else {
                 id.get().to_string()
             })
-                .into(),
+            .into(),
             name: "Web credential".into(),
             kind: 0,
             username: "user".into(),
@@ -2208,10 +2209,11 @@ mod tests {
             .take_command()
             .expect("credential mutation");
         let AppCommand::Mutate {
-            operation: WorkspaceMutation::UpsertCredential {
-                value,
-                secret_intent,
-            },
+            operation:
+                WorkspaceMutation::UpsertCredential {
+                    value,
+                    secret_intent,
+                },
             ..
         } = command
         else {

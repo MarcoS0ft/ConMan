@@ -48,6 +48,135 @@ const MAX_RDP_DECODER_WORKING_BYTES: usize = 64 * 1024;
 const RDP_PRESENTATION_TIMEOUT_MS: u64 = 5_000;
 const MAX_RDP_RESIZE_WIDTH: f64 = 1920.0;
 const MAX_RDP_RESIZE_HEIGHT: f64 = 1080.0;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+const CLIPBOARD_PASTE_READ_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
+const CLIPBOARD_PASTE_TTL_MS: u64 = 30_000;
+const CLIPBOARD_JS_STRING_METADATA_BYTES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipboardAuthorityKey {
+    socket: TransferSocketId,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    session_id: SessionId,
+    session_generation: u64,
+}
+
+#[derive(Debug)]
+struct PendingBrowserClipboardPaste {
+    token: u64,
+    authority: ClipboardAuthorityKey,
+    started_ms: u64,
+    ready: bool,
+    reservation: StagingReservation,
+}
+
+impl PendingBrowserClipboardPaste {
+    fn begin(
+        authority: ClipboardAuthorityKey,
+        started_ms: u64,
+        budget: &StreamStagingBudget,
+    ) -> Result<Self, cm_core::StreamStagingBudgetError> {
+        let reservation_bytes = CLIPBOARD_PASTE_READ_RESERVATION_BYTES
+            .saturating_add(std::mem::size_of::<ClipboardAuthorityKey>())
+            .saturating_add(std::mem::size_of::<Self>());
+        let read_reservation = budget.try_reserve(reservation_bytes)?;
+        Ok(Self {
+            token: 0,
+            authority,
+            started_ms,
+            ready: false,
+            reservation: read_reservation,
+        })
+    }
+
+    fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_ms) >= CLIPBOARD_PASTE_TTL_MS
+    }
+
+    fn matches_authority(&self, authority: &ClipboardAuthorityKey, now_ms: u64) -> bool {
+        !self.is_expired(now_ms) && &self.authority == authority
+    }
+}
+
+struct PendingBrowserClipboardUpload {
+    authority: ClipboardAuthorityKey,
+    started_ms: u64,
+    transfer_id: CanonicalUuid,
+    text: String,
+    reservation: StagingReservation,
+}
+
+struct BrowserClipboardOffer {
+    authority: ClipboardAuthorityKey,
+    revision: u64,
+    text: String,
+    _credit: StagingCredit,
+}
+
+struct PendingBrowserClipboardOffer {
+    authority: ClipboardAuthorityKey,
+    wire_session_id: CanonicalUuid,
+    revision: u64,
+    raw_reservation: Option<StagingReservation>,
+}
+
+struct ClipboardPayloadRetention {
+    _credit: StagingCredit,
+}
+
+struct PendingBrowserClipboardWrite {
+    authority: ClipboardAuthorityKey,
+    revision: u64,
+    started_ms: u64,
+    _reservation: StagingReservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardTextError {
+    ContainsNul,
+    Utf16Limit,
+    Utf8Limit,
+}
+
+fn validate_browser_clipboard_text(
+    text: &str,
+    advertised_max_bytes: usize,
+) -> Result<(), ClipboardTextError> {
+    if text.contains('\0') {
+        return Err(ClipboardTextError::ContainsNul);
+    }
+    if text.encode_utf16().count() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(ClipboardTextError::Utf16Limit);
+    }
+    if text.len() > advertised_max_bytes.min(MAX_CLIPBOARD_TEXT_BYTES) {
+        return Err(ClipboardTextError::Utf8Limit);
+    }
+    Ok(())
+}
+
+fn clipboard_copy_reservation_bytes(rust_capacity: usize, utf16_units: usize) -> Option<usize> {
+    rust_capacity
+        .checked_add(utf16_units.checked_mul(std::mem::size_of::<u16>())?)
+        .and_then(|bytes| {
+            bytes.checked_add(
+                std::mem::size_of::<PendingBrowserClipboardWrite>()
+                    .checked_add(CLIPBOARD_JS_STRING_METADATA_BYTES)?,
+            )
+        })
+}
+
+fn clipboard_copy_preallocation_bytes(text: &str, rust_capacity: usize) -> Option<usize> {
+    clipboard_copy_reservation_bytes(rust_capacity, text.encode_utf16().count())
+}
+
+fn clipboard_status_from_js(status: u32) -> cm_ui::BrowserClipboardStatus {
+    match status {
+        1 => cm_ui::BrowserClipboardStatus::PermissionDenied,
+        2 => cm_ui::BrowserClipboardStatus::Unavailable,
+        _ => cm_ui::BrowserClipboardStatus::OperationFailed,
+    }
+}
 
 pub(crate) fn calculate_rdp_resize_target(
     css_width: f64,
@@ -95,6 +224,10 @@ enum PendingKind {
     Workspace,
     RequestControl,
     Simple,
+    ClipboardPaste {
+        session_id: SessionId,
+        generation: u64,
+    },
     RdpResize {
         session_id: SessionId,
         generation: u64,
@@ -481,6 +614,7 @@ struct MappedCommand {
     outcome_for: Option<RequestId>,
     challenge_id: Option<CanonicalUuid>,
     secret_upload: Option<cm_core::Secret>,
+    clipboard_upload: Option<String>,
 }
 
 struct PendingSecretUpload {
@@ -498,6 +632,8 @@ struct Shared {
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     secret_uploads: HashMap<CanonicalUuid, PendingSecretUpload>,
     secret_store_available: bool,
+    text_clipboard_available: bool,
+    clipboard_max_bytes: usize,
     rdp_resize_available: bool,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     close_only_session_ids: HashSet<CanonicalUuid>,
@@ -513,6 +649,15 @@ struct Shared {
     rdp_dimensions: HashMap<CanonicalUuid, (u64, u16, u16)>,
     rdp_resize_states: HashMap<SessionId, RdpResizeState>,
     rdp_resync_requests: HashMap<CanonicalUuid, PendingRdpResync>,
+    clipboard_paste: Option<PendingBrowserClipboardPaste>,
+    clipboard_ready_requests: HashMap<RequestId, PendingBrowserClipboardPaste>,
+    clipboard_uploads: HashMap<CanonicalUuid, PendingBrowserClipboardUpload>,
+    clipboard_offers: HashMap<SessionId, BrowserClipboardOffer>,
+    clipboard_offer_transfers: HashMap<CanonicalUuid, PendingBrowserClipboardOffer>,
+    clipboard_writes: HashMap<u64, PendingBrowserClipboardWrite>,
+    clipboard_observer: Option<Rc<dyn cm_ui::BrowserClipboardUiObserver>>,
+    clipboard_status: Option<(SessionId, u64, cm_ui::BrowserClipboardStatus)>,
+    next_clipboard_token: u64,
     stream_budget: StreamStagingBudget,
     next_challenge_id: u64,
     next_session_id: u64,
@@ -603,6 +748,10 @@ impl BrowserApplication {
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 secret_uploads: HashMap::with_capacity(MAX_PENDING),
                 secret_store_available: bootstrap.capabilities.contains(&Capability::SecretStore),
+                text_clipboard_available: bootstrap
+                    .capabilities
+                    .contains(&Capability::TextClipboard),
+                clipboard_max_bytes: bootstrap.limits.max_clipboard_bytes as usize,
                 rdp_resize_available: bootstrap.capabilities.contains(&Capability::RdpResize),
                 session_ids,
                 close_only_session_ids,
@@ -618,6 +767,15 @@ impl BrowserApplication {
                 rdp_dimensions: HashMap::new(),
                 rdp_resize_states,
                 rdp_resync_requests: HashMap::new(),
+                clipboard_paste: None,
+                clipboard_ready_requests: HashMap::with_capacity(1),
+                clipboard_uploads: HashMap::with_capacity(1),
+                clipboard_offers: HashMap::new(),
+                clipboard_offer_transfers: HashMap::new(),
+                clipboard_writes: HashMap::new(),
+                clipboard_observer: None,
+                clipboard_status: None,
+                next_clipboard_token: 1,
                 stream_budget,
                 next_challenge_id: 1,
                 next_session_id,
@@ -632,6 +790,768 @@ impl BrowserApplication {
             transfers,
             socket,
         })
+    }
+
+    fn current_clipboard_authority(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Option<ClipboardAuthorityKey> {
+        if !self.transport.ready() {
+            return None;
+        }
+        let shared = self.shared.borrow();
+        if shared.closed
+            || !shared.text_clipboard_available
+            || shared.control != ApplicationControl::ControlledByThisApplication
+        {
+            return None;
+        }
+        let wire_session_id =
+            shared
+                .session_ids
+                .iter()
+                .find_map(|(wire_id, (local_id, generation))| {
+                    (*local_id == session_id && *generation == session_generation)
+                        .then_some(wire_id)
+                })?;
+        if !shared.rdp_session_ids.contains(wire_session_id)
+            || shared
+                .rdp_resize_states
+                .get(&session_id)
+                .is_none_or(|state| state.generation != session_generation || !state.connected)
+        {
+            return None;
+        }
+        Some(ClipboardAuthorityKey {
+            socket: self.socket,
+            gateway_epoch: shared.gateway_epoch.clone(),
+            lease_generation: shared.lease_generation,
+            session_id,
+            session_generation,
+        })
+    }
+
+    fn set_clipboard_status(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        status: cm_ui::BrowserClipboardStatus,
+    ) {
+        let (observer, copy_available) = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.session_ids.values().all(|(id, active_generation)| {
+                *id != session_id || *active_generation != generation
+            }) {
+                return;
+            }
+            shared.clipboard_status = Some((session_id, generation, status));
+            let copy_available = shared
+                .clipboard_offers
+                .get(&session_id)
+                .is_some_and(|offer| offer.authority.session_generation == generation);
+            (shared.clipboard_observer.clone(), copy_available)
+        };
+        if let Some(observer) = observer {
+            observer.changed(cm_ui::BrowserClipboardUiState {
+                key: cm_ui::BrowserClipboardSessionKey {
+                    session_id,
+                    generation,
+                },
+                copy_available,
+                status: Some(status),
+            });
+        }
+    }
+
+    pub(crate) fn set_clipboard_observer(
+        &self,
+        observer: Rc<dyn cm_ui::BrowserClipboardUiObserver>,
+    ) {
+        let (offers, status) = {
+            let mut shared = self.shared.borrow_mut();
+            shared.clipboard_observer = Some(observer.clone());
+            (
+                shared
+                    .clipboard_offers
+                    .values()
+                    .map(|offer| {
+                        (
+                            cm_ui::BrowserClipboardSessionKey {
+                                session_id: offer.authority.session_id,
+                                generation: offer.authority.session_generation,
+                            },
+                            true,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                shared.clipboard_status,
+            )
+        };
+        for (key, copy_available) in offers {
+            observer.changed(cm_ui::BrowserClipboardUiState {
+                key,
+                copy_available,
+                status: status
+                    .filter(|(session_id, generation, _)| {
+                        *session_id == key.session_id && *generation == key.generation
+                    })
+                    .map(|(_, _, status)| status),
+            });
+        }
+    }
+
+    fn report_clipboard_state(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+        copy_available: bool,
+        status: Option<cm_ui::BrowserClipboardStatus>,
+    ) {
+        let observer = self.shared.borrow().clipboard_observer.clone();
+        if let Some(observer) = observer {
+            observer.changed(cm_ui::BrowserClipboardUiState {
+                key,
+                copy_available,
+                status,
+            });
+        }
+    }
+
+    pub(crate) fn register_clipboard_offer(
+        &self,
+        transfer_id: CanonicalUuid,
+        wire_session_id: CanonicalUuid,
+        session_generation: u64,
+        revision: u64,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> Result<(), WireAdapterError> {
+        let (local_session_id, authority, older_transfers) = {
+            let shared = self.shared.borrow();
+            if shared.gateway_epoch != gateway_epoch
+                || shared.lease_generation != lease_generation
+                || !shared.text_clipboard_available
+                || shared.control != ApplicationControl::ControlledByThisApplication
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            let (local_session_id, generation) =
+                session_binding(&shared.session_ids, &wire_session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
+            if generation != session_generation
+                || !shared.rdp_session_ids.contains(&wire_session_id)
+                || shared
+                    .rdp_resize_states
+                    .get(&local_session_id)
+                    .is_none_or(|state| state.generation != generation || !state.connected)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            let authority = ClipboardAuthorityKey {
+                socket: self.socket,
+                gateway_epoch: gateway_epoch.clone(),
+                lease_generation,
+                session_id: local_session_id,
+                session_generation,
+            };
+            if shared
+                .clipboard_offers
+                .get(&local_session_id)
+                .is_some_and(|offer| offer.revision >= revision)
+            {
+                (local_session_id, authority, Vec::new())
+            } else {
+                let older = shared
+                    .clipboard_offer_transfers
+                    .iter()
+                    .filter_map(|(id, offer)| {
+                        (offer.authority.session_id == local_session_id
+                            && offer.revision < revision)
+                            .then_some(id.clone())
+                    })
+                    .collect::<Vec<_>>();
+                (local_session_id, authority, older)
+            }
+        };
+
+        let permit = TransferPermit {
+            transfer_id: transfer_id.clone(),
+            kind: TransferKindDto::ClipboardText,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::RemoteClipboardOffer,
+            request_id: None,
+            lease_generation,
+            session: Some(TransferSessionBinding {
+                session_id: wire_session_id.clone(),
+                generation: session_generation,
+            }),
+        };
+        let now_ms = self.transport.now_ms();
+        self.transfers
+            .borrow_mut()
+            .register_permit(self.socket, permit, now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+
+        let discard = {
+            let mut shared = self.shared.borrow_mut();
+            let stale_revision = shared
+                .clipboard_offers
+                .get(&local_session_id)
+                .is_some_and(|offer| offer.revision >= revision);
+            if stale_revision {
+                true
+            } else {
+                shared.clipboard_offers.remove(&local_session_id);
+                for older_id in &older_transfers {
+                    shared.clipboard_offer_transfers.remove(older_id);
+                }
+                shared.clipboard_offer_transfers.insert(
+                    transfer_id.clone(),
+                    PendingBrowserClipboardOffer {
+                        authority: authority.clone(),
+                        wire_session_id: wire_session_id.clone(),
+                        revision,
+                        raw_reservation: None,
+                    },
+                );
+                shared.clipboard_status = None;
+                false
+            }
+        };
+        if discard {
+            let mut transfers = self.transfers.borrow_mut();
+            let cancel = transfers
+                .prepare_cancel(
+                    self.socket,
+                    transfer_id,
+                    TransferDirection::GatewayToBrowser,
+                )
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            if !self
+                .transport
+                .send_binary(transfers.outbound_record_bytes(&cancel))
+            {
+                let _ = transfers.outbound_record_failed(cancel, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+            transfers
+                .outbound_record_sent(cancel, self.transport.now_ms())
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        } else {
+            for older_id in older_transfers {
+                let mut transfers = self.transfers.borrow_mut();
+                if let Ok(cancel) = transfers.prepare_cancel(
+                    self.socket,
+                    older_id,
+                    TransferDirection::GatewayToBrowser,
+                ) {
+                    if self
+                        .transport
+                        .send_binary(transfers.outbound_record_bytes(&cancel))
+                    {
+                        let _ = transfers.outbound_record_sent(cancel, self.transport.now_ms());
+                    } else {
+                        let _ = transfers.outbound_record_failed(cancel, self.transport.now_ms());
+                        self.transport.close();
+                        return Err(WireAdapterError::InvalidTransfer);
+                    }
+                }
+            }
+            self.report_clipboard_state(
+                cm_ui::BrowserClipboardSessionKey {
+                    session_id: local_session_id,
+                    generation: authority.session_generation,
+                },
+                false,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_clipboard_payload(
+        &self,
+        transfer_id: &CanonicalUuid,
+        declared_bytes: usize,
+    ) -> Result<(), WireAdapterError> {
+        if declared_bytes > MAX_CLIPBOARD_TEXT_BYTES {
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        let mut shared = self.shared.borrow_mut();
+        let budget = shared.stream_budget.clone();
+        let pending = shared
+            .clipboard_offer_transfers
+            .get_mut(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.raw_reservation.is_none() {
+            let charge = declared_bytes
+                .checked_add(
+                    std::mem::size_of::<PendingBrowserClipboardOffer>()
+                        .max(std::mem::size_of::<BrowserClipboardOffer>()),
+                )
+                .ok_or(WireAdapterError::InvalidTransfer)?;
+            pending.raw_reservation = Some(
+                budget
+                    .try_reserve(charge)
+                    .map_err(|_| WireAdapterError::InvalidTransfer)?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_clipboard_offer(
+        &self,
+        transfer_id: &CanonicalUuid,
+        bytes: &[u8],
+    ) -> Result<(), WireAdapterError> {
+        let pending = self
+            .shared
+            .borrow_mut()
+            .clipboard_offer_transfers
+            .remove(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        let Some(current) = self
+            .current_clipboard_authority(
+                pending.authority.session_id,
+                pending.authority.session_generation,
+            )
+            .filter(|current| *current == pending.authority)
+        else {
+            return Err(WireAdapterError::StaleConnection);
+        };
+        let source = std::str::from_utf8(bytes).map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let max_bytes = self.shared.borrow().clipboard_max_bytes;
+        validate_browser_clipboard_text(source, max_bytes)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let mut text = String::new();
+        text.try_reserve_exact(source.len())
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        text.push_str(source);
+        let mut reservation = pending
+            .raw_reservation
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        reservation
+            .reconcile(
+                text.capacity()
+                    .checked_add(std::mem::size_of::<BrowserClipboardOffer>())
+                    .ok_or(WireAdapterError::InvalidTransfer)?,
+            )
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let credit = reservation.commit();
+        {
+            let mut shared = self.shared.borrow_mut();
+            if shared
+                .clipboard_offers
+                .get(&current.session_id)
+                .is_some_and(|offer| offer.revision >= pending.revision)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            shared.clipboard_offers.insert(
+                current.session_id,
+                BrowserClipboardOffer {
+                    authority: current.clone(),
+                    revision: pending.revision,
+                    text,
+                    _credit: credit,
+                },
+            );
+        }
+        let status = self
+            .shared
+            .borrow()
+            .clipboard_status
+            .filter(|(session_id, generation, _)| {
+                *session_id == current.session_id && *generation == current.session_generation
+            })
+            .map(|(_, _, status)| status);
+        self.report_clipboard_state(
+            cm_ui::BrowserClipboardSessionKey {
+                session_id: current.session_id,
+                generation: current.session_generation,
+            },
+            true,
+            status,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clipboard_offer_binding(
+        &self,
+        transfer_id: &CanonicalUuid,
+    ) -> Result<TransferSessionBinding, WireAdapterError> {
+        let shared = self.shared.borrow();
+        let pending = shared
+            .clipboard_offer_transfers
+            .get(transfer_id)
+            .ok_or(WireAdapterError::UnknownTransfer)?;
+        if pending.raw_reservation.is_none()
+            || shared
+                .session_ids
+                .get(&pending.wire_session_id)
+                .is_none_or(|(_, generation)| *generation != pending.authority.session_generation)
+        {
+            return Err(WireAdapterError::StaleConnection);
+        }
+        Ok(TransferSessionBinding {
+            session_id: pending.wire_session_id.clone(),
+            generation: pending.authority.session_generation,
+        })
+    }
+
+    pub(crate) fn cancel_clipboard_offer(&self, transfer_id: &CanonicalUuid) {
+        self.shared
+            .borrow_mut()
+            .clipboard_offer_transfers
+            .remove(transfer_id);
+    }
+
+    pub(crate) fn begin_clipboard_paste(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+    ) -> Option<u64> {
+        let authority = self.current_clipboard_authority(key.session_id, key.generation)?;
+        let mut shared = self.shared.borrow_mut();
+        if shared.clipboard_paste.is_some()
+            || !shared.clipboard_ready_requests.is_empty()
+            || !shared.clipboard_uploads.is_empty()
+        {
+            return None;
+        }
+        let token = shared.next_clipboard_token;
+        shared.next_clipboard_token = shared.next_clipboard_token.checked_add(1)?;
+        let mut pending = PendingBrowserClipboardPaste::begin(
+            authority.clone(),
+            self.transport.now_ms(),
+            &shared.stream_budget,
+        )
+        .ok()?;
+        pending.token = token;
+        shared.clipboard_status = None;
+        shared.clipboard_paste = Some(pending);
+        Some(token)
+    }
+
+    pub(crate) fn complete_clipboard_read(&self, token: u64, status: u32, bytes: Vec<u8>) {
+        let pending = {
+            let mut shared = self.shared.borrow_mut();
+            if shared
+                .clipboard_paste
+                .as_ref()
+                .is_none_or(|pending| pending.token != token)
+            {
+                return;
+            }
+            if status != 0 {
+                let pending = shared.clipboard_paste.take().expect("token checked");
+                let result = clipboard_status_from_js(status);
+                drop(shared);
+                self.set_clipboard_status(
+                    pending.authority.session_id,
+                    pending.authority.session_generation,
+                    result,
+                );
+                return;
+            }
+            shared.clipboard_paste.take().expect("token checked")
+        };
+        let now_ms = self.transport.now_ms();
+        let Some(current) = self
+            .current_clipboard_authority(
+                pending.authority.session_id,
+                pending.authority.session_generation,
+            )
+            .filter(|current| pending.matches_authority(current, now_ms))
+        else {
+            return;
+        };
+        let max_bytes = self.shared.borrow().clipboard_max_bytes;
+        let text = match String::from_utf8(bytes) {
+            Ok(text) if validate_browser_clipboard_text(&text, max_bytes).is_ok() => text,
+            _ => {
+                self.set_clipboard_status(
+                    current.session_id,
+                    current.session_generation,
+                    cm_ui::BrowserClipboardStatus::OperationFailed,
+                );
+                return;
+            }
+        };
+        {
+            let mut shared = self.shared.borrow_mut();
+            let mut pending = pending;
+            pending.ready = true;
+            shared.clipboard_paste = Some(pending);
+        }
+        if self
+            .submit(AppCommand::ClipboardPasteText {
+                session_id: current.session_id,
+                session_generation: current.session_generation,
+                text,
+            })
+            .is_err()
+        {
+            let pending = self.shared.borrow_mut().clipboard_paste.take();
+            drop(pending);
+            self.set_clipboard_status(
+                current.session_id,
+                current.session_generation,
+                cm_ui::BrowserClipboardStatus::OperationFailed,
+            );
+        }
+    }
+
+    pub(crate) fn begin_clipboard_copy(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+    ) -> Option<(u64, String)> {
+        let authority = self.current_clipboard_authority(key.session_id, key.generation)?;
+        let mut shared = self.shared.borrow_mut();
+        let (revision, offered_len, reservation_bytes) = {
+            let offer = shared.clipboard_offers.get(&key.session_id)?;
+            if offer.authority != authority {
+                return None;
+            }
+            (
+                offer.revision,
+                offer.text.len(),
+                clipboard_copy_preallocation_bytes(&offer.text, offer.text.capacity())?,
+            )
+        };
+        let token = shared.next_clipboard_token;
+        shared.next_clipboard_token = shared.next_clipboard_token.checked_add(1)?;
+        let reservation = shared.stream_budget.try_reserve(reservation_bytes).ok()?;
+        let mut text = String::new();
+        text.try_reserve_exact(offered_len).ok()?;
+        text.push_str(&shared.clipboard_offers.get(&key.session_id)?.text);
+        let actual_charge =
+            clipboard_copy_reservation_bytes(text.capacity(), text.encode_utf16().count())?;
+        let mut reservation = reservation;
+        reservation.reconcile(actual_charge).ok()?;
+        shared.clipboard_writes.insert(
+            token,
+            PendingBrowserClipboardWrite {
+                authority,
+                revision,
+                started_ms: self.transport.now_ms(),
+                _reservation: reservation,
+            },
+        );
+        Some((token, text))
+    }
+
+    pub(crate) fn complete_clipboard_write(&self, token: u64, status: u32) {
+        let pending = self.shared.borrow_mut().clipboard_writes.remove(&token);
+        let Some(pending) = pending else { return };
+        if self.transport.now_ms().saturating_sub(pending.started_ms) >= CLIPBOARD_PASTE_TTL_MS
+            || self
+                .current_clipboard_authority(
+                    pending.authority.session_id,
+                    pending.authority.session_generation,
+                )
+                .is_none_or(|current| current != pending.authority)
+            || self
+                .shared
+                .borrow()
+                .clipboard_offers
+                .get(&pending.authority.session_id)
+                .is_none_or(|offer| {
+                    offer.authority != pending.authority || offer.revision != pending.revision
+                })
+        {
+            return;
+        }
+        let status = if status == 0 {
+            cm_ui::BrowserClipboardStatus::CopySucceeded
+        } else {
+            clipboard_status_from_js(status)
+        };
+        self.set_clipboard_status(
+            pending.authority.session_id,
+            pending.authority.session_generation,
+            status,
+        );
+    }
+
+    pub(crate) fn revoke_clipboard(&self, key: cm_ui::BrowserClipboardSessionKey) {
+        let pending_requests = {
+            let shared = self.shared.borrow();
+            shared
+                .clipboard_uploads
+                .iter()
+                .filter_map(|(wire_id, pending)| {
+                    (pending.authority.session_id == key.session_id
+                        && pending.authority.session_generation == key.generation)
+                        .then(|| {
+                            shared
+                                .by_wire_id
+                                .get(wire_id)
+                                .map(|request| request.local_id)
+                        })
+                        .flatten()
+                })
+                .chain(shared.clipboard_ready_requests.iter().filter_map(
+                    |(request_id, pending)| {
+                        (pending.authority.session_id == key.session_id
+                            && pending.authority.session_generation == key.generation)
+                            .then_some(*request_id)
+                    },
+                ))
+                .collect::<Vec<_>>()
+        };
+        for request_id in pending_requests {
+            self.finish_request(request_id, Err(AppError::TransportUncertain { request_id }));
+        }
+        let mut shared = self.shared.borrow_mut();
+        if shared.clipboard_paste.as_ref().is_some_and(|pending| {
+            pending.authority.session_id == key.session_id
+                && pending.authority.session_generation == key.generation
+        }) {
+            shared.clipboard_paste = None;
+        }
+        shared.clipboard_ready_requests.retain(|_, pending| {
+            pending.authority.session_id != key.session_id
+                || pending.authority.session_generation != key.generation
+        });
+        shared.clipboard_uploads.retain(|_, pending| {
+            pending.authority.session_id != key.session_id
+                || pending.authority.session_generation != key.generation
+        });
+        shared.clipboard_writes.retain(|_, pending| {
+            pending.authority.session_id != key.session_id
+                || pending.authority.session_generation != key.generation
+        });
+        if shared
+            .clipboard_offers
+            .get(&key.session_id)
+            .is_some_and(|offer| offer.authority.session_generation == key.generation)
+        {
+            shared.clipboard_offers.remove(&key.session_id);
+        }
+        if shared
+            .clipboard_status
+            .is_some_and(|(session_id, generation, _)| {
+                session_id == key.session_id && generation == key.generation
+            })
+        {
+            shared.clipboard_status = None;
+        }
+        drop(shared);
+        self.report_clipboard_state(key, false, None);
+    }
+
+    fn revoke_clipboard_wire_session(&self, wire_session_id: &CanonicalUuid) {
+        let key = {
+            let shared = self.shared.borrow();
+            shared
+                .session_ids
+                .get(wire_session_id)
+                .map(
+                    |(session_id, generation)| cm_ui::BrowserClipboardSessionKey {
+                        session_id: *session_id,
+                        generation: *generation,
+                    },
+                )
+        };
+        if let Some(key) = key {
+            self.revoke_clipboard(key);
+        }
+    }
+
+    fn revoke_all_clipboard(&self) {
+        let pending_requests = {
+            let shared = self.shared.borrow();
+            shared
+                .clipboard_uploads
+                .keys()
+                .filter_map(|wire_id| {
+                    shared
+                        .by_wire_id
+                        .get(wire_id)
+                        .map(|request| request.local_id)
+                })
+                .chain(shared.clipboard_ready_requests.keys().copied())
+                .collect::<Vec<_>>()
+        };
+        for request_id in pending_requests {
+            self.finish_request(request_id, Err(AppError::TransportUncertain { request_id }));
+        }
+        let (observer, keys) = {
+            let mut shared = self.shared.borrow_mut();
+            let keys = shared
+                .clipboard_offers
+                .values()
+                .map(|offer| cm_ui::BrowserClipboardSessionKey {
+                    session_id: offer.authority.session_id,
+                    generation: offer.authority.session_generation,
+                })
+                .collect::<Vec<_>>();
+            shared.clipboard_paste = None;
+            shared.clipboard_ready_requests.clear();
+            shared.clipboard_uploads.clear();
+            shared.clipboard_offer_transfers.clear();
+            shared.clipboard_offers.clear();
+            shared.clipboard_writes.clear();
+            shared.clipboard_status = None;
+            (shared.clipboard_observer.clone(), keys)
+        };
+        if let Some(observer) = observer {
+            for key in keys {
+                observer.changed(cm_ui::BrowserClipboardUiState {
+                    key,
+                    copy_available: false,
+                    status: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn expire_clipboard(&self, now_ms: u64) {
+        let (expired_requests, expire_pending_read) = {
+            let shared = self.shared.borrow();
+            let requests = shared
+                .clipboard_uploads
+                .iter()
+                .filter_map(|(wire_id, pending)| {
+                    (now_ms.saturating_sub(pending.started_ms) >= CLIPBOARD_PASTE_TTL_MS)
+                        .then(|| {
+                            shared
+                                .by_wire_id
+                                .get(wire_id)
+                                .map(|request| request.local_id)
+                        })
+                        .flatten()
+                })
+                .chain(shared.clipboard_ready_requests.iter().filter_map(
+                    |(request_id, pending)| pending.is_expired(now_ms).then_some(*request_id),
+                ))
+                .collect::<Vec<_>>();
+            (
+                requests,
+                shared
+                    .clipboard_paste
+                    .as_ref()
+                    .is_some_and(|pending| pending.is_expired(now_ms)),
+            )
+        };
+        if expire_pending_read {
+            self.shared.borrow_mut().clipboard_paste = None;
+        }
+        for request in expired_requests {
+            self.finish_request(
+                request,
+                Err(AppError::TransportUncertain {
+                    request_id: request,
+                }),
+            );
+        }
+        self.shared
+            .borrow_mut()
+            .clipboard_writes
+            .retain(|_, pending| {
+                now_ms.saturating_sub(pending.started_ms) < CLIPBOARD_PASTE_TTL_MS
+            });
     }
 
     /// Accept one authenticated WIRE2 workspace snapshot for an outstanding
@@ -1704,9 +2624,10 @@ impl BrowserApplication {
         let current_generation = self.shared.borrow().lease_generation;
         let generation_matches = match pending.kind {
             PendingKind::RequestControl => reply.lease_generation.0 >= pending.lease_generation,
-            PendingKind::Workspace | PendingKind::Simple | PendingKind::RdpResize { .. } => {
-                reply.lease_generation.0 == current_generation
-            }
+            PendingKind::Workspace
+            | PendingKind::Simple
+            | PendingKind::ClipboardPaste { .. }
+            | PendingKind::RdpResize { .. } => reply.lease_generation.0 == current_generation,
         };
         if !generation_matches {
             self.finish_request(pending.local_id, Err(AppError::NotController));
@@ -1825,6 +2746,15 @@ impl BrowserApplication {
                 Ok(Ok(AppResult::SessionOpened(session)))
             }
             ResultDto::SessionAttached { value } => {
+                let previous = { self.shared.borrow().session_ids.get(&value.id).copied() };
+                if let Some((local_id, previous_generation)) = previous
+                    && previous_generation != value.generation.0
+                {
+                    self.revoke_clipboard(cm_ui::BrowserClipboardSessionKey {
+                        session_id: local_id,
+                        generation: previous_generation,
+                    });
+                }
                 let mut shared = self.shared.borrow_mut();
                 let (local_id, previous_generation) = shared
                     .session_ids
@@ -1874,6 +2804,27 @@ impl BrowserApplication {
                 Ok(Ok(AppResult::SessionAttached(session)))
             }
             ResultDto::SessionClosed {} => {
+                let clipboard_key = {
+                    let shared = self.shared.borrow();
+                    pending
+                        .session_id
+                        .as_ref()
+                        .zip(pending.session_generation)
+                        .and_then(|(wire_id, generation)| {
+                            shared
+                                .session_ids
+                                .get(wire_id)
+                                .copied()
+                                .filter(|(_, current)| *current == generation)
+                                .map(|(local_id, _)| (local_id, generation))
+                        })
+                };
+                if let Some((local_id, generation)) = clipboard_key {
+                    self.revoke_clipboard(cm_ui::BrowserClipboardSessionKey {
+                        session_id: local_id,
+                        generation,
+                    });
+                }
                 if let (Some(wire_id), Some(generation)) =
                     (pending.session_id, pending.session_generation)
                 {
@@ -1902,7 +2853,28 @@ impl BrowserApplication {
                 }
                 Ok(Ok(AppResult::SessionClosed))
             }
-            ResultDto::SessionDetached {} => Ok(Ok(AppResult::SessionDetached)),
+            ResultDto::SessionDetached {} => {
+                if let (Some(wire_id), Some(generation)) =
+                    (pending.session_id.as_ref(), pending.session_generation)
+                {
+                    let local_id = {
+                        self.shared
+                            .borrow()
+                            .session_ids
+                            .get(wire_id)
+                            .copied()
+                            .filter(|(_, current)| *current == generation)
+                            .map(|(local_id, _)| local_id)
+                    };
+                    if let Some(local_id) = local_id {
+                        self.revoke_clipboard(cm_ui::BrowserClipboardSessionKey {
+                            session_id: local_id,
+                            generation,
+                        });
+                    }
+                }
+                Ok(Ok(AppResult::SessionDetached))
+            }
             ResultDto::SessionInputAccepted { sequence } => {
                 Ok(Ok(AppResult::SessionInputAccepted {
                     sequence: sequence.0,
@@ -1931,6 +2903,30 @@ impl BrowserApplication {
             }
             ResultDto::RdpFrameResync { .. } => Err(WireAdapterError::InvalidControlMessage),
             ResultDto::ViewportSet {} => Ok(Ok(AppResult::ViewportSet)),
+            ResultDto::ClipboardAccepted { sequence } => {
+                let (Some(session_id), Some(generation)) =
+                    (pending.session_id.as_ref(), pending.session_generation)
+                else {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                };
+                let shared = self.shared.borrow();
+                let Some((local_id, active_generation)) = shared.session_ids.get(session_id) else {
+                    return Err(WireAdapterError::StaleConnection);
+                };
+                if *active_generation != generation
+                    || !shared.rdp_session_ids.contains(session_id)
+                    || !matches!(
+                        pending.kind,
+                        PendingKind::ClipboardPaste { session_id: local, generation: expected }
+                            if local == *local_id && expected == generation
+                    )
+                {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                }
+                Ok(Ok(AppResult::ClipboardAccepted {
+                    sequence: sequence.0,
+                }))
+            }
             ResultDto::ChallengeResponded {} => {
                 let wire_id = pending
                     .challenge_id
@@ -1983,6 +2979,38 @@ impl BrowserApplication {
                 envelope.lease_generation.0,
             );
         }
+        if let NotificationDto::ClipboardUploadReady {
+            request_id,
+            transfer_id,
+            session_id,
+            session_generation,
+        } = &envelope.notification
+        {
+            return self.send_clipboard_upload(
+                request_id.clone(),
+                transfer_id.clone(),
+                session_id.clone(),
+                session_generation.0,
+                envelope.gateway_epoch.clone(),
+                envelope.lease_generation.0,
+            );
+        }
+        if let NotificationDto::RemoteClipboardOfferedText {
+            session_id,
+            session_generation,
+            revision,
+            transfer_id,
+        } = &envelope.notification
+        {
+            return self.register_clipboard_offer(
+                transfer_id.clone(),
+                session_id.clone(),
+                session_generation.0,
+                revision.0,
+                envelope.gateway_epoch.clone(),
+                envelope.lease_generation.0,
+            );
+        }
         if let NotificationDto::ControlChanged { control } = &envelope.notification {
             let loses_authority = application_mapping::control(*control)
                 != ApplicationControl::ControlledByThisApplication;
@@ -1990,7 +3018,19 @@ impl BrowserApplication {
                 envelope.lease_generation.0 > self.shared.borrow().lease_generation;
             if loses_authority || advances_lease {
                 self.settle_pending_secret_uploads();
+                self.revoke_all_clipboard();
             }
+        }
+        match &envelope.notification {
+            NotificationDto::SessionChanged {
+                session_id, status, ..
+            } if !matches!(status, cm_web_protocol::SessionStatusDto::Connected {}) => {
+                self.revoke_clipboard_wire_session(session_id);
+            }
+            NotificationDto::SessionFailed { session_id, .. } => {
+                self.revoke_clipboard_wire_session(session_id);
+            }
+            _ => {}
         }
         let mut shared = self.shared.borrow_mut();
         let mut resize_wakeup = None;
@@ -2349,13 +3389,158 @@ impl BrowserApplication {
                     .enqueue_notification(AppNotification::ApplicationFailure { reason });
                 shared.closed = true;
             }
-            NotificationDto::SecretUploadReady { .. } => unreachable!("handled above"),
+            NotificationDto::SecretUploadReady { .. }
+            | NotificationDto::ClipboardUploadReady { .. }
+            | NotificationDto::RemoteClipboardOfferedText { .. } => {
+                unreachable!("handled above")
+            }
             // Surface and clipboard records have no browser-owned consumer yet.
             _ => return Err(WireAdapterError::UnsupportedNotification),
         }
         drop(shared);
         if let Some((session_id, generation)) = resize_wakeup {
             self.try_schedule_rdp_resize(session_id, generation);
+        }
+        Ok(())
+    }
+
+    fn send_clipboard_upload(
+        &self,
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        wire_session_id: CanonicalUuid,
+        session_generation: u64,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> Result<(), WireAdapterError> {
+        let now_ms = self.transport.now_ms();
+        let pending = {
+            let mut shared = self.shared.borrow_mut();
+            let Some(request) = shared.by_wire_id.get(&request_id) else {
+                return Err(WireAdapterError::UnknownRequest);
+            };
+            if request.session_id.as_ref() != Some(&wire_session_id)
+                || request.session_generation != Some(session_generation)
+                || request.lease_generation != lease_generation
+                || shared.gateway_epoch != gateway_epoch
+                || shared.lease_generation != lease_generation
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            let pending = shared
+                .clipboard_uploads
+                .remove(&request_id)
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            if pending.transfer_id != transfer_id
+                || pending.authority.gateway_epoch != gateway_epoch
+                || pending.authority.lease_generation != lease_generation
+                || pending.authority.session_generation != session_generation
+                || shared
+                    .session_ids
+                    .get(&wire_session_id)
+                    .is_none_or(|(local, generation)| {
+                        *local != pending.authority.session_id || *generation != session_generation
+                    })
+                || !shared.rdp_session_ids.contains(&wire_session_id)
+            {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            pending
+        };
+
+        let permit = TransferPermit {
+            transfer_id: transfer_id.clone(),
+            kind: TransferKindDto::ClipboardText,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::ClipboardPaste,
+            request_id: Some(request_id.clone()),
+            lease_generation,
+            session: Some(TransferSessionBinding {
+                session_id: wire_session_id,
+                generation: session_generation,
+            }),
+        };
+        let current = self
+            .current_clipboard_authority(
+                pending.authority.session_id,
+                pending.authority.session_generation,
+            )
+            .is_some_and(|key| pending.authority == key)
+            && now_ms.saturating_sub(pending.started_ms) < CLIPBOARD_PASTE_TTL_MS;
+        let mut transfers = self.transfers.borrow_mut();
+        transfers
+            .register_permit(self.socket, permit.clone(), now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        if !current {
+            let cancel = transfers
+                .prepare_cancel(
+                    self.socket,
+                    transfer_id,
+                    TransferDirection::BrowserToGateway,
+                )
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            if !self
+                .transport
+                .send_binary(transfers.outbound_record_bytes(&cancel))
+            {
+                let _ = transfers.outbound_record_failed(cancel, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+            transfers
+                .outbound_record_sent(cancel, self.transport.now_ms())
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            drop(pending);
+            return Ok(());
+        }
+
+        let bytes = pending.text.into_bytes();
+        let accounted = bytes
+            .capacity()
+            .checked_add(std::mem::size_of::<ClipboardPayloadRetention>())
+            .ok_or(WireAdapterError::InvalidTransfer)?;
+        let mut reservation = pending.reservation;
+        reservation
+            .reconcile(accounted)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        let retention = ClipboardPayloadRetention {
+            _credit: reservation.commit(),
+        };
+        let payload =
+            cm_web_protocol::TransferPayload::new_with_retention(bytes, Box::new(retention));
+        transfers
+            .queue_outbound_owned(self.socket, permit, payload, now_ms)
+            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+        loop {
+            let record = match transfers.prepare_outbound_record(
+                self.socket,
+                transfer_id.clone(),
+                self.transport.now_ms(),
+            ) {
+                Ok(record) => record,
+                Err(cm_web_protocol::TransferError::NotReady) => break,
+                Err(_) => {
+                    let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                    self.transport.close();
+                    return Err(WireAdapterError::InvalidTransfer);
+                }
+            };
+            if !self
+                .transport
+                .send_binary(transfers.outbound_record_bytes(&record))
+            {
+                let _ = transfers.outbound_record_failed(record, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+            if transfers
+                .outbound_record_sent(record, self.transport.now_ms())
+                .is_err()
+            {
+                let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
         }
         Ok(())
     }
@@ -2520,6 +3705,7 @@ impl BrowserApplication {
 
     fn finish_request(&self, id: RequestId, result: Result<AppResult, AppError>) {
         let mut shared = self.shared.borrow_mut();
+        shared.clipboard_ready_requests.remove(&id);
         let mut resize_wakeup = None;
         for (session_id, state) in &mut shared.rdp_resize_states {
             if let Some((request_id, target)) = state.in_flight
@@ -2545,8 +3731,21 @@ impl BrowserApplication {
             .find_map(|(wire_id, pending)| (pending.local_id == id).then_some(wire_id.clone()))
             .and_then(|wire_id| {
                 shared.secret_uploads.remove(&wire_id);
+                shared.clipboard_uploads.remove(&wire_id);
                 shared.by_wire_id.remove(&wire_id)
             });
+        let clipboard_success = completed.as_ref().and_then(|pending| {
+            if matches!(&result, Ok(AppResult::ClipboardAccepted { .. }))
+                && let PendingKind::ClipboardPaste {
+                    session_id,
+                    generation,
+                } = pending.kind
+            {
+                Some((session_id, generation))
+            } else {
+                None
+            }
+        });
         if let Some(pending) = completed {
             let uncertain = matches!(&result, Err(AppError::TransportUncertain { .. }));
             let in_progress = matches!(
@@ -2563,6 +3762,13 @@ impl BrowserApplication {
         }
         let _ = shared.mailbox.enqueue_completion(id, result);
         drop(shared);
+        if let Some((session_id, generation)) = clipboard_success {
+            self.set_clipboard_status(
+                session_id,
+                generation,
+                cm_ui::BrowserClipboardStatus::PasteAccepted,
+            );
+        }
         if let Some((session_id, generation)) = resize_wakeup {
             self.try_schedule_rdp_resize(session_id, generation);
         }
@@ -2581,6 +3787,14 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
+        let clipboard_identity = match &command {
+            AppCommand::ClipboardPasteText {
+                session_id,
+                session_generation,
+                ..
+            } => Some((*session_id, *session_generation)),
+            _ => None,
+        };
         let resize_request = match &command {
             AppCommand::ResizeRdpSession {
                 session_id,
@@ -2681,6 +3895,18 @@ impl BrowserApplication {
         } else {
             None
         };
+        let clipboard_transfer_id = if matches!(command, AppCommand::ClipboardPasteText { .. }) {
+            match self.transport.random_uuid() {
+                Some(value) => Some(value),
+                None => {
+                    self.finish_request(id, Err(AppError::ResourceLimit));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let upload_transfer_id = secret_transfer_id.clone().or(clipboard_transfer_id);
         let MappedCommand {
             command,
             expected_revision,
@@ -2689,12 +3915,13 @@ impl BrowserApplication {
             outcome_for,
             challenge_id: mapped_challenge_id,
             secret_upload,
+            clipboard_upload,
         } = match wire_command(
             command,
             &original_idempotency,
             &session_ids,
             &challenge_ids,
-            secret_transfer_id.clone(),
+            upload_transfer_id.clone(),
         ) {
             Ok(mapped) => mapped,
             Err(error) => {
@@ -2743,7 +3970,12 @@ impl BrowserApplication {
             wire_id.clone(),
             PendingRequest {
                 local_id: id,
-                kind: if let Some((session_id, generation, target)) = resize_request {
+                kind: if let Some((session_id, generation)) = clipboard_identity {
+                    PendingKind::ClipboardPaste {
+                        session_id,
+                        generation,
+                    }
+                } else if let Some((session_id, generation, target)) = resize_request {
                     PendingKind::RdpResize {
                         session_id,
                         generation,
@@ -2772,6 +4004,44 @@ impl BrowserApplication {
                     gateway_epoch: envelope.gateway_epoch.clone(),
                     lease_generation: lease,
                     created_ms: self.transport.now_ms(),
+                },
+            );
+        }
+        if let Some(text) = clipboard_upload {
+            let (local_session_id, generation) =
+                clipboard_identity.expect("clipboard text has exact identity");
+            let pending_paste = self
+                .shared
+                .borrow_mut()
+                .clipboard_ready_requests
+                .remove(&id);
+            let Some(pending_paste) = pending_paste else {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            };
+            let Some(current) = self.current_clipboard_authority(local_session_id, generation)
+            else {
+                drop(pending_paste);
+                self.finish_request(id, Err(AppError::NotController));
+                return;
+            };
+            if !pending_paste.matches_authority(&current, self.transport.now_ms())
+                || validate_browser_clipboard_text(&text, self.shared.borrow().clipboard_max_bytes)
+                    .is_err()
+            {
+                drop(pending_paste);
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            }
+            let transfer_id = upload_transfer_id.expect("clipboard command has transfer ID");
+            self.shared.borrow_mut().clipboard_uploads.insert(
+                wire_id.clone(),
+                PendingBrowserClipboardUpload {
+                    authority: pending_paste.authority,
+                    started_ms: pending_paste.started_ms,
+                    transfer_id,
+                    text,
+                    reservation: pending_paste.reservation,
                 },
             );
         }
@@ -2837,6 +4107,47 @@ impl Application for BrowserApplication {
             }
             _ => None,
         };
+        let clipboard_paste = match &command {
+            AppCommand::ClipboardPasteText {
+                session_id,
+                session_generation,
+                ..
+            } => {
+                let pending = shared.clipboard_paste.as_ref().ok_or(SubmitError::Closed)?;
+                if !pending.ready
+                    || !pending.matches_authority(
+                        &ClipboardAuthorityKey {
+                            socket: self.socket,
+                            gateway_epoch: shared.gateway_epoch.clone(),
+                            lease_generation: shared.lease_generation,
+                            session_id: *session_id,
+                            session_generation: *session_generation,
+                        },
+                        self.transport.now_ms(),
+                    )
+                    || !shared.text_clipboard_available
+                    || shared.control != ApplicationControl::ControlledByThisApplication
+                    || !shared.rdp_session_ids.iter().any(|wire_id| {
+                        shared
+                            .session_ids
+                            .get(wire_id)
+                            .is_some_and(|(local, generation)| {
+                                *local == *session_id && *generation == *session_generation
+                            })
+                    })
+                    || shared
+                        .rdp_resize_states
+                        .get(session_id)
+                        .is_none_or(|state| {
+                            state.generation != *session_generation || !state.connected
+                        })
+                {
+                    return Err(SubmitError::Closed);
+                }
+                Some((*session_id, *session_generation))
+            }
+            _ => None,
+        };
         let result_class = command.result_class();
         let id = shared.mailbox.accept(command)?;
         let (accepted_id, accepted_command) = shared
@@ -2852,6 +4163,13 @@ impl Application for BrowserApplication {
                 .expect("preflighted resize session")
                 .in_flight = Some((id, target));
             debug_assert_eq!(shared.rdp_resize_states[&session_id].generation, generation);
+        }
+        if clipboard_paste.is_some() {
+            let pending = shared
+                .clipboard_paste
+                .take()
+                .expect("preflighted clipboard paste");
+            shared.clipboard_ready_requests.insert(id, pending);
         }
         if let AppCommand::Bootstrap = accepted_command {
             let bootstrap = shared.initial_bootstrap.take().expect("checked above");
@@ -2948,6 +4266,7 @@ fn wire_command(
             outcome_for: None,
             challenge_id: None,
             secret_upload: None,
+            clipboard_upload: None,
         }),
         AppCommand::RequestControl => Ok(MappedCommand {
             command: CommandDto::RequestControl {},
@@ -2957,6 +4276,7 @@ fn wire_command(
             outcome_for: None,
             challenge_id: None,
             secret_upload: None,
+            clipboard_upload: None,
         }),
         AppCommand::QueryOutcome {
             original_request_id,
@@ -2973,6 +4293,7 @@ fn wire_command(
                 outcome_for: Some(original_request_id),
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::Mutate { meta, operation } => {
@@ -2985,6 +4306,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: secret,
+                clipboard_upload: None,
             })
         }
         AppCommand::OpenSession { target, size } => {
@@ -3013,6 +4335,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::CloseSession {
@@ -3028,6 +4351,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::DetachSession {
@@ -3043,6 +4367,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::AttachSession {
@@ -3058,6 +4383,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::ResizeSession {
@@ -3075,6 +4401,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::ResizeRdpSession {
@@ -3101,6 +4428,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::SetViewport {
@@ -3117,6 +4445,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::RespondChallenge {
@@ -3163,6 +4492,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: Some(wire_challenge),
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
         AppCommand::Bootstrap => Err(AppError::ServiceStopping),
@@ -3175,9 +4505,24 @@ fn wire_command(
         AppCommand::SearchTerminal { .. } => Err(AppError::CapabilityUnavailable {
             capability: Capability::Search,
         }),
-        AppCommand::ClipboardPasteText { .. } => Err(AppError::CapabilityUnavailable {
-            capability: Capability::TextClipboard,
-        }),
+        AppCommand::ClipboardPasteText {
+            session_id: local,
+            session_generation: generation,
+            text,
+        } => {
+            map_session(local, generation)?;
+            let transfer_id = secret_transfer_id.ok_or(AppError::ResourceLimit)?;
+            Ok(MappedCommand {
+                command: CommandDto::ClipboardPasteText { transfer_id },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: None,
+                clipboard_upload: Some(text),
+            })
+        }
         // Rendered surfaces require their browser decoder and presentation ACK
         // consumer; WIRE DTO presence alone is insufficient.
         AppCommand::SessionInput {
@@ -3317,6 +4662,7 @@ fn wire_command(
                 outcome_for: None,
                 challenge_id: None,
                 secret_upload: None,
+                clipboard_upload: None,
             })
         }
     }
@@ -3809,12 +5155,107 @@ mod tests {
     };
 
     use super::{
-        BrowserApplication, BrowserTransport, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
-        PRESENTED_TERMINAL_OWNER_BYTES, PendingKind, PendingRequest, PendingWorkspace,
-        RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError,
-        calculate_rdp_resize_target, decode_rdp_frame, decode_rdp_png_tile, map_error,
-        secret_ref_id, validate_rdp_frame_header, wire_command, workspace_transfer_matches,
+        BrowserApplication, BrowserTransport, CLIPBOARD_JS_STRING_METADATA_BYTES,
+        CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, ClipboardAuthorityKey,
+        ClipboardTextError, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
+        PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
+        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError,
+        calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
+        clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
+        secret_ref_id, validate_browser_clipboard_text, validate_rdp_frame_header, wire_command,
+        workspace_transfer_matches,
     };
+
+    #[test]
+    fn browser_clipboard_paste_reserves_before_read_and_expires_from_start() {
+        let budget = StreamStagingBudget::with_limit(8 * 1024 * 1024);
+        let gateway_epoch: CanonicalUuid =
+            cm_web_protocol::parse_strict(b"\"019a1234-5678-0000-0def-0123456789ad\"").unwrap();
+        let socket = {
+            let mut transfers = TransferRegistry::new();
+            transfers
+                .open_connection(TransferSocketContext {
+                    endpoint: TransferEndpoint::Browser,
+                    gateway_epoch: gateway_epoch.clone(),
+                    lease_generation: 7,
+                })
+                .unwrap()
+        };
+        let authority = ClipboardAuthorityKey {
+            socket,
+            gateway_epoch,
+            lease_generation: 7,
+            session_id: cm_core::application::SessionId(3),
+            session_generation: 9,
+        };
+        let pending = PendingBrowserClipboardPaste::begin(authority.clone(), 100, &budget).unwrap();
+        assert!(budget.used_bytes() >= CLIPBOARD_PASTE_READ_RESERVATION_BYTES);
+        assert!(pending.matches_authority(&authority, 100 + CLIPBOARD_PASTE_TTL_MS - 1));
+        assert!(!pending.matches_authority(&authority, 100 + CLIPBOARD_PASTE_TTL_MS));
+        let mut replaced = authority;
+        replaced.session_generation += 1;
+        assert!(!pending.matches_authority(&replaced, 101));
+        drop(pending);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn browser_clipboard_text_enforces_utf16_nul_and_advertised_utf8_limits() {
+        assert_eq!(validate_browser_clipboard_text("snowman ☃", 32), Ok(()));
+        assert_eq!(
+            validate_browser_clipboard_text("ab\0cd", 32),
+            Err(ClipboardTextError::ContainsNul)
+        );
+        assert_eq!(
+            validate_browser_clipboard_text("é", 1),
+            Err(ClipboardTextError::Utf8Limit)
+        );
+        let supplementary = "😀".repeat(512 * 1024 + 1);
+        assert_eq!(
+            validate_browser_clipboard_text(&supplementary, usize::MAX),
+            Err(ClipboardTextError::Utf16Limit)
+        );
+    }
+
+    #[test]
+    fn browser_clipboard_copy_pre_reserves_rust_and_wasm_string_live_set_at_boundary() {
+        let text = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES);
+        let reservation_bytes = clipboard_copy_preallocation_bytes(&text, text.capacity()).unwrap();
+        let overhead = std::mem::size_of::<super::PendingBrowserClipboardWrite>()
+            + CLIPBOARD_JS_STRING_METADATA_BYTES;
+        assert_eq!(
+            reservation_bytes,
+            text.capacity() + 2 * MAX_CLIPBOARD_TEXT_BYTES + overhead
+        );
+        assert!(reservation_bytes > 2 * MAX_CLIPBOARD_TEXT_BYTES + overhead);
+
+        let too_small = StreamStagingBudget::with_limit(reservation_bytes - 1);
+        assert!(too_small.try_reserve(reservation_bytes).is_err());
+
+        let budget = StreamStagingBudget::with_limit(reservation_bytes);
+        let mut reservation = budget.try_reserve(reservation_bytes).unwrap();
+        let mut copied = String::new();
+        copied.try_reserve_exact(text.len()).unwrap();
+        copied.push_str(&text);
+        let actual =
+            clipboard_copy_reservation_bytes(copied.capacity(), copied.encode_utf16().count())
+                .unwrap();
+        assert!(actual <= reservation_bytes);
+        reservation.reconcile(actual).unwrap();
+        assert_eq!(budget.used_bytes(), actual);
+    }
+
+    #[test]
+    fn browser_clipboard_copy_charge_counts_surrogate_pairs_as_utf16_units() {
+        let text = "😀".repeat(64);
+        let utf16_units = text.encode_utf16().count();
+        assert_eq!(utf16_units, 128);
+        assert_eq!(text.len(), 256);
+        let charge = clipboard_copy_preallocation_bytes(&text, text.capacity()).unwrap();
+        let overhead = std::mem::size_of::<super::PendingBrowserClipboardWrite>()
+            + CLIPBOARD_JS_STRING_METADATA_BYTES;
+        assert_eq!(charge, 256 + 128 * std::mem::size_of::<u16>() + overhead);
+    }
 
     #[test]
     fn rdp_resize_target_scales_css_box_by_dpr_with_bounded_aspect_ratio() {

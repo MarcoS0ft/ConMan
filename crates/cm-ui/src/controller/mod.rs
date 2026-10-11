@@ -100,7 +100,11 @@ pub(super) fn admit_session_command(
             tracing::warn!(?command, ?session, "session command is unsupported");
         }
         AdmissionResult::Unavailable { command, session } => {
-            tracing::warn!(?command, ?session, "session command is temporarily unavailable");
+            tracing::warn!(
+                ?command,
+                ?session,
+                "session command is temporarily unavailable"
+            );
         }
         AdmissionResult::Closed => tracing::warn!("session command dropped: session is closed"),
         AdmissionResult::SequenceExhausted => {

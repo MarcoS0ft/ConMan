@@ -870,6 +870,9 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> terminal;
     in property <bool> rdp;
     in property <bool> has-selection;
+    in property <bool> rdp-clipboard-paste-available;
+    in property <bool> rdp-clipboard-copy-available;
+    in property <string> rdp-clipboard-status;
     callback copy-selection();
     callback copy-visible();
     callback copy-all();
@@ -879,10 +882,13 @@ component SessionActionsMenu inherits Rectangle {
     callback rdp-windows-key();
     callback rdp-alt-tab();
     callback rdp-release-modifiers();
+    callback rdp-clipboard-paste();
+    callback rdp-clipboard-copy();
 
     accessible-role: groupbox;
     accessible-label: "Session actions menu";
-    property <int> visible-action-count: (root.terminal ? 5 : 0) + (root.rdp ? 4 : 0);
+    property <int> visible-action-count: (root.terminal ? 5 : 0) + (root.rdp ? 6 : 0)
+        + (root.rdp && root.rdp-clipboard-status != "" ? 1 : 0);
     width: 270px;
     height: Theme.space-2 * 2
         + root.visible-action-count * 34px
@@ -938,6 +944,24 @@ component SessionActionsMenu inherits Rectangle {
         if root.rdp : SessionActionItem {
             label: "Release Modifiers";
             activated => { root.rdp-release-modifiers(); }
+        }
+        if root.rdp : SessionActionItem {
+            label: "Paste text";
+            enabled: root.rdp-clipboard-paste-available;
+            activated => { root.rdp-clipboard-paste(); }
+        }
+        if root.rdp : SessionActionItem {
+            label: "Copy offered text";
+            enabled: root.rdp-clipboard-copy-available;
+            activated => { root.rdp-clipboard-copy(); }
+        }
+        if root.rdp && root.rdp-clipboard-status != "" : Text {
+            text: root.rdp-clipboard-status;
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+            width: parent.width - Theme.space-2 * 2;
+            vertical-alignment: center;
         }
     }
 }
@@ -1895,6 +1919,9 @@ export component AppWindow inherits Window {
     in property <bool> session-actions-terminal: false;
     in property <bool> session-actions-rdp: false;
     in property <bool> session-actions-has-selection: false;
+    in-out property <bool> rdp-clipboard-paste-available: false;
+    in-out property <bool> rdp-clipboard-copy-available: false;
+    in-out property <string> rdp-clipboard-status: "";
     callback open-session-actions();
     callback session-copy-selection();
     callback session-copy-visible();
@@ -1905,6 +1932,8 @@ export component AppWindow inherits Window {
     callback session-rdp-windows-key();
     callback session-rdp-alt-tab();
     callback session-rdp-release-modifiers();
+    callback session-rdp-clipboard-paste();
+    callback session-rdp-clipboard-copy();
 
     // ── Terminal search overlay ─────────────────────────
     in-out property <bool>   terminal-search-open: false;
@@ -3861,6 +3890,9 @@ export component AppWindow inherits Window {
             terminal: root.session-actions-terminal;
             rdp: root.session-actions-rdp;
             has-selection: root.session-actions-has-selection;
+            rdp-clipboard-paste-available: root.rdp-clipboard-paste-available;
+            rdp-clipboard-copy-available: root.rdp-clipboard-copy-available;
+            rdp-clipboard-status: root.rdp-clipboard-status;
             copy-selection => { root.session-actions-open = false; root.session-copy-selection(); }
             copy-visible => { root.session-actions-open = false; root.session-copy-visible(); }
             copy-all => { root.session-actions-open = false; root.session-copy-all(); }
@@ -3875,6 +3907,12 @@ export component AppWindow inherits Window {
             rdp-alt-tab => { root.session-actions-open = false; root.session-rdp-alt-tab(); }
             rdp-release-modifiers => {
                 root.session-actions-open = false; root.session-rdp-release-modifiers();
+            }
+            rdp-clipboard-paste => {
+                root.session-actions-open = false; root.session-rdp-clipboard-paste();
+            }
+            rdp-clipboard-copy => {
+                root.session-actions-open = false; root.session-rdp-clipboard-copy();
             }
         }
     }
