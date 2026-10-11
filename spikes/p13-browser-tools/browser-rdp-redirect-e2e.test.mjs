@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { actionsFrom, createRedirectProofGate, dispatchTrustedPointerMove, parseArgs, readGatewaySecret, validateRedirectProof } from './browser-rdp-redirect-e2e.mjs';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { actionsFrom, captureRedirectFailureEvidence, createFailureProgressTracker, createRedirectProofGate, dispatchTrustedPointerMove, parseArgs, readGatewaySecret, validateRedirectProof } from './browser-rdp-redirect-e2e.mjs';
 
 const connectionId = '73';
 const credentialId = '74';
@@ -17,6 +20,7 @@ function actions({ certificate = true } = {}) {
     { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 5000 },
     { type: 'wait-for', condition: 'profile-ready', timeoutMs: 5000 },
     { type: 'click', name: 'profile', x: 190, y: 260 },
+    { type: 'wait', ms: 500 },
     { type: 'key', key: 'ENTER' },
     ...(certificate ? [
       { type: 'wait-for', condition: 'rdp-certificate-pending', timeoutMs: 5000 },
@@ -57,10 +61,58 @@ test('action contract requires profile validation, Connected, accepted pointer, 
   assert.deepEqual(actionsFrom(JSON.stringify(pretrusted)), { actions: pretrusted, certificate: false });
   const premature = actions().filter((action) => action.condition !== 'rdp-redirect-failed');
   assert.throws(() => actionsFrom(JSON.stringify(premature)), /rdp-redirect-failed/);
+  const profileClickIndex = actions().findIndex((action) => action.type === 'click' && action.name === 'profile');
+  const profileSettleIndex = profileClickIndex + 1;
+  const immediateEnter = actions(); immediateEnter.splice(profileSettleIndex, 1);
+  assert.throws(() => actionsFrom(JSON.stringify(immediateEnter)), /exactly 500 ms before Enter/);
+  const wrongSettle = actions(); wrongSettle[profileSettleIndex] = { type: 'wait', ms: 400 };
+  assert.throws(() => actionsFrom(JSON.stringify(wrongSettle)), /exactly 500 ms before Enter/);
   const wrongScreenshot = actions(); wrongScreenshot.splice(wrongScreenshot.findIndex((action) => action.type === 'screenshot'), 1);
   assert.throws(() => actionsFrom(JSON.stringify(wrongScreenshot)), /failure overlay screenshot/);
-  const extraField = actions(); extraField[5] = { ...extraField[5], ignored: true };
+  const validActions = actions();
+  const certificateWaitIndex = validActions.findIndex((action) => action.type === 'wait-for' && action.condition === 'rdp-certificate-pending');
+  const certificateSettleIndex = certificateWaitIndex + 1;
+  const extraField = validActions.slice(); extraField[certificateSettleIndex] = { ...extraField[certificateSettleIndex], ignored: true };
   assert.throws(() => actionsFrom(JSON.stringify(extraField)), /settle wait/);
+});
+
+test('failure progress retains only a bounded step index and fixed named wait condition', () => {
+  const progress = createFailureProgressTracker();
+  progress.begin(0, { type: 'wait-for', condition: 'gateway-ready' });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 1, lastCondition: 'gateway-ready' });
+  progress.begin(4, { type: 'click', name: 'private profile label', x: 120, y: 200 });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 5, lastCondition: 'gateway-ready' });
+  progress.begin(14, { type: 'wait-for', condition: 'private condition' });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 14, lastCondition: null });
+  progress.begin(1000, { type: 'screenshot', name: 'private screenshot name' });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 14, lastCondition: null });
+  progress.begin(-8, { type: 'wait-for', condition: 'rdp-redirect-failed' });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 0, lastCondition: 'rdp-redirect-failed' });
+  assert.deepEqual(Object.keys(progress.snapshot()).sort(), ['lastCondition', 'stepIndex']);
+});
+
+test('failed redirect automation captures only a bounded private PNG projection', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'redirect-failure-'));
+  try {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p3sAAAAASUVORK5CYII=', 'base64');
+    const captured = await captureRedirectFailureEvidence({ send: async (method, params) => {
+      assert.equal(method, 'Page.captureScreenshot');
+      assert.deepEqual(params, { format: 'png', fromSurface: true, captureBeyondViewport: false });
+      return { data: png.toString('base64') };
+    } }, directory);
+    assert.deepEqual(captured, {
+      status: 'captured', file: 'failure.png', bytes: png.length,
+      sha256: (await import('node:crypto')).createHash('sha256').update(png).digest('hex'),
+    });
+    assert.deepEqual(await readFile(path.join(directory, 'failure.png')), png);
+    assert.equal((await stat(path.join(directory, 'failure.png'))).mode & 0o777, 0o600);
+
+    const failed = await captureRedirectFailureEvidence({ send: async () => { throw new Error('private URL and payload'); } }, directory);
+    assert.deepEqual(failed, { status: 'capture_failed' });
+    assert.deepEqual(Object.keys(failed), ['status']);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('redirect trigger is one bounded trusted pointer move in the RDP canvas', async () => {

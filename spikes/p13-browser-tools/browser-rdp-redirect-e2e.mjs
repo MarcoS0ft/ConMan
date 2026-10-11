@@ -10,13 +10,18 @@ import { fileURLToPath } from 'node:url';
 import { Cdp, click, evaluate, spkiPin, waitFor } from './browser-rdp-e2e.mjs';
 import { dispatchKey } from './browser-rdp-timeout-e2e.mjs';
 import { createRdpObserver } from './browser-rdp-observer.mjs';
-import { stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { captureFailureScreenshot, stopProcess } from './browser-stream-fairness-e2e.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MAX_ACTIONS_BYTES = 16 * 1024;
 const MAX_STDIN_BYTES = 4096;
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_DIMENSION = 4096;
+const MAX_REDIRECT_ACTIONS = 14;
+const REDIRECT_WAIT_CONDITIONS = new Set([
+  'gateway-ready', 'profile-ready', 'rdp-certificate-pending', 'rdp-connected',
+  'rdp-redirect-failed', 'rdp-session-closed',
+]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function parseArgs(argv) {
@@ -57,6 +62,8 @@ export function actionsFrom(text) {
   wait('gateway-ready'); wait('profile-ready');
   const profileClick = actions[index++];
   if (!exact(profileClick, 'click', ['type', 'name', 'x', 'y']) || profileClick.name !== 'profile' || !validPoint(profileClick)) throw new Error('expected measured trusted click on the configured profile row');
+  const profileSettle = actions[index++];
+  if (!exact(profileSettle, 'wait', ['type', 'ms']) || profileSettle.ms !== 500) throw new Error('profile click must settle for exactly 500 ms before Enter');
   const enter = actions[index++];
   if (!exact(enter, 'key', ['type', 'key']) || enter.key !== 'ENTER') throw new Error('expected trusted Enter to open the configured profile');
   if (actions[index]?.condition === 'rdp-certificate-pending') {
@@ -81,6 +88,29 @@ export function actionsFrom(text) {
 }
 
 function validPoint(action) { return Number.isFinite(action?.x) && Number.isFinite(action?.y) && action.x >= 0 && action.x <= 1280 && action.y >= 0 && action.y <= 800; }
+
+export function createFailureProgressTracker() {
+  let stepIndex = 0;
+  let lastCondition = null;
+  return {
+    begin(index, action) {
+      stepIndex = Number.isInteger(index) ? Math.max(0, Math.min(MAX_REDIRECT_ACTIONS, index + 1)) : 0;
+      if (action?.type === 'wait-for') {
+        lastCondition = REDIRECT_WAIT_CONDITIONS.has(action.condition) ? action.condition : null;
+      }
+    },
+    snapshot() { return { stepIndex, lastCondition }; },
+  };
+}
+
+export async function captureRedirectFailureEvidence(cdp, outDir) {
+  try {
+    const screenshot = await captureFailureScreenshot(cdp, outDir);
+    return { status: 'captured', file: screenshot.file, bytes: screenshot.bytes, sha256: screenshot.sha256 };
+  } catch {
+    return { status: 'capture_failed' };
+  }
+}
 
 export async function dispatchTrustedPointerMove(cdp, x, y) {
   if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1280 || y < 0 || y > 800) throw new Error('pointer point outside bounded viewport');
@@ -212,10 +242,11 @@ async function main() {
   if (!actionsStat.isFile() || actionsStat.isSymbolicLink() || actionsStat.size > MAX_ACTIONS_BYTES) throw new Error('actions file must be a bounded regular file');
   const actions = actionsFrom(await readFile(config.actionsFile, 'utf8')).actions;
   const secrets = await readGatewaySecret(process.stdin);
-  const evidence = { result: 'RUNNING', connectionId: config.connectionId, expectedEndpoint: { host: '127.0.0.1', port: config.port }, baseOrigin: config.base.origin, checks: {}, screenshot: null, redirect: null, startedAt: new Date().toISOString() };
+  const evidence = { result: 'RUNNING', connectionId: config.connectionId, expectedEndpoint: { host: '127.0.0.1', port: config.port }, baseOrigin: config.base.origin, checks: {}, screenshot: null, failureScreenshot: null, failureProgress: null, redirect: null, startedAt: new Date().toISOString() };
   const observer = createRdpObserver({ profiles: [{ connectionId: config.connectionId, credentialId: config.credentialId, expectedHost: '127.0.0.1', expectedPort: config.port }] });
   const gate = createRedirectProofGate(config);
   let browser, ws, cdp, profileDir, rdpSessionKey = null, pointerAcceptances = 0, apiSocketRequestId = null, apiSocketCount = 0, transportError = null;
+  const progress = createFailureProgressTracker();
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', '--remote-debugging-port=0', '--remote-allow-origins=*'];
   if (config.tlsCert) browserArgs.push(`--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname)}`);
   try {
@@ -293,7 +324,8 @@ async function main() {
       'rdp-redirect-failed': () => { const s = rdpSessionKey && observer.session(rdpSessionKey); if (s) gate.observeSession(s); if (gate.error) throw new Error(gate.error); return gate.redirectProofReady; },
       'rdp-session-closed': () => { const s = rdpSessionKey && observer.session(rdpSessionKey); if (s) gate.observeSession(s); if (gate.error) throw new Error(gate.error); return gate.closed && observer.activeWs !== null && gate.healthySocket; },
     };
-    for (const action of actions) {
+    for (const [actionIndex, action] of actions.entries()) {
+      progress.begin(actionIndex, action);
       if (transportError) throw new Error(transportError);
       if (action.type === 'wait-for') await waitFor(() => { assertHealthy(observer, gate); if (transportError) throw new Error(transportError); return conditions[action.condition](); }, action.timeoutMs, action.condition);
       else if (action.type === 'click') await click(cdp, action.x, action.y);
@@ -312,8 +344,10 @@ async function main() {
     if (!validateRedirectProof(gate) || !gate.closed || !gate.healthySocket || !evidence.screenshot) throw new Error('redirect failure, trusted pointer, screenshot, exact close, or healthy socket proof incomplete');
     evidence.redirect = gate.snapshot(); evidence.checks = { ...evidence.checks, exactConnectedThenSetupFailure: true, acceptedPointerBeforeFailure: true, exactSessionClosed: true, oneApiSocketStayedHealthy: true, screenshotBeforeUiClose: true, nativeRetirementReviewRequired: true, peerResultReviewRequired: true };
     evidence.result = 'RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_AND_PEER_REVIEW';
-  } catch (error) {
+  } catch {
     evidence.result = 'FAIL'; evidence.failure = gate.error ?? transportError ?? (observer.error ? 'wire_observer_rejected' : 'browser_automation_failed'); evidence.redirect = gate.snapshot();
+    evidence.failureProgress = progress.snapshot();
+    if (cdp) evidence.failureScreenshot = await captureRedirectFailureEvidence(cdp, config.outDir);
     if (transportError) evidence.transportFailure = transportError;
     process.exitCode = 1;
   } finally {
@@ -321,7 +355,7 @@ async function main() {
     if (cdp) { try { cdp.close(); ws?.close(); } catch {} }
     let stopped = false;
     try { if (browser) await stopProcess(browser); stopped = true; }
-    catch (error) { evidence.result = 'FAIL'; evidence.failure ??= 'browser_cleanup_failed'; evidence.cleanupFailure = String(error?.message ?? error).slice(0, 120); process.exitCode = 1; }
+    catch { evidence.result = 'FAIL'; evidence.failure ??= 'browser_cleanup_failed'; evidence.cleanupFailure = 'browser_process_cleanup_failed'; process.exitCode = 1; }
     if (stopped && profileDir) await rm(profileDir, { recursive: true, force: true }).catch(() => { evidence.result = 'FAIL'; evidence.failure ??= 'browser_profile_cleanup_failed'; process.exitCode = 1; });
     evidence.finishedAt = new Date().toISOString();
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: 'wx' });

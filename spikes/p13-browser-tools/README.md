@@ -663,8 +663,9 @@ production builds.
 `browser-rdp-redirect-e2e.mjs` qualifies the browser side against that exact
 loopback endpoint. Supply `--rdp-connection-id`, `--rdp-credential-id` and the peer's
 `--rdp-port` along with the gateway URL, a fresh output directory, trusted action
-file and HTTPS certificate. It checks the saved profile endpoint before opening,
-requires Connected, an accepted trusted pointer move, then the exact session's
+file and HTTPS certificate. It checks the saved profile endpoint before opening
+and requires a 500 ms settle after selecting the profile before pressing Enter.
+It requires Connected, an accepted trusted pointer move, then the exact session's
 failed/setup transition. It captures `redirect-rejected.png` before GUI closure.
 Its outcome is `RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_AND_PEER_REVIEW`; the
 coordinator must review the screenshot, actual peer accept totals/join flags and
