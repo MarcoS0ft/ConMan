@@ -8,7 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Cdp, click, evaluate, spkiPin, waitFor } from './browser-rdp-e2e.mjs';
-import { dispatchKey } from './browser-rdp-timeout-e2e.mjs';
 import { createRdpObserver } from './browser-rdp-observer.mjs';
 import { captureFailureScreenshot, stopProcess } from './browser-stream-fairness-e2e.mjs';
 
@@ -61,11 +60,10 @@ export function actionsFrom(text) {
   };
   wait('gateway-ready'); wait('profile-ready');
   const profileClick = actions[index++];
-  if (!exact(profileClick, 'click', ['type', 'name', 'x', 'y']) || profileClick.name !== 'profile' || !validPoint(profileClick)) throw new Error('expected measured trusted click on the configured profile row');
+  if (!exact(profileClick, 'click', ['type', 'name', 'x', 'y', 'clickCount']) || profileClick.name !== 'profile'
+      || profileClick.clickCount !== 2 || !validPoint(profileClick)) throw new Error('expected measured trusted double-click on the configured profile row');
   const profileSettle = actions[index++];
-  if (!exact(profileSettle, 'wait', ['type', 'ms']) || profileSettle.ms !== 500) throw new Error('profile click must settle for exactly 500 ms before Enter');
-  const enter = actions[index++];
-  if (!exact(enter, 'key', ['type', 'key']) || enter.key !== 'ENTER') throw new Error('expected trusted Enter to open the configured profile');
+  if (!exact(profileSettle, 'wait', ['type', 'ms']) || profileSettle.ms !== 500) throw new Error('profile double-click must settle for exactly 500 ms');
   if (actions[index]?.condition === 'rdp-certificate-pending') {
     wait('rdp-certificate-pending');
     const settle = actions[index++];
@@ -328,8 +326,7 @@ async function main() {
       progress.begin(actionIndex, action);
       if (transportError) throw new Error(transportError);
       if (action.type === 'wait-for') await waitFor(() => { assertHealthy(observer, gate); if (transportError) throw new Error(transportError); return conditions[action.condition](); }, action.timeoutMs, action.condition);
-      else if (action.type === 'click') await click(cdp, action.x, action.y);
-      else if (action.type === 'key') await dispatchKey(cdp, action.key);
+      else if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1);
       else if (action.type === 'wait') await new Promise((resolve) => setTimeout(resolve, action.ms));
       else if (action.type === 'pointer') {
         const canvas = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas');if(!c)return null;const r=c.getBoundingClientRect(),s=getComputedStyle(c);return{x:r.x,y:r.y,width:r.width,height:r.height,visible:s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0}})()`);

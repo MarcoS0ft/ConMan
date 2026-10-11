@@ -19,9 +19,8 @@ function actions({ certificate = true } = {}) {
   return [
     { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 5000 },
     { type: 'wait-for', condition: 'profile-ready', timeoutMs: 5000 },
-    { type: 'click', name: 'profile', x: 190, y: 260 },
+    { type: 'click', name: 'profile', x: 190, y: 260, clickCount: 2 },
     { type: 'wait', ms: 500 },
-    { type: 'key', key: 'ENTER' },
     ...(certificate ? [
       { type: 'wait-for', condition: 'rdp-certificate-pending', timeoutMs: 5000 },
       { type: 'wait', ms: 500 },
@@ -55,7 +54,7 @@ test('CLI requires loopback gateway and exact positive profile IDs plus ephemera
   assert.throws(() => parseArgs(['--base-url', 'http://127.0.0.1', '--out-dir', '/tmp/proof', '--actions-file', '/tmp/a', '--rdp-connection-id', '73', '--rdp-credential-id', '74', '--rdp-port', '45671', '--tls-cert', '/tmp/cert']), /HTTPS needs/);
 });
 
-test('action contract requires profile validation, Connected, accepted pointer, screenshot, then exact close', () => {
+test('action contract requires profile validation, trusted double-click, Connected, pointer, screenshot, then exact close', () => {
   assert.deepEqual(actionsFrom(JSON.stringify(actions())), { actions: actions(), certificate: true });
   const pretrusted = actions({ certificate: false });
   assert.deepEqual(actionsFrom(JSON.stringify(pretrusted)), { actions: pretrusted, certificate: false });
@@ -63,10 +62,19 @@ test('action contract requires profile validation, Connected, accepted pointer, 
   assert.throws(() => actionsFrom(JSON.stringify(premature)), /rdp-redirect-failed/);
   const profileClickIndex = actions().findIndex((action) => action.type === 'click' && action.name === 'profile');
   const profileSettleIndex = profileClickIndex + 1;
-  const immediateEnter = actions(); immediateEnter.splice(profileSettleIndex, 1);
-  assert.throws(() => actionsFrom(JSON.stringify(immediateEnter)), /exactly 500 ms before Enter/);
+  const singleClick = actions(); delete singleClick[profileClickIndex].clickCount;
+  assert.throws(() => actionsFrom(JSON.stringify(singleClick)), /trusted double-click/);
+  const immediateOpen = actions(); immediateOpen.splice(profileSettleIndex, 1);
+  assert.throws(() => actionsFrom(JSON.stringify(immediateOpen)), /exactly 500 ms/);
+  const oldClickThenEnter = actions();
+  oldClickThenEnter[profileClickIndex] = { type: 'click', name: 'profile', x: 190, y: 260 };
+  oldClickThenEnter.splice(profileSettleIndex + 1, 0, { type: 'key', key: 'ENTER' });
+  assert.throws(() => actionsFrom(JSON.stringify(oldClickThenEnter)), /trusted double-click/);
+  const doubleClickThenEnter = actions({ certificate: false });
+  doubleClickThenEnter.splice(profileSettleIndex + 1, 0, { type: 'key', key: 'ENTER' });
+  assert.throws(() => actionsFrom(JSON.stringify(doubleClickThenEnter)), /expected rdp-connected wait/);
   const wrongSettle = actions(); wrongSettle[profileSettleIndex] = { type: 'wait', ms: 400 };
-  assert.throws(() => actionsFrom(JSON.stringify(wrongSettle)), /exactly 500 ms before Enter/);
+  assert.throws(() => actionsFrom(JSON.stringify(wrongSettle)), /exactly 500 ms/);
   const wrongScreenshot = actions(); wrongScreenshot.splice(wrongScreenshot.findIndex((action) => action.type === 'screenshot'), 1);
   assert.throws(() => actionsFrom(JSON.stringify(wrongScreenshot)), /failure overlay screenshot/);
   const validActions = actions();
