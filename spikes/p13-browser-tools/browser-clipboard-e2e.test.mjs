@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, createClipboardFailureProgress, createRuntimeDiagnostics, DEVTOOLS_STARTUP_TIMEOUT_MS, fetchDevToolsVersion, MAX_DEVTOOLS_METADATA_BYTES, parseArgs, parseDevToolsPortFile, recordRuntimeDiagnostic, recordWebSocketCloseCode, safeClipboardFailureCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
+import { actionsFrom, createClipboardFailureProgress, createDevToolsStartupDiagnostics, createRuntimeDiagnostics, DEVTOOLS_STARTUP_TIMEOUT_MS, fetchDevToolsVersion, MAX_DEVTOOLS_METADATA_BYTES, parseArgs, parseDevToolsPortFile, recordDevToolsStartupDiagnostic, recordRuntimeDiagnostic, recordWebSocketCloseCode, safeClipboardFailureCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
 import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
@@ -135,6 +135,15 @@ test('runtime diagnostics retain only bounded counters and allowlisted classes',
 
 test('clipboard startup timeout is bounded and failure evidence never stores raw error text', () => {
   assert.equal(DEVTOOLS_STARTUP_TIMEOUT_MS, 45_000);
+  const startup = createDevToolsStartupDiagnostics();
+  assert.deepEqual(startup, { portFileReads: 0, readErrors: { ENOENT: 0, EACCES: 0, other: 0 }, malformedPorts: 0, validPorts: 0, metadataRejects: 0 });
+  recordDevToolsStartupDiagnostic(startup, 'readError', Object.assign(new Error('ignored'), { code: 'ENOENT' }));
+  recordDevToolsStartupDiagnostic(startup, 'readError', Object.assign(new Error('ignored'), { code: 'EACCES' }));
+  recordDevToolsStartupDiagnostic(startup, 'readError', Object.assign(new Error('ignored'), { code: 'EIO' }));
+  recordDevToolsStartupDiagnostic(startup, 'malformedPorts');
+  recordDevToolsStartupDiagnostic(startup, 'unrecognized-kind');
+  for (let i = 0; i < 5000; i++) recordDevToolsStartupDiagnostic(startup, 'validPorts');
+  assert.deepEqual(startup, { portFileReads: 0, readErrors: { ENOENT: 1, EACCES: 1, other: 1 }, malformedPorts: 1, validPorts: 4096, metadataRejects: 0 });
   const secret = 'secret-path-or-runtime-details';
   assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'port_file_wait' }), 'chromium_devtools_port_timeout');
   assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'metadata_wait' }), 'chromium_devtools_metadata_timeout');
@@ -157,6 +166,10 @@ test('clipboard failure progress identifies the fixed phase and one-based action
   assert.deepEqual(progress.snapshot(), { phase: 'clipboard_action', actionIndex: 15 });
   progress.setPhase('qualification');
   assert.deepEqual(progress.snapshot(), { phase: 'qualification', actionIndex: null });
+  progress.beginAction(47);
+  assert.deepEqual(progress.snapshot(), { phase: 'clipboard_action', actionIndex: 48 });
+  for (const phase of ['', 'unknown', null, 1]) assert.throws(() => progress.setPhase(phase), { message: 'invalid failure progress phase' });
+  for (const index of [-1, 48, 1.5, '0', NaN]) assert.throws(() => progress.beginAction(index), { message: 'invalid failure progress action index' });
 });
 
 test('DevTools metadata fetch is canceled at its deadline and never requests after deadline', async () => {
@@ -182,6 +195,11 @@ test('DevTools metadata body is bounded and accepted only as compact valid JSON'
   assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => oversized), null);
   const malformed = new Response('not-json');
   assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => malformed), null);
+  const metadata = JSON.stringify({ Browser: 'Chromium/1', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/1' });
+  const validLength = new Response(metadata, { headers: { 'content-length': String(Buffer.byteLength(metadata)) } });
+  assert.equal((await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => validLength))?.Browser, 'Chromium/1');
+  const invalidLength = new Response(metadata, { headers: { 'content-length': '75x' } });
+  assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => invalidLength), null);
 });
 
 test('DevToolsActivePort parser accepts Chromium two-line output and rejects invalid ports', () => {

@@ -28,6 +28,8 @@ const MAX_DIAGNOSTIC_COUNT = 4096;
 const MAX_DIAGNOSTIC_TEXT = 2048;
 const MAX_DIAGNOSTIC_ARGS = 16;
 const MAX_CLOSE_CODES = 8;
+const MAX_STARTUP_DIAGNOSTIC_COUNT = 4096;
+const FAILURE_PHASES = new Set(['preflight', 'devtools_startup', 'browser_attach', 'page_load', 'clipboard_action', 'qualification']);
 const MAX_CLIPBOARD_BYTES = 1024 * 1024;
 const MAX_ROUNDTRIP_LABEL = 'ascii_a_1mib';
 export const DEVTOOLS_STARTUP_TIMEOUT_MS = 45_000;
@@ -56,6 +58,23 @@ export function createRuntimeDiagnostics() {
   return { exceptionThrown: 0, consoleErrors: 0, classes: { borrow_conflict: 0, wasm_trap: 0, other: 0 }, websocketCloseCodes: [] };
 }
 
+export function createDevToolsStartupDiagnostics() {
+  return { portFileReads: 0, readErrors: { ENOENT: 0, EACCES: 0, other: 0 }, malformedPorts: 0, validPorts: 0, metadataRejects: 0 };
+}
+
+function incrementStartupDiagnostic(diagnostics, key) {
+  diagnostics[key] = Math.min(MAX_STARTUP_DIAGNOSTIC_COUNT, diagnostics[key] + 1);
+}
+
+export function recordDevToolsStartupDiagnostic(diagnostics, kind, error) {
+  if (kind === 'readError') {
+    const key = error?.code === 'ENOENT' || error?.code === 'EACCES' ? error.code : 'other';
+    incrementStartupDiagnostic(diagnostics.readErrors, key);
+  } else if (['portFileReads', 'malformedPorts', 'validPorts', 'metadataRejects'].includes(kind)) {
+    incrementStartupDiagnostic(diagnostics, kind);
+  }
+}
+
 export function safeClipboardFailureCode(error, progress = {}) {
   const message = typeof error?.message === 'string' ? error.message : '';
   if (message === 'Timed out waiting for isolated Chromium DevTools') {
@@ -70,12 +89,18 @@ export function createClipboardFailureProgress() {
   let actionIndex = null;
   let devtoolsStage = null;
   return {
-    setPhase(next) { phase = next; actionIndex = null; devtoolsStage = null; },
+    setPhase(next) {
+      if (!FAILURE_PHASES.has(next)) throw new Error('invalid failure progress phase');
+      phase = next; actionIndex = null; devtoolsStage = null;
+    },
     setDevtoolsStage(next) {
       if (!['port_file_wait', 'metadata_wait'].includes(next)) throw new Error('invalid startup progress stage');
       phase = 'devtools_startup'; actionIndex = null; devtoolsStage = next;
     },
-    beginAction(index) { phase = 'clipboard_action'; actionIndex = index + 1; },
+    beginAction(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= MAX_ACTIONS) throw new Error('invalid failure progress action index');
+      phase = 'clipboard_action'; actionIndex = index + 1; devtoolsStage = null;
+    },
     snapshot() { return devtoolsStage ? { phase, actionIndex, devtoolsStage } : { phase, actionIndex }; },
   };
 }
@@ -430,7 +455,7 @@ async function main() {
   await mkdir(tempRoot, { recursive: true, mode: 0o700 });
   const realTemp = await realpath(tempRoot);
   if (!path.relative(ROOT, realTemp).startsWith('..')) throw new Error('browser profile must be outside the source tree');
-  const profile = await mkdtemp(path.join(realTemp, 'conman-clipboard-browser-'));
+  const browserProfile = await mkdtemp(path.join(realTemp, 'conman-clipboard-browser-'));
   const observer = createClipboardObserver({
     mode: config.scenario,
     maxBytes: MAX_CLIPBOARD_BYTES,
@@ -438,9 +463,10 @@ async function main() {
   });
   const rdpObserver = createRdpObserver({ profiles: [{ connectionId: config.connectionId, credentialId: config.credentialId, expectedHost: config.expectedHost, expectedPort: config.expectedPort }] });
   const runtimeDiagnostics = createRuntimeDiagnostics();
+  const devtoolsStartupDiagnostics = createDevToolsStartupDiagnostics();
   const progress = createClipboardFailureProgress();
-  const evidence = { result: 'RUNNING', scenario: config.scenario, connectionId: config.connectionId, credentialId: config.credentialId, expectedEndpoint: { host: config.expectedHost, port: config.expectedPort }, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, runtimeDiagnostics, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
-  const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
+  const evidence = { result: 'RUNNING', scenario: config.scenario, connectionId: config.connectionId, credentialId: config.credentialId, expectedEndpoint: { host: config.expectedHost, port: config.expectedPort }, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, runtimeDiagnostics, devtoolsStartupDiagnostics, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
+  const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${browserProfile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
   browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname.replace(/^\[|\]$/g, ''))}`);
   let browser, pageWs, browserWs, cdp, browserCdp, wireRequestId = null;
   let secrets = { gateway: '' };
@@ -453,14 +479,24 @@ async function main() {
     const deadline = Date.now() + DEVTOOLS_STARTUP_TIMEOUT_MS;
     while (Date.now() < deadline) {
       progress.setDevtoolsStage('port_file_wait');
+      recordDevToolsStartupDiagnostic(devtoolsStartupDiagnostics, 'portFileReads');
+      let portFile;
       try {
-        const candidate = parseDevToolsPortFile(await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8'));
-        if (candidate !== null) {
+        portFile = await readFile(path.join(browserProfile, 'DevToolsActivePort'), 'utf8');
+      } catch (error) {
+        recordDevToolsStartupDiagnostic(devtoolsStartupDiagnostics, 'readError', error);
+      }
+      if (portFile !== undefined) {
+        const candidate = parseDevToolsPortFile(portFile);
+        if (candidate === null) recordDevToolsStartupDiagnostic(devtoolsStartupDiagnostics, 'malformedPorts');
+        else {
+          recordDevToolsStartupDiagnostic(devtoolsStartupDiagnostics, 'validPorts');
           progress.setDevtoolsStage('metadata_wait');
           const metadata = await fetchDevToolsVersion(`http://127.0.0.1:${candidate}/json/version`, deadline);
           if (metadata) { port = candidate; version = metadata; break; }
+          recordDevToolsStartupDiagnostic(devtoolsStartupDiagnostics, 'metadataRejects');
         }
-      } catch {}
+      }
       if (browser.exitCode !== null) throw new Error('Chromium exited before opening its isolated DevTools endpoint');
       const remaining = deadline - Date.now();
       if (remaining > 0) await delay(Math.min(100, remaining));
@@ -523,8 +559,8 @@ async function main() {
     const sessionKey = observer.sessionKeyForConnection(config.connectionId);
     const sessionWire = sessionKey ? observer.sessionEvidence(sessionKey) : null;
     if (!sessionWire?.connected || sessionWire.controlState !== 'controlled_by_this_browser' || sessionWire.connectionId !== config.connectionId) throw new Error('Clipboard proof was not bound to the connected, controlled configured RDP profile');
-    const profile = rdpObserver.profileEvidence(config.connectionId);
-    if (!(profile?.snapshotObserved && profile.visible && profile.hostMatched && profile.usesCredential && profile.expectedHost === config.expectedHost && profile.expectedPort === config.expectedPort && profile.credentialId === config.credentialId)) throw new Error('Final profile binding did not match the exact configured host, port, and credential');
+    const verifiedProfile = rdpObserver.profileEvidence(config.connectionId);
+    if (!(verifiedProfile?.snapshotObserved && verifiedProfile.visible && verifiedProfile.hostMatched && verifiedProfile.usesCredential && verifiedProfile.expectedHost === config.expectedHost && verifiedProfile.expectedPort === config.expectedPort && verifiedProfile.credentialId === config.credentialId)) throw new Error('Final profile binding did not match the exact configured host, port, and credential');
     if (sessionWire.counts.certificateChallenges !== 1 || sessionWire.counts.certificateAccepted !== 1 || !sessionWire.certificateAccepted) throw new Error('The exact fresh-session RDP certificate challenge was not accepted through trusted UI input and correlated WIRE reply');
     if (!sessionWire.paste?.matchesFixtureMarker || !sessionWire.paste?.queueAdmission || !sessionWire.paste?.serverAck) throw new Error('Browser-to-remote path lacks exact clipboard payload, WIRE2 ACK, and ClipboardAccepted admission');
     if (!sessionWire.remote?.matchesFixtureMarker || !sessionWire.remote?.browserAck || !evidence.checks.remoteClipboardReadbackMatches) throw new Error('Remote-to-browser path lacks exact offer, acknowledged transfer, and marker readback');
@@ -538,7 +574,7 @@ async function main() {
     }
     if (evidence.screenshots['notepad-open.png'] === undefined || evidence.screenshots['browser-to-remote.png'] === undefined || evidence.screenshots['remote-to-browser.png'] === undefined) throw new Error('Clipboard evidence screenshots are incomplete');
     evidence.wire = sessionWire;
-    evidence.profileBinding = { connectionId: profile.connectionId, credentialId: profile.credentialId, host: profile.expectedHost, port: profile.expectedPort, verified: true };
+    evidence.profileBinding = { connectionId: verifiedProfile.connectionId, credentialId: verifiedProfile.credentialId, host: verifiedProfile.expectedHost, port: verifiedProfile.expectedPort, verified: true };
     evidence.checks.clipboardTransfersCorrelated = true;
     evidence.checks.queueAdmissionOnly = 'ClipboardAccepted indicates native actor admission; visible Notepad screenshot requires human review';
     evidence.result = 'PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED';
@@ -548,8 +584,8 @@ async function main() {
     Object.assign(evidence, { failureProgress });
     const sessionKey = observer.sessionKeyForConnection(config.connectionId);
     evidence.wire = (sessionKey && observer.sessionEvidence(sessionKey)) ?? observer.evidence.profiles[0] ?? observer.evidence;
-    const profile = rdpObserver.profileEvidence(config.connectionId);
-    if (profile) evidence.profileBinding = { connectionId: profile.connectionId, credentialId: profile.credentialId, host: profile.expectedHost, port: profile.expectedPort, snapshotObserved: profile.snapshotObserved, hostMatched: profile.hostMatched, credentialMatched: profile.usesCredential };
+    const failureProfile = rdpObserver.profileEvidence(config.connectionId);
+    if (failureProfile) evidence.profileBinding = { connectionId: failureProfile.connectionId, credentialId: failureProfile.credentialId, host: failureProfile.expectedHost, port: failureProfile.expectedPort, snapshotObserved: failureProfile.snapshotObserved, hostMatched: failureProfile.hostMatched, credentialMatched: failureProfile.usesCredential };
     if (cdp) {
       try {
         const passwordPresent = await evaluate(cdp, `Array.from(document.querySelectorAll('input[type="password"]')).some((e)=>e.value.length>0)`);
@@ -567,7 +603,7 @@ async function main() {
     if (cdp) { try { cdp.close(); pageWs.close(); } catch {} }
     if (browserCdp) { try { browserCdp.close(); browserWs.close(); } catch {} }
     if (browser) await stopProcess(browser);
-    await rm(profile, { recursive: true, force: true });
+    await rm(browserProfile, { recursive: true, force: true });
     evidence.finishedAt = new Date().toISOString();
     await writeFile(path.join(config.outDir, 'qualification.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   }
