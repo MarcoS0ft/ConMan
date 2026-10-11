@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Keep the browser connection alive when closing an RDP session with an
+  announced frame still in flight. Cancel unsent chunks before acknowledging
+  closure and finish exact acknowledgments for frames already sent.
 - Acknowledge closure of the exact failed browser session after native
   cancellation or retirement, while rejecting stale or unrelated session
   identities and keeping close acknowledgments separate from native teardown.

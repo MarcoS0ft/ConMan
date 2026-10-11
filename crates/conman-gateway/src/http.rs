@@ -104,6 +104,7 @@ struct PendingRdpTransfer {
     key: TerminalSessionKey,
     metadata: crate::streaming::rdp::RdpFrameMetadata,
     remaining_chunks: usize,
+    retiring: bool,
     expires_at: Instant,
     assembly_deadline: Instant,
 }
@@ -1161,6 +1162,17 @@ async fn websocket_session(
                                         );
                                         break;
                                     }
+                                    if pending.retiring {
+                                        if !settle_retiring_rdp_control(
+                                            &pending,
+                                            &transfer_id,
+                                            notification_owner,
+                                            &mut rdp_send_order,
+                                        ) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let acknowledged = state.rdp_stream.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .acknowledge(
@@ -1283,6 +1295,17 @@ async fn websocket_session(
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
                                         break;
                                     }
+                                    if pending.retiring {
+                                        if !settle_retiring_rdp_control(
+                                            &pending,
+                                            &transfer_id,
+                                            notification_owner,
+                                            &mut rdp_send_order,
+                                        ) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let settled = state.rdp_stream.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .transfer_cancelled(&pending.key, &transfer_id);
@@ -1352,6 +1375,8 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
                         clipboard_paste: &mut pending_clipboard_paste,
@@ -1418,6 +1443,8 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
                         clipboard_paste: &mut pending_clipboard_paste,
@@ -2449,12 +2476,17 @@ async fn handle_command_text(
         && let Some((wire_session_id, generation, core_session_id)) = closing_session
     {
         let _ = clipboard_offers.clear_session(core_session_id, generation);
-        let retired = state
-            .transfers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .update_session_generation(transfer_socket, &wire_session_id, None, monotonic_ms());
-        if retired.is_err() {
+        if !close_session_rdp_transfers(
+            socket,
+            state,
+            transfer_socket,
+            &wire_session_id,
+            generation,
+            rdp_transfers,
+            rdp_send_order,
+        )
+        .await
+        {
             return false;
         }
     }
@@ -3757,6 +3789,8 @@ async fn service_terminal_tick(
     owner: Option<SessionOwner>,
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
+    rdp_pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    rdp_send_order: &mut VecDeque<CanonicalUuid>,
     upload_state: TerminalTickUploadState<'_>,
     failure_reported: &mut bool,
 ) -> bool {
@@ -3815,8 +3849,8 @@ async fn service_terminal_tick(
         state,
         transfer_socket,
         owner,
-        pending,
-        send_order,
+        (pending, send_order),
+        (rdp_pending, rdp_send_order),
         clipboard_offers,
         now_ms,
     ) else {
@@ -4366,6 +4400,72 @@ async fn send_rdp_cancel(
     true
 }
 
+async fn close_session_rdp_transfers(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    wire_session_id: &CanonicalUuid,
+    generation: u64,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    let matches_closing_session = |transfer: &PendingRdpTransfer| {
+        transfer.key.wire_session_id == *wire_session_id
+            && transfer.key.session_generation == generation
+    };
+    let partial: Vec<_> = pending
+        .iter()
+        .filter(|(_, transfer)| matches_closing_session(transfer) && transfer.remaining_chunks > 0)
+        .map(|(id, transfer)| (id.clone(), transfer.key.clone()))
+        .collect();
+    for (transfer_id, key) in partial {
+        if !send_rdp_cancel(
+            socket,
+            state,
+            transfer_socket,
+            pending,
+            send_order,
+            &key,
+            &transfer_id,
+            false,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+    let expected_retiring: Vec<_> = pending
+        .iter()
+        .filter(|(_, transfer)| matches_closing_session(transfer) && transfer.remaining_chunks == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let retired = state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .close_session_generation(transfer_socket, wire_session_id, generation, monotonic_ms());
+    let Ok(retired) = retired else {
+        return false;
+    };
+    if retired.len() != expected_retiring.len()
+        || expected_retiring
+            .iter()
+            .any(|expected| !retired.contains(expected))
+    {
+        return false;
+    }
+    for transfer_id in retired {
+        let Some(transfer) = pending.get_mut(&transfer_id) else {
+            return false;
+        };
+        if !matches_closing_session(transfer) || transfer.remaining_chunks != 0 {
+            return false;
+        }
+        transfer.retiring = true;
+    }
+    true
+}
+
 async fn send_rdp_announcement(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -4455,6 +4555,7 @@ async fn send_rdp_announcement(
             key: announcement.key,
             metadata,
             remaining_chunks: chunk_count,
+            retiring: false,
             expires_at: announced_at + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
             assembly_deadline: announced_at + Duration::from_secs(5),
         },
@@ -4577,8 +4678,14 @@ fn expire_socket_transfers_at(
     state: &HttpState,
     transfer_socket: cm_web_protocol::TransferSocketId,
     socket_owner: Option<SessionOwner>,
-    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
-    send_order: &mut VecDeque<CanonicalUuid>,
+    (pending, send_order): (
+        &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
+        &mut VecDeque<CanonicalUuid>,
+    ),
+    (rdp_pending, rdp_send_order): (
+        &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+        &mut VecDeque<CanonicalUuid>,
+    ),
     clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     now_ms: u64,
 ) -> Result<
@@ -4604,7 +4711,13 @@ fn expire_socket_transfers_at(
                 && event.request_id.is_some())
             || (event.kind == TransferKindDto::ClipboardText
                 && event.consumer == TransferConsumer::RemoteClipboardOffer
-                && event.request_id.is_none()))
+                && event.request_id.is_none())
+            || (event.kind == TransferKindDto::RdpFrame
+                && event.consumer == TransferConsumer::RdpSurface
+                && event.request_id.is_none()
+                && rdp_pending
+                    .get(&event.transfer_id)
+                    .is_some_and(|transfer| transfer.retiring)))
     }) {
         // WIRE1 has already returned a workspace transfer handle before its
         // binary payload is sent. It has no frozen follow-up failure DTO, so
@@ -4674,7 +4787,57 @@ fn expire_socket_transfers_at(
             .expire_exact(&key, &event.transfer_id, now_ms)
             .map_err(|_| ())?;
     }
+    for event in expired
+        .iter()
+        .filter(|event| event.kind == TransferKindDto::RdpFrame)
+    {
+        if settle_retiring_rdp_expiry(event, socket_owner, rdp_pending, rdp_send_order).is_err() {
+            return Err(());
+        }
+    }
     Ok(recoveries)
+}
+
+fn settle_retiring_rdp_expiry(
+    event: &cm_web_protocol::ExpiredTransfer,
+    socket_owner: Option<SessionOwner>,
+    pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> Result<(), ()> {
+    if event.kind != TransferKindDto::RdpFrame
+        || event.consumer != TransferConsumer::RdpSurface
+        || event.request_id.is_some()
+    {
+        return Err(());
+    }
+    let Some(transfer) = pending.get(&event.transfer_id) else {
+        return Err(());
+    };
+    if !transfer.retiring
+        || transfer.remaining_chunks != 0
+        || !socket_owner.is_some_and(|owner| owner_matches_key(owner, &transfer.key))
+    {
+        return Err(());
+    }
+    pending.remove(&event.transfer_id);
+    send_order.retain(|queued| queued != &event.transfer_id);
+    Ok(())
+}
+
+fn settle_retiring_rdp_control(
+    transfer: &PendingRdpTransfer,
+    transfer_id: &CanonicalUuid,
+    socket_owner: Option<SessionOwner>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if !transfer.retiring
+        || transfer.remaining_chunks != 0
+        || !socket_owner.is_some_and(|owner| owner_matches_key(owner, &transfer.key))
+    {
+        return false;
+    }
+    send_order.retain(|queued| queued != transfer_id);
+    true
 }
 
 async fn send_terminal_announcement(
@@ -5311,6 +5474,104 @@ mod authority_tests {
         assert!(!command_has_session(
             &cm_web_protocol::CommandDto::Bootstrap {}
         ));
+    }
+
+    #[test]
+    fn retiring_rdp_expiry_removes_only_the_exact_closed_transfer() {
+        let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(1),
+            socket_instance: 2,
+            lease_generation: 3,
+        };
+        let id = uuid(4);
+        let key = TerminalSessionKey {
+            auth_session_id: owner.auth_session_id,
+            socket_instance: owner.socket_instance,
+            lease_generation: owner.lease_generation,
+            wire_session_id: uuid(5),
+            session_generation: 6,
+        };
+        let mut pending = HashMap::from([(
+            id.clone(),
+            PendingRdpTransfer {
+                key,
+                metadata: crate::streaming::rdp::RdpFrameMetadata {
+                    session_id: SessionId(7),
+                    generation: 6,
+                    epoch: 1,
+                    sequence: 2,
+                    base_sequence: None,
+                    width: 1,
+                    height: 1,
+                    tile_count: 1,
+                },
+                remaining_chunks: 0,
+                retiring: true,
+                expires_at: Instant::now(),
+                assembly_deadline: Instant::now(),
+            },
+        )]);
+        let mut send_order = VecDeque::from([id.clone()]);
+        let event = cm_web_protocol::ExpiredTransfer {
+            transfer_id: id.clone(),
+            kind: TransferKindDto::RdpFrame,
+            consumer: TransferConsumer::RdpSurface,
+            request_id: None,
+        };
+
+        assert!(
+            settle_retiring_rdp_expiry(&event, Some(owner), &mut pending, &mut send_order,).is_ok()
+        );
+        assert!(pending.is_empty());
+        assert!(send_order.is_empty());
+    }
+
+    #[test]
+    fn retiring_rdp_cancel_and_ack_skip_closed_stream_settlement() {
+        // ACK and peer CANCEL use the same exact retirement decision after
+        // the transfer registry has validated and consumed the wire record.
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(1),
+            socket_instance: 2,
+            lease_generation: 3,
+        };
+        let id = CanonicalUuid(Uuid::from_u128(8));
+        let transfer = PendingRdpTransfer {
+            key: TerminalSessionKey {
+                auth_session_id: owner.auth_session_id,
+                socket_instance: owner.socket_instance,
+                lease_generation: owner.lease_generation,
+                wire_session_id: CanonicalUuid(Uuid::from_u128(9)),
+                session_generation: 4,
+            },
+            metadata: crate::streaming::rdp::RdpFrameMetadata {
+                session_id: SessionId(10),
+                generation: 4,
+                epoch: 1,
+                sequence: 2,
+                base_sequence: None,
+                width: 1,
+                height: 1,
+                tile_count: 1,
+            },
+            remaining_chunks: 0,
+            retiring: true,
+            expires_at: Instant::now(),
+            assembly_deadline: Instant::now(),
+        };
+        // The exact ACK and exact peer CANCEL branches both call this helper;
+        // success means they skip the now-missing producer-slot settlement.
+        for _control in [BinaryRecordType::Ack, BinaryRecordType::Cancel] {
+            let mut send_order = VecDeque::from([id.clone()]);
+            assert!(settle_retiring_rdp_control(
+                &transfer,
+                &id,
+                Some(owner),
+                &mut send_order,
+            ));
+            assert!(send_order.is_empty());
+        }
     }
 
     #[test]
@@ -6509,12 +6770,14 @@ mod authority_tests {
         let mut send_order = VecDeque::from([first_id.clone()]);
         let mut clipboard_offers =
             crate::clipboard_transfer::ClipboardOffers::new(state.stream_staging_budget.clone());
+        let mut rdp_pending = HashMap::new();
+        let mut rdp_order = VecDeque::new();
         let recoveries = expire_socket_transfers_at(
             &state,
             first_socket,
             Some(first_owner),
-            &mut pending,
-            &mut send_order,
+            (&mut pending, &mut send_order),
+            (&mut rdp_pending, &mut rdp_order),
             &mut clipboard_offers,
             30_000,
         )
@@ -6670,6 +6933,7 @@ mod authority_tests {
         state: HttpState,
         authority: Arc<Mutex<Option<SocketAuthority>>>,
         audit: tokio::sync::mpsc::UnboundedSender<(usize, usize, bool)>,
+        include_partial_rdp: bool,
         wire_session_id: CanonicalUuid,
         core_session_id: SessionId,
         session_generation: u64,
@@ -6749,6 +7013,84 @@ mod authority_tests {
                     )
                     .expect("sibling session transfer permit");
             }
+            let mut rdp_transfers = HashMap::new();
+            let mut rdp_send_order = VecDeque::new();
+            if fixture.include_partial_rdp {
+                let rdp_id = CanonicalUuid(Uuid::from_u128(0x992));
+                let payload = vec![0_u8; TransferKindDto::RdpFrame.max_chunk_bytes() + 1];
+                fixture
+                    .state
+                    .transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queue_outbound_owned(
+                        transfer_socket,
+                        TransferPermit {
+                            transfer_id: rdp_id.clone(),
+                            kind: TransferKindDto::RdpFrame,
+                            direction: TransferDirection::GatewayToBrowser,
+                            consumer: TransferConsumer::RdpSurface,
+                            request_id: None,
+                            lease_generation: owner.lease_generation,
+                            session: Some(TransferSessionBinding {
+                                session_id: fixture.wire_session_id.clone(),
+                                generation: fixture.session_generation,
+                            }),
+                        },
+                        TransferPayload::new(payload),
+                        monotonic_ms(),
+                    )
+                    .expect("partial RDP transfer permit");
+                let (record, bytes) = {
+                    let mut transfers = fixture
+                        .state
+                        .transfers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let record = transfers
+                        .prepare_outbound_record(transfer_socket, rdp_id.clone(), monotonic_ms())
+                        .expect("first RDP data chunk");
+                    let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
+                    (record, bytes)
+                };
+                send_ws_message(&mut socket, Message::Binary(bytes))
+                    .await
+                    .expect("send first RDP chunk");
+                fixture
+                    .state
+                    .transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .outbound_record_sent(record, monotonic_ms())
+                    .expect("commit first RDP chunk");
+                rdp_transfers.insert(
+                    rdp_id.clone(),
+                    PendingRdpTransfer {
+                        key: TerminalSessionKey {
+                            auth_session_id: owner.auth_session_id,
+                            socket_instance: owner.socket_instance,
+                            lease_generation: owner.lease_generation,
+                            wire_session_id: fixture.wire_session_id.clone(),
+                            session_generation: fixture.session_generation,
+                        },
+                        metadata: crate::streaming::rdp::RdpFrameMetadata {
+                            session_id: fixture.core_session_id,
+                            generation: fixture.session_generation,
+                            epoch: 1,
+                            sequence: 1,
+                            base_sequence: None,
+                            width: 1,
+                            height: 1,
+                            tile_count: 1,
+                        },
+                        remaining_chunks: 1,
+                        retiring: false,
+                        expires_at: Instant::now() + Duration::from_secs(30),
+                        assembly_deadline: Instant::now() + Duration::from_secs(5),
+                    },
+                );
+                rdp_send_order.push_back(rdp_id);
+            }
 
             let notification_budget = NotificationBudget::new();
             let notification = notification_budget
@@ -6796,8 +7138,6 @@ mod authority_tests {
                 .expect("retain sibling clipboard offer");
 
             let authenticated_socket = Arc::new(AtomicBool::new(true));
-            let mut rdp_transfers = HashMap::new();
-            let mut rdp_send_order = VecDeque::new();
             let mut workspace_transfers = HashMap::new();
             let mut workspace_send_order = VecDeque::new();
             let mut secret_uploads = HashMap::new();
@@ -6923,8 +7263,107 @@ mod authority_tests {
         response
     }
 
+    fn websocket_partial_close_roundtrip(address: std::net::SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect test WebSocket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket write timeout");
+        stream
+            .write_all(
+                format!(
+                    "GET /retired-close HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write test WebSocket handshake");
+        let mut handshake = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !handshake.ends_with(b"\r\n\r\n") {
+            assert!(handshake.len() < 16 * 1024);
+            assert_eq!(stream.read(&mut byte).expect("read handshake"), 1);
+            handshake.push(byte[0]);
+        }
+        assert!(handshake.starts_with(b"HTTP/1.1 101"));
+        let (first_opcode, first_payload) = read_test_server_frame(&mut stream);
+        assert_eq!(first_opcode, 2, "first frame is the partial RDP DATA");
+        let first = cm_web_protocol::parse_binary_record(
+            &first_payload,
+            TransferDirection::GatewayToBrowser,
+        )
+        .expect("parse initial RDP DATA");
+        assert_eq!(
+            first.header.record_type,
+            BinaryRecordType::Data { final_chunk: false }
+        );
+        assert_eq!(first.header.chunk_index, 0);
+        assert_eq!(first.header.chunk_count, 2);
+
+        let mask = [0x19, 0x37, 0x55, 0x73];
+        let mut frame = vec![0x81];
+        match payload.len() {
+            length @ 0..=125 => frame.push(0x80 | length as u8),
+            length @ 126..=65535 => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            length => panic!("test WebSocket payload too large: {length}"),
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| *byte ^ mask[index % 4]),
+        );
+        stream.write_all(&frame).expect("write close command");
+
+        let (cancel_opcode, cancel_payload) = read_test_server_frame(&mut stream);
+        assert_eq!(cancel_opcode, 2, "exact CANCEL precedes close reply");
+        let cancel = cm_web_protocol::parse_binary_record(
+            &cancel_payload,
+            TransferDirection::GatewayToBrowser,
+        )
+        .expect("parse exact RDP CANCEL");
+        assert_eq!(cancel.header.record_type, BinaryRecordType::Cancel);
+        assert_eq!(cancel.header.transfer_id, first.header.transfer_id);
+        assert_eq!(cancel.header.kind, TransferKindDto::RdpFrame);
+
+        let (reply_opcode, reply) = read_test_server_frame(&mut stream);
+        assert_eq!(reply_opcode, 1, "close reply follows CANCEL");
+        reply
+    }
+
+    fn read_test_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0_u8; 2];
+        stream.read_exact(&mut header).expect("read frame header");
+        assert_eq!(header[1] & 0x80, 0, "server frames must be unmasked");
+        let length = match header[1] & 0x7f {
+            length @ 0..=125 => length as usize,
+            126 => {
+                let mut extended = [0_u8; 2];
+                stream.read_exact(&mut extended).expect("read frame length");
+                u16::from_be_bytes(extended) as usize
+            }
+            127 => {
+                let mut extended = [0_u8; 8];
+                stream.read_exact(&mut extended).expect("read frame length");
+                usize::try_from(u64::from_be_bytes(extended))
+                    .expect("frame fits test address space")
+            }
+            _ => unreachable!("frame length is masked to seven bits"),
+        };
+        assert!(length <= cm_web_protocol::MAX_BINARY_PAYLOAD_BYTES + 64);
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).expect("read frame payload");
+        (header[0] & 0x0f, payload)
+    }
+
     async fn run_retired_close_http_case(
         revoke_auth_before_command: bool,
+        include_partial_rdp: bool,
     ) -> (
         cm_web_protocol::ReplyEnvelope,
         usize,
@@ -7003,6 +7442,7 @@ mod authority_tests {
             state,
             authority: Arc::new(Mutex::new(Some(authority))),
             audit: audit_tx,
+            include_partial_rdp,
             wire_session_id: wire_session_id.clone(),
             core_session_id,
             session_generation,
@@ -7040,7 +7480,11 @@ mod authority_tests {
                     }
                 });
                 let reply_bytes = tokio::task::spawn_blocking(move || {
-                    websocket_text_roundtrip(address, &payload)
+                    if include_partial_rdp {
+                        websocket_partial_close_roundtrip(address, &payload)
+                    } else {
+                        websocket_text_roundtrip(address, &payload)
+                    }
                 })
                 .await
                 .unwrap();
@@ -7059,7 +7503,8 @@ mod authority_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn retired_close_http_path_is_correlated_local_and_cleans_exact_session_state() {
-        let (reply, accepted_count, audit, request_id) = run_retired_close_http_case(false).await;
+        let (reply, accepted_count, audit, request_id) =
+            run_retired_close_http_case(false, false).await;
         assert_eq!(reply.request_id, request_id);
         assert_eq!(
             reply.result.0,
@@ -7076,7 +7521,8 @@ mod authority_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn retired_close_http_path_rechecks_auth_before_consuming_or_cleaning() {
-        let (reply, accepted_count, audit, request_id) = run_retired_close_http_case(true).await;
+        let (reply, accepted_count, audit, request_id) =
+            run_retired_close_http_case(true, false).await;
         assert_eq!(reply.request_id, request_id);
         assert!(reply.result.0.is_none());
         assert_eq!(reply.error.0.unwrap().code, WireErrorCode::Unauthenticated);
@@ -7085,6 +7531,24 @@ mod authority_tests {
             audit,
             (2, 2, true),
             "failed guard preserves receipt and both sessions' state"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_closed_cancels_partial_rdp_before_reply_and_keeps_socket_usable() {
+        let (reply, accepted_count, audit, request_id) =
+            run_retired_close_http_case(false, true).await;
+        assert_eq!(reply.request_id, request_id);
+        assert_eq!(
+            reply.result.0,
+            Some(cm_web_protocol::ResultDto::SessionClosed {})
+        );
+        assert!(reply.error.0.is_none());
+        assert_eq!(accepted_count, 0);
+        assert_eq!(
+            audit,
+            (1, 1, false),
+            "close settles its partial transfer while the sibling permit remains"
         );
     }
 

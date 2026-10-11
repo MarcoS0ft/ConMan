@@ -843,6 +843,15 @@ An absent authenticated runtime returns `undefined`, distinct from an idle zero.
 Read both after exact session closes and before logout drops the runtime; do not
 call initialization again when importing the already-loaded module.
 
+An RDP session close must leave the authenticated WebSocket open. The gateway
+cancels partially sent frames before its close reply and retains fully sent
+frames under their existing transfer permits until exact ACK, CANCEL, expiry,
+or socket teardown. A retiring frame does not promote another frame from the
+closed stream. Unknown transfers and ACKs after local cancellation remain
+protocol errors. Record socket-close metadata and the fixed wire-error category
+when a post-close ledger read is unavailable; an earlier read does not prove
+post-close cleanup.
+
 The gateway emits a fixed `native_retirement_summary` on stderr after consuming
 completed provider/actor retirement events and removing all session and stream
 bindings. Its scalar fields are cumulative retirement total, session/terminal/RDP

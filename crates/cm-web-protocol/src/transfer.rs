@@ -2296,6 +2296,72 @@ impl TransferRegistry {
         Ok(removed)
     }
 
+    /// Close one exact session generation, invalidating its permits while
+    /// retaining fully sent gateway RDP frames whose ACK may still be in
+    /// flight. The returned transfer IDs remain subject to the ordinary
+    /// inbound ACK validation and permit expiry rules.
+    ///
+    /// This is deliberately separate from `update_session_generation`, which
+    /// remains the strict invalidation path for session-generation changes.
+    pub fn close_session_generation(
+        &mut self,
+        socket: TransferSocketId,
+        session_id: &CanonicalUuid,
+        generation: u64,
+        now_ms: u64,
+    ) -> Result<Vec<CanonicalUuid>, TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        let endpoint = socket_state.context.endpoint;
+        let lease_generation = socket_state.context.lease_generation;
+
+        let matches_closed_generation = |entry: &PermitEntry| {
+            entry.socket == socket
+                && entry.permit.session.as_ref().is_some_and(|binding| {
+                    &binding.session_id == session_id && binding.generation == generation
+                })
+        };
+        let can_finish_rdp_ack = |entry: &PermitEntry| {
+            endpoint == TransferEndpoint::Gateway
+                && lease_generation == entry.permit.lease_generation
+                && entry.permit.kind == TransferKindDto::RdpFrame
+                && entry.permit.direction == TransferDirection::GatewayToBrowser
+                && entry.state == PermitState::CompleteAwaitingAck
+                && entry.next_chunk == entry.chunk_count
+                && !entry.active_send
+        };
+
+        // Reserve before mutating the registry so allocation failure leaves
+        // every permit untouched. The result is bounded by the fixed permit
+        // table, never by peer-provided data.
+        let preserve_count = self
+            .permits
+            .iter()
+            .flatten()
+            .filter(|entry| matches_closed_generation(entry) && can_finish_rdp_ack(entry))
+            .count();
+        let mut preserved = Vec::new();
+        preserved
+            .try_reserve_exact(preserve_count.min(MAX_PROCESS_PERMITS))
+            .map_err(|_| TransferError::AllocationFailed)?;
+
+        for index in 0..MAX_PROCESS_PERMITS {
+            let Some(entry) = self.permits[index].as_ref() else {
+                continue;
+            };
+            if !matches_closed_generation(entry) {
+                continue;
+            }
+            if can_finish_rdp_ack(entry) {
+                preserved.push(entry.permit.transfer_id.clone());
+            } else {
+                self.release_permit(index, now_ms)?;
+            }
+        }
+        Ok(preserved)
+    }
+
     fn socket(&self, socket: TransferSocketId) -> Option<&SocketState> {
         self.sockets
             .iter()
@@ -2701,6 +2767,101 @@ mod tests {
                 generation: 1,
             }),
         }
+    }
+
+    fn test_rdp_permit_for(transfer_id: u128, session_id: u128, generation: u64) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::RdpFrame,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::RdpSurface,
+            request_id: None,
+            lease_generation: 1,
+            session: Some(TransferSessionBinding {
+                session_id: test_id(session_id),
+                generation,
+            }),
+        }
+    }
+
+    fn queue_and_send_rdp(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        transfer_id: u128,
+        session_id: u128,
+        generation: u64,
+        payload: &[u8],
+        now_ms: u64,
+    ) {
+        registry
+            .queue_outbound(
+                socket,
+                test_rdp_permit_for(transfer_id, session_id, generation),
+                payload,
+                now_ms,
+            )
+            .unwrap();
+        let chunk_count = payload.len().div_ceil(MAX_RDP_FRAME_CHUNK_BYTES);
+        for _ in 0..chunk_count {
+            let record = registry
+                .prepare_outbound_record(socket, test_id(transfer_id), now_ms + 1)
+                .unwrap();
+            registry.outbound_record_sent(record, now_ms + 1).unwrap();
+        }
+    }
+
+    fn closed_rdp_registry(
+        transfer_id: u128,
+        session_id: u128,
+    ) -> (TransferRegistry, TransferSocketId) {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let session_id = test_id(session_id);
+        queue_and_send_rdp(
+            &mut registry,
+            socket,
+            transfer_id,
+            session_id.0.as_u128(),
+            1,
+            b"fully-sent-frame",
+            0,
+        );
+        assert_eq!(
+            registry
+                .close_session_generation(socket, &session_id, 1, 2)
+                .unwrap(),
+            vec![test_id(transfer_id)]
+        );
+        (registry, socket)
+    }
+
+    fn receive_outbound_rdp_ack(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        transfer_id: u128,
+        record_seq: u32,
+        now_ms: u64,
+    ) -> Result<TransferProgress, TransferError> {
+        let mut ack = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::RdpFrame,
+                record_type: BinaryRecordType::Ack,
+                record_seq,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(transfer_id),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::BrowserToGateway,
+            &[],
+        );
+        registry.receive_binary(
+            socket,
+            TransferDirection::BrowserToGateway,
+            &mut ack,
+            now_ms,
+        )
     }
 
     fn test_cancel_record(
@@ -4008,6 +4169,195 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn close_session_generation_preserves_only_fully_sent_rdp_for_exact_ack() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let session_id = test_id(500);
+        let transfer_id = 501;
+        let payload = vec![b'r'; MAX_RDP_FRAME_CHUNK_BYTES + 3];
+        queue_and_send_rdp(
+            &mut registry,
+            socket,
+            transfer_id,
+            session_id.0.as_u128(),
+            4,
+            &payload,
+            10,
+        );
+
+        assert_eq!(
+            registry
+                .close_session_generation(socket, &session_id, 4, 12)
+                .unwrap(),
+            vec![test_id(transfer_id)]
+        );
+        assert_eq!(registry.usage().live_permits, 1);
+
+        // The exact ACK consumes the retiring permit normally.
+        assert_eq!(
+            receive_outbound_rdp_ack(&mut registry, socket, transfer_id, 0, 13),
+            Ok(TransferProgress::Acknowledged)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+
+        // Negative ACKs are isolated because the transport owner closes a
+        // socket after each protocol violation.
+        let (mut unknown_registry, unknown_socket) = closed_rdp_registry(503, 504);
+        assert_eq!(
+            receive_outbound_rdp_ack(&mut unknown_registry, unknown_socket, 505, 0, 3),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        let (mut wrong_kind_registry, wrong_kind_socket) = closed_rdp_registry(506, 507);
+        let mut wrong_kind = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::TerminalSnapshot,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(506),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::BrowserToGateway,
+            &[],
+        );
+        assert_eq!(
+            wrong_kind_registry.receive_binary(
+                wrong_kind_socket,
+                TransferDirection::BrowserToGateway,
+                &mut wrong_kind,
+                3,
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+    }
+
+    #[test]
+    fn close_session_generation_expires_preserved_rdp_ack_permit() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let session_id = test_id(510);
+        let transfer_id = 511;
+        queue_and_send_rdp(
+            &mut registry,
+            socket,
+            transfer_id,
+            session_id.0.as_u128(),
+            2,
+            b"fully-sent-frame",
+            0,
+        );
+        assert_eq!(
+            registry
+                .close_session_generation(socket, &session_id, 2, 1)
+                .unwrap(),
+            vec![test_id(transfer_id)]
+        );
+
+        let expired = registry.expire_socket(socket, PERMIT_TTL_MS).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert!(
+            expired
+                .iter()
+                .any(|item| item.transfer_id == test_id(transfer_id))
+        );
+        assert_eq!(registry.usage().live_permits, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn close_session_generation_invalidates_partial_non_rdp_and_exact_scope_only() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let sibling_socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let session_id = test_id(520);
+
+        queue_and_send_rdp(
+            &mut registry,
+            socket,
+            521,
+            session_id.0.as_u128(),
+            1,
+            b"fully-sent-rdp",
+            0,
+        );
+
+        let mut non_rdp = test_clipboard_offer_permit(523);
+        non_rdp.lease_generation = 1;
+        non_rdp.session = Some(TransferSessionBinding {
+            session_id: session_id.clone(),
+            generation: 1,
+        });
+        registry
+            .queue_outbound(socket, non_rdp, b"offer", 0)
+            .unwrap();
+        let non_rdp_record = registry
+            .prepare_outbound_record(socket, test_id(523), 1)
+            .unwrap();
+        registry.outbound_record_sent(non_rdp_record, 1).unwrap();
+
+        // Same session with a different generation, and the same binding on
+        // another socket, are outside this close operation's exact scope.
+        queue_and_send_rdp(
+            &mut registry,
+            socket,
+            524,
+            session_id.0.as_u128(),
+            2,
+            b"new-generation",
+            0,
+        );
+        queue_and_send_rdp(
+            &mut registry,
+            sibling_socket,
+            525,
+            session_id.0.as_u128(),
+            1,
+            b"other-socket",
+            0,
+        );
+
+        let partial_payload = vec![b'p'; MAX_RDP_FRAME_CHUNK_BYTES + 1];
+        registry
+            .queue_outbound(
+                socket,
+                test_rdp_permit_for(522, session_id.0.as_u128(), 1),
+                &partial_payload,
+                0,
+            )
+            .unwrap();
+        let first_chunk = registry
+            .prepare_outbound_record(socket, test_id(522), 1)
+            .unwrap();
+        registry.outbound_record_sent(first_chunk, 1).unwrap();
+
+        assert_eq!(
+            registry
+                .close_session_generation(socket, &session_id, 1, 2)
+                .unwrap(),
+            vec![test_id(521)]
+        );
+        assert_eq!(registry.usage().live_permits, 3);
+
+        assert_eq!(
+            receive_outbound_rdp_ack(&mut registry, socket, 521, 0, 3),
+            Ok(TransferProgress::Acknowledged)
+        );
+        assert_eq!(
+            receive_outbound_rdp_ack(&mut registry, socket, 524, 1, 3),
+            Ok(TransferProgress::Acknowledged)
+        );
+        assert_eq!(
+            receive_outbound_rdp_ack(&mut registry, sibling_socket, 525, 0, 3),
+            Ok(TransferProgress::Acknowledged)
+        );
+        assert_eq!(registry.usage().live_permits, 0);
     }
 
     #[test]

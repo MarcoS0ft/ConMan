@@ -2534,7 +2534,6 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     let _ = lock(&self.rdp_stream).unregister(&key);
                 }
                 self.native_retirements = self.native_retirements.saturating_add(1);
-                self.emit_native_retirement_summary(false);
                 continue;
             }
             if self.flush_one_preopen_notification() {
@@ -2545,6 +2544,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             break;
         }
         debug_assert!(report.total_operations() <= REQUEST_CREDITS);
+        // The native owner interval is the bounded retry point for retirement
+        // summaries whose stream credits drain after the binding retirement.
+        self.emit_native_retirement_summary(false);
         report
     }
 
@@ -2558,10 +2560,13 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         let terminal = lock(&self.terminal_stream).binding_count();
         let rdp = lock(&self.rdp_stream);
         let rdp_bindings = rdp.binding_count();
+        let budget = &rdp.budget;
         if sessions != 0 || terminal != 0 || rdp_bindings != 0 {
             return;
         }
-        let budget = &rdp.budget;
+        if budget.used_bytes() != 0 {
+            return;
+        }
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr().lock(),
@@ -6234,6 +6239,11 @@ mod tests {
             terminal_session_key(socket_owner, wire_ids[0].clone(), 1),
             terminal_session_key(socket_owner, wire_ids[1].clone(), 2),
         ];
+        let pending_transfer_credit = lock(&owner.rdp_stream)
+            .budget
+            .try_reserve(1)
+            .unwrap()
+            .commit();
         {
             let mut sessions = lock(&owner.sessions);
             let mut terminal = lock(&owner.terminal_stream);
@@ -6321,10 +6331,19 @@ mod tests {
         });
         owner.pump_after(PumpReport::default());
         assert_eq!(owner.native_retirements, 2);
-        assert_eq!(owner.last_native_retirement_summary, 2);
+        assert_eq!(owner.last_native_retirement_summary, 0);
+        assert_eq!(lock(&owner.rdp_stream).budget.used_bytes(), 1);
         assert_eq!(lock(&owner.sessions).len(), 0);
         assert_eq!(lock(&owner.terminal_stream).binding_count(), 0);
         assert_eq!(lock(&owner.rdp_stream).binding_count(), 0);
+
+        drop(pending_transfer_credit);
+        assert_eq!(lock(&owner.rdp_stream).budget.used_bytes(), 0);
+        owner.pump_after(PumpReport::default());
+        assert_eq!(owner.native_retirements, 2);
+        assert_eq!(owner.last_native_retirement_summary, 2);
+        owner.pump_after(PumpReport::default());
+        assert_eq!(owner.last_native_retirement_summary, 2);
     }
 
     #[test]
