@@ -17,11 +17,11 @@ const MAX_ACTIONS = 48;
 const MAX_ACTION_FILE_BYTES = 64 * 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ALLOWED_PURPOSES = new Set(['password-field', 'login', 'profile', 'certificate-accept', 'paste-menu', 'paste-text', 'remote-focus', 'copy-menu', 'copy-offered']);
-const ALLOWED_KEYS = new Set(['WIN+R', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C']);
+const ALLOWED_KEYS = new Set(['WIN+R', 'WIN+UP', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C']);
 const ALLOWED_TEXT = new Set(['notepad', 'remote-marker']);
 const ALLOWED_WAITS = new Set(['gateway-ready', 'certificate-pending', 'challenge-accepted', 'session-connected', 'paste-admitted', 'remote-offer-acked']);
 const SCREENSHOTS = new Set(['notepad-open', 'browser-to-remote', 'remote-to-browser']);
-const KEYBOARD_FOCUS_KEYS = new Set(['WIN+R', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C', 'TEXT']);
+const KEYBOARD_FOCUS_KEYS = new Set(['WIN+R', 'WIN+UP', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C', 'TEXT']);
 const MAX_DIAGNOSTIC_COUNT = 4096;
 const MAX_DIAGNOSTIC_TEXT = 2048;
 const MAX_DIAGNOSTIC_ARGS = 16;
@@ -93,18 +93,19 @@ export function actionsFrom(text) {
     seed: at('seed-browser-clipboard'), pasteMenu: at('click', 'paste-menu'), pasteAction: at('click', 'paste-text'), pasteWire: at('wait-for', 'paste-admitted'),
     ctrlV: at('key', 'CTRL+V'), pasteShot: at('screenshot', 'browser-to-remote'), remoteFocus: at('click', 'remote-focus'), ctrlA1: -1, remoteText: at('text', 'remote-marker'), ctrlA2: -1,
     ctrlC: at('key', 'CTRL+C'), remoteOffer: at('wait-for', 'remote-offer-acked'), copyMenu: at('click', 'copy-menu'),
-    copyAction: at('click', 'copy-offered'), readback: at('clipboard-readback'), copyShot: at('screenshot', 'remote-to-browser'), notepadShot: at('screenshot', 'notepad-open'),
+    copyAction: at('click', 'copy-offered'), readback: at('clipboard-readback'), copyShot: at('screenshot', 'remote-to-browser'), notepadShot: at('screenshot', 'notepad-open'), winUp: at('key', 'WIN+UP'),
   };
   indexes.ctrlA1 = actions.findIndex((action, i) => i > indexes.pasteShot && action.type === 'key' && action.key === 'CTRL+A');
   indexes.ctrlA2 = actions.findIndex((action, i) => i > indexes.remoteText && action.type === 'key' && action.key === 'CTRL+A');
-  const ordered = [indexes.passwordField, indexes.password, indexes.login, indexes.gateway, indexes.profile, indexes.certificatePending, indexes.certificateAccept, indexes.challengeAccepted, indexes.connected, indexes.winR, indexes.notepad, actions.findIndex((a, i) => i > indexes.notepad && a.type === 'key' && a.key === 'ENTER'), indexes.notepadShot, indexes.seed, indexes.pasteMenu, indexes.pasteAction, indexes.pasteWire, indexes.remoteFocus, indexes.ctrlV, indexes.pasteShot, indexes.ctrlA1, indexes.remoteText, indexes.ctrlA2, indexes.ctrlC, indexes.remoteOffer, indexes.copyMenu, indexes.copyAction, indexes.readback, indexes.copyShot];
+  indexes.enter = actions.findIndex((a, i) => i > indexes.notepad && a.type === 'key' && a.key === 'ENTER');
+  const ordered = [indexes.passwordField, indexes.password, indexes.login, indexes.gateway, indexes.profile, indexes.certificatePending, indexes.certificateAccept, indexes.challengeAccepted, indexes.connected, indexes.winR, indexes.notepad, indexes.enter, indexes.winUp, indexes.notepadShot, indexes.seed, indexes.pasteMenu, indexes.pasteAction, indexes.pasteWire, indexes.remoteFocus, indexes.ctrlV, indexes.pasteShot, indexes.ctrlA1, indexes.remoteText, indexes.ctrlA2, indexes.ctrlC, indexes.remoteOffer, indexes.copyMenu, indexes.copyAction, indexes.readback, indexes.copyShot];
   if (ordered.some((value) => value < 0) || ordered.some((value, index) => index > 0 && value <= ordered[index - 1])) throw new Error('clipboard actions must follow login, saved RDP open, Notepad, Paste, remote Copy, and readback order');
   if (actions.filter((a) => a.type === 'seed-browser-clipboard').length !== 1 || actions.filter((a) => a.type === 'clipboard-readback').length !== 1 || actions.filter((a) => a.type === 'gateway-password').length !== 1) throw new Error('clipboard flow requires one password, fixture seed, and readback action');
   if (actions[indexes.profile].clickCount !== 2) throw new Error('saved RDP profile must open with one trusted double-click');
   if (actions.some((a) => a.type === 'text' && !ALLOWED_TEXT.has(a.value))) throw new Error('clipboard action text must use a fixed marker token');
   const count = (type, value) => actions.filter((a) => a.type === type && a[type === 'click' ? 'purpose' : type === 'key' ? 'key' : type === 'text' ? 'value' : type === 'wait-for' ? 'condition' : 'name'] === value).length;
   for (const [purpose, expected] of Object.entries({ 'password-field': 1, login: 1, profile: 1, 'certificate-accept': 1, 'paste-menu': 1, 'paste-text': 1, 'remote-focus': 1, 'copy-menu': 1, 'copy-offered': 1 })) if (count('click', purpose) !== expected) throw new Error(`clipboard flow requires exactly ${expected} ${purpose} click`);
-  for (const [key, expected] of Object.entries({ 'WIN+R': 1, ENTER: 1, 'CTRL+A': 2, 'CTRL+V': 1, 'CTRL+C': 1 })) if (count('key', key) !== expected) throw new Error(`clipboard flow requires exactly ${expected} ${key} key action`);
+  for (const [key, expected] of Object.entries({ 'WIN+R': 1, 'WIN+UP': 1, ENTER: 1, 'CTRL+A': 2, 'CTRL+V': 1, 'CTRL+C': 1 })) if (count('key', key) !== expected) throw new Error(`clipboard flow requires exactly ${expected} ${key} key action`);
   for (const [value, expected] of Object.entries({ notepad: 1, 'remote-marker': 1 })) if (count('text', value) !== expected) throw new Error(`clipboard flow requires exactly ${expected} ${value} text action`);
   for (const name of SCREENSHOTS) if (count('screenshot', name) !== 1) throw new Error(`clipboard flow requires one ${name} screenshot`);
   for (const condition of ALLOWED_WAITS) if (count('wait-for', condition) !== 1) throw new Error(`clipboard flow requires one ${condition} wait`);

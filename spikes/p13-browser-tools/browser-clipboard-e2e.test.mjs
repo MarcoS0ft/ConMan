@@ -16,7 +16,9 @@ const actionFixture = () => [
   { type: 'key', key: 'WIN+R' },
   { type: 'text', value: 'notepad' },
   { type: 'key', key: 'ENTER' },
-  { type: 'wait', ms: 1000 },
+  { type: 'wait', ms: 2000 },
+  { type: 'key', key: 'WIN+UP' },
+  { type: 'wait', ms: 500 },
   { type: 'screenshot', name: 'notepad-open' },
   { type: 'seed-browser-clipboard' },
   { type: 'click', purpose: 'paste-menu', x: 1200, y: 20 },
@@ -54,6 +56,19 @@ test('clipboard action contract rejects reordered paste, arbitrary text, and unb
 
   const unboundedWait = actionFixture(); unboundedWait[5].timeoutMs = 999999;
   assert.throws(() => actionsFrom(JSON.stringify(unboundedWait)), /invalid clipboard action/);
+
+  const noMaximize = actionFixture().filter((a) => a.type !== 'key' || a.key !== 'WIN+UP');
+  assert.throws(() => actionsFrom(JSON.stringify(noMaximize)), /order/);
+
+  const maximizeBeforeLaunch = actionFixture();
+  const maximizeIndex = maximizeBeforeLaunch.findIndex((a) => a.type === 'key' && a.key === 'WIN+UP');
+  const launchIndex = maximizeBeforeLaunch.findIndex((a) => a.type === 'key' && a.key === 'ENTER');
+  [maximizeBeforeLaunch[maximizeIndex], maximizeBeforeLaunch[launchIndex]] = [maximizeBeforeLaunch[launchIndex], maximizeBeforeLaunch[maximizeIndex]];
+  assert.throws(() => actionsFrom(JSON.stringify(maximizeBeforeLaunch)), /order/);
+
+  const duplicateMaximize = actionFixture();
+  duplicateMaximize.splice(duplicateMaximize.findIndex((a) => a.type === 'key' && a.key === 'WIN+UP'), 0, { type: 'key', key: 'WIN+UP' });
+  assert.throws(() => actionsFrom(JSON.stringify(duplicateMaximize)), /exactly 1 WIN\+UP/);
 });
 
 test('clipboard arguments require loopback HTTPS, distinct fixture markers, and reject secret-bearing options', () => {
@@ -99,6 +114,13 @@ test('trusted RDP keys include Win+R and clipboard chords with modifier-down/up 
   assert.deepEqual(winR.map((event) => [event.type, event.key]), [['rawKeyDown', 'Meta'], ['rawKeyDown', 'r'], ['keyUp', 'r'], ['keyUp', 'Meta']]);
   assert.equal(winR[0].location, 1); assert.equal(winR[3].location, 1);
   assert.equal(winR[0].modifiers, 4); assert.equal(winR[3].modifiers, 0);
+  const winUp = trustedKeyEvents('WIN+UP');
+  assert.deepEqual(winUp.map((event) => [event.type, event.key, event.code, event.location, event.modifiers, event.windowsVirtualKeyCode]), [
+    ['rawKeyDown', 'Meta', 'MetaLeft', 1, 4, 91],
+    ['rawKeyDown', 'ArrowUp', 'ArrowUp', undefined, 4, 38],
+    ['keyUp', 'ArrowUp', 'ArrowUp', undefined, 4, 38],
+    ['keyUp', 'Meta', 'MetaLeft', 1, 0, 91],
+  ]);
   for (const chord of ['CTRL+A', 'CTRL+V', 'CTRL+C']) {
     const events = trustedKeyEvents(chord);
     assert.equal(events[0].key, 'Control'); assert.equal(events[0].type, 'rawKeyDown');

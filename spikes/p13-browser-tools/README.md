@@ -558,14 +558,17 @@ Slint acceptance click, and requires the correlated `ChallengeResponded` before
 waiting for Connected. The `remote-focus` click returns focus to Notepad after
 the Paste menu action and before trusted Ctrl+V. The
 remaining allowed steps are `gateway-password`, fixed `text` tokens (`notepad`
-or `remote-marker`), trusted `key` actions (`WIN+R`, `ENTER`, `CTRL+A`,
-`CTRL+V`, `CTRL+C`), bounded `wait`/`wait-for` steps, explicit fixture-only
+or `remote-marker`), trusted `key` actions (`WIN+R`, `WIN+UP`, `ENTER`,
+`CTRL+A`, `CTRL+V`, `CTRL+C`), bounded `wait`/`wait-for` steps, explicit
+fixture-only
 `seed-browser-clipboard` and `clipboard-readback`, and screenshots named
 `notepad-open`, `browser-to-remote`, and `remote-to-browser`. Arbitrary text,
 unknown actions, extra properties, out-of-viewport coordinates, and reordered
-stages are rejected. The flow opens Notepad using Windows+R, seeds one
-non-secret browser clipboard marker, invokes the Slint Paste text action, and
-uses Ctrl+V in the remote desktop. It then selects/types/copies a distinct
+stages are rejected. The flow opens Notepad using Windows+R, then sends one
+balanced Windows+Up chord before the `notepad-open` screenshot to maximize the
+new foreground window and keep later measured remote-focus coordinates stable.
+It seeds one non-secret browser clipboard marker, invokes the Slint Paste text
+action, and uses Ctrl+V in the remote desktop. It then selects/types/copies a distinct
 remote marker in Notepad, invokes Copy offered text, and compares the browser
 clipboard to that marker without writing the clipboard contents to evidence.
 Notepad and the bounded ASCII remote marker use individual trusted key pairs,

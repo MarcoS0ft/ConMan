@@ -159,6 +159,12 @@ export function trustedKeyEvents(key) {
     { type: 'keyUp', key: 'r', code: 'KeyR', modifiers: 4, windowsVirtualKeyCode: 82 },
     { type: 'keyUp', key: 'Meta', code: 'MetaLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 91 },
   ];
+  if (key === 'WIN+UP') return [
+    { type: 'rawKeyDown', key: 'Meta', code: 'MetaLeft', location: 1, modifiers: 4, windowsVirtualKeyCode: 91 },
+    { type: 'rawKeyDown', key: 'ArrowUp', code: 'ArrowUp', modifiers: 4, windowsVirtualKeyCode: 38 },
+    { type: 'keyUp', key: 'ArrowUp', code: 'ArrowUp', modifiers: 4, windowsVirtualKeyCode: 38 },
+    { type: 'keyUp', key: 'Meta', code: 'MetaLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 91 },
+  ];
   return null;
 }
 
