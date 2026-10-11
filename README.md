@@ -48,8 +48,11 @@ secret-free JSON export through an explicit download action. Secret-bearing impo
 and an available credential store. Uncertain commits are queried rather than
 retried; unresolved secrets remain guarded until explicitly replaced, cleared,
 or deleted. Chromium qualification passed secret-bearing preview/cancellation,
-secret-free commit with workspace refresh, and export/download. Secret-bearing
-commit, credential-store persistence, and recovery remain unverified live.
+secret-free commit with workspace refresh, and export/download. A separate
+Chromium campaign passed a password-bearing import, exact credential-store
+persistence across gateway restart, secret-free export, and deletion through
+the browser UI with native-store absence verified. Crash recovery remains
+unverified live.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.
 

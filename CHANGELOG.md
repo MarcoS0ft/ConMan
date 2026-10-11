@@ -24,8 +24,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   gateway recovery records, with exact-reference guards and explicit recovery.
   Lost commit replies can be queried without retrying the mutation. Chromium
   qualification passed preview/cancel, secret-free import with workspace
-  refresh, and export/download; live secret-bearing commit and recovery remain
-  pending.
+  refresh, and export/download. A separate campaign passed password-bearing
+  import, credential-store persistence across gateway restart, secret-free
+  export, and browser UI deletion with native-store absence verified. Live
+  crash recovery remains pending.
 - Independent browser session tabs, with background frame updates, per-session
   authentication prompts, and exact session routing for input and closure.
 - Read-only browser staging usage and peak counters, plus gateway summaries

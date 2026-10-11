@@ -948,5 +948,14 @@ with a 16,777,220-byte peak below the 128 MiB cap. Owned browser/gateway/TLS
 processes, temporary input/download files, and loopback listeners were cleaned
 up. The extra page-unload observation was unavailable; no native destination
 session was opened, so the native gateway retirement ledger was unavailable.
-Live secret-bearing commit, OS credential-store persistence/recovery, calibrated
-performance, and browser compatibility remain separate pending gates.
+A separate Chromium campaign against the same package passed a one-password
+credential import, exact native-store value verification, persistence across an
+actual gateway restart, explicit secret-free export/download, and deletion
+through the browser UI. The final workspace had zero rows in every domain table;
+the exact native credential was absent, pending-secret journals were clean, and
+SQLite WAL/SHM/journal sidecars were absent. Both browser phases passed mandatory
+HTTP-response and wire secret scans with zero runtime exceptions. Synthetic
+input/export files, browser profiles, owner-verifier configuration, processes,
+and loopback listeners were cleaned up. This proves normal restart persistence;
+live crash recovery, calibrated performance, and browser compatibility remain
+separate pending gates.
