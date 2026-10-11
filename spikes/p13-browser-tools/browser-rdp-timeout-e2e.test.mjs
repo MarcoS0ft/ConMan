@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import {
-  ackDropBootstrapSource, actionsFrom, createInputAcceptanceGate, createTimeoutTracker, isLoopbackHost,
+  ackDropBootstrapSource, actionsFrom, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
   parseArgs, readPassword, splitMarkerCommand, validateTimeoutProof,
 } from './browser-rdp-timeout-e2e.mjs';
 
@@ -12,7 +12,15 @@ const ids = ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-00
 const sshId = '11111111-2222-4333-8444-555555555555';
 const actions = [
   { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 1000 },
+  { type: 'click', x: 200, y: 250 },
+  { type: 'key', key: 'DOWNARROW' },
+  { type: 'key', key: 'DOWNARROW' },
+  { type: 'key', key: 'ENTER' },
+  { type: 'wait-for', condition: 'rdp-certificate-pending', timeoutMs: 1000 },
+  { type: 'wait', ms: 500 },
+  { type: 'click', x: 800, y: 497 },
   { type: 'wait-for', condition: 'rdp-connected', timeoutMs: 1000 },
+  { type: 'click', x: 200, y: 300, clickCount: 2 },
   { type: 'wait-for', condition: 'ssh-connected', timeoutMs: 1000 },
   { type: 'rdp-key', key: 'x' },
   { type: 'wait-for', condition: 'rdp-timeout-failed', timeoutMs: 20000 },
@@ -59,9 +67,26 @@ test('CLI requires one local RDP profile and one distinct SSH profile on loopbac
 
 test('action program requires exact ordered RDP timeout and post-timeout SSH marker', () => {
   assert.deepEqual(actionsFrom(JSON.stringify(actions)), actions);
+  const pretrusted = actions.filter((action) => action.condition !== 'rdp-certificate-pending'
+    && action.ms !== 500 && !(action.type === 'click' && action.x === 800 && action.y === 497));
+  assert.deepEqual(actionsFrom(JSON.stringify(pretrusted)), pretrusted, 'a pre-trusted RDP certificate needs no challenge wait or acceptance click');
   assert.throws(() => actionsFrom(JSON.stringify([{ type: 'key', key: 'TAB' }, ...actions])), /may not precede/);
+  assert.throws(() => actionsFrom(JSON.stringify(actions.map((item) => item.type === 'wait' && item.ms === 500 ? { ...item, ignored: true } : item))), /400..1000 ms UI settle wait/);
+  const missingSettle = actions.filter((item) => !(item.type === 'wait' && item.ms === 500));
+  assert.throws(() => actionsFrom(JSON.stringify(missingSettle)), /400..1000 ms UI settle wait/);
+  const missingCertificateClick = actions.filter((item) => !(item.type === 'click' && item.x === 800 && item.y === 497));
+  assert.throws(() => actionsFrom(JSON.stringify(missingCertificateClick)), /trusted click after the UI settle wait/);
   assert.throws(() => actionsFrom(JSON.stringify(actions.map((item) => item.condition === 'ssh-connected' ? { ...item, timeoutMs: 1000, ignored: true } : item))), /invalid action/);
   assert.throws(() => actionsFrom(JSON.stringify(actions.filter((item) => item.condition !== 'ssh-marker-acked'))), /wait for ssh-marker-acked/);
+});
+
+test('DOWNARROW sends trusted key-down and key-up events for normal GUI navigation', async () => {
+  const events = [];
+  await dispatchKey({ send: async (method, params) => events.push({ method, params }) }, 'DOWNARROW');
+  assert.deepEqual(events, [
+    { method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 } },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 } },
+  ]);
 });
 
 test('SSH marker input splits the unique marker across trusted printf arguments', () => {

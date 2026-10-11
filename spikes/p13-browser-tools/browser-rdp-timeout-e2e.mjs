@@ -115,16 +115,28 @@ export function actionsFrom(text) {
   let actions;
   try { actions = JSON.parse(text); } catch { throw new Error('actions file must be valid JSON'); }
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 32) throw new Error('actions file must contain 1..32 actions');
-  const conditions = new Set(['gateway-ready', 'rdp-connected', 'ssh-connected', 'rdp-timeout-failed', 'ssh-marker-acked', 'rdp-session-closed', 'ssh-session-closed']);
+  const conditions = new Set(['gateway-ready', 'rdp-certificate-pending', 'rdp-connected', 'ssh-connected', 'rdp-timeout-failed', 'ssh-marker-acked', 'rdp-session-closed', 'ssh-session-closed']);
   let gateway = false, rdp = false, ssh = false, input = false, timedOut = false, marker = false, closedRdp = false;
+  let rdpCertificateWaited = false, waitingForRdpCertificateClick = false, rdpCertificateSettleWaited = false, rdpCertificateClickSeen = false;
   for (const action of actions) {
     if (!action || typeof action !== 'object' || Array.isArray(action)) throw new Error('invalid action');
     const keys = Object.keys(action);
+    if (waitingForRdpCertificateClick) {
+      if (!rdpCertificateSettleWaited) {
+        if (action.type !== 'wait' || keys.length !== 2 || !keys.every((key) => ['type', 'ms'].includes(key))
+            || !Number.isInteger(action.ms) || action.ms < 400 || action.ms > 1000) throw new Error('RDP certificate acceptance must follow a 400..1000 ms UI settle wait');
+        rdpCertificateSettleWaited = true;
+        continue;
+      }
+      if (action.type !== 'click') throw new Error('RDP certificate acceptance must use a trusted click after the UI settle wait');
+      waitingForRdpCertificateClick = false;
+      rdpCertificateClickSeen = true;
+    }
     if (action.type === 'click' && keys.every((key) => ['type', 'x', 'y', 'clickCount'].includes(key))
         && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000 && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000
         && [1, 2].includes(action.clickCount ?? 1)) continue;
-    if (action.type === 'key' && keys.every((key) => ['type', 'key'].includes(key)) && ['ENTER', 'TAB', 'ESCAPE'].includes(action.key)) {
-      if (!input) throw new Error('generic key actions may not precede the designated RDP input');
+    if (action.type === 'key' && keys.every((key) => ['type', 'key'].includes(key)) && ['ENTER', 'TAB', 'ESCAPE', 'DOWNARROW'].includes(action.key)) {
+      if (!input && (rdp || !['DOWNARROW', 'ENTER'].includes(action.key))) throw new Error('generic key actions may not precede the designated RDP input');
       continue;
     }
     if (action.type === 'wait' && keys.length === 2 && keys.includes('type') && keys.includes('ms') && Number.isInteger(action.ms) && action.ms >= 50 && action.ms <= 10000) continue;
@@ -139,7 +151,8 @@ export function actionsFrom(text) {
     if (action.type === 'wait-for' && keys.length === 3 && keys.includes('type') && keys.includes('condition') && keys.includes('timeoutMs') && conditions.has(action.condition)
         && Number.isInteger(action.timeoutMs) && action.timeoutMs >= 1000 && action.timeoutMs <= 60000) {
       if (action.condition === 'gateway-ready') gateway = true;
-      if (action.condition === 'rdp-connected') { if (!gateway) throw new Error('RDP open must follow authenticated gateway'); rdp = true; }
+      if (action.condition === 'rdp-certificate-pending') { if (!gateway || rdp || rdpCertificateWaited) throw new Error('RDP certificate wait must follow gateway readiness and precede the RDP connected wait'); rdpCertificateWaited = true; waitingForRdpCertificateClick = true; }
+      if (action.condition === 'rdp-connected') { if (!gateway || (rdpCertificateWaited && (!rdpCertificateClickSeen || waitingForRdpCertificateClick))) throw new Error('RDP open must follow authenticated gateway and any certificate decision'); rdp = true; }
       if (action.condition === 'ssh-connected') { if (!rdp) throw new Error('SSH open must follow RDP open'); ssh = true; }
       if (action.condition === 'rdp-timeout-failed') { if (!input || !ssh) throw new Error('RDP timeout must follow trusted input and both opens'); timedOut = true; }
       if (action.condition === 'ssh-marker-acked') { if (!timedOut || !marker) throw new Error('SSH marker ACK must follow RDP timeout'); }
@@ -149,7 +162,7 @@ export function actionsFrom(text) {
     }
     throw new Error('invalid action; use only trusted clicks, keys, bounded waits, and the fixed marker actions');
   }
-  for (const condition of conditions) if (!actions.some((action) => action.type === 'wait-for' && action.condition === condition)) throw new Error(`actions file must wait for ${condition}`);
+  for (const condition of ['gateway-ready', 'rdp-connected', 'ssh-connected', 'rdp-timeout-failed', 'ssh-marker-acked', 'rdp-session-closed', 'ssh-session-closed']) if (!actions.some((action) => action.type === 'wait-for' && action.condition === condition)) throw new Error(`actions file must wait for ${condition}`);
   if (!input || !marker) throw new Error('actions file must input once on RDP and send one SSH marker after timeout');
   return actions;
 }
@@ -334,8 +347,8 @@ async function captureBoundedScreenshot(cdp, directory, name) {
   } finally { bytes.fill(0); }
 }
 
-async function dispatchKey(cdp, name) {
-  const map = { ENTER: ['Enter', 'Enter', 13], TAB: ['Tab', 'Tab', 9], ESCAPE: ['Escape', 'Escape', 27] };
+export async function dispatchKey(cdp, name) {
+  const map = { ENTER: ['Enter', 'Enter', 13], TAB: ['Tab', 'Tab', 9], ESCAPE: ['Escape', 'Escape', 27], DOWNARROW: ['ArrowDown', 'ArrowDown', 40] };
   const [key, code, windowsVirtualKeyCode] = map[name];
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
@@ -496,6 +509,7 @@ async function main() {
     let sshMarkerAckAfterTimeout = false;
     const waitConditions = {
       'gateway-ready': () => socketCount === 1 && rdp.controlled,
+      'rdp-certificate-pending': () => rdp.hasPendingRdpCertificateChallenge(),
       'rdp-connected': () => rdp.rdpSession?.connected && rdp.rdpSession.connectionId === config.rdpConnectionId,
       'ssh-connected': () => rdp.sshSession?.connected && rdp.sshSession.connectionId === config.sshConnectionId
         && wire.profileConnectionId === config.sshConnectionId && isLoopbackHost(wire.profileHost)

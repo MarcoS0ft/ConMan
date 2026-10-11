@@ -679,7 +679,13 @@ Run with `--base-url`, `--out-dir`, `--actions-file`, `--rdp-connection-id`,
 requires an absolute `--tls-cert`. `--browser` selects Chromium. The owner password
 must arrive through stdin as one bounded newline-terminated line followed by EOF.
 Use a fresh private evidence directory outside the checkout and measured GUI
-coordinates. The action flow must open both sessions, perform `rdp-key`, wait for
+coordinates. `DOWNARROW` is a trusted GUI key event used to focus the connection
+tree and select profile rows before Enter opens them. If the RDP profile may need
+certificate approval, optionally wait for `rdp-certificate-pending`, wait
+400–1000 ms for the prompt to settle, then accept with a trusted `click` before
+waiting for `rdp-connected`; omit that sequence for a pre-trusted profile. The
+action flow must open both sessions, perform the one designated `rdp-key` and
+wait for its exact accepted input before fault injection, then wait for
 `rdp-timeout-failed`, select SSH, perform `ssh-marker-command`, wait for
 `ssh-marker-acked`, then close each session and wait for its corresponding
 `rdp-session-closed` or `ssh-session-closed` condition.
