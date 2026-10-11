@@ -651,6 +651,7 @@ fn install_bootstrap(
     ui.set_workspace_refresh_pending(false);
     update_control_request_availability(ui, shared);
     super::preferences::after_workspace_refresh(ui, shared);
+    super::sessions::refresh_session_actions(ui, shared);
 }
 
 fn settle_control_request(

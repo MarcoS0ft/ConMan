@@ -228,6 +228,7 @@ pub(crate) struct SessionUiState {
     early_status: HashMap<SessionKey, cm_core::application::ApplicationSessionStatus>,
     next_tab_row_id: i32,
     pending: HashMap<RequestId, SessionAction>,
+    quick_connect_pending: Option<RequestId>,
     rdp_pointer_capture: Option<RdpPointerCapture>,
     /// Exact accepted RDP key-down transitions, retained per session so
     /// changing active tabs can balance all keys without cross-target input.
@@ -644,6 +645,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         VecModel::<crate::PaneCell>::default(),
     )));
     ui.set_active_tab(0);
+    ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
+    #[cfg(target_arch = "wasm32")]
+    wire_browser_quick_connect(ui, shared);
 
     ui.on_request_tab_select({
         let shared = shared.clone();
@@ -998,6 +1002,240 @@ pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_session_actions_has_selection(false);
     if !available {
         ui.set_session_actions_open(false);
+    }
+    if cfg!(target_arch = "wasm32") {
+        let state = shared.borrow();
+        let capabilities = state
+            .bootstrap
+            .as_ref()
+            .map(|bootstrap| &bootstrap.capabilities);
+        ui.set_qc_password_connect_available(capabilities.is_some_and(|values| {
+            values.contains(&cm_core::application::Capability::QuickConnectPassword)
+        }));
+        ui.set_qc_connect_enabled(
+            state.sessions.quick_connect_pending.is_none()
+                && !state.authority_latched_closed
+                && state.control
+                    == Some(cm_core::application::ApplicationControl::ControlledByThisApplication),
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wire_browser_quick_connect(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_qc_connect({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if shared.borrow().sessions.quick_connect_pending.is_some() {
+                return;
+            }
+            let kind = ui.get_qc_kind();
+            // Clear secret-bearing fields before validation or submission so
+            // invalid input and Local launches do not retain a prior password.
+            let secret = cm_core::Secret::from_string(ui.get_qc_secret().to_string());
+            ui.set_qc_secret(SharedString::default());
+            ui.set_qc_passphrase(SharedString::default());
+            let local_available = ui.get_local_terminal_available();
+            let has_password_capability =
+                shared.borrow().bootstrap.as_ref().is_some_and(|bootstrap| {
+                    bootstrap
+                        .capabilities
+                        .contains(&cm_core::application::Capability::QuickConnectPassword)
+                });
+            if kind == 3 {
+                drop(secret);
+                let gateway_terminal_available =
+                    shared.borrow().bootstrap.as_ref().is_some_and(|bootstrap| {
+                        bootstrap
+                            .capabilities
+                            .contains(&cm_core::application::Capability::GatewayTerminal)
+                    });
+                if !local_available || !gateway_terminal_available {
+                    super::push_toast(&ui, &shared, "Gateway terminal is unavailable.");
+                    return;
+                }
+                open_quick_connect_session(
+                    &ui,
+                    &shared,
+                    cm_core::SessionTarget::GatewayTerminal,
+                    "Local shell".into(),
+                    ConnectionKind::LocalTerminal,
+                );
+                return;
+            }
+            if !has_password_capability {
+                super::push_toast(
+                    &ui,
+                    &shared,
+                    "Password Quick Connect is unavailable in this gateway.",
+                );
+                return;
+            }
+            if secret.expose().is_empty() {
+                super::push_toast(&ui, &shared, "Enter a password to connect.");
+                return;
+            }
+            if secret.expose().len() > 64 * 1024 {
+                super::push_toast(&ui, &shared, "The password exceeds the browser limit.");
+                return;
+            }
+            let host = ui.get_qc_host().trim().to_owned();
+            let username = ui.get_qc_username().trim().to_owned();
+            let port = ui
+                .get_qc_port()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0);
+            let Some(port) = port.filter(|_| !host.is_empty() && !username.is_empty()) else {
+                super::push_toast(&ui, &shared, "Enter a valid host, port, and username.");
+                return;
+            };
+            let selected_kind = kind;
+            let (target, session_kind, title) = match selected_kind {
+                0 => (
+                    cm_core::SessionTarget::QuickConnect {
+                        target: cm_core::application::QuickConnectSettings::Ssh {
+                            host: host.clone(),
+                            port,
+                            username,
+                        },
+                        auth: cm_core::application::QuickConnectAuth::SshPassword(secret),
+                    },
+                    ConnectionKind::Ssh,
+                    host,
+                ),
+                1 => {
+                    let (width, height) =
+                        match parse_quick_connect_resolution(&ui.get_qc_rdp_resolution()) {
+                            Some(size) => size,
+                            None => {
+                                super::push_toast(&ui, &shared, "Enter a valid RDP resolution.");
+                                return;
+                            }
+                        };
+                    let domain = ui.get_qc_rdp_domain().trim().to_owned();
+                    let domain = (!domain.is_empty()).then_some(domain);
+                    (
+                        cm_core::SessionTarget::QuickConnect {
+                            target: cm_core::application::QuickConnectSettings::Rdp {
+                                host: host.clone(),
+                                port,
+                                username,
+                                domain,
+                                width,
+                                height,
+                                color_depth: 32,
+                            },
+                            auth: cm_core::application::QuickConnectAuth::RdpPassword(secret),
+                        },
+                        ConnectionKind::Rdp,
+                        host,
+                    )
+                }
+                _ => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "Choose SSH, RDP, or an available gateway terminal.",
+                    );
+                    return;
+                }
+            };
+            ui.set_quick_connect_open(false);
+            ui.set_qc_host(SharedString::default());
+            ui.set_qc_port(if selected_kind == 0 { "22" } else { "3389" }.into());
+            ui.set_qc_username(SharedString::default());
+            ui.set_qc_rdp_domain(SharedString::default());
+            ui.set_qc_rdp_resolution("1280x720".into());
+            open_quick_connect_session(&ui, &shared, target, title, session_kind);
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_quick_connect_resolution(value: &str) -> Option<(u16, u16)> {
+    let (width, height) = value.trim().split_once('x')?;
+    let width = width.parse::<u16>().ok()?;
+    let height = height.parse::<u16>().ok()?;
+    (width >= 640 && width <= 1920 && height >= 480 && height <= 1080).then_some((width, height))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn open_quick_connect_session(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    target: cm_core::SessionTarget,
+    title: String,
+    kind: ConnectionKind,
+) {
+    let (count, rdp_count, limits) = {
+        let state = shared.borrow();
+        let live: Vec<_> = state
+            .sessions
+            .current
+            .iter()
+            .chain(state.sessions.background.values())
+            .collect();
+        let pending: Vec<_> = state
+            .sessions
+            .pending
+            .values()
+            .filter_map(|action| match action {
+                SessionAction::Open { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        (
+            live.len() + pending.len(),
+            live.iter()
+                .filter(|view| view.kind == ConnectionKind::Rdp)
+                .count()
+                + pending
+                    .iter()
+                    .filter(|kind| **kind == ConnectionKind::Rdp)
+                    .count(),
+            state.bootstrap.as_ref().map(|bootstrap| {
+                (
+                    bootstrap.limits.max_sessions,
+                    bootstrap.limits.max_rdp_sessions,
+                )
+            }),
+        )
+    };
+    let (max_sessions, max_rdp) = limits.unwrap_or((1, 1));
+    if count >= max_sessions.min(8) as usize
+        || (kind == ConnectionKind::Rdp && rdp_count >= max_rdp.min(2) as usize)
+    {
+        super::push_toast(ui, shared, "The session limit has been reached.");
+        return;
+    }
+    if current_key(shared).is_none() {
+        ui.set_overlay_error(false);
+        ui.set_overlay_connecting(true);
+        ui.set_launchpad_open(false);
+        ui.set_session_identity(title.clone().into());
+        ui.set_connecting_kind(format!("{kind:?}").to_lowercase().into());
+        ui.set_session_status("connecting".into());
+    }
+    if let Some(request) = submit_session(
+        ui,
+        shared,
+        AppCommand::OpenSession {
+            target,
+            size: INITIAL_SIZE,
+        },
+        SessionAction::Open { title, kind },
+    ) {
+        shared.borrow_mut().sessions.quick_connect_pending = Some(request);
+        refresh_session_actions(ui, shared);
+    } else if current_key(shared).is_none() {
+        ui.set_overlay_connecting(false);
+        ui.set_overlay_error(true);
+        ui.set_session_status("error".into());
+        ui.set_error_reason("Session request was not accepted".into());
+        ui.set_error_detail("The application could not queue the session request.".into());
     }
 }
 
@@ -1866,7 +2104,19 @@ pub(super) fn handle_completion(
     request: RequestId,
     result: &Result<AppResult, AppError>,
 ) -> bool {
+    let quick_connect_completed = {
+        let mut state = shared.borrow_mut();
+        if state.sessions.quick_connect_pending == Some(request) {
+            state.sessions.quick_connect_pending = None;
+            true
+        } else {
+            false
+        }
+    };
     let Some(action) = shared.borrow_mut().sessions.pending.remove(&request) else {
+        if quick_connect_completed {
+            refresh_session_actions(ui, shared);
+        }
         return false;
     };
     match (action, result) {
@@ -2114,6 +2364,9 @@ pub(super) fn handle_completion(
             super::push_toast(ui, shared, &format!("Session request failed: {error:?}"))
         }
         _ => {}
+    }
+    if quick_connect_completed {
+        refresh_session_actions(ui, shared);
     }
     true
 }

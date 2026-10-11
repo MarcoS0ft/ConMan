@@ -185,6 +185,7 @@ pub(crate) fn capability(source: CapabilityDto) -> Capability {
         CapabilityDto::Telnet => Capability::Telnet,
         CapabilityDto::Rdp => Capability::Rdp,
         CapabilityDto::RdpResize => Capability::RdpResize,
+        CapabilityDto::QuickConnectPassword => Capability::QuickConnectPassword,
         CapabilityDto::GatewayTerminal => Capability::GatewayTerminal,
         CapabilityDto::SavedCredentials => Capability::SavedCredentials,
         CapabilityDto::Import => Capability::Import,
@@ -483,9 +484,9 @@ pub(crate) fn wire_workspace_to_c1(source: WireWorkspace) -> Result<WorkspaceDto
 
 #[cfg(test)]
 mod tests {
-    use super::{MappingError, workspace};
+    use super::{MappingError, capability, workspace};
     use cm_web_protocol::{
-        CredentialRefDto, DecimalI64, DecimalU64, SecretOwnerDto, SecretPurposeDto,
+        CapabilityDto, CredentialRefDto, DecimalI64, DecimalU64, SecretOwnerDto, SecretPurposeDto,
         WorkspaceDto as WireWorkspace,
     };
 
@@ -495,6 +496,14 @@ mod tests {
             entity_id: DecimalI64(id),
             purpose: SecretPurposeDto::Password,
         }
+    }
+
+    #[test]
+    fn quick_connect_password_capability_maps_from_bootstrap() {
+        assert_eq!(
+            capability(CapabilityDto::QuickConnectPassword),
+            cm_core::application::Capability::QuickConnectPassword,
+        );
     }
 
     fn empty_workspace(recovery_required: Vec<CredentialRefDto>) -> WireWorkspace {

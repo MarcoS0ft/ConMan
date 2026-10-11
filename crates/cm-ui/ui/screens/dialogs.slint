@@ -62,6 +62,10 @@ export component QuickConnectForm inherits Rectangle {
     in-out property <string> local-args;
     in-out property <string> local-cwd;
     in property <bool> local-terminal-available: true;
+    // Browser Quick Connect supports password-authenticated SSH/RDP only.
+    // Native callers keep the established selector and methods by default.
+    in property <bool> browser-password-only: false;
+    in property <bool> connect-enabled: true;
     callback connect();
     callback cancel();
 
@@ -95,6 +99,19 @@ export component QuickConnectForm inherits Rectangle {
             root.port = "22";
         }
     }
+    changed browser-password-only => {
+        if root.browser-password-only {
+            root.auth-method = 1;
+            if root.kind == 2 || (root.kind == 3 && !root.local-terminal-available) {
+                root.kind = 0;
+            }
+        }
+    }
+    changed local-terminal-available => {
+        if root.browser-password-only && !root.local-terminal-available && root.kind == 3 {
+            root.kind = 0;
+        }
+    }
 
     VerticalLayout {
         padding: Theme.space-6;
@@ -120,10 +137,18 @@ export component QuickConnectForm inherits Rectangle {
             spacing: Theme.space-2;
             Text { text: "TYPE"; color: Theme.color-text-secondary;
                 font-size: Theme.font-sm; font-family: Theme.font-family; font-weight: 600; }
-            SegmentedControl {
+            if !root.browser-password-only : SegmentedControl {
                 options: ["SSH", "RDP", "Telnet", "Local"];
                 disabled-option-index: root.local-terminal-available ? -1 : 3;
                 selected <=> root.kind;
+            }
+            if root.browser-password-only : SegmentedControl {
+                // Keep the existing kind values at the public boundary while
+                // omitting unsupported Telnet from the browser control.
+                options: root.local-terminal-available ? ["SSH", "RDP", "Local"] : ["SSH", "RDP"];
+                selected: root.kind == 1 ? 1
+                    : root.kind == 3 && root.local-terminal-available ? 2 : 0;
+                changed(index) => { root.kind = index == 2 ? 3 : index; }
             }
         }
 
@@ -182,7 +207,7 @@ export component QuickConnectForm inherits Rectangle {
         }
 
         // ── SSH auth method ──────────────────────────────────────────────
-        if root.kind == 0 : VerticalLayout {
+        if root.kind == 0 && !root.browser-password-only : VerticalLayout {
             spacing: Theme.space-2;
             Text { text: "AUTH METHOD"; color: Theme.color-text-secondary;
                 font-size: Theme.font-sm; font-family: Theme.font-family; font-weight: 600; }
@@ -191,16 +216,16 @@ export component QuickConnectForm inherits Rectangle {
                 selected <=> root.auth-method;
             }
         }
-        if root.kind == 0 && auth-method == 0 : qc-secret-field := FormField { label: "PRIVATE KEY"; placeholder: "~/.ssh/id_ed25519"; text <=> root.secret; }
-        if root.kind == 0 && auth-method == 0 : qc-passphrase-field := FormField { label: "PASSPHRASE"; placeholder: ""; password: true; text <=> root.passphrase; }
-        if root.kind == 0 && auth-method == 1 : qc-password-field := FormField { label: "PASSWORD"; placeholder: ""; password: true; text <=> root.secret; }
-        if root.kind == 0 && auth-method == 2 : Text {
+        if root.kind == 0 && !root.browser-password-only && auth-method == 0 : qc-secret-field := FormField { label: "PRIVATE KEY"; placeholder: "~/.ssh/id_ed25519"; text <=> root.secret; }
+        if root.kind == 0 && !root.browser-password-only && auth-method == 0 : qc-passphrase-field := FormField { label: "PASSPHRASE"; placeholder: ""; password: true; text <=> root.passphrase; }
+        if root.kind == 0 && (root.browser-password-only || auth-method == 1) : qc-password-field := FormField { label: "PASSWORD"; placeholder: ""; password: true; text <=> root.secret; }
+        if root.kind == 0 && !root.browser-password-only && auth-method == 2 : Text {
             text: "Uses the running SSH agent. No secret stored.";
             color: Theme.color-text-secondary;
             font-size: Theme.font-sm;
             font-family: Theme.font-family;
         }
-        if root.kind == 0 && auth-method == 3 : Text {
+        if root.kind == 0 && !root.browser-password-only && auth-method == 3 : Text {
             text: "The server will prompt you for credentials (e.g. a password and a one-time code) after connecting.";
             color: Theme.color-text-secondary;
             font-size: Theme.font-sm;
@@ -235,9 +260,9 @@ export component QuickConnectForm inherits Rectangle {
             qc-cancel-btn := SecondaryButton { text: "Cancel"; clicked => { root.cancel(); } }
             qc-connect-btn := PrimaryButton {
                 text: "Connect";
-                enabled: root.kind != 3 || root.local-terminal-available;
+                enabled: root.connect-enabled && (root.kind != 3 || root.local-terminal-available);
                 clicked => {
-                    if root.kind != 3 || root.local-terminal-available {
+                    if root.connect-enabled && (root.kind != 3 || root.local-terminal-available) {
                         root.connect();
                     }
                 }

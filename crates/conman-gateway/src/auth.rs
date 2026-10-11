@@ -12,6 +12,7 @@ use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHash, PasswordVerifier as PasswordVerifierTrait},
 };
+use cm_core::application::{OpenSessionCancelReason, OpenSessionRevocationHandle};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -20,6 +21,7 @@ pub const OWNER_USERNAME: &str = "owner";
 pub const MAX_PASSWORD_BYTES: usize = 256;
 pub const MAX_LOGIN_BODY_BYTES: usize = 1024;
 pub const MAX_AUTH_SESSIONS: usize = 16;
+pub(crate) const MAX_QUICK_CONNECT_GATES_PER_SESSION: usize = 8;
 pub const MAX_WEBSOCKETS: usize = 16;
 pub const MAX_CONCURRENT_HASHES: usize = 2;
 pub const MAX_QUEUED_HASHES: usize = 8;
@@ -221,6 +223,7 @@ struct State {
     sessions: HashMap<OpaqueToken, Session>,
     ticket_owners: HashMap<OpaqueToken, OpaqueToken>,
     websocket_slots: usize,
+    next_qc_gate_registration: u64,
 }
 
 struct Session {
@@ -230,6 +233,48 @@ struct Session {
     last_seen: Instant,
     revocation: watch::Sender<Option<RevocationReason>>,
     ticket: Option<Ticket>,
+    quick_connect_gates: [Option<RegisteredQuickConnectGate>; MAX_QUICK_CONNECT_GATES_PER_SESSION],
+}
+
+struct RegisteredQuickConnectGate {
+    id: u64,
+    handle: OpenSessionRevocationHandle,
+}
+
+/// RAII lease for one exact per-session Quick Connect gate registration.
+/// Dropping after auth revocation is harmless because the session may be gone.
+pub(crate) struct QuickConnectGateRegistration {
+    inner: std::sync::Weak<Inner>,
+    session_id: AuthSessionId,
+    registration_id: u64,
+}
+
+impl fmt::Debug for QuickConnectGateRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QuickConnectGateRegistration([OPAQUE])")
+    }
+}
+
+impl Drop for QuickConnectGateRegistration {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut state = mutex(&inner.state);
+        let Some(session) = state
+            .sessions
+            .values_mut()
+            .find(|session| session.id == self.session_id)
+        else {
+            return;
+        };
+        if let Some(slot) = session.quick_connect_gates.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|gate| gate.id == self.registration_id)
+        }) {
+            *slot = None;
+        }
+    }
 }
 
 struct Ticket {
@@ -328,6 +373,7 @@ impl AuthManager {
                 last_seen: now,
                 revocation,
                 ticket: None,
+                quick_connect_gates: std::array::from_fn(|_| None),
             },
         );
         Ok(LoginSuccess {
@@ -458,6 +504,52 @@ impl AuthManager {
             .sessions
             .values()
             .any(|session| session.id == session_id)
+    }
+
+    /// Register one opaque provider-handoff gate under the exact active auth
+    /// session. The fixed per-session bound matches the gateway session bound.
+    pub(crate) fn register_quick_connect_gate(
+        &self,
+        session_id: AuthSessionId,
+        handle: OpenSessionRevocationHandle,
+    ) -> Result<QuickConnectGateRegistration, AuthError> {
+        let now = self.inner.clock.now();
+        let mut state = mutex(&self.inner.state);
+        // Registration authorizes a later provider handoff, so it must apply
+        // the same idle and absolute expiry boundary as other auth operations.
+        // Do not refresh last_seen here: installing a gate is not activity.
+        self.revoke_expired_locked(&mut state, now);
+        let registration_id = state.next_qc_gate_registration;
+        let Some(next_registration_id) = registration_id.checked_add(1) else {
+            let _ = handle.request_cancel(OpenSessionCancelReason::AuthorityLost);
+            return Err(AuthError::Capacity);
+        };
+        let Some(session) = state
+            .sessions
+            .values_mut()
+            .find(|session| session.id == session_id)
+        else {
+            let _ = handle.request_cancel(OpenSessionCancelReason::AuthorityLost);
+            return Err(AuthError::Unauthorized);
+        };
+        let Some(slot) = session
+            .quick_connect_gates
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        else {
+            let _ = handle.request_cancel(OpenSessionCancelReason::AuthorityLost);
+            return Err(AuthError::Capacity);
+        };
+        *slot = Some(RegisteredQuickConnectGate {
+            id: registration_id,
+            handle,
+        });
+        state.next_qc_gate_registration = next_registration_id;
+        Ok(QuickConnectGateRegistration {
+            inner: Arc::downgrade(&self.inner),
+            session_id,
+            registration_id,
+        })
     }
 
     pub fn websocket_slot_count(&self) -> usize {
@@ -736,6 +828,13 @@ fn decrement_websocket_slots(inner: &Inner) {
 }
 
 fn revoke_session(state: &mut State, cookie: &OpaqueToken, reason: RevocationReason) {
+    if let Some(session) = state.sessions.get(cookie) {
+        for gate in session.quick_connect_gates.iter().flatten() {
+            let _ = gate
+                .handle
+                .request_cancel(OpenSessionCancelReason::AuthorityLost);
+        }
+    }
     if let Some(mut session) = state.sessions.remove(cookie) {
         session.revocation.send_replace(Some(reason));
         if let Some(ticket) = session.ticket.take() {
@@ -903,6 +1002,7 @@ impl TokenBucket {
 mod tests {
     use super::*;
     use argon2::password_hash::{PasswordHasher, SaltString};
+    use cm_core::application::OpenSessionDispatchAuthority;
 
     struct TestClock(Mutex<Instant>);
     impl TestClock {
@@ -935,6 +1035,162 @@ mod tests {
         } else {
             &value.cookie
         }
+    }
+
+    #[tokio::test]
+    async fn logout_cancels_registered_quick_connect_gates_before_revoking_session() {
+        let manager = AuthManager::new(test_verifier());
+        let login = manager
+            .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+            .await
+            .expect("login");
+        let session_id = manager
+            .authenticate_http_session(&login.cookie, None, false)
+            .expect("active auth session");
+        let authorities: Vec<_> = (0..MAX_QUICK_CONNECT_GATES_PER_SESSION)
+            .map(|_| OpenSessionDispatchAuthority::new())
+            .collect();
+        let registrations: Vec<_> = authorities
+            .iter()
+            .map(|authority| {
+                manager
+                    .register_quick_connect_gate(session_id, authority.revocation_handle())
+                    .expect("bounded registration")
+            })
+            .collect();
+        assert_eq!(registrations.len(), MAX_QUICK_CONNECT_GATES_PER_SESSION);
+        let overflow = OpenSessionDispatchAuthority::new();
+        assert_eq!(
+            manager
+                .register_quick_connect_gate(session_id, overflow.revocation_handle())
+                .unwrap_err(),
+            AuthError::Capacity
+        );
+        assert!(
+            overflow
+                .with_authorized_provider_handoff(&mut || {})
+                .is_err()
+        );
+
+        manager
+            .logout(&login.cookie, &login.csrf_token)
+            .expect("logout revokes session");
+        let mut provider_calls = 0;
+        for authority in &authorities {
+            let result = authority.with_authorized_provider_handoff(&mut || provider_calls += 1);
+            assert!(result.is_err());
+        }
+        assert_eq!(provider_calls, 0);
+        assert_eq!(
+            manager
+                .register_quick_connect_gate(session_id, overflow.revocation_handle(),)
+                .unwrap_err(),
+            AuthError::Unauthorized
+        );
+
+        // Registration tokens may outlive the auth-session row they belonged to.
+        drop(registrations);
+        assert!(!manager.is_session_active(session_id));
+    }
+
+    #[tokio::test]
+    async fn quick_connect_registration_rejects_idle_and_absolute_expiry_without_refresh() {
+        for expiry in [SESSION_IDLE_TIMEOUT, SESSION_ABSOLUTE_TIMEOUT] {
+            let clock = Arc::new(TestClock::new());
+            let manager = AuthManager::with_clock(test_verifier(), clock.clone());
+            let login = manager
+                .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+                .await
+                .expect("login");
+            let session_id = manager
+                .authenticate_http_session(&login.cookie, None, false)
+                .expect("active session");
+            let authority = OpenSessionDispatchAuthority::new();
+
+            clock.advance(expiry);
+            assert_eq!(
+                manager
+                    .register_quick_connect_gate(session_id, authority.revocation_handle())
+                    .unwrap_err(),
+                AuthError::Unauthorized,
+                "an expired session cannot install a provider handoff gate"
+            );
+            assert!(!manager.is_session_active(session_id));
+            assert!(
+                authority
+                    .with_authorized_provider_handoff(&mut || {})
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_quick_connect_gates_are_cancelled_by_expiry_reauth_and_shutdown() {
+        for revoke in [0_u8, 1, 2, 3] {
+            let clock = Arc::new(TestClock::new());
+            let manager = AuthManager::with_clock(test_verifier(), clock.clone());
+            let login = manager
+                .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+                .await
+                .expect("login");
+            let session_id = manager
+                .authenticate_http_session(&login.cookie, None, false)
+                .expect("active session");
+            let authority = OpenSessionDispatchAuthority::new();
+            let _registration = manager
+                .register_quick_connect_gate(session_id, authority.revocation_handle())
+                .expect("registered gate");
+
+            match revoke {
+                0 => {
+                    clock.advance(SESSION_IDLE_TIMEOUT);
+                    manager.sweep_expired();
+                }
+                1 => {
+                    clock.advance(SESSION_ABSOLUTE_TIMEOUT);
+                    manager.sweep_expired();
+                }
+                2 => {
+                    manager
+                        .login(
+                            OWNER_USERNAME,
+                            "correct horse".to_owned(),
+                            Some(&login.cookie),
+                        )
+                        .await
+                        .expect("reauthentication");
+                }
+                _ => manager.revoke_all(RevocationReason::Shutdown),
+            }
+
+            assert!(
+                authority
+                    .with_authorized_provider_handoff(&mut || {})
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_quick_connect_registration_releases_only_its_slot() {
+        let manager = AuthManager::new(test_verifier());
+        let login = manager
+            .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+            .await
+            .expect("login");
+        let session_id = manager
+            .authenticate_http_session(&login.cookie, None, false)
+            .expect("active auth session");
+        let authority = OpenSessionDispatchAuthority::new();
+        let registration = manager
+            .register_quick_connect_gate(session_id, authority.revocation_handle())
+            .expect("first registration");
+        drop(registration);
+        assert!(
+            manager
+                .register_quick_connect_gate(session_id, authority.revocation_handle())
+                .is_ok()
+        );
     }
 
     #[tokio::test]

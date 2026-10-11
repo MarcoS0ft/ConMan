@@ -27,6 +27,11 @@ password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
 qualification remains pending. Sessions have independent tabs, background frame
 updates and authentication prompts; closing one preserves the others.
+Browser Quick Connect supports SSH and RDP passwords when the gateway advertises
+the corresponding capabilities. It opens a temporary session without saving a
+connection or writing the password to the operating-system credential store.
+Uploads reserve a session slot and are canceled when authentication or control
+is lost. Live Quick Connect qualification remains pending.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI also supports bounded saved Password

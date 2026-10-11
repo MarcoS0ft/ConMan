@@ -430,6 +430,7 @@ impl GatewayLease {
         auth_session_id: AuthSessionId,
         socket_instance: u64,
         expected_generation: u64,
+        before_advance: &mut dyn FnMut(),
     ) -> Result<u64, DispatchFailure> {
         let mut state = self
             .state
@@ -448,6 +449,7 @@ impl GatewayLease {
             state.exhausted = true;
             return Err(DispatchFailure::StaleSession);
         };
+        before_advance();
         state.owner = Some(auth_session_id);
         state.active_socket = Some(socket_instance);
         state.generation = generation;
@@ -1030,6 +1032,10 @@ async fn websocket_session(
         .bootstrap
         .capabilities
         .contains(&cm_web_protocol::CapabilityDto::Export);
+    let quick_connect_enabled = value
+        .bootstrap
+        .capabilities
+        .contains(&cm_web_protocol::CapabilityDto::QuickConnectPassword);
     let Some(bootstrap_transfer) = queue_workspace_transfer(
         &state,
         transfer_socket,
@@ -1075,6 +1081,10 @@ async fn websocket_session(
     let mut workspace_send_order = VecDeque::with_capacity(cm_web_protocol::MAX_CONNECTION_PERMITS);
     let mut secret_uploads: HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload> =
         HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
+    let mut quick_connect_uploads: HashMap<
+        CanonicalUuid,
+        crate::secret_upload::PendingQuickConnectUpload,
+    > = HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
     let mut import_preview = ImportPreviewSlot::default();
     let mut pending_import_upload: Option<PendingImportUpload> = None;
     let mut terminal_send_order = VecDeque::with_capacity(8);
@@ -1106,6 +1116,36 @@ async fn websocket_session(
                 let changed_generation = *lease_changes.borrow();
                 if changed_generation == lease_generation {
                     continue;
+                }
+                // Retire Quick Connect ownership while the old generation is
+                // still the socket's current owner. The bridge owns the
+                // reservation table and queued open tickets, so revoke there
+                // before adopting the replacement lease context.
+                let old_owner = SessionOwner {
+                    auth_session_id: auth_session_id.as_uuid(),
+                    socket_instance: authority.socket_instance,
+                    lease_generation,
+                };
+                let _ = state
+                    .bridge
+                    .revoke_quick_connect_owner(
+                        old_owner,
+                        cm_core::application::OpenSessionCancelReason::LeaseAdvanced,
+                    )
+                    .await;
+                for (_, upload) in quick_connect_uploads.drain() {
+                    let _ = send_wire_reply(
+                        &mut socket,
+                        &upload.envelope.request_id,
+                        &state.gateway_epoch,
+                        upload.lease_generation,
+                        None,
+                        Some(wire_error(
+                            WireErrorCode::LeaseRevoked,
+                            "request authority is no longer valid",
+                        )),
+                    )
+                    .await;
                 }
                 import_preview.clear();
                 if !secret_uploads.is_empty() {
@@ -1234,10 +1274,12 @@ async fn websocket_session(
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut quick_connect_uploads,
                     &mut import_preview,
                     &mut pending_import_upload,
                     import_enabled,
                     export_enabled,
+                    quick_connect_enabled,
                     &mut pending_clipboard_paste,
                     &mut clipboard_offers,
                     text.as_bytes(),
@@ -1267,7 +1309,7 @@ async fn websocket_session(
                             Ok(TransferProgress::AcceptedChunk { .. }) => {
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, kind)) = parsed else { break; };
                                 let accepted = match kind {
-                                    TransferKindDto::SecretPassword => secret_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::SecretPassword => secret_uploads.contains_key(&transfer_id) || quick_connect_uploads.contains_key(&transfer_id),
                                     TransferKindDto::Import => pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     TransferKindDto::ClipboardText => pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     _ => false,
@@ -1280,10 +1322,19 @@ async fn websocket_session(
                             Ok(TransferProgress::AckRequired) => {
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, kind)) = parsed else { break; };
                                 let handled = match kind {
-                                    TransferKindDto::SecretPassword => handle_secret_upload_data(
-                                        &mut socket, &state, &authority, transfer_socket,
-                                        &mut secret_uploads, transfer_id,
-                                    ).await,
+                                    TransferKindDto::SecretPassword => {
+                                        if quick_connect_uploads.contains_key(&transfer_id) {
+                                            handle_quick_connect_upload_data(
+                                                &mut socket, &state, &authority, &authenticated_socket,
+                                                transfer_socket, &mut quick_connect_uploads, transfer_id,
+                                            ).await
+                                        } else {
+                                            handle_secret_upload_data(
+                                                &mut socket, &state, &authority, transfer_socket,
+                                                &mut secret_uploads, transfer_id,
+                                            ).await
+                                        }
+                                    }
                                     TransferKindDto::Import => handle_import_upload_data(
                                         &mut socket, &state, &authority, &authenticated_socket,
                                         ImportUploadDataContext {
@@ -1451,6 +1502,35 @@ async fn websocket_session(
                                     }
                                     continue;
                                 }
+                                if let Some(pending) = quick_connect_uploads.remove(&transfer_id) {
+                                    // This transfer only stages a password for
+                                    // a reserved open. Peer CANCEL retires that
+                                    // exact reservation and never dispatches a
+                                    // provider command.
+                                    let _ = state
+                                        .bridge
+                                        .cancel_reserved_quick_connect(
+                                            pending.owner_key,
+                                            pending.reservation_id,
+                                        )
+                                        .await;
+                                    if !send_wire_reply(
+                                        &mut socket,
+                                        &pending.envelope.request_id,
+                                        &state.gateway_epoch,
+                                        pending.lease_generation,
+                                        None,
+                                        Some(wire_error(
+                                            WireErrorCode::InvalidRequest,
+                                            "Quick Connect password upload was cancelled",
+                                        )),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
                                     let pending = pending_import_upload.take().expect("matched import upload");
                                     if !send_wire_reply(
@@ -1573,6 +1653,7 @@ async fn websocket_session(
                     &mut rdp_send_order,
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
+                        quick_connect_uploads: &mut quick_connect_uploads,
                         clipboard_paste: &mut pending_clipboard_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
@@ -1641,6 +1722,7 @@ async fn websocket_session(
                     &mut rdp_send_order,
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
+                        quick_connect_uploads: &mut quick_connect_uploads,
                         clipboard_paste: &mut pending_clipboard_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
@@ -1855,6 +1937,22 @@ async fn websocket_session(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close(&pending.key);
     }
+    // Hold the lease generation until the owner thread has revoked reserved
+    // uploads and cancelled every Quick Connect opened by this socket. This
+    // closes the dispatch/provider-handoff race before SocketAuthority drops
+    // and advances the generation.
+    let quick_connect_owner = SessionOwner {
+        auth_session_id: authority.auth_session_id.as_uuid(),
+        socket_instance: authority.socket_instance,
+        lease_generation,
+    };
+    let _ = state
+        .bridge
+        .revoke_quick_connect_owner(
+            quick_connect_owner,
+            cm_core::application::OpenSessionCancelReason::SocketClosed,
+        )
+        .await;
     close_transfer_socket(&state, transfer_socket);
     for (transfer_id, pending) in terminal_transfers {
         let mut terminal = state
@@ -1923,10 +2021,15 @@ async fn handle_command_text(
     workspace_transfers: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
     workspace_send_order: &mut VecDeque<CanonicalUuid>,
     secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    quick_connect_uploads: &mut HashMap<
+        CanonicalUuid,
+        crate::secret_upload::PendingQuickConnectUpload,
+    >,
     import_preview: &mut ImportPreviewSlot,
     pending_import_upload: &mut Option<PendingImportUpload>,
     import_enabled: bool,
     export_enabled: bool,
+    quick_connect_enabled: bool,
     pending_clipboard_paste: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
     clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     input: &[u8],
@@ -2017,6 +2120,34 @@ async fn handle_command_text(
                 format: *format,
                 lease_generation,
             },
+        )
+        .await;
+    }
+    if crate::secret_upload::is_quick_connect_password_upload(&envelope) {
+        if !quick_connect_enabled {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::CapabilityUnavailable,
+                    "quick connect passwords are unavailable",
+                )),
+            )
+            .await;
+        }
+        return start_quick_connect_upload(
+            socket,
+            state,
+            authority,
+            authenticated_socket,
+            transfer_socket,
+            secret_uploads,
+            quick_connect_uploads,
+            envelope,
+            lease_generation,
         )
         .await;
     }
@@ -2416,6 +2547,7 @@ async fn handle_command_text(
                 }
                 let code = match failure {
                     DispatchFailure::Unauthorized => WireErrorCode::Unauthenticated,
+                    DispatchFailure::Capacity => WireErrorCode::ResourceLimit,
                     DispatchFailure::NotController => WireErrorCode::LeaseRevoked,
                     DispatchFailure::StaleSession => WireErrorCode::StaleSession,
                     DispatchFailure::Disconnected => WireErrorCode::ServiceStopping,
@@ -2644,8 +2776,13 @@ async fn handle_command_text(
         state.bridge.try_admit_control_claim(
             key,
             dispatch_guard,
-            crate::application_bridge::OwnerControlClaim::new(move || {
-                lease.claim_inactive_socket(auth_session_id, socket_instance, claim_generation)?;
+            crate::application_bridge::OwnerControlClaim::new(move |revoke| {
+                lease.claim_inactive_socket(
+                    auth_session_id,
+                    socket_instance,
+                    claim_generation,
+                    revoke,
+                )?;
                 Ok(())
             }),
         )
@@ -2719,6 +2856,7 @@ async fn handle_command_text(
         Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
             let code = match failure {
                 DispatchFailure::Unauthorized => cm_web_protocol::WireErrorCode::Unauthenticated,
+                DispatchFailure::Capacity => cm_web_protocol::WireErrorCode::ResourceLimit,
                 DispatchFailure::NotController => cm_web_protocol::WireErrorCode::LeaseRevoked,
                 DispatchFailure::StaleSession => cm_web_protocol::WireErrorCode::StaleSession,
                 DispatchFailure::Disconnected => cm_web_protocol::WireErrorCode::ServiceStopping,
@@ -3372,6 +3510,222 @@ async fn start_secret_upload(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn start_quick_connect_upload(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    quick_connect_uploads: &mut HashMap<
+        CanonicalUuid,
+        crate::secret_upload::PendingQuickConnectUpload,
+    >,
+    envelope: CommandEnvelope,
+    lease_generation: u64,
+) -> bool {
+    let request_id = envelope.request_id.clone();
+    if !crate::secret_upload::can_admit_pending(secret_uploads.len() + quick_connect_uploads.len())
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::ResourceLimit,
+                "too many pending uploads",
+            )),
+        )
+        .await;
+    }
+    let request = match crate::wire_mapping::quick_connect_upload_request(
+        &envelope,
+        &crate::wire_mapping::CommandContext {
+            expected_epoch: state.gateway_epoch.clone(),
+            current_lease_generation: lease_generation,
+            control_state: authority.current_context().1,
+            socket_instance: authority.socket_instance,
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            resolved_session: None,
+            challenge_id: None,
+            query_request_id: None,
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(mapping_error(error, request_id.clone())),
+            )
+            .await;
+        }
+    };
+    let transfer_id = request.transfer_id.clone();
+    if secret_uploads.contains_key(&transfer_id) || quick_connect_uploads.contains_key(&transfer_id)
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "transfer is already pending",
+            )),
+        )
+        .await;
+    }
+    let owner_key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        lease_generation,
+        request_id.0,
+    );
+    let dispatch_guard = external_quick_connect_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: None,
+    });
+    let reservation_id = match state
+        .bridge
+        .reserve_quick_connect(
+            owner_key,
+            request.target,
+            transfer_id.clone(),
+            dispatch_guard,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(crate::application_bridge::QuickConnectAdmissionError::Dispatch(failure)) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    dispatch_failure_code(failure),
+                    "request authority is no longer valid",
+                )),
+            )
+            .await;
+        }
+        Err(crate::application_bridge::QuickConnectAdmissionError::ServiceStopping)
+        | Err(crate::application_bridge::QuickConnectAdmissionError::Service(
+            cm_core::application::OpenSessionAdmissionError::ServiceStopping,
+        )) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::ServiceStopping,
+                    "application is unavailable",
+                )),
+            )
+            .await;
+        }
+        Err(_) => {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::ResourceLimit,
+                    "session capacity is exhausted",
+                )),
+            )
+            .await;
+        }
+    };
+    let pending_upload = crate::secret_upload::PendingQuickConnectUpload::new(
+        envelope,
+        transfer_id.clone(),
+        request.consumer,
+        lease_generation,
+        Instant::now(),
+        reservation_id,
+        owner_key,
+    );
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .register_permit(transfer_socket, pending_upload.permit(), monotonic_ms())
+        .is_err()
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(owner_key, reservation_id)
+            .await;
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::ResourceLimit,
+                "secret upload is unavailable",
+            )),
+        )
+        .await;
+    }
+    let Some(notification) =
+        crate::wire_mapping::map_secret_upload_ready(request_id.clone(), transfer_id.clone())
+    else {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(owner_key, reservation_id)
+            .await;
+        return false;
+    };
+    let envelope = NotificationEnvelope {
+        gateway_epoch: state.gateway_epoch.clone(),
+        lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+        notification,
+    };
+    let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(owner_key, reservation_id)
+            .await;
+        return false;
+    };
+    if send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(owner_key, reservation_id)
+            .await;
+        return false;
+    }
+    quick_connect_uploads.insert(transfer_id, pending_upload);
+    true
+}
+
 fn admission_error_code(error: AdmissionError) -> WireErrorCode {
     match error {
         AdmissionError::WrongEpoch => WireErrorCode::StaleEpoch,
@@ -3394,6 +3748,7 @@ fn in_flight_secret_mutation_error() -> ErrorDto {
 fn dispatch_failure_code(failure: DispatchFailure) -> WireErrorCode {
     match failure {
         DispatchFailure::Unauthorized => WireErrorCode::Unauthenticated,
+        DispatchFailure::Capacity => WireErrorCode::ResourceLimit,
         DispatchFailure::NotController => WireErrorCode::LeaseRevoked,
         DispatchFailure::StaleSession => WireErrorCode::StaleSession,
         DispatchFailure::Disconnected => WireErrorCode::ServiceStopping,
@@ -3716,6 +4071,254 @@ async fn handle_secret_upload_data(
                 Some(wire_error(
                     admission_error_code(error),
                     "secret mutation could not be admitted",
+                )),
+            )
+            .await;
+        }
+    };
+    send_mutation_submission(socket, state, authority, request_id, submission).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_quick_connect_upload_data(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingQuickConnectUpload>,
+    transfer_id: CanonicalUuid,
+) -> bool {
+    let Some(upload) = pending.remove(&transfer_id) else {
+        return false;
+    };
+    let request_id = upload.envelope.request_id.clone();
+    let (current_lease, control_state) = authority.current_context();
+    if current_lease != upload.lease_generation
+        || control_state != ControlStateDto::ControlledByThisBrowser
+        || upload.is_expired(Instant::now())
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+            .await;
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::LeaseRevoked,
+                "request authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+    let ack_result = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers
+            .prepare_ack(transfer_socket, transfer_id.clone(), monotonic_ms())
+            .map(|ack| {
+                let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&ack));
+                (ack, bytes)
+            })
+    };
+    let (ack, ack_bytes) = match ack_result {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return false;
+        }
+    };
+    if send_ws_message(socket, Message::Binary(ack_bytes))
+        .await
+        .is_err()
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+            .await;
+        return false;
+    }
+    let completed_result = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers
+            .outbound_record_sent(ack, monotonic_ms())
+            .and_then(|()| {
+                transfers.acknowledge_received(transfer_socket, transfer_id.clone(), monotonic_ms())
+            })
+    };
+    let completed = match completed_result {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return false;
+        }
+    };
+    let validated = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers.validate_completed(completed, None)
+    };
+    let validated = match validated {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                current_lease,
+                None,
+                Some(wire_error(
+                    WireErrorCode::LeaseRevoked,
+                    "secret upload authority expired",
+                )),
+            )
+            .await;
+        }
+    };
+    if validated.transfer_id() != &transfer_id
+        || validated.request_id() != Some(&request_id)
+        || validated.kind() != TransferKindDto::SecretPassword
+        || validated.consumer() != upload.consumer
+        || !matches!(
+            upload.consumer,
+            TransferConsumer::QuickConnectSshPassword | TransferConsumer::QuickConnectRdpPassword
+        )
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+            .await;
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "secret upload does not match request",
+            )),
+        )
+        .await;
+    }
+    let payload = match validated.into_secret_payload() {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                current_lease,
+                None,
+                Some(wire_error(
+                    WireErrorCode::LeaseRevoked,
+                    "secret upload authority expired",
+                )),
+            )
+            .await;
+        }
+    };
+    let (bytes, retention) = payload.into_secret_parts();
+    let password = cm_core::Secret::new_with_retention(bytes, retention);
+    let mapped = match crate::wire_mapping::map_quick_connect_command(
+        upload.envelope,
+        crate::wire_mapping::CommandContext {
+            expected_epoch: state.gateway_epoch.clone(),
+            current_lease_generation: current_lease,
+            control_state,
+            socket_instance: authority.socket_instance,
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            resolved_session: None,
+            challenge_id: None,
+            query_request_id: None,
+        },
+        password,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                current_lease,
+                None,
+                Some(mapping_error(error, request_id.clone())),
+            )
+            .await;
+        }
+    };
+    if mapped.envelope.request_id != request_id
+        || mapped.socket_instance != authority.socket_instance
+        || mapped.auth_session_id != authority.auth_session_id.as_uuid()
+    {
+        let _ = state
+            .bridge
+            .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+            .await;
+        return false;
+    }
+    let guard = external_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: upload.lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: None,
+    });
+    let submission = match state.bridge.try_admit_reserved_quick_connect(
+        upload.owner_key,
+        mapped.command,
+        guard,
+        upload.reservation_id,
+        transfer_id,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = state
+                .bridge
+                .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                .await;
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                current_lease,
+                None,
+                Some(wire_error(
+                    admission_error_code(error),
+                    "session open could not be admitted",
                 )),
             )
             .await;
@@ -4253,51 +4856,72 @@ fn wire_error(code: cm_web_protocol::WireErrorCode, message: &'static str) -> Er
 }
 
 fn external_dispatch_guard(context: ExternalDispatchContext) -> DispatchGuard {
-    DispatchGuard::new(move || {
-        if !context.auth.is_session_active(context.auth_session_id)
-            || !context.socket_live.load(Ordering::Acquire)
-        {
-            return Err(DispatchFailure::Unauthorized);
+    DispatchGuard::new(move || validate_external_dispatch(&context))
+}
+
+fn external_quick_connect_dispatch_guard(context: ExternalDispatchContext) -> DispatchGuard {
+    let auth = context.auth.clone();
+    let auth_session_id = context.auth_session_id;
+    DispatchGuard::with_quick_connect_registration(
+        move || validate_external_dispatch(&context),
+        move |handle| {
+            auth.register_quick_connect_gate(auth_session_id, handle)
+                .map(|registration| {
+                    Box::new(registration)
+                        as crate::application_bridge::QuickConnectGateRegistration
+                })
+                .map_err(|error| match error {
+                    crate::auth::AuthError::Capacity => DispatchFailure::Capacity,
+                    _ => DispatchFailure::Unauthorized,
+                })
+        },
+    )
+}
+
+fn validate_external_dispatch(context: &ExternalDispatchContext) -> Result<(), DispatchFailure> {
+    if !context.auth.is_session_active(context.auth_session_id)
+        || !context.socket_live.load(Ordering::Acquire)
+    {
+        return Err(DispatchFailure::Unauthorized);
+    }
+    if context.owner_required {
+        context.lease.validate_dispatch(
+            context.auth_session_id,
+            context.socket_instance,
+            context.expected_generation,
+        )?;
+    }
+    if let Some(session_check) = &context.session_check {
+        let registry = context
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resolved = registry
+            .resolve(
+                &session_check.wire_session_id,
+                session_check.generation,
+                session_check.owner,
+                session_check.require_input,
+            )
+            .map_err(|_| DispatchFailure::StaleSession)?;
+        if resolved.core_id != session_check.core_session_id {
+            return Err(DispatchFailure::StaleSession);
         }
-        if context.owner_required {
-            context.lease.validate_dispatch(
-                context.auth_session_id,
-                context.socket_instance,
-                context.expected_generation,
-            )?;
-        }
-        if let Some(session_check) = &context.session_check {
-            let registry = context
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let resolved = registry
-                .resolve(
-                    &session_check.wire_session_id,
-                    session_check.generation,
-                    session_check.owner,
-                    session_check.require_input,
+        if let Some((wire_challenge_id, expected_challenge_id)) = &session_check.challenge
+            && registry
+                .resolve_challenge(
+                    resolved.core_id,
+                    resolved.generation,
+                    resolved.owner,
+                    wire_challenge_id,
                 )
-                .map_err(|_| DispatchFailure::StaleSession)?;
-            if resolved.core_id != session_check.core_session_id {
-                return Err(DispatchFailure::StaleSession);
-            }
-            if let Some((wire_challenge_id, expected_challenge_id)) = &session_check.challenge
-                && registry
-                    .resolve_challenge(
-                        resolved.core_id,
-                        resolved.generation,
-                        resolved.owner,
-                        wire_challenge_id,
-                    )
-                    .ok()
-                    != Some(*expected_challenge_id)
-            {
-                return Err(DispatchFailure::StaleSession);
-            }
+                .ok()
+                != Some(*expected_challenge_id)
+        {
+            return Err(DispatchFailure::StaleSession);
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 async fn send_wire_reply(
@@ -4643,6 +5267,8 @@ fn settle_workspace_transfer(
 
 struct TerminalTickUploadState<'a> {
     secret_uploads: &'a mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    quick_connect_uploads:
+        &'a mut HashMap<CanonicalUuid, crate::secret_upload::PendingQuickConnectUpload>,
     clipboard_paste: &'a mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
     clipboard_offers: &'a mut crate::clipboard_transfer::ClipboardOffers,
 }
@@ -4664,6 +5290,7 @@ async fn service_terminal_tick(
 ) -> bool {
     let TerminalTickUploadState {
         secret_uploads,
+        quick_connect_uploads,
         clipboard_paste,
         clipboard_offers,
     } = upload_state;
@@ -4707,6 +5334,37 @@ async fn service_terminal_tick(
                 .await
             {
                 return false;
+            }
+        }
+        close_transfer_socket(state, transfer_socket);
+        return false;
+    }
+    let expired_quick_connect_ids: Vec<_> = quick_connect_uploads
+        .iter()
+        .filter_map(|(id, upload)| upload.is_expired(Instant::now()).then_some(id.clone()))
+        .collect();
+    if !expired_quick_connect_ids.is_empty() {
+        for id in expired_quick_connect_ids {
+            if let Some(upload) = quick_connect_uploads.remove(&id) {
+                let _ = state
+                    .bridge
+                    .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)
+                    .await;
+                if !send_wire_reply(
+                    socket,
+                    &upload.envelope.request_id,
+                    &state.gateway_epoch,
+                    upload.lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "Quick Connect password upload expired",
+                    )),
+                )
+                .await
+                {
+                    return false;
+                }
             }
         }
         close_transfer_socket(state, transfer_socket);
@@ -6344,9 +7002,11 @@ mod authority_tests {
         TransferPayload, TransferPermit, TransferSessionBinding, TransferSocketContext,
     };
     use std::{
-        cell::RefCell,
+        cell::{Cell as StdCell, RefCell},
+        collections::HashSet,
         io::{Read, Write},
         net::TcpStream,
+        num::NonZeroU64,
         rc::Rc,
         sync::atomic::AtomicBool,
     };
@@ -6643,6 +7303,265 @@ mod authority_tests {
             self.0.borrow_mut().try_recv_delivery()
         }
 
+        fn reserve_open_session(
+            &self,
+            _target: cm_core::application::QuickConnectSettings,
+            _lifetime: Duration,
+        ) -> Result<
+            cm_core::application::OpenSessionReservation,
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            Err(cm_core::application::OpenSessionAdmissionError::ResourceLimit)
+        }
+
+        fn submit_reserved_open_session(
+            &self,
+            _reservation: cm_core::application::OpenSessionReservation,
+            _command: AppCommand,
+            _authority: cm_core::application::OpenSessionDispatchAuthority,
+        ) -> Result<
+            (
+                cm_core::application::RequestId,
+                cm_core::application::OpenSessionDispatchTicket,
+            ),
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            Err(cm_core::application::OpenSessionAdmissionError::ResourceLimit)
+        }
+
+        fn cancel_reserved_open_session(
+            &self,
+            _reservation: cm_core::application::OpenSessionReservation,
+        ) -> Result<(), cm_core::application::OpenSessionAdmissionError> {
+            Err(cm_core::application::OpenSessionAdmissionError::StaleReservation)
+        }
+
+        fn cancel_queued_open_session(
+            &self,
+            _ticket: &cm_core::application::OpenSessionDispatchTicket,
+            _reason: cm_core::application::OpenSessionCancelReason,
+        ) -> Result<
+            cm_core::application::OpenSessionCancelStatus,
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            Err(cm_core::application::OpenSessionAdmissionError::StaleReservation)
+        }
+
+        fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
+            None
+        }
+
+        fn cancel_session(
+            &self,
+            _session_id: SessionId,
+            _session_generation: u64,
+        ) -> Result<(), SessionCancelError> {
+            Err(SessionCancelError::NotFound)
+        }
+
+        fn request_surface_resync(
+            &self,
+            _session_id: SessionId,
+            _session_generation: u64,
+        ) -> Result<(), cm_core::application::SessionResyncError> {
+            Err(cm_core::application::SessionResyncError::NotFound)
+        }
+    }
+
+    #[derive(Default)]
+    struct QuickConnectTestService {
+        reservations: HashSet<cm_core::application::OpenSessionReservationToken>,
+        cancellations: usize,
+        provider_dispatches: usize,
+    }
+
+    #[derive(Clone)]
+    struct QuickConnectHttpApplication {
+        mailbox: Rc<RefCell<ApplicationMailbox>>,
+        service: Rc<RefCell<QuickConnectTestService>>,
+        next_reservation: Rc<StdCell<u64>>,
+    }
+
+    impl QuickConnectHttpApplication {
+        fn new() -> Self {
+            Self {
+                mailbox: Rc::new(RefCell::new(ApplicationMailbox::default())),
+                service: Rc::new(RefCell::new(QuickConnectTestService::default())),
+                next_reservation: Rc::new(StdCell::new(1)),
+            }
+        }
+
+        fn complete_bootstrap(&self, id: cm_core::application::RequestId) {
+            let mut mailbox = self.mailbox.borrow_mut();
+            mailbox
+                .reserve_result(id, cm_core::application::ResultClass::Workspace)
+                .expect("reserve bootstrap result");
+            mailbox
+                .enqueue_completion(
+                    id,
+                    Ok(cm_core::application::AppResult::Bootstrap(
+                        cm_core::application::BootstrapDto {
+                            workspace_revision: cm_core::application::WorkspaceRevision(1),
+                            control: cm_core::application::ApplicationControl::ControlledByThisApplication,
+                            capabilities: vec![
+                                cm_core::application::Capability::Ssh,
+                                cm_core::application::Capability::Rdp,
+                                cm_core::application::Capability::QuickConnectPassword,
+                            ],
+                            workspace: cm_core::application::WorkspaceDto {
+                                revision: cm_core::application::WorkspaceRevision(1),
+                                recovery_required: Vec::new().into_boxed_slice(),
+                                connections: Vec::new(),
+                                groups: Vec::new(),
+                                credentials: Vec::new(),
+                                credential_folders: Vec::new(),
+                            },
+                            preferences: cm_core::application::GatewayPreferences {
+                                theme: cm_core::ThemeMode::System,
+                                accent_color: cm_core::AccentColor::System,
+                                density: cm_core::Density::Cosy,
+                                terminal_theme: cm_core::TerminalTheme::Dark,
+                                bundled_font: cm_core::application::BundledFont::JetBrainsMonoNerdFontMono,
+                                font_size: 12,
+                                scrollback_limit: 1_000,
+                                always_show_scrollbar: false,
+                                plain_copy_paste_shortcuts: false,
+                                copy_on_select: false,
+                                confirm_close_active_tab: true,
+                            },
+                            sessions: Vec::new(),
+                            limits: cm_core::application::EffectiveLimits {
+                                max_sessions: 8,
+                                max_rdp_sessions: 8,
+                                max_rdp_width: 1920,
+                                max_rdp_height: 1080,
+                                max_rdp_aggregate_pixels: 16_000_000,
+                                max_terminal_cols: 500,
+                                max_terminal_rows: 300,
+                                max_terminal_history_bytes: 8_000_000,
+                                max_import_bytes: 8_000_000,
+                                max_clipboard_bytes: 1_048_576,
+                                max_secret_bytes: 1_048_576,
+                            },
+                        },
+                    )),
+                )
+                .expect("complete bootstrap result");
+        }
+
+        fn accept(
+            &self,
+            command: AppCommand,
+        ) -> Result<cm_core::application::RequestId, SubmitError> {
+            let is_bootstrap = matches!(&command, AppCommand::Bootstrap);
+            let id = self.mailbox.borrow_mut().accept(command)?;
+            if is_bootstrap {
+                self.complete_bootstrap(id);
+            }
+            Ok(id)
+        }
+    }
+
+    impl Application for QuickConnectHttpApplication {
+        fn submit(
+            &self,
+            command: AppCommand,
+        ) -> Result<cm_core::application::RequestId, SubmitError> {
+            self.accept(command)
+        }
+
+        fn try_recv(&self) -> Option<cm_core::application::AppEvent> {
+            self.mailbox.borrow_mut().try_recv()
+        }
+    }
+
+    impl ApplicationDeliverySource for QuickConnectHttpApplication {
+        fn submit(
+            &self,
+            command: AppCommand,
+        ) -> Result<cm_core::application::RequestId, SubmitError> {
+            self.accept(command)
+        }
+
+        fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
+            self.mailbox.borrow_mut().try_recv_delivery()
+        }
+
+        fn reserve_open_session(
+            &self,
+            target: cm_core::application::QuickConnectSettings,
+            _lifetime: Duration,
+        ) -> Result<
+            cm_core::application::OpenSessionReservation,
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            let mut service = self.service.borrow_mut();
+            if !service.reservations.is_empty() {
+                return Err(cm_core::application::OpenSessionAdmissionError::ResourceLimit);
+            }
+            let raw = self.next_reservation.get();
+            let Some(next) = raw.checked_add(1) else {
+                return Err(cm_core::application::OpenSessionAdmissionError::ResourceLimit);
+            };
+            self.next_reservation.set(next);
+            let token = cm_core::application::OpenSessionReservationToken::new(
+                NonZeroU64::new(raw)
+                    .ok_or(cm_core::application::OpenSessionAdmissionError::ResourceLimit)?,
+            );
+            service.reservations.insert(token);
+            Ok(cm_core::application::OpenSessionReservation::from_service_token(token, target))
+        }
+
+        fn submit_reserved_open_session(
+            &self,
+            reservation: cm_core::application::OpenSessionReservation,
+            command: AppCommand,
+            authority: cm_core::application::OpenSessionDispatchAuthority,
+        ) -> Result<
+            (
+                cm_core::application::RequestId,
+                cm_core::application::OpenSessionDispatchTicket,
+            ),
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            let (token, _target) = reservation.into_service_parts();
+            let mut service = self.service.borrow_mut();
+            if !service.reservations.remove(&token) {
+                return Err(cm_core::application::OpenSessionAdmissionError::StaleReservation);
+            }
+            service.provider_dispatches += 1;
+            drop(service);
+            let request_id = self
+                .accept(command)
+                .map_err(|_| cm_core::application::OpenSessionAdmissionError::ServiceStopping)?;
+            let ticket = authority.take_ticket()?;
+            Ok((request_id, ticket))
+        }
+
+        fn cancel_reserved_open_session(
+            &self,
+            reservation: cm_core::application::OpenSessionReservation,
+        ) -> Result<(), cm_core::application::OpenSessionAdmissionError> {
+            let (token, _) = reservation.into_service_parts();
+            let mut service = self.service.borrow_mut();
+            if !service.reservations.remove(&token) {
+                return Err(cm_core::application::OpenSessionAdmissionError::StaleReservation);
+            }
+            service.cancellations += 1;
+            Ok(())
+        }
+
+        fn cancel_queued_open_session(
+            &self,
+            ticket: &cm_core::application::OpenSessionDispatchTicket,
+            reason: cm_core::application::OpenSessionCancelReason,
+        ) -> Result<
+            cm_core::application::OpenSessionCancelStatus,
+            cm_core::application::OpenSessionAdmissionError,
+        > {
+            Ok(ticket.request_cancel(reason))
+        }
+
         fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
             None
         }
@@ -6677,6 +7596,1183 @@ mod authority_tests {
             .unwrap()
             .to_string();
         AuthManager::new(crate::auth::PasswordVerifier::parse(&phc).unwrap())
+    }
+
+    fn send_test_client_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+        let mask = [0x21, 0x43, 0x65, 0x87];
+        let mut frame = vec![0x80 | opcode];
+        match payload.len() {
+            length @ 0..=125 => frame.push(0x80 | length as u8),
+            length @ 126..=65535 => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            length => panic!("test WebSocket message too large: {length}"),
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| *byte ^ mask[index % mask.len()]),
+        );
+        stream.write_all(&frame).expect("write masked test frame");
+    }
+
+    fn open_authenticated_test_websocket(address: std::net::SocketAddr, cookie: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(address).expect("connect test WebSocket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket write timeout");
+        write!(
+            stream,
+            "GET /api/v1/websocket HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {SESSION_COOKIE_NAME}={cookie}\r\n\r\n"
+        )
+        .expect("write authenticated WebSocket handshake");
+        let mut response = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            assert!(response.len() < 16 * 1024, "oversized WebSocket handshake");
+            assert_eq!(stream.read(&mut byte).expect("read handshake"), 1);
+            response.push(byte[0]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 101"), "{response:?}");
+        stream
+    }
+
+    fn quick_connect_open_envelope(
+        request_id: u128,
+        transfer_id: u128,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> cm_web_protocol::CommandEnvelope {
+        cm_web_protocol::CommandEnvelope {
+            request_id: CanonicalUuid(Uuid::from_u128(request_id)),
+            gateway_epoch,
+            lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+            session_id: cm_web_protocol::RequiredNullable(None),
+            session_generation: cm_web_protocol::RequiredNullable(None),
+            expected_revision: cm_web_protocol::RequiredNullable(None),
+            idempotency_id: cm_web_protocol::RequiredNullable(None),
+            command: cm_web_protocol::CommandDto::OpenSession {
+                target: cm_web_protocol::SessionTargetDto::QuickConnect {
+                    target: cm_web_protocol::QuickConnectTargetDto::Ssh {
+                        host: "fixture.invalid".to_owned(),
+                        port: 22,
+                        username: "fixture".to_owned(),
+                    },
+                    auth: cm_web_protocol::QuickConnectAuthDto::SshPassword {
+                        transfer_id: CanonicalUuid(Uuid::from_u128(transfer_id)),
+                    },
+                },
+                size: cm_web_protocol::TerminalSizeDto { cols: 80, rows: 24 },
+            },
+        }
+    }
+
+    const MAX_INTERLEAVED_CONTROL_NOTIFICATIONS: usize = 8;
+
+    fn read_secret_upload_ready(
+        stream: &mut TcpStream,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        request_id: u128,
+        transfer_id: u128,
+    ) {
+        read_secret_upload_ready_after_first(
+            stream,
+            gateway_epoch,
+            lease_generation,
+            request_id,
+            transfer_id,
+            None,
+        );
+    }
+
+    fn read_secret_upload_ready_after_first(
+        stream: &mut TcpStream,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        request_id: u128,
+        transfer_id: u128,
+        first: Option<cm_web_protocol::NotificationEnvelope>,
+    ) {
+        let mut first = first;
+        for _ in 0..=MAX_INTERLEAVED_CONTROL_NOTIFICATIONS {
+            let notification = if let Some(notification) = first.take() {
+                notification
+            } else {
+                let (opcode, bytes) = read_test_server_frame(stream);
+                assert_eq!(opcode, 1, "expected a WIRE control frame");
+                serde_json::from_slice(&bytes).expect("parse WIRE notification")
+            };
+            assert_eq!(&notification.gateway_epoch, gateway_epoch);
+            match notification.notification {
+                cm_web_protocol::NotificationDto::SecretUploadReady {
+                    request_id: actual_request,
+                    transfer_id: actual_transfer,
+                    kind: TransferKindDto::SecretPassword,
+                } => {
+                    assert_eq!(notification.lease_generation.0, lease_generation);
+                    assert_eq!(actual_request, CanonicalUuid(Uuid::from_u128(request_id)));
+                    assert_eq!(actual_transfer, CanonicalUuid(Uuid::from_u128(transfer_id)));
+                    return;
+                }
+                cm_web_protocol::NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                } => {
+                    assert!(
+                        (lease_generation..=lease_generation.saturating_add(1))
+                            .contains(&notification.lease_generation.0),
+                        "interleaved control state has exact adjacent lease context"
+                    );
+                }
+                other => {
+                    panic!("unexpected notification while waiting for SecretUploadReady: {other:?}")
+                }
+            }
+        }
+        panic!("SecretUploadReady missing after bounded control notifications");
+    }
+
+    fn read_expected_quick_connect_reply(
+        stream: &mut TcpStream,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        request_id: u128,
+        expected_error: cm_web_protocol::WireErrorCode,
+    ) {
+        for _ in 0..=MAX_INTERLEAVED_CONTROL_NOTIFICATIONS {
+            let (opcode, bytes) = read_test_server_frame(stream);
+            assert_eq!(opcode, 1, "expected a WIRE control frame");
+            if let Ok(reply) = serde_json::from_slice::<cm_web_protocol::ReplyEnvelope>(&bytes) {
+                assert_eq!(reply.request_id, CanonicalUuid(Uuid::from_u128(request_id)));
+                assert_eq!(&reply.gateway_epoch, gateway_epoch);
+                assert_eq!(reply.lease_generation.0, lease_generation);
+                assert_eq!(reply.error.0.unwrap().code, expected_error);
+                return;
+            }
+            let notification: cm_web_protocol::NotificationEnvelope =
+                serde_json::from_slice(&bytes).expect("parse interleaved WIRE notification");
+            assert_eq!(&notification.gateway_epoch, gateway_epoch);
+            assert!(
+                (lease_generation..=lease_generation.saturating_add(1))
+                    .contains(&notification.lease_generation.0),
+                "interleaved notification has exact adjacent lease context"
+            );
+            assert!(
+                matches!(
+                    notification.notification,
+                    cm_web_protocol::NotificationDto::ControlChanged {
+                        control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                    }
+                ),
+                "unexpected notification while waiting for correlated reply"
+            );
+        }
+        panic!("correlated reply missing after bounded control notifications");
+    }
+
+    fn websocket_quick_connect_synthetic_watch_fault_case(
+        address: std::net::SocketAddr,
+        cookie: String,
+        ticket: String,
+        build_id: cm_web_protocol::BuildId,
+        phase_ready: tokio::sync::oneshot::Sender<()>,
+        gen3: tokio::sync::oneshot::Receiver<()>,
+        pending_gen4: tokio::sync::oneshot::Sender<()>,
+        gen4: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut stream = open_authenticated_test_websocket(address, &cookie);
+        let authentication = serde_json::json!({
+            "ticket": ticket,
+            "build_id": build_id,
+            "schema": cm_web_protocol::SCHEMA_VERSION,
+        });
+        send_test_client_frame(
+            &mut stream,
+            1,
+            serde_json::to_string(&authentication).unwrap().as_bytes(),
+        );
+        let (opcode, bootstrap_bytes) = read_test_server_frame(&mut stream);
+        assert_eq!(opcode, 1, "server sends authenticated bootstrap JSON");
+        let authenticated: cm_web_protocol::AuthenticatedDto =
+            serde_json::from_slice(&bootstrap_bytes).expect("parse authenticated bootstrap");
+        let bootstrap = authenticated.bootstrap;
+        assert!(
+            bootstrap
+                .capabilities
+                .contains(&cm_web_protocol::CapabilityDto::QuickConnectPassword)
+        );
+        let (opcode, workspace_bytes) = read_test_server_frame(&mut stream);
+        assert_eq!(opcode, 2, "bootstrap workspace arrives as binary DATA");
+        let workspace = cm_web_protocol::parse_binary_record(
+            &workspace_bytes,
+            TransferDirection::GatewayToBrowser,
+        )
+        .expect("parse workspace transfer");
+        assert_eq!(workspace.header.kind, TransferKindDto::WorkspaceSnapshot);
+        let ack = BinaryRecordHeader {
+            kind: workspace.header.kind,
+            record_type: BinaryRecordType::Ack,
+            record_seq: 0,
+            gateway_epoch: bootstrap.gateway_epoch.clone(),
+            transfer_id: workspace.header.transfer_id,
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let ack = cm_web_protocol::encode_binary_record_header(
+            &ack,
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .expect("encode workspace ACK");
+        send_test_client_frame(&mut stream, 2, &ack);
+        phase_ready
+            .send(())
+            .expect("notify test after bootstrap ACK");
+        gen3.blocking_recv()
+            .expect("wait for lease generation three");
+
+        let first_request = 0xabc1;
+        let first_transfer = 0xdef1;
+        let first = quick_connect_open_envelope(
+            first_request,
+            first_transfer,
+            bootstrap.gateway_epoch.clone(),
+            3,
+        );
+        send_test_client_frame(
+            &mut stream,
+            1,
+            serde_json::to_string(&first).unwrap().as_bytes(),
+        );
+        read_secret_upload_ready(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            3,
+            first_request,
+            first_transfer,
+        );
+        let cancel_one = BinaryRecordHeader {
+            kind: TransferKindDto::SecretPassword,
+            record_type: BinaryRecordType::Cancel,
+            record_seq: 1,
+            gateway_epoch: bootstrap.gateway_epoch.clone(),
+            transfer_id: CanonicalUuid(Uuid::from_u128(first_transfer)),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let cancel_one = cm_web_protocol::encode_binary_record_header(
+            &cancel_one,
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .expect("encode first peer CANCEL");
+        send_test_client_frame(&mut stream, 2, &cancel_one);
+        read_expected_quick_connect_reply(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            3,
+            first_request,
+            cm_web_protocol::WireErrorCode::InvalidRequest,
+        );
+
+        let second_request = 0xabc2;
+        let second_transfer = 0xdef2;
+        let second = quick_connect_open_envelope(
+            second_request,
+            second_transfer,
+            bootstrap.gateway_epoch.clone(),
+            3,
+        );
+        send_test_client_frame(
+            &mut stream,
+            1,
+            serde_json::to_string(&second).unwrap().as_bytes(),
+        );
+        read_secret_upload_ready(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            3,
+            second_request,
+            second_transfer,
+        );
+        pending_gen4
+            .send(())
+            .expect("notify pending upload at lease three");
+        gen4.blocking_recv()
+            .expect("wait for lease generation four");
+        read_expected_quick_connect_reply(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            3,
+            second_request,
+            cm_web_protocol::WireErrorCode::LeaseRevoked,
+        );
+
+        let third_request = 0xabc3;
+        let third_transfer = 0xdef3;
+        let third = quick_connect_open_envelope(
+            third_request,
+            third_transfer,
+            bootstrap.gateway_epoch.clone(),
+            4,
+        );
+        send_test_client_frame(
+            &mut stream,
+            1,
+            serde_json::to_string(&third).unwrap().as_bytes(),
+        );
+        read_secret_upload_ready(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            4,
+            third_request,
+            third_transfer,
+        );
+        let cancel_three = BinaryRecordHeader {
+            kind: TransferKindDto::SecretPassword,
+            record_type: BinaryRecordType::Cancel,
+            record_seq: 2,
+            gateway_epoch: bootstrap.gateway_epoch.clone(),
+            transfer_id: CanonicalUuid(Uuid::from_u128(third_transfer)),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let cancel_three = cm_web_protocol::encode_binary_record_header(
+            &cancel_three,
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .expect("encode generation-four peer CANCEL");
+        send_test_client_frame(&mut stream, 2, &cancel_three);
+        read_expected_quick_connect_reply(
+            &mut stream,
+            &bootstrap.gateway_epoch,
+            4,
+            third_request,
+            cm_web_protocol::WireErrorCode::InvalidRequest,
+        );
+        send_test_client_frame(&mut stream, 8, &[]);
+    }
+
+    #[tokio::test]
+    async fn authenticated_websocket_synthetic_watch_fault_releases_quick_connect_reservations() {
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
+        let auth_session_id = auth
+            .authenticate_http_session(&login.cookie, None, false)
+            .unwrap();
+        let ticket = auth.issue_ticket(&login.cookie, &login.csrf_token).unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        let app = QuickConnectHttpApplication::new();
+        let service_state = Rc::clone(&app.service);
+        let (bridge, mut bridge_owner) = crate::application_bridge::bridge_channel(0x771, app)
+            .expect("create real application bridge over delivery-source fixture");
+
+        // A saved-session binding belongs to this browser and the generation
+        // the pending Quick Connect upload will use. Lease revocation must
+        // preserve this ordinary session while retiring only Quick Connect.
+        let saved_wire_id = CanonicalUuid(Uuid::from_u128(0x772));
+        let saved_owner = SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance: 1,
+            lease_generation: 3,
+        };
+        bridge
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_with_rdp_resize_ready(&saved_wire_id, SessionId(0x773), 7, saved_owner, false)
+            .expect("register existing saved session");
+
+        let gateway_epoch = CanonicalUuid(Uuid::from_u128(0x774));
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let state = HttpState {
+            auth: auth.clone(),
+            package: Arc::new(VerifiedPackage::test_package()),
+            external_origin: Arc::from("https://localhost:19443"),
+            external_authority: Arc::from("localhost:19443"),
+            bridge: bridge.clone(),
+            gateway_epoch,
+            lease: Arc::clone(&lease),
+            transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            stream_staging_budget: cm_core::StreamStagingBudget::native_gateway(),
+            bridge_epoch: 0x771,
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown: shutdown.clone(),
+        };
+        let connection_permit = ConnectionPermit {
+            _permit: Arc::new(
+                Arc::new(Semaphore::new(1))
+                    .acquire_owned()
+                    .await
+                    .expect("own test WebSocket permit"),
+            ),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind authenticated WebSocket fixture");
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route("/api/v1/websocket", axum::routing::get(websocket))
+            .layer(axum::Extension(connection_permit))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (booted_tx, booted_rx) = tokio::sync::oneshot::channel();
+        let (gen3_tx, gen3_rx) = tokio::sync::oneshot::channel();
+        let (pending_gen4_tx, pending_gen4_rx) = tokio::sync::oneshot::channel();
+        let (gen4_tx, gen4_rx) = tokio::sync::oneshot::channel();
+        let (owner_stop_tx, owner_stop_rx) = tokio::sync::oneshot::channel();
+        let cookie = login.cookie.clone();
+        let build_id = state.package.build_id().clone();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let owner_task = tokio::task::spawn_local(async move {
+                    let mut stop = owner_stop_rx;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => {
+                                // Drain accepted completions before BridgeOwner
+                                // drops, including when the protocol client has
+                                // already failed and closed its socket.
+                                loop {
+                                    bridge_owner.pump_after(Default::default());
+                                    if bridge_owner.is_drained() {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                                // Wake turns do not poll completed C1 deliveries.
+                                bridge_owner.pump_after(Default::default());
+                            }
+                        }
+                    }
+                });
+                let test_case = tokio::task::spawn_local(async move {
+                    let client = tokio::task::spawn_blocking(move || {
+                        websocket_quick_connect_synthetic_watch_fault_case(
+                            address,
+                            cookie,
+                            ticket,
+                            build_id,
+                            booted_tx,
+                            gen3_rx,
+                            pending_gen4_tx,
+                            gen4_rx,
+                        )
+                    });
+
+                    booted_rx.await.expect("WebSocket completed bootstrap ACK");
+                    {
+                        let mut lease_state = lease
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        assert_eq!(lease_state.generation, 1);
+                        lease_state.generation = 3;
+                    }
+                    lease.changed.send_replace(3);
+                    gen3_tx
+                        .send(())
+                        .expect("release client at generation three");
+
+                    pending_gen4_rx
+                        .await
+                        .expect("second Quick Connect is pending at generation three");
+                    assert_eq!(service_state.borrow().reservations.len(), 1);
+                    assert_eq!(service_state.borrow().provider_dispatches, 0);
+                    {
+                        let mut lease_state = lease
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        assert_eq!(lease_state.generation, 3);
+                        lease_state.generation = 4;
+                    }
+                    lease.changed.send_replace(4);
+                    gen4_tx.send(()).expect("release client at generation four");
+                    client
+                        .await
+                        .expect("WebSocket client completes protocol exercise");
+
+                    let service = service_state.borrow();
+                    assert!(
+                        service.reservations.is_empty(),
+                        "all exact service slots were released"
+                    );
+                    assert_eq!(
+                        service.cancellations, 3,
+                        "peer CANCEL, lease revoke, and final cleanup each release one reservation"
+                    );
+                    assert_eq!(
+                        service.provider_dispatches, 0,
+                        "neither peer CANCEL path reaches provider dispatch"
+                    );
+                    drop(service);
+
+                    let sessions = bridge.session_registry();
+                    let sessions = sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    assert!(
+                        sessions.owner_for_core(SessionId(0x773), 7) == Some(saved_owner)
+                            && sessions.wire_for_core(SessionId(0x773), 7)
+                                == Some(saved_wire_id.clone()),
+                        "lease advancement preserves the pre-existing saved session binding"
+                    );
+                });
+                let result = test_case.await;
+                let _ = shutdown_tx.send(true);
+                server.abort();
+                let _ = owner_stop_tx.send(());
+                owner_task
+                    .await
+                    .expect("bridge owner drains before test teardown");
+                assert!(
+                    result.is_ok(),
+                    "synthetic WebSocket scenario failed: {result:?}"
+                );
+            })
+            .await;
+    }
+
+    fn request_control_envelope(
+        request_id: u128,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> cm_web_protocol::CommandEnvelope {
+        cm_web_protocol::CommandEnvelope {
+            request_id: CanonicalUuid(Uuid::from_u128(request_id)),
+            gateway_epoch,
+            lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+            session_id: cm_web_protocol::RequiredNullable(None),
+            session_generation: cm_web_protocol::RequiredNullable(None),
+            expected_revision: cm_web_protocol::RequiredNullable(None),
+            idempotency_id: cm_web_protocol::RequiredNullable(None),
+            command: cm_web_protocol::CommandDto::RequestControl {},
+        }
+    }
+
+    fn authenticate_test_websocket(
+        stream: &mut TcpStream,
+        ticket: &str,
+        build_id: &cm_web_protocol::BuildId,
+    ) -> cm_web_protocol::AuthenticatedDto {
+        let authentication = serde_json::json!({
+            "ticket": ticket,
+            "build_id": build_id,
+            "schema": cm_web_protocol::SCHEMA_VERSION,
+        });
+        send_test_client_frame(
+            stream,
+            1,
+            serde_json::to_string(&authentication).unwrap().as_bytes(),
+        );
+        let (opcode, authenticated_bytes) = read_test_server_frame(stream);
+        assert_eq!(opcode, 1, "server sends authenticated bootstrap JSON");
+        serde_json::from_slice(&authenticated_bytes).expect("parse authenticated bootstrap")
+    }
+
+    fn acknowledge_test_workspace(
+        stream: &mut TcpStream,
+        bootstrap: &cm_web_protocol::BootstrapResultDto,
+    ) {
+        let (opcode, workspace_bytes) = read_test_server_frame(stream);
+        assert_eq!(opcode, 2, "bootstrap workspace arrives as binary DATA");
+        let workspace = cm_web_protocol::parse_binary_record(
+            &workspace_bytes,
+            TransferDirection::GatewayToBrowser,
+        )
+        .expect("parse workspace transfer");
+        assert_eq!(workspace.header.kind, TransferKindDto::WorkspaceSnapshot);
+        let ack = BinaryRecordHeader {
+            kind: workspace.header.kind,
+            record_type: BinaryRecordType::Ack,
+            record_seq: 0,
+            gateway_epoch: bootstrap.gateway_epoch.clone(),
+            transfer_id: workspace.header.transfer_id,
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let ack = cm_web_protocol::encode_binary_record_header(
+            &ack,
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .expect("encode workspace ACK");
+        send_test_client_frame(stream, 2, &ack);
+    }
+
+    fn assert_secret_upload_ready(
+        stream: &mut TcpStream,
+        gateway_epoch: &CanonicalUuid,
+        request_id: u128,
+        transfer_id: u128,
+        lease_generation: u64,
+    ) {
+        let (opcode, bytes) = read_test_server_frame(stream);
+        assert_eq!(opcode, 1, "Quick Connect is admitted with Ready");
+        // Parse first to obtain the exact epoch; the shared demultiplexer checks
+        // all fields and any bounded control notification interleaving.
+        let first: cm_web_protocol::NotificationEnvelope =
+            serde_json::from_slice(&bytes).expect("parse first Ready notification");
+        read_secret_upload_ready_after_first(
+            stream,
+            gateway_epoch,
+            lease_generation,
+            request_id,
+            transfer_id,
+            Some(first),
+        );
+    }
+
+    fn send_quick_connect_cancel(
+        stream: &mut TcpStream,
+        bootstrap: &cm_web_protocol::BootstrapResultDto,
+        request_id: u128,
+        transfer_id: u128,
+        record_seq: u32,
+        lease_generation: u64,
+    ) {
+        let cancel = BinaryRecordHeader {
+            kind: TransferKindDto::SecretPassword,
+            record_type: BinaryRecordType::Cancel,
+            record_seq,
+            gateway_epoch: bootstrap.gateway_epoch.clone(),
+            transfer_id: CanonicalUuid(Uuid::from_u128(transfer_id)),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let cancel = cm_web_protocol::encode_binary_record_header(
+            &cancel,
+            &[],
+            TransferDirection::BrowserToGateway,
+        )
+        .expect("encode peer CANCEL");
+        send_test_client_frame(stream, 2, &cancel);
+        read_expected_quick_connect_reply(
+            stream,
+            &bootstrap.gateway_epoch,
+            lease_generation,
+            request_id,
+            cm_web_protocol::WireErrorCode::InvalidRequest,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn websocket_quick_connect_reconnect_case(
+        address: std::net::SocketAddr,
+        cookie: String,
+        first_ticket: String,
+        second_ticket_rx: tokio::sync::oneshot::Receiver<String>,
+        build_id: cm_web_protocol::BuildId,
+        first_ready_tx: tokio::sync::oneshot::Sender<()>,
+        close_first_rx: tokio::sync::oneshot::Receiver<()>,
+        open_second_rx: tokio::sync::oneshot::Receiver<()>,
+        second_bootstrap_tx: tokio::sync::oneshot::Sender<()>,
+        claim_control_rx: tokio::sync::oneshot::Receiver<()>,
+        claimed_control_tx: tokio::sync::oneshot::Sender<()>,
+        open_next_upload_rx: tokio::sync::oneshot::Receiver<()>,
+        second_ready_tx: tokio::sync::oneshot::Sender<()>,
+        cancel_second_rx: tokio::sync::oneshot::Receiver<()>,
+        second_cancelled_tx: tokio::sync::oneshot::Sender<()>,
+        open_third_rx: tokio::sync::oneshot::Receiver<()>,
+        third_ready_tx: tokio::sync::oneshot::Sender<()>,
+        cancel_third_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut first_stream = open_authenticated_test_websocket(address, &cookie);
+        let first_bootstrap =
+            authenticate_test_websocket(&mut first_stream, &first_ticket, &build_id);
+        assert_eq!(
+            first_bootstrap.bootstrap.control_state,
+            cm_web_protocol::ControlStateDto::ControlledByThisBrowser
+        );
+        assert!(
+            first_bootstrap
+                .bootstrap
+                .capabilities
+                .contains(&cm_web_protocol::CapabilityDto::QuickConnectPassword)
+        );
+        acknowledge_test_workspace(&mut first_stream, &first_bootstrap.bootstrap);
+        let first_open = quick_connect_open_envelope(
+            0xabc1,
+            0xdef1,
+            first_bootstrap.bootstrap.gateway_epoch.clone(),
+            first_bootstrap.bootstrap.lease_generation.0,
+        );
+        send_test_client_frame(
+            &mut first_stream,
+            1,
+            serde_json::to_string(&first_open).unwrap().as_bytes(),
+        );
+        assert_secret_upload_ready(
+            &mut first_stream,
+            &first_bootstrap.bootstrap.gateway_epoch,
+            0xabc1,
+            0xdef1,
+            first_bootstrap.bootstrap.lease_generation.0,
+        );
+        first_ready_tx
+            .send(())
+            .expect("notify pending owner upload");
+        close_first_rx
+            .blocking_recv()
+            .expect("close original controlling WebSocket");
+        send_test_client_frame(&mut first_stream, 8, &[]);
+        drop(first_stream);
+
+        open_second_rx
+            .blocking_recv()
+            .expect("open replacement read-only WebSocket");
+        let second_ticket = second_ticket_rx
+            .blocking_recv()
+            .expect("replacement WebSocket receives a fresh one-use ticket");
+        let mut second_stream = open_authenticated_test_websocket(address, &cookie);
+        let second_bootstrap =
+            authenticate_test_websocket(&mut second_stream, &second_ticket, &build_id);
+        assert_eq!(
+            second_bootstrap.bootstrap.control_state,
+            cm_web_protocol::ControlStateDto::ReadOnlyOtherBrowser
+        );
+        acknowledge_test_workspace(&mut second_stream, &second_bootstrap.bootstrap);
+        second_bootstrap_tx
+            .send(())
+            .expect("replacement socket is bootstrapped read-only");
+        claim_control_rx
+            .blocking_recv()
+            .expect("request control after old owner closed");
+
+        let claim = request_control_envelope(
+            0xabc2,
+            second_bootstrap.bootstrap.gateway_epoch.clone(),
+            second_bootstrap.bootstrap.lease_generation.0,
+        );
+        send_test_client_frame(
+            &mut second_stream,
+            1,
+            serde_json::to_string(&claim).unwrap().as_bytes(),
+        );
+        let mut control_notifications = 0;
+        loop {
+            let (opcode, bytes) = read_test_server_frame(&mut second_stream);
+            assert_eq!(opcode, 1, "control claim responds in JSON");
+            if let Ok(reply) = serde_json::from_slice::<cm_web_protocol::ReplyEnvelope>(&bytes) {
+                assert_eq!(reply.request_id, CanonicalUuid(Uuid::from_u128(0xabc2)));
+                assert_eq!(
+                    reply.gateway_epoch,
+                    second_bootstrap.bootstrap.gateway_epoch
+                );
+                // RequestControl is stamped with the pre-claim lease. The
+                // completed claim reply carries the newly adopted lease.
+                assert_eq!(
+                    reply.lease_generation.0,
+                    second_bootstrap.bootstrap.lease_generation.0 + 1
+                );
+                assert!(matches!(
+                    reply.result.0,
+                    Some(cm_web_protocol::ResultDto::ControlTransferRequested {})
+                ));
+                assert!(reply.error.0.is_none());
+                break;
+            }
+            let notification: cm_web_protocol::NotificationEnvelope =
+                serde_json::from_slice(&bytes).expect("parse control-state notification");
+            control_notifications += 1;
+            assert!(control_notifications <= MAX_INTERLEAVED_CONTROL_NOTIFICATIONS);
+            assert_eq!(
+                notification.gateway_epoch,
+                second_bootstrap.bootstrap.gateway_epoch
+            );
+            assert_eq!(
+                notification.lease_generation.0,
+                second_bootstrap.bootstrap.lease_generation.0 + 1
+            );
+            assert!(matches!(
+                notification.notification,
+                cm_web_protocol::NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                }
+            ));
+        }
+        claimed_control_tx
+            .send(())
+            .expect("control claim completed");
+        open_next_upload_rx
+            .blocking_recv()
+            .expect("start upload under claimed lease");
+
+        let second_open = quick_connect_open_envelope(
+            0xabc3,
+            0xdef3,
+            second_bootstrap.bootstrap.gateway_epoch.clone(),
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        send_test_client_frame(
+            &mut second_stream,
+            1,
+            serde_json::to_string(&second_open).unwrap().as_bytes(),
+        );
+        assert_secret_upload_ready(
+            &mut second_stream,
+            &second_bootstrap.bootstrap.gateway_epoch,
+            0xabc3,
+            0xdef3,
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        second_ready_tx
+            .send(())
+            .expect("notify next upload admitted");
+        cancel_second_rx
+            .blocking_recv()
+            .expect("cancel second upload");
+        send_quick_connect_cancel(
+            &mut second_stream,
+            &second_bootstrap.bootstrap,
+            0xabc3,
+            0xdef3,
+            1,
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        second_cancelled_tx
+            .send(())
+            .expect("notify exact peer CANCEL completed");
+        open_third_rx
+            .blocking_recv()
+            .expect("continue after observing the released reservation");
+
+        let third_open = quick_connect_open_envelope(
+            0xabc4,
+            0xdef4,
+            second_bootstrap.bootstrap.gateway_epoch.clone(),
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        send_test_client_frame(
+            &mut second_stream,
+            1,
+            serde_json::to_string(&third_open).unwrap().as_bytes(),
+        );
+        assert_secret_upload_ready(
+            &mut second_stream,
+            &second_bootstrap.bootstrap.gateway_epoch,
+            0xabc4,
+            0xdef4,
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        third_ready_tx
+            .send(())
+            .expect("notify capacity freed by peer CANCEL");
+        cancel_third_rx
+            .blocking_recv()
+            .expect("cancel final reservation");
+        send_quick_connect_cancel(
+            &mut second_stream,
+            &second_bootstrap.bootstrap,
+            0xabc4,
+            0xdef4,
+            2,
+            second_bootstrap.bootstrap.lease_generation.0 + 1,
+        );
+        send_test_client_frame(&mut second_stream, 8, &[]);
+    }
+
+    #[tokio::test]
+    async fn authenticated_websocket_reconnect_claims_control_and_releases_quick_connect_reservations()
+     {
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
+        let auth_session_id = auth
+            .authenticate_http_session(&login.cookie, None, false)
+            .unwrap();
+        let first_ticket = auth.issue_ticket(&login.cookie, &login.csrf_token).unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        let app = QuickConnectHttpApplication::new();
+        let service_state = Rc::clone(&app.service);
+        let (bridge, mut bridge_owner) = crate::application_bridge::bridge_channel(0x771, app)
+            .expect("create real application bridge over delivery-source fixture");
+        let saved_wire_id = CanonicalUuid(Uuid::from_u128(0x772));
+        let saved_owner = SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance: 1,
+            lease_generation: 1,
+        };
+        bridge
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_with_rdp_resize_ready(&saved_wire_id, SessionId(0x773), 7, saved_owner, false)
+            .expect("register existing saved session");
+
+        let gateway_epoch = CanonicalUuid(Uuid::from_u128(0x774));
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let state = HttpState {
+            auth: auth.clone(),
+            package: Arc::new(VerifiedPackage::test_package()),
+            external_origin: Arc::from("https://localhost:19443"),
+            external_authority: Arc::from("localhost:19443"),
+            bridge: bridge.clone(),
+            gateway_epoch,
+            lease: Arc::clone(&lease),
+            transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            stream_staging_budget: cm_core::StreamStagingBudget::native_gateway(),
+            bridge_epoch: 0x771,
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown: shutdown.clone(),
+        };
+        let connection_permit = ConnectionPermit {
+            _permit: Arc::new(
+                Arc::new(Semaphore::new(2))
+                    .acquire_many_owned(2)
+                    .await
+                    .unwrap(),
+            ),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route("/api/v1/websocket", axum::routing::get(websocket))
+            .layer(axum::Extension(connection_permit))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (first_ready_tx, first_ready_rx) = tokio::sync::oneshot::channel();
+        let (close_first_tx, close_first_rx) = tokio::sync::oneshot::channel();
+        let (open_second_tx, open_second_rx) = tokio::sync::oneshot::channel();
+        let (second_ticket_tx, second_ticket_rx) = tokio::sync::oneshot::channel();
+        let (second_bootstrap_tx, second_bootstrap_rx) = tokio::sync::oneshot::channel();
+        let (claim_control_tx, claim_control_rx) = tokio::sync::oneshot::channel();
+        let (claimed_control_tx, claimed_control_rx) = tokio::sync::oneshot::channel();
+        let (open_next_upload_tx, open_next_upload_rx) = tokio::sync::oneshot::channel();
+        let (second_ready_tx, second_ready_rx) = tokio::sync::oneshot::channel();
+        let (cancel_second_tx, cancel_second_rx) = tokio::sync::oneshot::channel();
+        let (second_cancelled_tx, second_cancelled_rx) = tokio::sync::oneshot::channel();
+        let (open_third_tx, open_third_rx) = tokio::sync::oneshot::channel();
+        let (third_ready_tx, third_ready_rx) = tokio::sync::oneshot::channel();
+        let (cancel_third_tx, cancel_third_rx) = tokio::sync::oneshot::channel();
+        let cookie = login.cookie.clone();
+        let build_id = state.package.build_id().clone();
+        let (owner_stop_tx, owner_stop_rx) = tokio::sync::oneshot::channel();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let owner_task = tokio::task::spawn_local(async move {
+                    let mut stop = owner_stop_rx;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => {
+                                loop {
+                                    bridge_owner.pump_after(Default::default());
+                                    if bridge_owner.is_drained() {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                                // The wake turn does not poll completed C1
+                                // deliveries, so use the production bridge pump.
+                                bridge_owner.pump_after(Default::default());
+                            }
+                        }
+                    }
+                });
+                let test_case = tokio::task::spawn_local(async move {
+                    let client = tokio::task::spawn_blocking(move || {
+                        websocket_quick_connect_reconnect_case(
+                            address,
+                            cookie,
+                            first_ticket,
+                            second_ticket_rx,
+                            build_id,
+                            first_ready_tx,
+                            close_first_rx,
+                            open_second_rx,
+                            second_bootstrap_tx,
+                            claim_control_rx,
+                            claimed_control_tx,
+                            open_next_upload_rx,
+                            second_ready_tx,
+                            cancel_second_rx,
+                            second_cancelled_tx,
+                            open_third_rx,
+                            third_ready_tx,
+                            cancel_third_rx,
+                        )
+                    });
+
+                    first_ready_rx
+                        .await
+                        .expect("first socket has pending Quick Connect upload");
+                    assert_eq!(service_state.borrow().reservations.len(), 1);
+                    assert_eq!(service_state.borrow().provider_dispatches, 0);
+                    close_first_tx.send(()).expect("close controlling socket");
+
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let lease_state = lease
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let closed =
+                                lease_state.generation == 2 && lease_state.active_socket.is_none();
+                            drop(lease_state);
+                            if closed {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("old owner teardown advanced the real lease");
+                    assert!(
+                        service_state.borrow().reservations.is_empty(),
+                        "close releases old exact reservation before authority advances"
+                    );
+                    assert_eq!(service_state.borrow().cancellations, 1);
+                    second_ticket_tx
+                        .send(auth.issue_ticket(&login.cookie, &login.csrf_token).unwrap())
+                        .expect("issue fresh ticket after the first is consumed");
+                    open_second_tx.send(()).expect("open replacement WebSocket");
+                    second_bootstrap_rx
+                        .await
+                        .expect("replacement socket bootstrapped read-only");
+                    assert_eq!(
+                        lease
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .generation,
+                        2
+                    );
+                    claim_control_tx
+                        .send(())
+                        .expect("request control from replacement socket");
+                    claimed_control_rx
+                        .await
+                        .expect("replacement socket claims control through RequestControl");
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let state = lease
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let claimed = state.generation == 3 && state.active_socket == Some(2);
+                            drop(state);
+                            if claimed {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("real control claim advanced replacement socket lease");
+                    open_next_upload_tx
+                        .send(())
+                        .expect("open Quick Connect under claimed lease");
+                    second_ready_rx
+                        .await
+                        .expect("next upload admitted after old close");
+                    assert_eq!(service_state.borrow().reservations.len(), 1);
+                    assert_eq!(service_state.borrow().provider_dispatches, 0);
+                    cancel_second_tx.send(()).expect("exercise peer CANCEL");
+                    second_cancelled_rx
+                        .await
+                        .expect("peer CANCEL reply was observed by the client");
+                    assert!(
+                        service_state.borrow().reservations.is_empty(),
+                        "peer CANCEL releases the exact service reservation immediately"
+                    );
+                    assert_eq!(service_state.borrow().cancellations, 2);
+                    open_third_tx
+                        .send(())
+                        .expect("admit next upload after peer CANCEL");
+                    third_ready_rx
+                        .await
+                        .expect("peer CANCEL freed the exact service slot");
+                    assert_eq!(service_state.borrow().reservations.len(), 1);
+                    assert_eq!(service_state.borrow().provider_dispatches, 0);
+                    cancel_third_tx
+                        .send(())
+                        .expect("release final test reservation");
+                    client
+                        .await
+                        .expect("two-WebSocket protocol exercise completes");
+                    let service = service_state.borrow();
+                    assert!(service.reservations.is_empty());
+                    assert_eq!(
+                        service.cancellations, 3,
+                        "owner close, peer CANCEL, and final cleanup release each exact reservation"
+                    );
+                    assert_eq!(
+                        service.provider_dispatches, 0,
+                        "no pending password reaches provider dispatch"
+                    );
+                    drop(service);
+                    let sessions = bridge.session_registry();
+                    let sessions = sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    assert!(
+                        sessions.owner_for_core(SessionId(0x773), 7) == Some(saved_owner)
+                            && sessions.wire_for_core(SessionId(0x773), 7)
+                                == Some(saved_wire_id.clone()),
+                        "saved-session binding survives real control transfer"
+                    );
+                });
+                let result = test_case.await;
+                let _ = shutdown_tx.send(true);
+                server.abort();
+                let _ = owner_stop_tx.send(());
+                owner_task
+                    .await
+                    .expect("bridge owner drains before test teardown");
+                assert!(
+                    result.is_ok(),
+                    "reconnect WebSocket scenario failed: {result:?}"
+                );
+            })
+            .await;
     }
 
     #[test]
@@ -8153,6 +10249,7 @@ mod authority_tests {
             let mut workspace_transfers = HashMap::new();
             let mut workspace_send_order = VecDeque::new();
             let mut secret_uploads = HashMap::new();
+            let mut quick_connect_uploads = HashMap::new();
             let mut import_preview = ImportPreviewSlot::default();
             let mut pending_import_upload = None;
             let mut pending_clipboard_paste = None;
@@ -8168,8 +10265,10 @@ mod authority_tests {
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut quick_connect_uploads,
                     &mut import_preview,
                     &mut pending_import_upload,
+                    false,
                     false,
                     false,
                     &mut pending_clipboard_paste,
@@ -8937,7 +11036,7 @@ mod authority_tests {
         assert_eq!(claimant.current_context().0, 2);
 
         assert_eq!(
-            lease.claim_inactive_socket(identity(2), claimant_socket, 2),
+            lease.claim_inactive_socket(identity(2), claimant_socket, 2, &mut || {}),
             Ok(3)
         );
         // Exercise the race window: the socket can close before its event loop
@@ -8961,7 +11060,7 @@ mod authority_tests {
         let active = lease.open_socket(identity(1)).unwrap();
         let sibling = lease.open_socket(identity(2)).unwrap();
         assert_eq!(
-            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 1),
+            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 1, &mut || {}),
             Err(DispatchFailure::NotController)
         );
         assert_eq!(
@@ -8970,7 +11069,7 @@ mod authority_tests {
         );
         drop(active);
         assert_eq!(
-            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 2),
+            lease.claim_inactive_socket(identity(2), sibling.socket_instance, 2, &mut || {}),
             Ok(3)
         );
 
@@ -8984,7 +11083,12 @@ mod authority_tests {
         }
         let contender = exhausted.open_socket(identity(5)).unwrap();
         assert_eq!(
-            exhausted.claim_inactive_socket(identity(5), contender.socket_instance, u64::MAX),
+            exhausted.claim_inactive_socket(
+                identity(5),
+                contender.socket_instance,
+                u64::MAX,
+                &mut || {}
+            ),
             Err(DispatchFailure::StaleSession)
         );
         assert!(exhausted.state.lock().unwrap().exhausted);

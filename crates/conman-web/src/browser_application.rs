@@ -27,8 +27,8 @@ use cm_web_protocol::{
     MutationResultDto, NotificationDto, NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto,
     RdpResyncReasonDto, ReplyEnvelope, RequiredNullable, ResultDto, SecretChangeDto,
     TransferConsumer, TransferDirection, TransferKindDto, TransferPermit, TransferRegistry,
-    TransferSessionBinding, TransferSocketId, WorkspaceMutationDto, parse_notification,
-    parse_reply, parse_strict, serialize_control,
+    TransferSessionBinding, TransferSocketContext, TransferSocketId, WorkspaceMutationDto,
+    parse_notification, parse_reply, parse_strict, serialize_control,
 };
 
 mod import_export;
@@ -36,6 +36,8 @@ mod import_export;
 use crate::application_mapping;
 
 const MAX_PENDING: usize = 64;
+const MAX_CANCELLED_SECRET_UPLOADS: usize = 16;
+const CANCELLED_SECRET_UPLOAD_TTL_MS: u64 = 30_000;
 // Mirrors cm-session's eight active challenge routers. Each router permits one
 // active challenge per exact session generation; its separate 17-entry
 // generation history is not retained by this browser active-state map.
@@ -55,6 +57,16 @@ const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 const CLIPBOARD_PASTE_READ_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
 const CLIPBOARD_PASTE_TTL_MS: u64 = 30_000;
 const CLIPBOARD_JS_STRING_METADATA_BYTES: usize = 64;
+
+fn prune_cancelled_secret_uploads(shared: &mut Shared, now_ms: u64) {
+    shared.cancelled_secret_uploads.retain(|_, cancelled| {
+        now_ms.saturating_sub(cancelled.cancelled_ms) < CANCELLED_SECRET_UPLOAD_TTL_MS
+    });
+    if !shared.quick_connect_uploads_overflowed {
+        shared.quick_connect_uploads_blocked =
+            shared.cancelled_secret_uploads.len() >= MAX_CANCELLED_SECRET_UPLOADS;
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClipboardAuthorityKey {
@@ -701,6 +713,25 @@ struct PendingSecretUpload {
     gateway_epoch: CanonicalUuid,
     lease_generation: u64,
     created_ms: u64,
+    purpose: SecretUploadPurpose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretUploadPurpose {
+    CredentialMutation,
+    QuickConnect,
+}
+
+#[derive(Clone)]
+struct CancelledSecretUpload {
+    request_id: CanonicalUuid,
+    transfer_id: CanonicalUuid,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    socket: TransferSocketId,
+    kind: TransferKindDto,
+    purpose: SecretUploadPurpose,
+    cancelled_ms: u64,
 }
 
 struct Shared {
@@ -709,7 +740,11 @@ struct Shared {
     by_idempotency: HashMap<RequestId, CanonicalUuid>,
     workspace_transfers: HashMap<CanonicalUuid, PendingWorkspace>,
     secret_uploads: HashMap<CanonicalUuid, PendingSecretUpload>,
+    cancelled_secret_uploads: HashMap<CanonicalUuid, CancelledSecretUpload>,
     secret_store_available: bool,
+    quick_connect_password_available: bool,
+    quick_connect_uploads_blocked: bool,
+    quick_connect_uploads_overflowed: bool,
     text_clipboard_available: bool,
     clipboard_max_bytes: usize,
     rdp_resize_available: bool,
@@ -830,7 +865,13 @@ impl BrowserApplication {
                 by_idempotency: HashMap::with_capacity(MAX_PENDING),
                 workspace_transfers: HashMap::with_capacity(MAX_PENDING),
                 secret_uploads: HashMap::with_capacity(MAX_PENDING),
+                cancelled_secret_uploads: HashMap::with_capacity(MAX_CANCELLED_SECRET_UPLOADS),
                 secret_store_available: bootstrap.capabilities.contains(&Capability::SecretStore),
+                quick_connect_password_available: bootstrap
+                    .capabilities
+                    .contains(&Capability::QuickConnectPassword),
+                quick_connect_uploads_blocked: false,
+                quick_connect_uploads_overflowed: false,
                 text_clipboard_available: bootstrap
                     .capabilities
                     .contains(&Capability::TextClipboard),
@@ -2851,10 +2892,6 @@ impl BrowserApplication {
         if self.handle_import_export_reply(&reply)? {
             return Ok(());
         }
-        self.shared
-            .borrow_mut()
-            .secret_uploads
-            .remove(&reply.request_id);
         reply
             .validate()
             .map_err(|_| WireAdapterError::InvalidControlMessage)?;
@@ -3229,6 +3266,47 @@ impl BrowserApplication {
     }
 
     fn receive_notification(&self, envelope: NotificationEnvelope) -> Result<(), WireAdapterError> {
+        if let NotificationDto::SecretUploadReady {
+            request_id,
+            transfer_id,
+            kind,
+        } = &envelope.notification
+        {
+            let candidate = {
+                let mut shared = self.shared.borrow_mut();
+                prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
+                shared
+                    .cancelled_secret_uploads
+                    .get(request_id)
+                    .cloned()
+                    .or_else(|| {
+                        shared
+                            .cancelled_secret_uploads
+                            .values()
+                            .find(|cancelled| cancelled.transfer_id == *transfer_id)
+                            .cloned()
+                    })
+            };
+            if let Some(cancelled) = candidate {
+                if cancelled.request_id != *request_id
+                    || cancelled.transfer_id != *transfer_id
+                    || cancelled.gateway_epoch != envelope.gateway_epoch
+                    || cancelled.lease_generation != envelope.lease_generation.0
+                    || cancelled.socket != self.socket
+                    || cancelled.kind != *kind
+                    || cancelled.kind != TransferKindDto::SecretPassword
+                    || cancelled.purpose != SecretUploadPurpose::QuickConnect
+                {
+                    let _ = self
+                        .transfers
+                        .borrow_mut()
+                        .close_connection(self.socket, self.transport.now_ms());
+                    self.transport.close();
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                return self.send_cancelled_secret_upload(cancelled);
+            }
+        }
         {
             let shared = self.shared.borrow();
             if envelope.gateway_epoch != shared.gateway_epoch
@@ -3255,6 +3333,23 @@ impl BrowserApplication {
                 envelope.gateway_epoch.clone(),
                 envelope.lease_generation.0,
             );
+        }
+        if matches!(
+            &envelope.notification,
+            NotificationDto::ApplicationFailure { .. }
+        ) {
+            // Terminal socket authority: zeroize every password that has not
+            // crossed the final DATA handoff and resolve its UI request before
+            // publishing the connection failure.
+            self.settle_pending_secret_uploads();
+            // This failure retires the socket authority. No late Ready from
+            // this epoch may be acted on by a replacement connection.
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.cancelled_secret_uploads.clear();
+                shared.quick_connect_uploads_blocked = false;
+                shared.quick_connect_uploads_overflowed = false;
+            }
         }
         if let NotificationDto::ImportUploadReady {
             request_id,
@@ -3308,6 +3403,28 @@ impl BrowserApplication {
             if loses_authority || advances_lease {
                 self.settle_pending_secret_uploads();
                 self.revoke_all_clipboard();
+            }
+            if advances_lease {
+                self.settle_pending_workspace_transfers();
+                let gateway_epoch = self.shared.borrow().gateway_epoch.clone();
+                let context = TransferSocketContext {
+                    endpoint: cm_web_protocol::TransferEndpoint::Browser,
+                    gateway_epoch,
+                    lease_generation: envelope.lease_generation.0,
+                };
+                if self
+                    .transfers
+                    .borrow_mut()
+                    .update_context(self.socket, context, self.transport.now_ms())
+                    .is_err()
+                {
+                    let _ = self
+                        .transfers
+                        .borrow_mut()
+                        .close_connection(self.socket, self.transport.now_ms());
+                    self.transport.close();
+                    return Err(WireAdapterError::StaleConnection);
+                }
             }
         }
         match &envelope.notification {
@@ -3941,7 +4058,72 @@ impl BrowserApplication {
         Ok(())
     }
 
+    fn send_cancelled_secret_upload(
+        &self,
+        cancelled: CancelledSecretUpload,
+    ) -> Result<(), WireAdapterError> {
+        let (gateway_epoch, lease_generation) = {
+            let shared = self.shared.borrow();
+            (shared.gateway_epoch.clone(), shared.lease_generation)
+        };
+        if cancelled.socket != self.socket
+            || cancelled.gateway_epoch != gateway_epoch
+            || !self.transport.ready()
+        {
+            let _ = self
+                .transfers
+                .borrow_mut()
+                .close_connection(self.socket, self.transport.now_ms());
+            self.transport.close();
+            return Err(WireAdapterError::StaleConnection);
+        }
+        let now_ms = self.transport.now_ms();
+        let mut transfers = self.transfers.borrow_mut();
+        let record = match transfers.prepare_known_secret_upload_cancel(
+            self.socket,
+            cancelled.transfer_id.clone(),
+            gateway_epoch,
+            lease_generation,
+        ) {
+            Ok(record) => record,
+            Err(_) => {
+                let _ = transfers.close_connection(self.socket, now_ms);
+                drop(transfers);
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+        };
+        if !self
+            .transport
+            .send_binary(transfers.outbound_record_bytes(&record))
+        {
+            let _ = transfers.outbound_record_failed(record, self.transport.now_ms());
+            drop(transfers);
+            self.transport.close();
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        if transfers
+            .outbound_record_sent(record, self.transport.now_ms())
+            .is_err()
+        {
+            let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+            drop(transfers);
+            self.transport.close();
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        drop(transfers);
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared
+                .cancelled_secret_uploads
+                .remove(&cancelled.request_id);
+            prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
+        }
+        Ok(())
+    }
+
     pub(crate) fn expire_secret_uploads(&self, now_ms: u64) {
+        prune_cancelled_secret_uploads(&mut self.shared.borrow_mut(), now_ms);
         let expired = {
             let shared = self.shared.borrow();
             shared
@@ -3979,6 +4161,19 @@ impl BrowserApplication {
         self.settle_secret_requests(requests);
     }
 
+    fn settle_pending_workspace_transfers(&self) {
+        let requests = self
+            .shared
+            .borrow()
+            .workspace_transfers
+            .values()
+            .map(|pending| pending.local_id)
+            .collect::<Vec<_>>();
+        for id in requests {
+            self.finish_request(id, Err(AppError::TransportUncertain { request_id: id }));
+        }
+    }
+
     fn settle_secret_requests(&self, requests: Vec<RequestId>) {
         for id in requests {
             let idempotency_owner = self
@@ -4001,6 +4196,9 @@ impl BrowserApplication {
 
     fn finish_request(&self, id: RequestId, result: Result<AppResult, AppError>) {
         let mut shared = self.shared.borrow_mut();
+        let now_ms = self.transport.now_ms();
+        prune_cancelled_secret_uploads(&mut shared, now_ms);
+        let mut tombstone_overflow = false;
         shared.clipboard_ready_requests.remove(&id);
         let mut resize_wakeup = None;
         for (session_id, state) in &mut shared.rdp_resize_states {
@@ -4026,8 +4224,36 @@ impl BrowserApplication {
             .iter()
             .find_map(|(wire_id, pending)| (pending.local_id == id).then_some(wire_id.clone()))
             .and_then(|wire_id| {
-                shared.secret_uploads.remove(&wire_id);
+                if let Some(upload) = shared.secret_uploads.remove(&wire_id)
+                    && upload.purpose == SecretUploadPurpose::QuickConnect
+                {
+                    if shared.cancelled_secret_uploads.len() < MAX_CANCELLED_SECRET_UPLOADS {
+                        shared.cancelled_secret_uploads.insert(
+                            wire_id.clone(),
+                            CancelledSecretUpload {
+                                request_id: wire_id.clone(),
+                                transfer_id: upload.transfer_id,
+                                gateway_epoch: upload.gateway_epoch,
+                                lease_generation: upload.lease_generation,
+                                socket: self.socket,
+                                kind: TransferKindDto::SecretPassword,
+                                purpose: upload.purpose,
+                                cancelled_ms: now_ms,
+                            },
+                        );
+                        if shared.cancelled_secret_uploads.len() >= MAX_CANCELLED_SECRET_UPLOADS {
+                            shared.quick_connect_uploads_blocked = true;
+                        }
+                    } else {
+                        shared.quick_connect_uploads_blocked = true;
+                        shared.quick_connect_uploads_overflowed = true;
+                        tombstone_overflow = true;
+                    }
+                }
                 shared.clipboard_uploads.remove(&wire_id);
+                shared
+                    .workspace_transfers
+                    .retain(|_, pending| pending.local_id != id);
                 shared.by_wire_id.remove(&wire_id)
             });
         let clipboard_success = completed.as_ref().and_then(|pending| {
@@ -4056,8 +4282,16 @@ impl BrowserApplication {
                 shared.by_idempotency.remove(&id);
             }
         }
-        let _ = shared.mailbox.enqueue_completion(id, result);
+        let completion = if tombstone_overflow {
+            Err(AppError::ResourceLimit)
+        } else {
+            result
+        };
+        let _ = shared.mailbox.enqueue_completion(id, completion);
         drop(shared);
+        if tombstone_overflow {
+            self.transport.close();
+        }
         if let Some((session_id, generation)) = clipboard_success {
             self.set_clipboard_status(
                 session_id,
@@ -4083,6 +4317,10 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
+        {
+            let mut shared = self.shared.borrow_mut();
+            prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
+        }
         let clipboard_identity = match &command {
             AppCommand::ClipboardPasteText {
                 session_id,
@@ -4118,6 +4356,7 @@ impl BrowserApplication {
             challenge_ids,
             control,
             secret_store_available,
+            quick_connect_uploads_blocked,
         ) = {
             let shared = self.shared.borrow();
             (
@@ -4131,6 +4370,7 @@ impl BrowserApplication {
                 shared.challenge_ids.clone(),
                 shared.control,
                 shared.secret_store_available,
+                shared.quick_connect_uploads_blocked,
             )
         };
         if let AppCommand::SessionInput {
@@ -4152,7 +4392,31 @@ impl BrowserApplication {
                 return;
             }
         }
+        let is_quick_connect = matches!(
+            &command,
+            AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect { .. },
+                ..
+            }
+        );
+        if is_quick_connect && !self.shared.borrow().quick_connect_password_available {
+            self.finish_request(
+                id,
+                Err(AppError::CapabilityUnavailable {
+                    capability: Capability::QuickConnectPassword,
+                }),
+            );
+            return;
+        }
+        if is_quick_connect && quick_connect_uploads_blocked {
+            self.finish_request(id, Err(AppError::ResourceLimit));
+            return;
+        }
         let command_kind = matches!(command, AppCommand::Mutate { .. });
+        if is_quick_connect && control != ApplicationControl::ControlledByThisApplication {
+            self.finish_request(id, Err(AppError::NotController));
+            return;
+        }
         let wire_id = match self.transport.random_uuid() {
             Some(value) => value,
             None => {
@@ -4171,8 +4435,8 @@ impl BrowserApplication {
         } else {
             None
         };
-        let secret_transfer_id = if command_replaces_password(&command) {
-            if !secret_store_available {
+        let secret_transfer_id = if command_requires_secret_upload(&command) {
+            if command_replaces_password(&command) && !secret_store_available {
                 self.finish_request(
                     id,
                     Err(AppError::CapabilityUnavailable {
@@ -4300,6 +4564,11 @@ impl BrowserApplication {
                     gateway_epoch: envelope.gateway_epoch.clone(),
                     lease_generation: lease,
                     created_ms: self.transport.now_ms(),
+                    purpose: if is_quick_connect {
+                        SecretUploadPurpose::QuickConnect
+                    } else {
+                        SecretUploadPurpose::CredentialMutation
+                    },
                 },
             );
         }
@@ -4679,15 +4948,75 @@ fn wire_command(
         }
         AppCommand::OpenSession { target, size } => {
             use cm_core::SessionTarget as T;
-            let target = match target {
-                T::Saved(id) => cm_web_protocol::SessionTargetDto::Saved {
-                    connection_id: DecimalI64(id.get()),
-                },
-                T::QuickConnect(connection) => cm_web_protocol::SessionTargetDto::QuickConnect {
-                    connection: application_mapping::to_connection_dto(connection)
-                        .map_err(|_| AppError::ResourceLimit)?,
-                },
-                T::GatewayTerminal => cm_web_protocol::SessionTargetDto::GatewayTerminal {},
+            let (target, secret_upload) = match target {
+                T::Saved(id) => (
+                    cm_web_protocol::SessionTargetDto::Saved {
+                        connection_id: DecimalI64(id.get()),
+                    },
+                    None,
+                ),
+                T::QuickConnect { target, auth } => {
+                    use cm_core::application::{QuickConnectAuth as A, QuickConnectSettings as Q};
+                    if !target.matches_auth(&auth) {
+                        return Err(AppError::Validation {
+                            field: cm_core::application::AppField::Host,
+                        });
+                    }
+                    let transfer_id = secret_transfer_id.ok_or(AppError::ResourceLimit)?;
+                    let (target, auth, secret) = match (target, auth) {
+                        (
+                            Q::Ssh {
+                                host,
+                                port,
+                                username,
+                            },
+                            A::SshPassword(secret),
+                        ) => (
+                            cm_web_protocol::QuickConnectTargetDto::Ssh {
+                                host,
+                                port,
+                                username,
+                            },
+                            cm_web_protocol::QuickConnectAuthDto::SshPassword { transfer_id },
+                            secret,
+                        ),
+                        (
+                            Q::Rdp {
+                                host,
+                                port,
+                                username,
+                                domain,
+                                width,
+                                height,
+                                color_depth,
+                            },
+                            A::RdpPassword(secret),
+                        ) => (
+                            cm_web_protocol::QuickConnectTargetDto::Rdp {
+                                host,
+                                port,
+                                username,
+                                domain: RequiredNullable(domain),
+                                width,
+                                height,
+                                color_depth,
+                            },
+                            cm_web_protocol::QuickConnectAuthDto::RdpPassword { transfer_id },
+                            secret,
+                        ),
+                        _ => return Err(AppError::ResourceLimit),
+                    };
+                    let secret_upload = if secret.expose().len() <= 64 * 1024 {
+                        Some(secret)
+                    } else {
+                        return Err(AppError::ResourceLimit);
+                    };
+                    (
+                        cm_web_protocol::SessionTargetDto::QuickConnect { target, auth },
+                        secret_upload,
+                    )
+                }
+                T::GatewayTerminal => (cm_web_protocol::SessionTargetDto::GatewayTerminal {}, None),
             };
             Ok(MappedCommand {
                 command: CommandDto::OpenSession {
@@ -4702,7 +5031,7 @@ fn wire_command(
                 session_generation: None,
                 outcome_for: None,
                 challenge_id: None,
-                secret_upload: None,
+                secret_upload,
                 clipboard_upload: None,
             })
         }
@@ -5245,6 +5574,17 @@ fn command_replaces_password(command: &AppCommand) -> bool {
     )
 }
 
+fn command_requires_secret_upload(command: &AppCommand) -> bool {
+    command_replaces_password(command)
+        || matches!(
+            command,
+            AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect { .. },
+                ..
+            }
+        )
+}
+
 fn credential_secret_to_wire(
     intent: cm_core::CredentialSecretIntent,
     transfer_id: Option<CanonicalUuid>,
@@ -5524,16 +5864,17 @@ mod tests {
     };
 
     use super::{
-        BrowserApplication, BrowserTransport, CLIPBOARD_JS_STRING_METADATA_BYTES,
-        CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, ClipboardAuthorityKey,
-        ClipboardTextError, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
-        PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
-        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState, RdpSurfaceGeometry,
-        TerminalPresentationAckStage, TransferSocketId, WireAdapterError,
-        calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
-        clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
-        secret_ref_id, validate_browser_clipboard_text, validate_rdp_frame_header, wire_command,
-        workspace_transfer_matches,
+        BrowserApplication, BrowserTransport, CANCELLED_SECRET_UPLOAD_TTL_MS,
+        CLIPBOARD_JS_STRING_METADATA_BYTES, CLIPBOARD_PASTE_READ_RESERVATION_BYTES,
+        CLIPBOARD_PASTE_TTL_MS, CancelledSecretUpload, ClipboardAuthorityKey, ClipboardTextError,
+        MAX_CANCELLED_SECRET_UPLOADS, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING,
+        PENDING_TERMINAL_OWNER_BYTES, PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste,
+        PendingKind, PendingRequest, PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError,
+        RdpResizeState, RdpSurfaceGeometry, SecretUploadPurpose, TerminalPresentationAckStage,
+        TransferSocketId, WireAdapterError, calculate_rdp_resize_target,
+        clipboard_copy_preallocation_bytes, clipboard_copy_reservation_bytes, decode_rdp_frame,
+        decode_rdp_png_tile, map_error, secret_ref_id, validate_browser_clipboard_text,
+        validate_rdp_frame_header, wire_command, workspace_transfer_matches,
     };
 
     #[test]
@@ -6870,6 +7211,47 @@ mod tests {
         serde_json::from_slice(sent.last().unwrap()).unwrap()
     }
 
+    fn start_quick_connect_password(
+        fixture: &TestApplication,
+        secret: &str,
+    ) -> (RequestId, CommandEnvelope, CanonicalUuid) {
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.quick_connect_password_available = true;
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+        }
+        let local_id = fixture
+            .app
+            .submit(AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect {
+                    target: cm_core::application::QuickConnectSettings::Ssh {
+                        host: "host.example".into(),
+                        port: 22,
+                        username: "user".into(),
+                    },
+                    auth: cm_core::application::QuickConnectAuth::SshPassword(
+                        cm_core::Secret::from_string(secret.into()),
+                    ),
+                },
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            })
+            .unwrap();
+        let command: CommandEnvelope =
+            serde_json::from_slice(fixture.transport.sent_text.borrow().last().unwrap()).unwrap();
+        let transfer_id = match &command.command {
+            CommandDto::OpenSession {
+                target:
+                    cm_web_protocol::SessionTargetDto::QuickConnect {
+                        auth: cm_web_protocol::QuickConnectAuthDto::SshPassword { transfer_id },
+                        ..
+                    },
+                ..
+            } => transfer_id.clone(),
+            _ => panic!("expected Quick Connect password upload"),
+        };
+        (local_id, command, transfer_id)
+    }
+
     #[test]
     fn clipboard_upload_ready_queues_owned_payload_once_and_retains_credit_until_ack() {
         let epoch = idempotency_id();
@@ -7106,6 +7488,468 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fixture.transport.sent_binary.borrow().len(), 1);
+    }
+
+    #[test]
+    fn quick_connect_password_waits_for_exact_ready_and_never_serializes_secret() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.quick_connect_password_available = true;
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+        }
+        let marker = "qc-password-marker";
+        fixture
+            .app
+            .submit(AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect {
+                    target: cm_core::application::QuickConnectSettings::Ssh {
+                        host: "host.example".into(),
+                        port: 22,
+                        username: "user".into(),
+                    },
+                    auth: cm_core::application::QuickConnectAuth::SshPassword(
+                        cm_core::Secret::from_string(marker.into()),
+                    ),
+                },
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            })
+            .unwrap();
+
+        let command: CommandEnvelope =
+            serde_json::from_slice(fixture.transport.sent_text.borrow().last().unwrap()).unwrap();
+        let transfer_id = match &command.command {
+            CommandDto::OpenSession {
+                target:
+                    cm_web_protocol::SessionTargetDto::QuickConnect {
+                        target:
+                            cm_web_protocol::QuickConnectTargetDto::Ssh {
+                                host,
+                                port,
+                                username,
+                            },
+                        auth: cm_web_protocol::QuickConnectAuthDto::SshPassword { transfer_id },
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    (host.as_str(), *port, username.as_str()),
+                    ("host.example", 22, "user")
+                );
+                transfer_id.clone()
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert!(
+            !fixture
+                .transport
+                .sent_text
+                .borrow()
+                .last()
+                .unwrap()
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        );
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert_eq!(fixture.app.shared.borrow().secret_uploads.len(), 1);
+
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch,
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::SecretUploadReady {
+                    request_id: command.request_id,
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::SecretPassword,
+                },
+            })
+            .unwrap();
+        let sent = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent.len(), 1);
+        let parsed =
+            cm_web_protocol::parse_binary_record(&sent[0], TransferDirection::BrowserToGateway)
+                .unwrap();
+        assert_eq!(parsed.header.transfer_id, transfer_id);
+        assert_eq!(parsed.header.kind, TransferKindDto::SecretPassword);
+        assert_eq!(parsed.payload(), marker.as_bytes());
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+    }
+
+    #[test]
+    fn cancelled_quick_connect_upload_sends_current_context_cancel_and_allows_next_upload() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let (local_id, command, transfer_id) =
+            start_quick_connect_password(&fixture, "cancelled-quick-connect-secret");
+
+        // A control lease advance revokes the unready secret locally while
+        // retaining only the exact metadata needed to cancel a late Ready.
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(4),
+                notification: NotificationDto::ControlChanged {
+                    control: cm_web_protocol::ControlStateDto::ControlledByThisBrowser,
+                },
+            })
+            .unwrap();
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+        assert_eq!(
+            fixture.app.shared.borrow().cancelled_secret_uploads.len(),
+            1
+        );
+        assert!(!fixture.transport.sent_text.borrow().iter().any(|bytes| {
+            bytes
+                .windows(b"cancelled-quick-connect-secret".len())
+                .any(|window| window == b"cancelled-quick-connect-secret")
+        }));
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                request_id,
+                result: Err(AppError::TransportUncertain { .. }),
+            }) if request_id == local_id
+        ));
+
+        // Ready retains its original lease tuple. The CANCEL uses the socket's
+        // current lease context and next outbound record sequence.
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: command.gateway_epoch.clone(),
+                lease_generation: command.lease_generation,
+                notification: NotificationDto::SecretUploadReady {
+                    request_id: command.request_id,
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::SecretPassword,
+                },
+            })
+            .unwrap();
+        let sent = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent.len(), 1);
+        let cancel = parse_binary_record(&sent[0], TransferDirection::BrowserToGateway).unwrap();
+        assert_eq!(cancel.header.record_type, BinaryRecordType::Cancel);
+        assert_eq!(cancel.header.kind, TransferKindDto::SecretPassword);
+        assert_eq!(cancel.header.transfer_id, transfer_id);
+        assert_eq!(cancel.header.gateway_epoch, epoch);
+        assert_eq!(cancel.header.record_seq, 0);
+        assert!(cancel.payload().is_empty());
+        drop(sent);
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 0);
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .cancelled_secret_uploads
+                .is_empty()
+        );
+        assert_eq!(fixture.transport.close_calls.get(), 0);
+
+        // A fresh Quick Connect on the new lease can still upload; sequence
+        // continuity proves the sessionless CANCEL committed exactly once.
+        let (_next_local, next_command, next_transfer) =
+            start_quick_connect_password(&fixture, "next-quick-connect-secret");
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch,
+                lease_generation: DecimalU64(4),
+                notification: NotificationDto::SecretUploadReady {
+                    request_id: next_command.request_id,
+                    transfer_id: next_transfer,
+                    kind: TransferKindDto::SecretPassword,
+                },
+            })
+            .unwrap();
+        let sent = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent.len(), 2);
+        let data = parse_binary_record(&sent[1], TransferDirection::BrowserToGateway).unwrap();
+        assert!(matches!(
+            data.header.record_type,
+            BinaryRecordType::Data { .. }
+        ));
+        assert_eq!(data.header.record_seq, 1);
+        assert_eq!(data.payload(), b"next-quick-connect-secret");
+    }
+
+    #[test]
+    fn cancelled_quick_connect_ready_mismatch_fails_closed_without_data() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let (local_id, command, _transfer_id) =
+            start_quick_connect_password(&fixture, "must-not-cross-wire");
+        fixture.app.finish_request(
+            local_id,
+            Err(AppError::TransportUncertain {
+                request_id: local_id,
+            }),
+        );
+        assert_eq!(
+            fixture.app.shared.borrow().cancelled_secret_uploads.len(),
+            1
+        );
+
+        let wrong_transfer: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        assert!(
+            fixture
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: epoch,
+                    lease_generation: DecimalU64(3),
+                    notification: NotificationDto::SecretUploadReady {
+                        request_id: command.request_id,
+                        transfer_id: wrong_transfer,
+                        kind: TransferKindDto::SecretPassword,
+                    },
+                })
+                .is_err()
+        );
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert_eq!(fixture.transport.close_calls.get(), 1);
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 0);
+
+        let unknown = test_application(idempotency_id(), idempotency_id());
+        let unknown_id: CanonicalUuid =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        assert!(
+            unknown
+                .app
+                .receive_notification(NotificationEnvelope {
+                    gateway_epoch: idempotency_id(),
+                    lease_generation: DecimalU64(3),
+                    notification: NotificationDto::SecretUploadReady {
+                        request_id: unknown_id.clone(),
+                        transfer_id: unknown_id,
+                        kind: TransferKindDto::SecretPassword,
+                    },
+                })
+                .is_err()
+        );
+        assert!(unknown.transport.sent_binary.borrow().is_empty());
+        assert_eq!(unknown.transport.close_calls.get(), 1);
+    }
+
+    #[test]
+    fn cancelled_quick_connect_tombstones_are_bounded_expiring_metadata() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            for suffix in 2..(2 + MAX_CANCELLED_SECRET_UPLOADS as u64) {
+                let request_id: CanonicalUuid =
+                    serde_json::from_str(&format!("\"00000000-0000-4000-8000-{suffix:012x}\""))
+                        .unwrap();
+                let transfer_id: CanonicalUuid = serde_json::from_str(&format!(
+                    "\"00000000-0000-4000-8000-{:012x}\"",
+                    suffix + 100
+                ))
+                .unwrap();
+                shared.cancelled_secret_uploads.insert(
+                    request_id.clone(),
+                    CancelledSecretUpload {
+                        request_id,
+                        transfer_id,
+                        gateway_epoch: epoch.clone(),
+                        lease_generation: 3,
+                        socket: fixture.socket,
+                        kind: TransferKindDto::SecretPassword,
+                        purpose: SecretUploadPurpose::QuickConnect,
+                        cancelled_ms: 0,
+                    },
+                );
+            }
+        }
+        fixture
+            .app
+            .expire_secret_uploads(CANCELLED_SECRET_UPLOAD_TTL_MS - 1);
+        assert_eq!(
+            fixture.app.shared.borrow().cancelled_secret_uploads.len(),
+            MAX_CANCELLED_SECRET_UPLOADS
+        );
+        assert!(fixture.app.shared.borrow().quick_connect_uploads_blocked);
+        fixture
+            .app
+            .expire_secret_uploads(CANCELLED_SECRET_UPLOAD_TTL_MS);
+        assert!(
+            fixture
+                .app
+                .shared
+                .borrow()
+                .cancelled_secret_uploads
+                .is_empty()
+        );
+        assert!(!fixture.app.shared.borrow().quick_connect_uploads_blocked);
+    }
+
+    #[test]
+    fn quick_connect_tombstone_overflow_fails_closed_and_blocks_new_uploads() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let (local_id, _command, _transfer_id) =
+            start_quick_connect_password(&fixture, "overflow-secret");
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            for suffix in 2..(2 + MAX_CANCELLED_SECRET_UPLOADS as u64) {
+                let request_id: CanonicalUuid =
+                    serde_json::from_str(&format!("\"00000000-0000-4000-8000-{suffix:012x}\""))
+                        .unwrap();
+                let transfer_id: CanonicalUuid = serde_json::from_str(&format!(
+                    "\"00000000-0000-4000-8000-{:012x}\"",
+                    suffix + 100
+                ))
+                .unwrap();
+                shared.cancelled_secret_uploads.insert(
+                    request_id.clone(),
+                    CancelledSecretUpload {
+                        request_id,
+                        transfer_id,
+                        gateway_epoch: epoch.clone(),
+                        lease_generation: 3,
+                        socket: fixture.socket,
+                        kind: TransferKindDto::SecretPassword,
+                        purpose: SecretUploadPurpose::QuickConnect,
+                        cancelled_ms: 0,
+                    },
+                );
+            }
+        }
+        fixture.app.finish_request(
+            local_id,
+            Err(AppError::TransportUncertain {
+                request_id: local_id,
+            }),
+        );
+        assert!(fixture.app.shared.borrow().quick_connect_uploads_blocked);
+        assert!(fixture.app.shared.borrow().quick_connect_uploads_overflowed);
+        assert_eq!(fixture.transport.close_calls.get(), 1);
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                request_id,
+                result: Err(AppError::ResourceLimit),
+            }) if request_id == local_id
+        ));
+
+        let sent_before = fixture.transport.sent_text.borrow().len();
+        fixture
+            .app
+            .submit(AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect {
+                    target: cm_core::application::QuickConnectSettings::Ssh {
+                        host: "host.example".into(),
+                        port: 22,
+                        username: "user".into(),
+                    },
+                    auth: cm_core::application::QuickConnectAuth::SshPassword(
+                        cm_core::Secret::from_string("blocked-secret".into()),
+                    ),
+                },
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            })
+            .unwrap();
+        assert_eq!(fixture.transport.sent_text.borrow().len(), sent_before);
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                result: Err(AppError::ResourceLimit),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn quick_connect_password_capability_gate_precedes_wire_serialization() {
+        let fixture = test_application(idempotency_id(), idempotency_id());
+        fixture
+            .app
+            .submit(AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect {
+                    target: cm_core::application::QuickConnectSettings::Rdp {
+                        host: "rdp.example".into(),
+                        port: 3389,
+                        username: "user".into(),
+                        domain: None,
+                        width: 1280,
+                        height: 720,
+                        color_depth: 32,
+                    },
+                    auth: cm_core::application::QuickConnectAuth::RdpPassword(
+                        cm_core::Secret::from_string("never-send".into()),
+                    ),
+                },
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            })
+            .unwrap();
+        assert!(fixture.transport.sent_text.borrow().is_empty());
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+        assert!(fixture.app.shared.borrow().secret_uploads.is_empty());
+        assert!(matches!(
+            fixture.app.try_recv(),
+            Some(AppEvent::Completed {
+                result: Err(AppError::CapabilityUnavailable {
+                    capability: cm_core::application::Capability::QuickConnectPassword
+                }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn quick_connect_rdp_mapping_keeps_domain_optional_and_password_out_of_json() {
+        let marker = "rdp-password-marker";
+        let transfer_id = idempotency_id();
+        let mapped = wire_command(
+            AppCommand::OpenSession {
+                target: cm_core::SessionTarget::QuickConnect {
+                    target: cm_core::application::QuickConnectSettings::Rdp {
+                        host: "rdp.example".into(),
+                        port: 3390,
+                        username: "admin".into(),
+                        domain: Some("CORP".into()),
+                        width: 1600,
+                        height: 900,
+                        color_depth: 32,
+                    },
+                    auth: cm_core::application::QuickConnectAuth::RdpPassword(
+                        cm_core::Secret::from_string(marker.into()),
+                    ),
+                },
+                size: cm_core::TerminalSize { cols: 80, rows: 24 },
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(transfer_id.clone()),
+        )
+        .unwrap();
+        let json = serde_json::to_vec(&mapped.command).unwrap();
+        assert!(
+            !json
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        );
+        assert!(matches!(
+            mapped.command,
+            CommandDto::OpenSession {
+                target: cm_web_protocol::SessionTargetDto::QuickConnect {
+                    target: cm_web_protocol::QuickConnectTargetDto::Rdp {
+                        domain: RequiredNullable(Some(ref domain)),
+                        width: 1600,
+                        height: 900,
+                        color_depth: 32,
+                        ..
+                    },
+                    auth: cm_web_protocol::QuickConnectAuthDto::RdpPassword { transfer_id: ref id },
+                },
+                ..
+            } if domain == "CORP" && id == &transfer_id
+        ));
+        assert_eq!(mapped.secret_upload.unwrap().expose(), marker.as_bytes());
     }
 
     #[test]

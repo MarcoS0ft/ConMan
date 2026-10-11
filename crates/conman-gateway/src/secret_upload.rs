@@ -8,7 +8,7 @@ use std::fmt;
 
 use tokio::time::Instant;
 
-use crate::application_bridge::MutationReservation;
+use crate::application_bridge::{MutationReservation, RequestOwnerKey};
 use cm_web_protocol::{
     CanonicalUuid, CommandDto, CommandEnvelope, CredentialKindDto, InlineSecretIntentDto,
     SecretChangeDto, TransferConsumer, TransferDirection, TransferKindDto, TransferPermit,
@@ -18,6 +18,77 @@ use cm_web_protocol::{
 // matching the browser contract, this keeps expiry/socket teardown from
 // stranding unrelated uploads on the same socket.
 pub(crate) const MAX_PENDING_PER_SOCKET: usize = 1;
+
+/// Private, socket-local handle for a Quick Connect reservation retained by
+/// the BridgeOwner. It reveals no service session identifier or allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct QuickConnectReservationId(u64);
+
+impl QuickConnectReservationId {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for QuickConnectReservationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QuickConnectReservationId([OPAQUE])")
+    }
+}
+
+pub(crate) struct PendingQuickConnectUpload {
+    pub(crate) envelope: CommandEnvelope,
+    pub(crate) transfer_id: CanonicalUuid,
+    pub(crate) consumer: TransferConsumer,
+    pub(crate) lease_generation: u64,
+    pub(crate) expires_at: Instant,
+    pub(crate) reservation_id: QuickConnectReservationId,
+    pub(crate) owner_key: RequestOwnerKey,
+}
+
+impl fmt::Debug for PendingQuickConnectUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingQuickConnectUpload([target, request and password redacted])")
+    }
+}
+
+impl PendingQuickConnectUpload {
+    pub(crate) fn new(
+        envelope: CommandEnvelope,
+        transfer_id: CanonicalUuid,
+        consumer: TransferConsumer,
+        lease_generation: u64,
+        now: Instant,
+        reservation_id: QuickConnectReservationId,
+        owner_key: RequestOwnerKey,
+    ) -> Self {
+        Self {
+            envelope,
+            transfer_id,
+            consumer,
+            lease_generation,
+            expires_at: now + std::time::Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+            reservation_id,
+            owner_key,
+        }
+    }
+
+    pub(crate) fn permit(&self) -> TransferPermit {
+        TransferPermit {
+            transfer_id: self.transfer_id.clone(),
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: self.consumer,
+            request_id: Some(self.envelope.request_id.clone()),
+            lease_generation: self.lease_generation,
+            session: None,
+        }
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
 
 pub(crate) fn can_admit_pending(current: usize) -> bool {
     current < MAX_PENDING_PER_SOCKET
@@ -107,6 +178,20 @@ pub(crate) fn is_inline_password_upload(envelope: &CommandEnvelope) -> bool {
                 secret_intent: InlineSecretIntentDto::Replace { .. },
                 ..
             }
+        }
+    )
+}
+
+pub(crate) fn is_quick_connect_password_upload(envelope: &CommandEnvelope) -> bool {
+    matches!(
+        &envelope.command,
+        CommandDto::OpenSession {
+            target: cm_web_protocol::SessionTargetDto::QuickConnect {
+                auth: cm_web_protocol::QuickConnectAuthDto::SshPassword { .. }
+                    | cm_web_protocol::QuickConnectAuthDto::RdpPassword { .. },
+                ..
+            },
+            ..
         }
     )
 }

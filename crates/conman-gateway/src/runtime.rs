@@ -57,8 +57,9 @@ impl NativeCommandBackend for BoxedBackend {
         request_id: RequestId,
         session: Option<NativeSessionAllocation>,
         command: AppCommand,
+        context: cm_app_service::OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError> {
-        self.0.execute(request_id, session, command)
+        self.0.execute(request_id, session, command, context)
     }
 
     fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
@@ -819,6 +820,7 @@ mod backend_adapter_tests {
             _request_id: cm_core::application::RequestId,
             session: Option<NativeSessionAllocation>,
             _command: cm_core::application::AppCommand,
+            _context: cm_app_service::OpenSessionExecutionContext,
         ) -> Result<cm_core::application::AppResult, cm_core::application::AppError> {
             *self
                 .executed_session
@@ -919,6 +921,7 @@ mod backend_adapter_tests {
                     target: SessionTarget::GatewayTerminal,
                     size: TerminalSize { cols: 80, rows: 24 },
                 },
+                cm_app_service::OpenSessionExecutionContext::default(),
             ),
             Err(cm_core::application::AppError::ResourceLimit)
         );

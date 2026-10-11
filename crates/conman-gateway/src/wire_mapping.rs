@@ -10,8 +10,8 @@ use cm_core::application::{
     AppCommand, AppError, AppField, AppResult, ApplicationControl, ApplicationSessionStatus,
     BundledFont, Capability, ChallengeId, ChallengeKind, ChallengeResponse, CredentialSecretIntent,
     GatewayPreferences, InlineSecretIntent, LocalSettingsIntent, MutationOutcome, MutationResult,
-    SecretChange, SecretRefId, SessionTarget, UnknownOutcomeReason, WorkspaceDto,
-    WorkspaceMutation, WorkspaceRevision,
+    QuickConnectAuth, QuickConnectSettings, SecretChange, SecretRefId, SessionTarget,
+    UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
@@ -20,7 +20,7 @@ use cm_core::{
     KeyEvent as CoreKeyEvent, KeyModifiers as CoreKeyModifiers, LocalSettings,
     MAX_WORKSPACE_RECOVERY_REFS, MouseAction as CoreMouseAction, MouseButton as CoreMouseButton,
     MouseEvent as CoreMouseEvent, RdpInputEvent as CoreRdpInputEvent,
-    RdpMouseButton as CoreRdpMouseButton, RdpSettings, SessionInput as CoreSessionInput,
+    RdpMouseButton as CoreRdpMouseButton, RdpSettings, Secret, SessionInput as CoreSessionInput,
     SshAuthMethod, SshSettings, TelnetSettings, TerminalSize, TerminalTheme, ThemeMode,
 };
 use cm_web_protocol::{
@@ -30,9 +30,10 @@ use cm_web_protocol::{
     CredentialRefDto, CredentialSecretIntentDto, CredentialSourceDto, DecimalI64, DecimalU64,
     DensityDto, ErrorDetailsDto, ErrorDto, GatewayPreferencesDto, GroupDto, InlineCredentialDto,
     InlineSecretIntentDto, LocalSettingsDto, MutationOutcomeDto, MutationResultDto, ProtocolError,
-    RequiredNullable, ResultDto, SecretChangeDto, SecretOwnerDto, SecretPurposeDto,
-    SshAuthMethodDto, SshSettingsDto, TerminalThemeDto, ThemeModeDto, WireErrorCode,
-    WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload, validate_command_authority,
+    QuickConnectAuthDto, QuickConnectTargetDto, RequiredNullable, ResultDto, SecretChangeDto,
+    SecretOwnerDto, SecretPurposeDto, SshAuthMethodDto, SshSettingsDto, TerminalThemeDto,
+    ThemeModeDto, WireErrorCode, WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload,
+    validate_command_authority,
 };
 use uuid::Uuid;
 
@@ -60,6 +61,125 @@ pub(crate) struct MappedCommand {
     pub socket_instance: u64,
     pub auth_session_id: Uuid,
     pub query_outcome_not_retained: bool,
+}
+
+pub(crate) struct QuickConnectUploadRequest {
+    pub target: QuickConnectSettings,
+    pub transfer_id: CanonicalUuid,
+    pub consumer: cm_web_protocol::TransferConsumer,
+}
+
+impl std::fmt::Debug for QuickConnectUploadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QuickConnectUploadRequest([target and transfer redacted])")
+    }
+}
+
+/// Validate and extract only the closed target and transfer purpose needed to
+/// reserve the real service slot before announcing SecretUploadReady.
+pub(crate) fn quick_connect_upload_request(
+    envelope: &CommandEnvelope,
+    context: &CommandContext,
+) -> Result<QuickConnectUploadRequest, MappingError> {
+    envelope.validate().map_err(MappingError::Protocol)?;
+    validate_command_authority(
+        envelope,
+        &context.expected_epoch,
+        context.current_lease_generation,
+        context.control_state == ControlStateDto::ControlledByThisBrowser,
+    )
+    .map_err(MappingError::Protocol)?;
+    let (target, auth) = match &envelope.command {
+        CommandDto::OpenSession {
+            target: cm_web_protocol::SessionTargetDto::QuickConnect { target, auth },
+            ..
+        } => (target, auth),
+        _ => return Err(MappingError::Protocol(ProtocolError::InvalidRequest)),
+    };
+    let (target, transfer_id, consumer) = match (target, auth) {
+        (
+            QuickConnectTargetDto::Ssh {
+                host,
+                port,
+                username,
+            },
+            QuickConnectAuthDto::SshPassword { transfer_id },
+        ) => (
+            QuickConnectSettings::Ssh {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+            },
+            transfer_id.clone(),
+            cm_web_protocol::TransferConsumer::QuickConnectSshPassword,
+        ),
+        (
+            QuickConnectTargetDto::Rdp {
+                host,
+                port,
+                username,
+                domain,
+                width,
+                height,
+                color_depth,
+            },
+            QuickConnectAuthDto::RdpPassword { transfer_id },
+        ) => (
+            QuickConnectSettings::Rdp {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                domain: domain.0.clone(),
+                width: *width,
+                height: *height,
+                color_depth: *color_depth,
+            },
+            transfer_id.clone(),
+            cm_web_protocol::TransferConsumer::QuickConnectRdpPassword,
+        ),
+        _ => return Err(MappingError::Protocol(ProtocolError::InvalidRequest)),
+    };
+    Ok(QuickConnectUploadRequest {
+        target,
+        transfer_id,
+        consumer,
+    })
+}
+
+/// Construct the secret-bearing C1 command only after the exact WIRE2 upload
+/// has been checked against its one-shot permit.
+pub(crate) fn map_quick_connect_command(
+    envelope: CommandEnvelope,
+    context: CommandContext,
+    password: Secret,
+) -> Result<MappedCommand, MappingError> {
+    let request = quick_connect_upload_request(&envelope, &context)?;
+    let auth = match request.consumer {
+        cm_web_protocol::TransferConsumer::QuickConnectSshPassword => {
+            QuickConnectAuth::SshPassword(password)
+        }
+        cm_web_protocol::TransferConsumer::QuickConnectRdpPassword => {
+            QuickConnectAuth::RdpPassword(password)
+        }
+        _ => return Err(MappingError::InternalContract),
+    };
+    let (rows, cols) = match &envelope.command {
+        CommandDto::OpenSession { size, .. } => (size.rows, size.cols),
+        _ => return Err(MappingError::Protocol(ProtocolError::InvalidRequest)),
+    };
+    Ok(MappedCommand {
+        envelope,
+        command: AppCommand::OpenSession {
+            target: SessionTarget::QuickConnect {
+                target: request.target,
+                auth,
+            },
+            size: TerminalSize { rows, cols },
+        },
+        socket_instance: context.socket_instance,
+        auth_session_id: context.auth_session_id,
+        query_outcome_not_retained: false,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1579,6 +1699,7 @@ fn map_app_field(value: AppField) -> AppFieldDto {
 fn map_capability(value: Capability) -> CapabilityDto {
     match value {
         Capability::Ssh => CapabilityDto::Ssh,
+        Capability::QuickConnectPassword => CapabilityDto::QuickConnectPassword,
         Capability::Telnet => CapabilityDto::Telnet,
         Capability::Rdp => CapabilityDto::Rdp,
         Capability::GatewayTerminal => CapabilityDto::GatewayTerminal,
@@ -1762,6 +1883,76 @@ mod tests {
             idempotency_id: RequiredNullable(Some(uuid(3))),
             command,
         }
+    }
+
+    #[test]
+    fn quick_connect_password_maps_only_after_closed_target_validation() {
+        let transfer_id = uuid(44);
+        let command = CommandDto::OpenSession {
+            target: SessionTargetDto::QuickConnect {
+                target: QuickConnectTargetDto::Ssh {
+                    host: "ssh.example.test".to_owned(),
+                    port: 2222,
+                    username: "alice".to_owned(),
+                },
+                auth: QuickConnectAuthDto::SshPassword {
+                    transfer_id: transfer_id.clone(),
+                },
+            },
+            size: cm_web_protocol::TerminalSizeDto { rows: 24, cols: 80 },
+        };
+        let mut wire = envelope(command);
+        wire.expected_revision = RequiredNullable(None);
+        wire.idempotency_id = RequiredNullable(None);
+        let request =
+            quick_connect_upload_request(&wire, &context(ControlStateDto::ControlledByThisBrowser))
+                .expect("closed SSH password target is accepted");
+        assert_eq!(request.transfer_id, transfer_id);
+        assert_eq!(
+            request.consumer,
+            cm_web_protocol::TransferConsumer::QuickConnectSshPassword
+        );
+
+        let mapped = map_quick_connect_command(
+            wire.clone(),
+            context(ControlStateDto::ControlledByThisBrowser),
+            Secret::from_string("hidden-password".to_owned()),
+        )
+        .expect("validated payload maps into the typed open command");
+        let AppCommand::OpenSession {
+            target: SessionTarget::QuickConnect { target, auth },
+            size,
+        } = &mapped.command
+        else {
+            panic!("expected a Quick Connect open command");
+        };
+        assert_eq!(target, &request.target);
+        assert_eq!((size.cols, size.rows), (80, 24));
+        let QuickConnectAuth::SshPassword(password) = auth else {
+            panic!("expected SSH password authentication");
+        };
+        assert_eq!(password.expose(), b"hidden-password");
+        assert!(!format!("{:?}", mapped.command).contains("hidden-password"));
+
+        let rejected =
+            quick_connect_upload_request(&wire, &context(ControlStateDto::ReadOnlyOtherBrowser));
+        assert!(matches!(rejected, Err(MappingError::Protocol(_))));
+
+        let CommandDto::OpenSession {
+            target: SessionTargetDto::QuickConnect { auth, .. },
+            ..
+        } = &mut wire.command
+        else {
+            unreachable!();
+        };
+        *auth = QuickConnectAuthDto::RdpPassword {
+            transfer_id: transfer_id.clone(),
+        };
+        assert!(quick_connect_upload_request(
+            &wire,
+            &context(ControlStateDto::ControlledByThisBrowser),
+        )
+        .is_err());
     }
 
     #[test]

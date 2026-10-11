@@ -2043,6 +2043,11 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-args: "";
     in-out property <string> qc-local-cwd: "";
     in property <bool> local-terminal-available: true;
+    // Set by the browser adapter from the active gateway bootstrap and
+    // Quick Connect request state. Native composition keeps the old form.
+    in property <bool> qc-browser-password-only: false;
+    in property <bool> qc-connect-enabled: true;
+    in property <bool> qc-password-connect-available: true;
     callback qc-connect();
 
     // ── Host-key dialog ────────────────────────────────────────
@@ -3780,7 +3785,11 @@ export component AppWindow inherits Window {
     // ── Quick-connect modal ───────────────────────────────────────────────
     Modal {
         open: root.quick-connect-open;
-        dismissed => { root.quick-connect-open = false; }
+        dismissed => {
+            root.qc-secret = "";
+            root.qc-passphrase = "";
+            root.quick-connect-open = false;
+        }
         quick-connect-dialog := QuickConnectForm {
             available-width: root.resolved-window-width * 1px;
             kind <=> root.qc-kind;
@@ -3796,12 +3805,22 @@ export component AppWindow inherits Window {
             local-args <=> root.qc-local-args;
             local-cwd <=> root.qc-local-cwd;
             local-terminal-available: root.local-terminal-available;
+            browser-password-only: root.qc-browser-password-only;
+            connect-enabled: root.qc-connect-enabled
+                && (!root.qc-browser-password-only
+                    || (root.qc-kind == 3
+                        ? root.local-terminal-available
+                        : root.qc-password-connect-available));
             connect => {
                 if root.qc-kind != 3 || root.local-terminal-available {
                     root.qc-connect();
                 }
             }
-            cancel  => { root.quick-connect-open = false; }
+            cancel  => {
+                root.qc-secret = "";
+                root.qc-passphrase = "";
+                root.quick-connect-open = false;
+            }
         }
     }
 

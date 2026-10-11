@@ -12,9 +12,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use crate::auth::AuthSessionId;
+use crate::secret_upload::QuickConnectReservationId;
 use crate::session_registry::{SessionOwner, SessionRegistry};
 use crate::streaming::{
     rdp::{
@@ -26,11 +28,14 @@ use crate::streaming::{
 use cm_app_service::{NativeApplicationService, PumpReport};
 use cm_core::application::{
     AppCommand, AppError, AppNotification, AppResult, ApplicationDeliveryEvent,
-    ApplicationDeliverySource, ApplicationSessionStatus, NotificationDelivery, RequestId,
-    ResultClass, SessionId, SubmitError,
+    ApplicationDeliverySource, ApplicationSessionStatus, NotificationDelivery,
+    OpenSessionAdmissionError, OpenSessionCancelReason, OpenSessionDispatchAuthority,
+    OpenSessionDispatchState, OpenSessionDispatchTicket, OpenSessionReservation,
+    OpenSessionRevocationHandle, QuickConnectSettings, RequestId, ResultClass, SessionId,
+    SessionRetirement, SubmitError,
 };
 use cm_core::{StagingReservation, StreamStagingBudget};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use uuid::Uuid;
 
 const IDEMPOTENCY_CAPACITY: usize = 1024;
@@ -212,6 +217,7 @@ impl MutationReservation {
             rdp_resync: None,
             local_completion: None,
             closing_wire_session_id: None,
+            quick_connect: None,
             reply,
         };
         match self.bridge.ingress.try_send(request) {
@@ -273,6 +279,10 @@ const SYNTHETIC_NOTIFICATION_BYTES: usize = 128;
 const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
 const MAX_CANCELLED_PREOPEN_SESSIONS: usize = REQUEST_CREDITS;
 const MAX_RDP_STREAM_SESSIONS: usize = 8;
+const MAX_QUICK_CONNECT_RESERVATIONS: usize = 8;
+// A retirement may remain queued after its service slot is freed, while a
+// replacement allocation occupies that slot. Hold both bounded populations.
+const MAX_PENDING_GATE_RETIREMENTS: usize = cm_app_service::MAX_SERVICE_SESSIONS * 2;
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
@@ -403,23 +413,60 @@ pub(crate) enum Rejection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchFailure {
     Unauthorized,
+    Capacity,
     NotController,
     StaleSession,
     Disconnected,
 }
 
+pub(crate) type QuickConnectGateRegistration = Box<dyn Send>;
+type DispatchValidator = dyn Fn() -> Result<(), DispatchFailure> + Send + Sync;
+type QuickConnectGateRegistrar = dyn Fn(OpenSessionRevocationHandle) -> Result<QuickConnectGateRegistration, DispatchFailure>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
-pub(crate) struct DispatchGuard(Arc<dyn Fn() -> Result<(), DispatchFailure> + Send + Sync>);
+pub(crate) struct DispatchGuard {
+    validate: Arc<DispatchValidator>,
+    register_gate: Option<Arc<QuickConnectGateRegistrar>>,
+}
 
 impl DispatchGuard {
     pub(crate) fn new(
         check: impl Fn() -> Result<(), DispatchFailure> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(check))
+        Self {
+            validate: Arc::new(check),
+            register_gate: None,
+        }
+    }
+
+    pub(crate) fn with_quick_connect_registration(
+        check: impl Fn() -> Result<(), DispatchFailure> + Send + Sync + 'static,
+        register: impl Fn(
+            OpenSessionRevocationHandle,
+        ) -> Result<QuickConnectGateRegistration, DispatchFailure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            validate: Arc::new(check),
+            register_gate: Some(Arc::new(register)),
+        }
     }
 
     fn validate(&self) -> Result<(), DispatchFailure> {
-        (self.0)()
+        (self.validate)()
+    }
+
+    fn register_quick_connect_gate(
+        &self,
+        handle: OpenSessionRevocationHandle,
+    ) -> Result<QuickConnectGateRegistration, DispatchFailure> {
+        self.register_gate
+            .as_ref()
+            .ok_or(DispatchFailure::Unauthorized)?(handle)
     }
 }
 
@@ -542,7 +589,53 @@ struct BridgeRequest {
     rdp_resync: Option<OwnerRdpResync>,
     local_completion: Option<OwnerLocalCompletion>,
     closing_wire_session_id: Option<cm_web_protocol::CanonicalUuid>,
+    quick_connect: Option<QuickConnectRequestId>,
     reply: mpsc::Sender<BridgeResponse>,
+}
+
+#[derive(Clone)]
+struct QuickConnectRequestId {
+    reservation_id: QuickConnectReservationId,
+    transfer_id: cm_web_protocol::CanonicalUuid,
+}
+
+enum QuickConnectControl {
+    Reserve {
+        key: RequestOwnerKey,
+        target: QuickConnectSettings,
+        transfer_id: cm_web_protocol::CanonicalUuid,
+        dispatch_guard: DispatchGuard,
+        reply: oneshot::Sender<Result<QuickConnectReservationId, QuickConnectAdmissionError>>,
+    },
+    CancelReserved {
+        key: RequestOwnerKey,
+        reservation_id: QuickConnectReservationId,
+        reply: oneshot::Sender<Result<(), OpenSessionAdmissionError>>,
+    },
+    RevokeOwner {
+        owner: SessionOwner,
+        reason: OpenSessionCancelReason,
+        reply: oneshot::Sender<()>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickConnectAdmissionError {
+    Service(OpenSessionAdmissionError),
+    Dispatch(DispatchFailure),
+    Capacity,
+    ServiceStopping,
+}
+
+struct ReservedQuickConnect {
+    key: RequestOwnerKey,
+    service_reservation: OpenSessionReservation,
+    target: QuickConnectSettings,
+    transfer_id: cm_web_protocol::CanonicalUuid,
+    dispatch_guard: DispatchGuard,
+    dispatch_authority: OpenSessionDispatchAuthority,
+    gate_registration: QuickConnectGateRegistration,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -552,9 +645,12 @@ struct AdmissionOptions {
     rdp_resync: Option<OwnerRdpResync>,
     local_completion: Option<OwnerLocalCompletion>,
     closing_wire_session_id: Option<cm_web_protocol::CanonicalUuid>,
+    quick_connect: Option<QuickConnectRequestId>,
 }
 
-pub(crate) struct OwnerControlClaim(Box<dyn FnOnce() -> Result<(), DispatchFailure> + Send>);
+type OwnerControlClaimCallback = dyn FnOnce(&mut dyn FnMut()) -> Result<(), DispatchFailure> + Send;
+
+pub(crate) struct OwnerControlClaim(Box<OwnerControlClaimCallback>);
 
 pub(crate) struct OwnerLocalCompletion(
     Box<dyn FnOnce() -> Result<AppResult, DispatchFailure> + Send>,
@@ -572,7 +668,7 @@ pub(crate) struct OwnerRdpResync(Box<dyn FnOnce() -> OwnerRdpResyncResult + Send
 
 impl OwnerControlClaim {
     pub(crate) fn new(
-        claim: impl FnOnce() -> Result<(), DispatchFailure> + Send + 'static,
+        claim: impl FnOnce(&mut dyn FnMut()) -> Result<(), DispatchFailure> + Send + 'static,
     ) -> Self {
         Self(Box::new(claim))
     }
@@ -605,6 +701,7 @@ pub(crate) struct BridgeSender {
     epoch: u64,
     issuer: u64,
     ingress: mpsc::Sender<BridgeRequest>,
+    quick_connect_controls: mpsc::Sender<QuickConnectControl>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
     wake: Arc<Notify>,
     credits: Arc<CreditPool>,
@@ -961,6 +1058,109 @@ impl BridgeSender {
         )
     }
 
+    pub(crate) async fn reserve_quick_connect(
+        &self,
+        key: RequestOwnerKey,
+        target: QuickConnectSettings,
+        transfer_id: cm_web_protocol::CanonicalUuid,
+        dispatch_guard: DispatchGuard,
+    ) -> Result<QuickConnectReservationId, QuickConnectAdmissionError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(QuickConnectAdmissionError::ServiceStopping);
+        }
+        let (reply, response) = oneshot::channel();
+        self.quick_connect_controls
+            .try_send(QuickConnectControl::Reserve {
+                key,
+                target,
+                transfer_id,
+                dispatch_guard,
+                reply,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => QuickConnectAdmissionError::Capacity,
+                mpsc::error::TrySendError::Closed(_) => QuickConnectAdmissionError::ServiceStopping,
+            })?;
+        self.wake.notify_one();
+        response
+            .await
+            .unwrap_or(Err(QuickConnectAdmissionError::ServiceStopping))
+    }
+
+    pub(crate) async fn cancel_reserved_quick_connect(
+        &self,
+        key: RequestOwnerKey,
+        reservation_id: QuickConnectReservationId,
+    ) -> Result<(), OpenSessionAdmissionError> {
+        let (reply, response) = oneshot::channel();
+        self.quick_connect_controls
+            .send(QuickConnectControl::CancelReserved {
+                key,
+                reservation_id,
+                reply,
+            })
+            .await
+            .map_err(|_| OpenSessionAdmissionError::ServiceStopping)?;
+        self.wake.notify_one();
+        response
+            .await
+            .unwrap_or(Err(OpenSessionAdmissionError::ServiceStopping))
+    }
+
+    /// Revoke all pre-handoff gates for this exact authenticated socket before
+    /// its lease owner is dropped or advanced.
+    pub(crate) async fn revoke_quick_connect_owner(
+        &self,
+        owner: SessionOwner,
+        reason: OpenSessionCancelReason,
+    ) -> Result<(), OpenSessionAdmissionError> {
+        let (reply, response) = oneshot::channel();
+        self.quick_connect_controls
+            .send(QuickConnectControl::RevokeOwner {
+                owner,
+                reason,
+                reply,
+            })
+            .await
+            .map_err(|_| OpenSessionAdmissionError::ServiceStopping)?;
+        self.wake.notify_one();
+        response
+            .await
+            .map_err(|_| OpenSessionAdmissionError::ServiceStopping)
+    }
+
+    pub(crate) fn try_admit_reserved_quick_connect(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        dispatch_guard: DispatchGuard,
+        reservation_id: QuickConnectReservationId,
+        transfer_id: cm_web_protocol::CanonicalUuid,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        if !matches!(
+            &command,
+            AppCommand::OpenSession {
+                target: cm_core::application::SessionTarget::QuickConnect { .. },
+                ..
+            }
+        ) {
+            return Err(AdmissionError::WrongRequestKind);
+        }
+        self.try_admit_inner(
+            key,
+            command,
+            None,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                quick_connect: Some(QuickConnectRequestId {
+                    reservation_id,
+                    transfer_id,
+                }),
+                ..AdmissionOptions::default()
+            },
+        )
+    }
+
     pub(crate) fn try_admit_local_completion(
         &self,
         key: RequestOwnerKey,
@@ -1215,6 +1415,7 @@ impl BridgeSender {
             rdp_resync,
             local_completion,
             closing_wire_session_id,
+            quick_connect,
         } = options;
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
@@ -1264,6 +1465,7 @@ impl BridgeSender {
             rdp_resync,
             local_completion,
             closing_wire_session_id,
+            quick_connect,
             reply,
         };
 
@@ -1619,10 +1821,30 @@ struct PendingRequest {
     state: PendingState,
     session: Option<(SessionId, u64)>,
     closing_session: Option<(SessionId, u64, cm_web_protocol::CanonicalUuid)>,
+    quick_connect_ticket: Option<OpenSessionTicket>,
     _credit: RequestCredit,
     _result_reservation: ByteReservation,
     _frame_reservation: SlotReservation,
     reply: mpsc::Sender<BridgeResponse>,
+}
+
+struct OpenSessionTicket {
+    ticket: OpenSessionDispatchTicket,
+    cancellation: Option<OpenSessionCancelReason>,
+    gate_registration: Option<QuickConnectGateRegistration>,
+}
+
+struct QuickConnectSession {
+    owner: SessionOwner,
+    session_id: SessionId,
+    generation: u64,
+    _gate_registration: QuickConnectGateRegistration,
+}
+
+struct PendingGateRetirement {
+    ticket: OpenSessionDispatchTicket,
+    _gate_registration: QuickConnectGateRegistration,
+    exact_session: Option<(SessionId, u64)>,
 }
 
 struct LocalControlPending {
@@ -1659,6 +1881,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     issuer: u64,
     delivery_source: A,
     ingress: mpsc::Receiver<BridgeRequest>,
+    quick_connect_controls: mpsc::Receiver<QuickConnectControl>,
     receipts: mpsc::Receiver<BoundWriterReceipt>,
     receipt_sender: mpsc::Sender<BoundWriterReceipt>,
     wake: Arc<Notify>,
@@ -1675,6 +1898,11 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     cancelled_preopen_sessions: [Option<(SessionId, u64)>; MAX_CANCELLED_PREOPEN_SESSIONS],
     cancelled_preopen_overflow: bool,
     pending: HashMap<RequestOwnerKey, PendingRequest>,
+    quick_connect_reservations: HashMap<QuickConnectReservationId, ReservedQuickConnect>,
+    quick_connect_sessions:
+        [Option<QuickConnectSession>; crate::session_registry::MAX_LIVE_SESSION_BINDINGS],
+    pending_gate_retirements: [Option<PendingGateRetirement>; MAX_PENDING_GATE_RETIREMENTS],
+    overflow_gate_retirement: Option<PendingGateRetirement>,
     local_control_pending: HashMap<RequestOwnerKey, LocalControlPending>,
     by_request_id: HashMap<RequestId, RequestOwnerKey>,
     _local: PhantomData<Rc<()>>,
@@ -2226,6 +2454,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
     let frame_pool = SlotPool::new(GATEWAY_FRAME_SLOTS * FRAME_SLOT_BYTES);
     let closed = Arc::new(AtomicBool::new(false));
     let (ingress_tx, ingress_rx) = mpsc::channel(REQUEST_CREDITS);
+    let (quick_connect_tx, quick_connect_rx) = mpsc::channel(REQUEST_CREDITS);
     let (receipt_tx, receipt_rx) = mpsc::channel(REQUEST_CREDITS);
     let wake = Arc::new(Notify::new());
     let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
@@ -2241,6 +2470,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             epoch: gateway_epoch,
             issuer,
             ingress: ingress_tx,
+            quick_connect_controls: quick_connect_tx,
             receipt_sender: receipt_tx.clone(),
             wake: Arc::clone(&wake),
             credits: Arc::clone(&credits),
@@ -2259,6 +2489,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             issuer,
             delivery_source,
             ingress: ingress_rx,
+            quick_connect_controls: quick_connect_rx,
             receipts: receipt_rx,
             receipt_sender: receipt_tx,
             wake,
@@ -2275,6 +2506,10 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             cancelled_preopen_sessions: [None; MAX_CANCELLED_PREOPEN_SESSIONS],
             cancelled_preopen_overflow: false,
             pending: HashMap::with_capacity(REQUEST_CREDITS),
+            quick_connect_reservations: HashMap::with_capacity(MAX_QUICK_CONNECT_RESERVATIONS),
+            quick_connect_sessions: std::array::from_fn(|_| None),
+            pending_gate_retirements: std::array::from_fn(|_| None),
+            overflow_gate_retirement: None,
             local_control_pending: HashMap::with_capacity(REQUEST_CREDITS),
             by_request_id: HashMap::with_capacity(REQUEST_CREDITS),
             _local: PhantomData,
@@ -2305,15 +2540,439 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
 
     fn stop_ingress(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.revoke_all_quick_connects(OpenSessionCancelReason::EpochChanged);
         self.ingress.close();
         while let Ok(request) = self.ingress.try_recv() {
+            if let Some(quick_connect) = request.quick_connect.as_ref() {
+                let _ =
+                    self.cancel_reserved_quick_connect(quick_connect.reservation_id, request.key);
+            }
             request.delivery_live.store(false, Ordering::Release);
             let _ = request
                 .reply
                 .try_send(BridgeResponse::Rejected(Rejection::Submit(
                     SubmitError::Closed,
                 )));
-            drop(request);
+        }
+    }
+
+    fn process_quick_connect_control(&mut self, control: QuickConnectControl) {
+        match control {
+            QuickConnectControl::Reserve {
+                key,
+                target,
+                transfer_id,
+                dispatch_guard,
+                reply,
+            } => {
+                let result = if self.closed.load(Ordering::Acquire) {
+                    Err(QuickConnectAdmissionError::ServiceStopping)
+                } else if key.epoch() != self.epoch {
+                    Err(QuickConnectAdmissionError::Dispatch(
+                        DispatchFailure::StaleSession,
+                    ))
+                } else if !matches!(key, RequestOwnerKey::Wire { .. })
+                    || self.quick_connect_reservations.len() >= MAX_QUICK_CONNECT_RESERVATIONS
+                {
+                    Err(QuickConnectAdmissionError::Capacity)
+                } else if let Err(failure) = dispatch_guard.validate() {
+                    Err(QuickConnectAdmissionError::Dispatch(failure))
+                } else {
+                    let dispatch_authority = OpenSessionDispatchAuthority::new();
+                    match dispatch_guard
+                        .register_quick_connect_gate(dispatch_authority.revocation_handle())
+                    {
+                        Err(failure) => Err(QuickConnectAdmissionError::Dispatch(failure)),
+                        Ok(gate_registration) => {
+                            let reservation = self.delivery_source.reserve_open_session(
+                                target.clone(),
+                                std::time::Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+                            );
+                            match reservation {
+                                Ok(service_reservation) => match next_binding() {
+                                    Some(value) => {
+                                        let id = QuickConnectReservationId::new(value);
+                                        let previous = self.quick_connect_reservations.insert(
+                                            id,
+                                            ReservedQuickConnect {
+                                                key,
+                                                service_reservation,
+                                                target,
+                                                transfer_id,
+                                                dispatch_guard,
+                                                dispatch_authority,
+                                                gate_registration,
+                                                expires_at: Instant::now()
+                                                    + std::time::Duration::from_millis(
+                                                        cm_web_protocol::PERMIT_TTL_MS,
+                                                    ),
+                                            },
+                                        );
+                                        debug_assert!(previous.is_none());
+                                        Ok(id)
+                                    }
+                                    None => {
+                                        let _ = self
+                                            .delivery_source
+                                            .cancel_reserved_open_session(service_reservation);
+                                        Err(QuickConnectAdmissionError::Capacity)
+                                    }
+                                },
+                                Err(error) => Err(QuickConnectAdmissionError::Service(error)),
+                            }
+                        }
+                    }
+                };
+                if let Err(result) = reply.send(result)
+                    && let Ok(reservation_id) = result
+                    && let Some(reservation) =
+                        self.quick_connect_reservations.remove(&reservation_id)
+                {
+                    let _ = self
+                        .delivery_source
+                        .cancel_reserved_open_session(reservation.service_reservation);
+                }
+            }
+            QuickConnectControl::CancelReserved {
+                key,
+                reservation_id,
+                reply,
+            } => {
+                let result = self.cancel_reserved_quick_connect(reservation_id, key);
+                let _ = reply.send(result);
+            }
+            QuickConnectControl::RevokeOwner {
+                owner,
+                reason,
+                reply,
+            } => {
+                self.revoke_quick_connect_owner(owner, reason);
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    fn cancel_reserved_quick_connect(
+        &mut self,
+        reservation_id: QuickConnectReservationId,
+        key: RequestOwnerKey,
+    ) -> Result<(), OpenSessionAdmissionError> {
+        if self
+            .quick_connect_reservations
+            .get(&reservation_id)
+            .is_none_or(|reservation| reservation.key != key)
+        {
+            return Err(OpenSessionAdmissionError::StaleReservation);
+        }
+        let reservation = self
+            .quick_connect_reservations
+            .remove(&reservation_id)
+            .expect("reservation was checked above");
+        self.delivery_source
+            .cancel_reserved_open_session(reservation.service_reservation)
+    }
+
+    fn expire_quick_connect_reservations(&mut self, now: Instant) {
+        let mut expired = [None; MAX_QUICK_CONNECT_RESERVATIONS];
+        let mut expired_len = 0;
+        for (id, reservation) in &self.quick_connect_reservations {
+            if reservation.expires_at <= now && expired_len < expired.len() {
+                expired[expired_len] = Some(*id);
+                expired_len += 1;
+            }
+        }
+        for id in expired.into_iter().flatten() {
+            if let Some(reservation) = self.quick_connect_reservations.remove(&id) {
+                let _ = self
+                    .delivery_source
+                    .cancel_reserved_open_session(reservation.service_reservation);
+            }
+        }
+    }
+
+    fn revoke_quick_connect_owner(&mut self, owner: SessionOwner, reason: OpenSessionCancelReason) {
+        let mut reserved = [None; MAX_QUICK_CONNECT_RESERVATIONS];
+        let mut reserved_len = 0;
+        for (id, value) in &self.quick_connect_reservations {
+            if value.key.session_owner() == Some(owner) && reserved_len < reserved.len() {
+                reserved[reserved_len] = Some(*id);
+                reserved_len += 1;
+            }
+        }
+        for id in reserved.into_iter().flatten() {
+            if let Some(value) = self.quick_connect_reservations.remove(&id) {
+                let _ = self
+                    .delivery_source
+                    .cancel_reserved_open_session(value.service_reservation);
+            }
+        }
+        for pending in self.pending.values_mut() {
+            if pending.key.session_owner() == Some(owner)
+                && let Some(open) = pending.quick_connect_ticket.as_mut()
+            {
+                let _ = self
+                    .delivery_source
+                    .cancel_queued_open_session(&open.ticket, reason);
+                open.cancellation = Some(reason);
+            }
+        }
+        // Only the bounded Quick Connect set is revoked here. Saved sessions
+        // keep their existing owner/disconnect grace behavior.
+        let mut matching = self
+            .quick_connect_sessions
+            .iter()
+            .flatten()
+            .filter(|session| session.owner == owner)
+            .map(|session| (session.session_id, session.generation));
+        let sessions =
+            std::array::from_fn::<_, MAX_QUICK_CONNECT_RESERVATIONS, _>(|_| matching.next());
+        for (session_id, generation) in sessions.into_iter().flatten() {
+            self.cancel_session(session_id, generation);
+        }
+    }
+
+    fn revoke_all_quick_connects(&mut self, reason: OpenSessionCancelReason) {
+        let reservations = std::mem::take(&mut self.quick_connect_reservations);
+        for (_, value) in reservations {
+            let _ = self
+                .delivery_source
+                .cancel_reserved_open_session(value.service_reservation);
+        }
+        for pending in self.pending.values_mut() {
+            if let Some(open) = pending.quick_connect_ticket.as_mut() {
+                let _ = self
+                    .delivery_source
+                    .cancel_queued_open_session(&open.ticket, reason);
+                open.cancellation = Some(reason);
+            }
+        }
+        let mut sessions = self
+            .quick_connect_sessions
+            .iter()
+            .flatten()
+            .map(|session| (session.session_id, session.generation));
+        let sessions =
+            std::array::from_fn::<_, MAX_QUICK_CONNECT_RESERVATIONS, _>(|_| sessions.next());
+        for (session_id, generation) in sessions.into_iter().flatten() {
+            self.cancel_session(session_id, generation);
+        }
+    }
+
+    fn retain_gate_until_exact_retirement(
+        &mut self,
+        ticket: OpenSessionDispatchTicket,
+        gate_registration: QuickConnectGateRegistration,
+        exact_session: Option<(SessionId, u64)>,
+    ) {
+        if let Some(slot) = self
+            .pending_gate_retirements
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some(PendingGateRetirement {
+                ticket,
+                _gate_registration: gate_registration,
+                exact_session,
+            });
+        } else {
+            // The main table is bounded by eight current C1 allocations plus
+            // eight already-published retirement notices. If that proven bound
+            // is violated, close bridge ingress and retain one invariant alarm
+            // in owned storage; never drop a still-live auth gate.
+            self.stop_ingress();
+            if self.overflow_gate_retirement.is_some() {
+                // There can be at most MAX_SERVICE_SESSIONS live allocations
+                // and the normal table already owns the entire published
+                // retirement queue. A second overflow contradicts those
+                // service bounds, so terminate rather than release a live gate.
+                std::process::abort();
+            }
+            self.overflow_gate_retirement = Some(PendingGateRetirement {
+                ticket,
+                _gate_registration: gate_registration,
+                exact_session,
+            });
+        }
+    }
+
+    fn poll_gate_retirements(&mut self) {
+        for slot in &mut self.pending_gate_retirements {
+            if slot.as_ref().is_some_and(|pending| {
+                pending.exact_session.is_none()
+                    && pending.ticket.state() == OpenSessionDispatchState::CancelledAfterHandoff
+            }) {
+                *slot = None;
+            }
+        }
+        if self
+            .overflow_gate_retirement
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.exact_session.is_none()
+                    && pending.ticket.state() == OpenSessionDispatchState::CancelledAfterHandoff
+            })
+        {
+            self.overflow_gate_retirement = None;
+        }
+    }
+
+    fn release_exact_gate_retirement(&mut self, session_id: SessionId, generation: u64) {
+        for slot in &mut self.pending_gate_retirements {
+            if slot
+                .as_ref()
+                .is_some_and(|pending| pending.exact_session == Some((session_id, generation)))
+            {
+                *slot = None;
+                break;
+            }
+        }
+        if self
+            .overflow_gate_retirement
+            .as_ref()
+            .is_some_and(|pending| pending.exact_session == Some((session_id, generation)))
+        {
+            self.overflow_gate_retirement = None;
+        }
+    }
+
+    fn track_quick_connect_session(
+        &mut self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+        gate_registration: QuickConnectGateRegistration,
+    ) -> Result<(), QuickConnectGateRegistration> {
+        if self
+            .quick_connect_sessions
+            .iter()
+            .flatten()
+            .any(|session| session.session_id == session_id && session.generation == generation)
+        {
+            return Err(gate_registration);
+        }
+        let Some(slot) = self
+            .quick_connect_sessions
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        else {
+            return Err(gate_registration);
+        };
+        *slot = Some(QuickConnectSession {
+            owner,
+            session_id,
+            generation,
+            _gate_registration: gate_registration,
+        });
+        Ok(())
+    }
+
+    fn register_pending_quick_connect_session(
+        &mut self,
+        key: RequestOwnerKey,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+    ) -> bool {
+        let open = self
+            .pending
+            .get_mut(&key)
+            .and_then(|pending| pending.quick_connect_ticket.take());
+        let Some(mut open) = open else {
+            return false;
+        };
+        let Some(gate_registration) = open.gate_registration.take() else {
+            return false;
+        };
+        match self.track_quick_connect_session(owner, session_id, generation, gate_registration) {
+            Ok(()) => true,
+            Err(gate_registration) => {
+                self.retain_gate_until_exact_retirement(
+                    open.ticket,
+                    gate_registration,
+                    Some((session_id, generation)),
+                );
+                false
+            }
+        }
+    }
+
+    fn retain_pending_gate_if_retiring(&mut self, key: RequestOwnerKey) {
+        let open = self
+            .pending
+            .get_mut(&key)
+            .and_then(|pending| pending.quick_connect_ticket.take());
+        let Some(mut open) = open else {
+            return;
+        };
+        let Some(gate_registration) = open.gate_registration.take() else {
+            return;
+        };
+        if open.ticket.state() == OpenSessionDispatchState::Retiring {
+            self.retain_gate_until_exact_retirement(open.ticket, gate_registration, None);
+        }
+    }
+
+    fn retain_pending_gate_until_exact_retirement(
+        &mut self,
+        key: RequestOwnerKey,
+        session_id: SessionId,
+        generation: u64,
+    ) {
+        let open = self
+            .pending
+            .get_mut(&key)
+            .and_then(|pending| pending.quick_connect_ticket.take());
+        let Some(mut open) = open else {
+            return;
+        };
+        let Some(gate_registration) = open.gate_registration.take() else {
+            return;
+        };
+        self.retain_gate_until_exact_retirement(
+            open.ticket,
+            gate_registration,
+            Some((session_id, generation)),
+        );
+    }
+
+    fn forget_quick_connect_session(&mut self, session_id: SessionId, generation: u64) {
+        if let Some(slot) = self.quick_connect_sessions.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|session| {
+                session.session_id == session_id && session.generation == generation
+            })
+        }) {
+            *slot = None;
+        }
+    }
+
+    fn poll_quick_connect_cancellations(&mut self) {
+        let mut retiring = Vec::new();
+        let mut terminal = Vec::new();
+        for (key, pending) in &mut self.pending {
+            let Some(open) = pending.quick_connect_ticket.as_mut() else {
+                continue;
+            };
+            if let Some(reason) = open.cancellation {
+                let _ = self
+                    .delivery_source
+                    .cancel_queued_open_session(&open.ticket, reason);
+            }
+            match open.ticket.state() {
+                OpenSessionDispatchState::Retiring => retiring.push(*key),
+                OpenSessionDispatchState::CancelledBeforeProviderHandoff
+                | OpenSessionDispatchState::CancelledAfterHandoff => terminal.push(*key),
+                _ => {}
+            }
+        }
+        for key in retiring {
+            self.retain_pending_gate_if_retiring(key);
+        }
+        for key in terminal {
+            if let Some(pending) = self.pending.get_mut(&key) {
+                // The provider ticket has reached a cancellation terminal
+                // state. Dropping the registration now releases its auth gate.
+                pending.quick_connect_ticket = None;
+            }
         }
     }
 
@@ -2351,6 +3010,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     /// collect C1 completions; those remain tick-driven. The bounded channels
     /// retain every event while Notify coalesces arbitrarily many wakeups.
     pub(crate) fn process_wake_turn(&mut self) -> usize {
+        self.expire_quick_connect_reservations(Instant::now());
+        self.poll_gate_retirements();
+        self.poll_quick_connect_cancellations();
         let mut processed = 0;
         while processed < WAKE_TURN_BUDGET {
             if let Some(cancellation) = self.native_session_cancellations.take() {
@@ -2399,6 +3061,11 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 }
                 continue;
             }
+            if let Ok(control) = self.quick_connect_controls.try_recv() {
+                processed += 1;
+                self.process_quick_connect_control(control);
+                continue;
+            }
             if let Ok(request) = self.ingress.try_recv() {
                 processed += 1;
                 self.submit_request(request, &mut BridgePumpReport::default());
@@ -2415,7 +3082,10 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             }
             break;
         }
-        if !self.ingress.is_empty() || !self.receipts.is_empty() {
+        if !self.ingress.is_empty()
+            || !self.quick_connect_controls.is_empty()
+            || !self.receipts.is_empty()
+        {
             self.wake.notify_one();
         }
         processed
@@ -2425,6 +3095,8 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         self.pending.is_empty()
             && self.local_control_pending.is_empty()
             && self.ingress.is_empty()
+            && self.quick_connect_controls.is_empty()
+            && self.quick_connect_reservations.is_empty()
             && self.preopen_notifications.iter().all(Option::is_none)
     }
 
@@ -2437,6 +3109,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     }
 
     pub(crate) fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
+        self.expire_quick_connect_reservations(Instant::now());
+        self.poll_gate_retirements();
+        self.poll_quick_connect_cancellations();
         self.cancel_sessions_for_closed_writers();
         let used = (service_report.dispatched + service_report.completed).min(REQUEST_CREDITS);
         let mut remaining = REQUEST_CREDITS - used;
@@ -2493,6 +3168,28 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 }
                 continue;
             }
+            // Consume completed opens before their retirement evidence so a
+            // same-turn SessionOpened result installs the exact binding that
+            // the following notice retires. Both queues still precede any
+            // replacement Quick Connect reservation or open.
+            if let Some(event) = self.delivery_source.try_recv_delivery() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                self.consume_event(event, &mut report);
+                continue;
+            }
+            if let Some(retirement) = self.delivery_source.try_recv_retired_session() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                self.consume_retirement(retirement);
+                continue;
+            }
+            if let Ok(control) = self.quick_connect_controls.try_recv() {
+                remaining -= 1;
+                report.bridge_operations += 1;
+                self.process_quick_connect_control(control);
+                continue;
+            }
             if let Ok(request) = self.ingress.try_recv() {
                 remaining -= 1;
                 report.bridge_operations += 1;
@@ -2507,35 +3204,6 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 }
                 continue;
             }
-            if let Some(event) = self.delivery_source.try_recv_delivery() {
-                remaining -= 1;
-                report.bridge_operations += 1;
-                self.consume_event(event, &mut report);
-                continue;
-            }
-            if let Some(retirement) = self.delivery_source.try_recv_retired_session() {
-                remaining -= 1;
-                report.bridge_operations += 1;
-                let session_key = {
-                    let mut sessions = lock(&self.sessions);
-                    let owner = sessions
-                        .owner_for_core(retirement.session_id, retirement.session_generation);
-                    let wire_id = sessions
-                        .wire_for_core(retirement.session_id, retirement.session_generation);
-                    sessions.retire(retirement.session_id, retirement.session_generation);
-                    owner.zip(wire_id)
-                };
-                if let Some((owner, wire_id)) = session_key {
-                    let key = terminal_session_key(owner, wire_id, retirement.session_generation);
-                    let mut stream = lock(&self.terminal_stream);
-                    let _ = stream.close(&key);
-                    let _ = stream.unregister(&key);
-                    drop(stream);
-                    let _ = lock(&self.rdp_stream).unregister(&key);
-                }
-                self.native_retirements = self.native_retirements.saturating_add(1);
-                continue;
-            }
             if self.flush_one_preopen_notification() {
                 remaining -= 1;
                 report.bridge_operations += 1;
@@ -2548,6 +3216,29 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         // summaries whose stream credits drain after the binding retirement.
         self.emit_native_retirement_summary(false);
         report
+    }
+
+    fn consume_retirement(&mut self, retirement: SessionRetirement) {
+        self.release_exact_gate_retirement(retirement.session_id, retirement.session_generation);
+        self.forget_quick_connect_session(retirement.session_id, retirement.session_generation);
+        let session_key = {
+            let mut sessions = lock(&self.sessions);
+            let owner =
+                sessions.owner_for_core(retirement.session_id, retirement.session_generation);
+            let wire_id =
+                sessions.wire_for_core(retirement.session_id, retirement.session_generation);
+            sessions.retire(retirement.session_id, retirement.session_generation);
+            owner.zip(wire_id)
+        };
+        if let Some((owner, wire_id)) = session_key {
+            let key = terminal_session_key(owner, wire_id, retirement.session_generation);
+            let mut stream = lock(&self.terminal_stream);
+            let _ = stream.close(&key);
+            let _ = stream.unregister(&key);
+            drop(stream);
+            let _ = lock(&self.rdp_stream).unregister(&key);
+        }
+        self.native_retirements = self.native_retirements.saturating_add(1);
     }
 
     fn emit_native_retirement_summary(&mut self, final_summary: bool) {
@@ -2600,10 +3291,14 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             rdp_resync,
             local_completion,
             closing_wire_session_id,
+            quick_connect,
             reply,
         } = request;
         debug_assert_eq!(credit.pool.issuer, self.issuer);
         if key.epoch() != self.epoch {
+            if let Some(open) = quick_connect.as_ref() {
+                let _ = self.cancel_reserved_quick_connect(open.reservation_id, key);
+            }
             if let Some(reservation) = idempotency {
                 self.idempotency
                     .lock()
@@ -2623,6 +3318,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             return;
         }
         if !delivery_live.load(Ordering::Acquire) {
+            if let Some(open) = quick_connect.as_ref() {
+                let _ = self.cancel_reserved_quick_connect(open.reservation_id, key);
+            }
             if let Some(reservation) = idempotency {
                 self.idempotency
                     .lock()
@@ -2643,6 +3341,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         if let Some(guard) = dispatch_guard
             && let Err(failure) = guard.validate()
         {
+            if let Some(open) = quick_connect.as_ref() {
+                let _ = self.cancel_reserved_quick_connect(open.reservation_id, key);
+            }
             if let Some(reservation) = idempotency {
                 self.idempotency
                     .lock()
@@ -2755,7 +3456,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             return;
         }
         if let Some(claim) = control_claim {
-            let result = (claim.0)().map(|()| AppResult::ControlTransferRequested);
+            let mut revoke =
+                || self.revoke_all_quick_connects(OpenSessionCancelReason::ControlTransferred);
+            let result = (claim.0)(&mut revoke).map(|()| AppResult::ControlTransferRequested);
             if let Some(reservation) = idempotency {
                 self.idempotency
                     .lock()
@@ -2844,7 +3547,103 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             ));
             return;
         }
-        let submitted = self.delivery_source.submit(command);
+        let (submitted, quick_connect_ticket) = if let Some(open) = quick_connect {
+            let Some(reservation) = self.quick_connect_reservations.remove(&open.reservation_id)
+            else {
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                    DispatchFailure::StaleSession,
+                )));
+                drop((
+                    credit,
+                    command_reservation,
+                    result_reservation,
+                    frame_reservation,
+                ));
+                return;
+            };
+            let ReservedQuickConnect {
+                key: reservation_key,
+                service_reservation,
+                target: reserved_target,
+                transfer_id: reserved_transfer_id,
+                dispatch_guard: reservation_guard,
+                dispatch_authority,
+                gate_registration,
+                expires_at: _,
+            } = reservation;
+            let target_matches = matches!(
+                &command,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::QuickConnect { target, auth },
+                    ..
+                } if target == &reserved_target && target.matches_auth(auth)
+            );
+            if reservation_key != key || reserved_transfer_id != open.transfer_id || !target_matches
+            {
+                let _ = self
+                    .delivery_source
+                    .cancel_reserved_open_session(service_reservation);
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                    DispatchFailure::StaleSession,
+                )));
+                drop((
+                    credit,
+                    command_reservation,
+                    result_reservation,
+                    frame_reservation,
+                ));
+                return;
+            }
+            let authority_valid = reservation_guard.validate().is_ok();
+            if !authority_valid {
+                let _ = self
+                    .delivery_source
+                    .cancel_reserved_open_session(service_reservation);
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                    DispatchFailure::NotController,
+                )));
+                drop((
+                    credit,
+                    command_reservation,
+                    result_reservation,
+                    frame_reservation,
+                ));
+                return;
+            }
+            match self.delivery_source.submit_reserved_open_session(
+                service_reservation,
+                command,
+                dispatch_authority,
+            ) {
+                Ok((request_id, ticket)) => (
+                    Ok(request_id),
+                    Some(OpenSessionTicket {
+                        ticket,
+                        cancellation: None,
+                        gate_registration: Some(gate_registration),
+                    }),
+                ),
+                Err(error) => {
+                    drop(gate_registration);
+                    delivery_live.store(false, Ordering::Release);
+                    let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Submit(
+                        open_session_admission_submit_error(error),
+                    )));
+                    drop((
+                        credit,
+                        command_reservation,
+                        result_reservation,
+                        frame_reservation,
+                    ));
+                    return;
+                }
+            }
+        } else {
+            (self.delivery_source.submit(command), None)
+        };
         drop(command_reservation);
         match submitted {
             Ok(request_id) => {
@@ -2865,6 +3664,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         state: PendingState::C1Accepted,
                         session: None,
                         closing_session,
+                        quick_connect_ticket,
                         _credit: credit,
                         _result_reservation: result_reservation,
                         _frame_reservation: frame_reservation,
@@ -2967,11 +3767,35 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 }
                 let mut session_wire_id = None;
                 if let Ok(AppResult::SessionOpened(session)) = &result {
-                    if self.preopen_session_was_cancelled(session.id, session.generation) {
+                    let quick_connect_revoked = self
+                        .pending
+                        .get(&key)
+                        .and_then(|pending| pending.quick_connect_ticket.as_ref())
+                        .is_some_and(|open| open.cancellation.is_some());
+                    let preopen_session_cancelled =
+                        self.preopen_session_was_cancelled(session.id, session.generation);
+                    if quick_connect_revoked || preopen_session_cancelled {
                         self.cancel_held_session(session.id, session.generation);
                         self.cancel_session(session.id, session.generation);
-                        result = Err(AppError::ResourceLimit);
+                        if quick_connect_revoked {
+                            self.retain_pending_gate_until_exact_retirement(
+                                key,
+                                session.id,
+                                session.generation,
+                            );
+                        }
+                        result = if quick_connect_revoked {
+                            Err(AppError::SessionFailed {
+                                reason: cm_core::application::SessionFailureKind::Cancelled,
+                            })
+                        } else {
+                            Err(AppError::ResourceLimit)
+                        };
                     } else {
+                        let quick_connect = self
+                            .pending
+                            .get(&key)
+                            .is_some_and(|pending| pending.quick_connect_ticket.is_some());
                         let owner = key.session_owner();
                         let wire_id = owner.and_then(|owner| {
                             self.notification_writers
@@ -3014,7 +3838,16 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                             }
                             true
                         });
-                        if registered {
+                        let tracked = !quick_connect
+                            || wire_id.as_ref().is_some_and(|(owner, _)| {
+                                self.register_pending_quick_connect_session(
+                                    key,
+                                    *owner,
+                                    session.id,
+                                    session.generation,
+                                )
+                            });
+                        if registered && tracked {
                             session_wire_id = wire_id.map(|(_, wire_id)| wire_id);
                             if let Some(pending) = self.pending.get_mut(&key) {
                                 pending.session = Some((session.id, session.generation));
@@ -3600,6 +4433,17 @@ fn terminal_status(status: ApplicationSessionStatus) -> bool {
     )
 }
 
+fn open_session_admission_submit_error(error: OpenSessionAdmissionError) -> SubmitError {
+    match error {
+        OpenSessionAdmissionError::ServiceStopping => SubmitError::Closed,
+        OpenSessionAdmissionError::ResourceLimit
+        | OpenSessionAdmissionError::Expired
+        | OpenSessionAdmissionError::StaleReservation
+        | OpenSessionAdmissionError::WrongTarget
+        | OpenSessionAdmissionError::DispatchTicketUsed => SubmitError::ResourceLimit,
+    }
+}
+
 fn notification_session_key(notification: &AppNotification) -> Option<(SessionId, u64)> {
     match notification {
         AppNotification::SessionChanged {
@@ -3687,13 +4531,16 @@ mod tests {
     use super::*;
     use cm_app_service::{
         NativeApplicationDeliverySource, NativeBackendEvent, NativeCommandBackend,
-        NativeSessionAllocation, ShutdownProgress,
+        NativeSessionAllocation, OpenSessionExecutionContext, ShutdownProgress,
     };
     use cm_core::StagedArc;
     use cm_core::application::{
         AppEvent, AppNotification, Application, ApplicationDeliveryEvent,
-        ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat, RequestId,
-        SessionCancelError, SessionId, SessionRetirement, SubmitError,
+        ApplicationDeliverySource, ApplicationMailbox, CriticalOverflow, ImportFormat,
+        OpenSessionAdmissionError, OpenSessionCancelReason, OpenSessionCancelStatus,
+        OpenSessionDispatchAuthority, OpenSessionDispatchTicket, OpenSessionReservation,
+        OpenSessionReservationToken, QuickConnectSettings, RequestId, SessionCancelError,
+        SessionId, SessionRetirement, SubmitError,
     };
     use cm_core::session::FrameUpdate;
     use cm_platform::{WorkspaceGuard, WorkspaceLockError};
@@ -3741,6 +4588,10 @@ mod tests {
             wire_session_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xD00D)),
             session_generation: 9,
         }
+    }
+
+    fn test_dispatch_guard() -> DispatchGuard {
+        DispatchGuard::with_quick_connect_registration(|| Ok(()), |_| Ok(Box::new(())))
     }
 
     #[test]
@@ -4132,7 +4983,10 @@ mod tests {
             .try_admit_control_claim(
                 key,
                 DispatchGuard::new(|| Ok(())),
-                OwnerControlClaim::new(|| Ok(())),
+                OwnerControlClaim::new(|revoke| {
+                    revoke();
+                    Ok(())
+                }),
             )
             .unwrap();
         owner.pump_after(PumpReport::default());
@@ -4354,8 +5208,9 @@ mod tests {
                     }
                     Ok(())
                 }),
-                OwnerControlClaim::new(move || {
+                OwnerControlClaim::new(move |revoke| {
                     callback_observed.store(true, Ordering::Release);
+                    revoke();
                     Ok(())
                 }),
             )
@@ -4423,6 +5278,552 @@ mod tests {
         );
     }
 
+    #[test]
+    fn quick_connect_owner_revocation_preserves_saved_session_bindings() {
+        struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let application = LocalApplication::new();
+        let cancelled = Rc::clone(&application.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(48, application).unwrap();
+        let socket_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(70),
+            socket_instance: 71,
+            lease_generation: 72,
+        };
+        let saved_wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(73));
+        let quick_wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(74));
+        {
+            let sessions = sender.session_registry();
+            let mut sessions = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .register_with_rdp_resize_ready(
+                    &saved_wire_id,
+                    SessionId(75),
+                    76,
+                    socket_owner,
+                    false,
+                )
+                .unwrap();
+            sessions
+                .register_with_rdp_resize_ready(
+                    &quick_wire_id,
+                    SessionId(77),
+                    78,
+                    socket_owner,
+                    false,
+                )
+                .unwrap();
+        }
+        let gate_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(
+            owner
+                .track_quick_connect_session(
+                    socket_owner,
+                    SessionId(77),
+                    78,
+                    Box::new(DropProbe(Arc::clone(&gate_dropped))),
+                )
+                .is_ok()
+        );
+
+        owner.revoke_quick_connect_owner(socket_owner, OpenSessionCancelReason::SocketClosed);
+
+        assert!(!gate_dropped.load(Ordering::Acquire));
+        assert_eq!(cancelled.borrow().as_slice(), &[(SessionId(77), 78)]);
+        owner.forget_quick_connect_session(SessionId(77), 78);
+        assert!(gate_dropped.load(Ordering::Acquire));
+        let sessions = sender.session_registry();
+        let sessions = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            sessions.owner_for_core(SessionId(75), 76),
+            Some(socket_owner)
+        );
+        assert_eq!(
+            sessions.active_owner_for_core(SessionId(77), 78),
+            None,
+            "socket close removes Quick Connect input authority immediately"
+        );
+        assert_eq!(
+            sessions.owner_for_core(SessionId(77), 78),
+            Some(socket_owner),
+            "the invalidated binding remains until native retirement evidence"
+        );
+        assert!(owner.quick_connect_sessions.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn control_transfer_revokes_only_bounded_quick_connect_state() {
+        let application = LocalApplication::new();
+        let observed = application.clone();
+        let cancelled = Rc::clone(&application.cancelled_sessions);
+        let (sender, mut owner) = bridge_channel(49, application).unwrap();
+        let socket_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(80),
+            socket_instance: 81,
+            lease_generation: 82,
+        };
+        let saved_wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(83));
+        let quick_wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(84));
+        {
+            let sessions = sender.session_registry();
+            let mut sessions = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .register_with_rdp_resize_ready(
+                    &saved_wire_id,
+                    SessionId(85),
+                    86,
+                    socket_owner,
+                    false,
+                )
+                .unwrap();
+            sessions
+                .register_with_rdp_resize_ready(
+                    &quick_wire_id,
+                    SessionId(87),
+                    88,
+                    socket_owner,
+                    false,
+                )
+                .unwrap();
+        }
+        assert!(
+            owner
+                .track_quick_connect_session(socket_owner, SessionId(87), 88, Box::new(()))
+                .is_ok()
+        );
+
+        let target = QuickConnectSettings::Ssh {
+            host: "ssh.example.test".to_owned(),
+            port: 22,
+            username: "alice".to_owned(),
+        };
+        let reservation = observed
+            .reserve_open_session(target.clone(), Duration::from_secs(5))
+            .unwrap();
+        let key = RequestOwnerKey::wire(
+            49,
+            socket_owner.socket_instance,
+            AuthSessionId::from_uuid(socket_owner.auth_session_id),
+            socket_owner.lease_generation,
+            Uuid::from_u128(89),
+        );
+        let reservation_id = QuickConnectReservationId::new(90);
+        owner.quick_connect_reservations.insert(
+            reservation_id,
+            ReservedQuickConnect {
+                key,
+                service_reservation: reservation,
+                target,
+                transfer_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(91)),
+                dispatch_guard: DispatchGuard::new(|| Ok(())),
+                dispatch_authority: OpenSessionDispatchAuthority::new(),
+                gate_registration: Box::new(()),
+                expires_at: Instant::now() + Duration::from_secs(5),
+            },
+        );
+
+        owner.revoke_all_quick_connects(OpenSessionCancelReason::ControlTransferred);
+
+        assert!(owner.quick_connect_reservations.is_empty());
+        assert!(observed.open_reservations.borrow().is_empty());
+        assert_eq!(cancelled.borrow().as_slice(), &[(SessionId(87), 88)]);
+        let sessions = sender.session_registry();
+        let sessions = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            sessions.owner_for_core(SessionId(85), 86),
+            Some(socket_owner)
+        );
+        assert_eq!(
+            sessions.active_owner_for_core(SessionId(87), 88),
+            None,
+            "revocation immediately removes Quick Connect input authority"
+        );
+        assert_eq!(
+            sessions.owner_for_core(SessionId(87), 88),
+            Some(socket_owner),
+            "the invalidated binding remains until native retirement evidence"
+        );
+    }
+
+    #[test]
+    fn quick_connect_reservation_expiry_releases_gateway_and_service_slots() {
+        let application = LocalApplication::new();
+        let observed = application.clone();
+        let (_sender, mut owner) = bridge_channel(49, application).unwrap();
+        let key = RequestOwnerKey::wire(
+            49,
+            81,
+            AuthSessionId::from_uuid(Uuid::from_u128(80)),
+            82,
+            Uuid::from_u128(89),
+        );
+        let (reply, response) = tokio::sync::oneshot::channel();
+        owner.process_quick_connect_control(QuickConnectControl::Reserve {
+            key,
+            target: QuickConnectSettings::Ssh {
+                host: "ssh.example.test".to_owned(),
+                port: 22,
+                username: "alice".to_owned(),
+            },
+            transfer_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(91)),
+            dispatch_guard: test_dispatch_guard(),
+            reply,
+        });
+        assert!(response.blocking_recv().unwrap().is_ok());
+        assert_eq!(owner.quick_connect_reservations.len(), 1);
+        assert_eq!(observed.open_reservations.borrow().len(), 1);
+
+        owner.expire_quick_connect_reservations(
+            Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+        );
+
+        assert!(owner.quick_connect_reservations.is_empty());
+        assert!(observed.open_reservations.borrow().is_empty());
+    }
+
+    #[test]
+    fn queued_retirements_are_drained_before_replacement_quick_connect_reservations() {
+        struct DropProbe(Arc<AtomicUsize>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let application = LocalApplication::new();
+        let observed = application.clone();
+        let (sender, mut owner) = bridge_channel(50, application.clone()).unwrap();
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut old_sessions = Vec::new();
+
+        // Model the service's eight published retirement notices: each has
+        // freed a C1 slot, but the bridge still owns the exact Quick Connect
+        // authorization until it consumes that notice.
+        for index in 0..cm_app_service::MAX_SERVICE_SESSIONS {
+            let session_id = SessionId(100 + index as u64);
+            let generation = 200 + index as u64;
+            let authority = OpenSessionDispatchAuthority::new();
+            let ticket = authority.take_ticket().unwrap();
+            owner.pending_gate_retirements[index] = Some(PendingGateRetirement {
+                ticket,
+                _gate_registration: Box::new(DropProbe(Arc::clone(&released))),
+                exact_session: Some((session_id, generation)),
+            });
+            application
+                .retirements
+                .borrow_mut()
+                .push_back(SessionRetirement {
+                    session_id,
+                    session_generation: generation,
+                });
+            old_sessions.push((session_id, generation));
+        }
+
+        let mut responses = Vec::new();
+        for index in 0..cm_app_service::MAX_SERVICE_SESSIONS {
+            let request_id = Uuid::from_u128(300 + index as u128);
+            let auth_session = AuthSessionId::from_uuid(Uuid::from_u128(400 + index as u128));
+            let key = RequestOwnerKey::wire(50, 500 + index as u64, auth_session, 600, request_id);
+            let released = Arc::clone(&released);
+            let guard = DispatchGuard::with_quick_connect_registration(
+                move || {
+                    if released.load(Ordering::Acquire) == cm_app_service::MAX_SERVICE_SESSIONS {
+                        Ok(())
+                    } else {
+                        Err(DispatchFailure::StaleSession)
+                    }
+                },
+                |_| Ok(Box::new(())),
+            );
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .quick_connect_controls
+                .try_send(QuickConnectControl::Reserve {
+                    key,
+                    target: QuickConnectSettings::Ssh {
+                        host: format!("ssh-{index}.example.test"),
+                        port: 22,
+                        username: "alice".to_owned(),
+                    },
+                    transfer_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(
+                        700 + index as u128,
+                    )),
+                    dispatch_guard: guard,
+                    reply,
+                })
+                .unwrap();
+            responses.push(response);
+        }
+
+        owner.pump_after(PumpReport::default());
+
+        assert_eq!(
+            released.load(Ordering::Acquire),
+            cm_app_service::MAX_SERVICE_SESSIONS
+        );
+        assert!(old_sessions.iter().all(|(id, generation)| {
+            !owner
+                .pending_gate_retirements
+                .iter()
+                .flatten()
+                .any(|pending| pending.exact_session == Some((*id, *generation)))
+        }));
+        for response in responses {
+            assert!(response.blocking_recv().unwrap().is_ok());
+        }
+        assert_eq!(
+            owner.quick_connect_reservations.len(),
+            cm_app_service::MAX_SERVICE_SESSIONS
+        );
+        assert_eq!(
+            observed.open_reservations.borrow().len(),
+            cm_app_service::MAX_SERVICE_SESSIONS
+        );
+        owner.revoke_all_quick_connects(OpenSessionCancelReason::ControlTransferred);
+        assert!(owner.quick_connect_reservations.is_empty());
+    }
+
+    #[test]
+    fn gate_retirement_overflow_is_owned_closed_and_released_by_exact_notice() {
+        struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let application = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(51, application.clone()).unwrap();
+        for index in 0..MAX_PENDING_GATE_RETIREMENTS {
+            let authority = OpenSessionDispatchAuthority::new();
+            owner.pending_gate_retirements[index] = Some(PendingGateRetirement {
+                ticket: authority.take_ticket().unwrap(),
+                _gate_registration: Box::new(()),
+                exact_session: Some((SessionId(800 + index as u64), 900 + index as u64)),
+            });
+        }
+
+        let gate_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let authority = OpenSessionDispatchAuthority::new();
+        let session = SessionId(1000);
+        let generation = 1001;
+        owner.retain_gate_until_exact_retirement(
+            authority.take_ticket().unwrap(),
+            Box::new(DropProbe(Arc::clone(&gate_dropped))),
+            Some((session, generation)),
+        );
+
+        assert!(owner.closed.load(Ordering::Acquire));
+        assert!(owner.overflow_gate_retirement.is_some());
+        assert!(!gate_dropped.load(Ordering::Acquire));
+        assert_eq!(
+            sender
+                .try_admit(
+                    key(51, 1010),
+                    AppCommand::OpenSession {
+                        target: cm_core::application::SessionTarget::GatewayTerminal,
+                        size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+                    },
+                )
+                .err(),
+            Some(AdmissionError::Closed)
+        );
+
+        application
+            .retirements
+            .borrow_mut()
+            .push_back(SessionRetirement {
+                session_id: session,
+                session_generation: generation,
+            });
+        owner.pump_after(PumpReport::default());
+        assert!(owner.overflow_gate_retirement.is_none());
+        assert!(gate_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn same_turn_quick_connect_completion_precedes_its_exact_retirement() {
+        struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let application = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(52, application.clone()).unwrap();
+        let socket_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(510),
+            socket_instance: 511,
+            lease_generation: 512,
+        };
+        let _writer = sender
+            .register_notification_writer(socket_owner)
+            .expect("register socket writer");
+        let key = RequestOwnerKey::wire(
+            52,
+            socket_owner.socket_instance,
+            AuthSessionId::from_uuid(socket_owner.auth_session_id),
+            socket_owner.lease_generation,
+            Uuid::from_u128(513),
+        );
+        let target = QuickConnectSettings::Ssh {
+            host: "ssh.example.test".to_owned(),
+            port: 22,
+            username: "alice".to_owned(),
+        };
+        let transfer_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(514));
+        let gate_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_flag = Arc::clone(&gate_dropped);
+        let (reply, response) = tokio::sync::oneshot::channel();
+        owner.process_quick_connect_control(QuickConnectControl::Reserve {
+            key,
+            target: target.clone(),
+            transfer_id: transfer_id.clone(),
+            dispatch_guard: DispatchGuard::with_quick_connect_registration(
+                || Ok(()),
+                move |_| Ok(Box::new(DropProbe(Arc::clone(&gate_flag)))),
+            ),
+            reply,
+        });
+        let reservation_id = response.blocking_recv().unwrap().unwrap();
+
+        let command = AppCommand::OpenSession {
+            target: cm_core::application::SessionTarget::QuickConnect {
+                target,
+                auth: cm_core::application::QuickConnectAuth::SshPassword(cm_core::Secret::new(
+                    b"password".to_vec(),
+                )),
+            },
+            size: cm_core::terminal::TerminalSize { rows: 24, cols: 80 },
+        };
+        let mut submission = sender
+            .try_admit_reserved_quick_connect(
+                key,
+                command,
+                DispatchGuard::new(|| Ok(())),
+                reservation_id,
+                transfer_id,
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        let request_id = owner.pending[&key].request_id;
+        let session_id = SessionId(515);
+        let generation = 516;
+        let result_reserved = application
+            .mailbox
+            .borrow_mut()
+            .reserve_result(request_id, ResultClass::Standard)
+            .is_ok();
+        let completion_enqueued = application
+            .mailbox
+            .borrow_mut()
+            .enqueue_completion(
+                request_id,
+                Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: session_id,
+                    generation,
+                    kind: cm_core::ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connected,
+                    rdp_resize_ready: false,
+                })),
+            )
+            .is_ok();
+        // Model service ordering: the open completion is queued before the
+        // same allocation's exact retirement notice becomes visible.
+        application
+            .retirements
+            .borrow_mut()
+            .push_back(SessionRetirement {
+                session_id,
+                session_generation: generation,
+            });
+
+        owner.pump_after(PumpReport::default());
+
+        let gate_released_before_cleanup = gate_dropped.load(Ordering::Acquire);
+        let quick_connect_binding_retired = owner.quick_connect_sessions.iter().all(|slot| {
+            slot.as_ref().is_none_or(|session| {
+                session.session_id != session_id || session.generation != generation
+            })
+        });
+        let sessions = sender.session_registry();
+        let sessions = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry_binding_retired = sessions.owner_for_core(session_id, generation).is_none();
+        drop(sessions);
+
+        let response = submission
+            .response
+            .try_recv()
+            .ok()
+            .and_then(|response| response.into_completion().ok());
+        let opened_successfully = response
+            .as_ref()
+            .is_some_and(|(result, _, _)| matches!(**result, Ok(AppResult::SessionOpened(_))));
+        if let Some((_, _, receipt)) = response {
+            receipt.written();
+        }
+        owner.pump_after(PumpReport::default());
+        let pending_cleared = if owner.pending.contains_key(&key) {
+            owner.remove_pending(key);
+            false
+        } else {
+            true
+        };
+
+        assert!(result_reserved);
+        assert!(completion_enqueued);
+        assert!(opened_successfully);
+        assert!(gate_released_before_cleanup);
+        assert!(quick_connect_binding_retired);
+        assert!(registry_binding_retired);
+        assert!(pending_cleared);
+    }
+
+    #[test]
+    fn abandoned_quick_connect_reserve_reply_compensates_service_reservation() {
+        let application = LocalApplication::new();
+        let observed = application.clone();
+        let (_sender, mut owner) = bridge_channel(49, application).unwrap();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        drop(response);
+        owner.process_quick_connect_control(QuickConnectControl::Reserve {
+            key: RequestOwnerKey::wire(
+                49,
+                81,
+                AuthSessionId::from_uuid(Uuid::from_u128(80)),
+                82,
+                Uuid::from_u128(89),
+            ),
+            target: QuickConnectSettings::Ssh {
+                host: "ssh.example.test".to_owned(),
+                port: 22,
+                username: "alice".to_owned(),
+            },
+            transfer_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(91)),
+            dispatch_guard: test_dispatch_guard(),
+            reply,
+        });
+
+        assert!(owner.quick_connect_reservations.is_empty());
+        assert!(observed.open_reservations.borrow().is_empty());
+    }
+
     #[derive(Clone)]
     struct LocalApplication {
         mailbox: Rc<RefCell<ApplicationMailbox>>,
@@ -4430,6 +5831,7 @@ mod tests {
         cancelled_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
         resynced_sessions: Rc<RefCell<Vec<(SessionId, u64)>>>,
         retirements: Rc<RefCell<std::collections::VecDeque<SessionRetirement>>>,
+        open_reservations: Rc<RefCell<HashMap<OpenSessionReservationToken, QuickConnectSettings>>>,
     }
 
     impl LocalApplication {
@@ -4440,6 +5842,7 @@ mod tests {
                 cancelled_sessions: Rc::new(RefCell::new(Vec::new())),
                 resynced_sessions: Rc::new(RefCell::new(Vec::new())),
                 retirements: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+                open_reservations: Rc::new(RefCell::new(HashMap::with_capacity(8))),
             }
         }
 
@@ -4449,7 +5852,7 @@ mod tests {
                 .borrow_mut()
                 .reserve_result(id, command.result_class())
                 .expect("reserve C1 result before execution");
-            let result = backend.execute(id, None, command);
+            let result = backend.execute(id, None, command, OpenSessionExecutionContext::default());
             self.mailbox
                 .borrow_mut()
                 .enqueue_completion(id, result)
@@ -4484,6 +5887,80 @@ mod tests {
 
         fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent> {
             self.mailbox.borrow_mut().try_recv_delivery()
+        }
+
+        fn reserve_open_session(
+            &self,
+            target: QuickConnectSettings,
+            _lifetime: Duration,
+        ) -> Result<OpenSessionReservation, OpenSessionAdmissionError> {
+            let mut reservations = self.open_reservations.borrow_mut();
+            if reservations.len() >= 8 {
+                return Err(OpenSessionAdmissionError::ResourceLimit);
+            }
+            let raw = NEXT_TEMP.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let token = OpenSessionReservationToken::new(
+                std::num::NonZeroU64::new(raw).ok_or(OpenSessionAdmissionError::ResourceLimit)?,
+            );
+            if reservations.insert(token, target.clone()).is_some() {
+                return Err(OpenSessionAdmissionError::ResourceLimit);
+            }
+            Ok(OpenSessionReservation::from_service_token(token, target))
+        }
+
+        fn submit_reserved_open_session(
+            &self,
+            reservation: OpenSessionReservation,
+            command: AppCommand,
+            authority: OpenSessionDispatchAuthority,
+        ) -> Result<(RequestId, OpenSessionDispatchTicket), OpenSessionAdmissionError> {
+            let (token, target) = reservation.into_service_parts();
+            if self.open_reservations.borrow_mut().remove(&token).as_ref() != Some(&target) {
+                return Err(OpenSessionAdmissionError::StaleReservation);
+            }
+            if !matches!(
+                &command,
+                AppCommand::OpenSession {
+                    target: cm_core::application::SessionTarget::QuickConnect { target: command_target, auth },
+                    ..
+                } if command_target == &target && target.matches_auth(auth)
+            ) {
+                return Err(OpenSessionAdmissionError::WrongTarget);
+            }
+            let ticket = authority.take_ticket().map_err(|error| error)?;
+            let request_id =
+                self.mailbox
+                    .borrow_mut()
+                    .accept(command)
+                    .map_err(|error| match error {
+                        SubmitError::Closed => OpenSessionAdmissionError::ServiceStopping,
+                        SubmitError::QueueFull
+                        | SubmitError::ResourceLimit
+                        | SubmitError::RequestIdsExhausted => {
+                            OpenSessionAdmissionError::ResourceLimit
+                        }
+                    })?;
+            Ok((request_id, ticket))
+        }
+
+        fn cancel_reserved_open_session(
+            &self,
+            reservation: OpenSessionReservation,
+        ) -> Result<(), OpenSessionAdmissionError> {
+            let (token, _) = reservation.into_service_parts();
+            self.open_reservations
+                .borrow_mut()
+                .remove(&token)
+                .map(|_| ())
+                .ok_or(OpenSessionAdmissionError::StaleReservation)
+        }
+
+        fn cancel_queued_open_session(
+            &self,
+            ticket: &OpenSessionDispatchTicket,
+            reason: OpenSessionCancelReason,
+        ) -> Result<OpenSessionCancelStatus, OpenSessionAdmissionError> {
+            Ok(ticket.request_cancel(reason))
         }
 
         fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
@@ -4529,6 +6006,39 @@ mod tests {
             self.inner.try_recv_delivery()
         }
 
+        fn reserve_open_session(
+            &self,
+            target: QuickConnectSettings,
+            lifetime: Duration,
+        ) -> Result<OpenSessionReservation, OpenSessionAdmissionError> {
+            self.inner.reserve_open_session(target, lifetime)
+        }
+
+        fn submit_reserved_open_session(
+            &self,
+            reservation: OpenSessionReservation,
+            command: AppCommand,
+            authority: OpenSessionDispatchAuthority,
+        ) -> Result<(RequestId, OpenSessionDispatchTicket), OpenSessionAdmissionError> {
+            self.inner
+                .submit_reserved_open_session(reservation, command, authority)
+        }
+
+        fn cancel_reserved_open_session(
+            &self,
+            reservation: OpenSessionReservation,
+        ) -> Result<(), OpenSessionAdmissionError> {
+            self.inner.cancel_reserved_open_session(reservation)
+        }
+
+        fn cancel_queued_open_session(
+            &self,
+            ticket: &OpenSessionDispatchTicket,
+            reason: OpenSessionCancelReason,
+        ) -> Result<OpenSessionCancelStatus, OpenSessionAdmissionError> {
+            self.inner.cancel_queued_open_session(ticket, reason)
+        }
+
         fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
             self.inner.try_recv_retired_session()
         }
@@ -4558,6 +6068,7 @@ mod tests {
             _id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
         }
@@ -4588,6 +6099,7 @@ mod tests {
             _id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(AppResult::SessionClosed)
@@ -4622,6 +6134,7 @@ mod tests {
             _id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             let _ = self.started.send(());
             let _ = self.release.recv_timeout(Duration::from_secs(10));
