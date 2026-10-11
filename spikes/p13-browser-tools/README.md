@@ -658,7 +658,9 @@ An opt-in standalone loopback peer is available through
 `cargo run -p cm-session --features rdp-redirect-test-peer --example rdp-redirect-peer`.
 Its bounded READY record names the initial and monitored redirect endpoints on
 one ephemeral port. It allows up to 120 seconds for the initial browser connection;
-subsequent protocol steps retain their five-second deadlines. After activation and decoded mouse input, it sends the
+subsequent protocol steps retain their five-second deadlines. After activation,
+it sends a valid one-pixel bitmap to establish a drawable surface. After decoded
+mouse input, it sends the
 scripted redirect and monitors both endpoints until exactly
 `{"command":"STOP"}` plus a newline and stdin EOF. RESULT reports total accepts
 and joined-task flags; success requires one initial connection, zero redials and
@@ -670,8 +672,10 @@ loopback endpoint. Supply `--rdp-connection-id`, `--rdp-credential-id` and the p
 `--rdp-port` along with the gateway URL, a fresh output directory, trusted action
 file and HTTPS certificate. It checks the saved profile endpoint before opening
 with a trusted double-click, then requires a 500 ms settle.
-It requires Connected, an accepted trusted pointer move, then the exact session's
-failed/setup transition. It captures `redirect-rejected.png` before GUI closure.
+It requires Connected and the exact RDP session's first complete, CMRF-validated
+keyframe with its ordinary WIRE ACK before an accepted trusted pointer move. It
+then requires that session's failed/setup transition and captures
+`redirect-rejected.png` before GUI closure.
 Its outcome is `RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_AND_PEER_REVIEW`; the
 coordinator must review the screenshot, actual peer accept totals/join flags and
 native gateway retirement. The fixture tests one Enhanced Server Redirection

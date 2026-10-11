@@ -18,7 +18,7 @@ const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_DIMENSION = 4096;
 const MAX_REDIRECT_ACTIONS = 14;
 const REDIRECT_WAIT_CONDITIONS = new Set([
-  'gateway-ready', 'profile-ready', 'rdp-certificate-pending', 'rdp-connected',
+  'gateway-ready', 'profile-ready', 'rdp-certificate-pending', 'rdp-connected', 'rdp-frame-acked',
   'rdp-redirect-failed', 'rdp-session-closed',
 ]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -73,6 +73,7 @@ export function actionsFrom(text) {
     certificate = true;
   }
   wait('rdp-connected');
+  wait('rdp-frame-acked');
   const pointer = actions[index++];
   if (!exact(pointer, 'pointer', ['type', 'x', 'y']) || !validPoint(pointer)) throw new Error('expected one measured trusted pointer action inside the RDP surface');
   wait('rdp-redirect-failed');
@@ -319,6 +320,11 @@ async function main() {
       'profile-ready': () => { const profile = observer.profileEvidence(config.connectionId); if (!profile?.snapshotObserved) return false; const ok = gate.observeProfile(profile); if (!ok && gate.error) throw new Error(gate.error); evidence.checks.profileMatchesFixtureEndpoint = true; return ok; },
       'rdp-certificate-pending': () => rdpSessionKey !== null && observer.challengePending(rdpSessionKey),
       'rdp-connected': () => { const s = rdpSessionKey && observer.session(rdpSessionKey); if (s) gate.observeSession(s); return s?.connected === true && gate.healthySocket; },
+      'rdp-frame-acked': () => {
+        const s = rdpSessionKey && observer.session(rdpSessionKey);
+        return s?.kind === 'rdp' && s.connected === true && s.failed !== true && s.closed !== true
+          && gate.healthySocket && observer.hasAckedKeyframe(rdpSessionKey);
+      },
       'rdp-redirect-failed': () => { const s = rdpSessionKey && observer.session(rdpSessionKey); if (s) gate.observeSession(s); if (gate.error) throw new Error(gate.error); return gate.redirectProofReady; },
       'rdp-session-closed': () => { const s = rdpSessionKey && observer.session(rdpSessionKey); if (s) gate.observeSession(s); if (gate.error) throw new Error(gate.error); return gate.closed && observer.activeWs !== null && gate.healthySocket; },
     };

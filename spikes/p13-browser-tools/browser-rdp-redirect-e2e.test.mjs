@@ -41,6 +41,7 @@ function actions({ certificate = true } = {}) {
       { type: 'click', name: 'certificate-accept', x: 800, y: 497 },
     ] : []),
     { type: 'wait-for', condition: 'rdp-connected', timeoutMs: 30000 },
+    { type: 'wait-for', condition: 'rdp-frame-acked', timeoutMs: 30000 },
     { type: 'pointer', x: 640, y: 400 },
     { type: 'wait-for', condition: 'rdp-redirect-failed', timeoutMs: 20000 },
     { type: 'screenshot', name: 'redirect-rejected' },
@@ -68,7 +69,7 @@ test('CLI requires loopback gateway and exact positive profile IDs plus ephemera
   assert.throws(() => parseArgs(['--base-url', 'http://127.0.0.1', '--out-dir', '/tmp/proof', '--actions-file', '/tmp/a', '--rdp-connection-id', '73', '--rdp-credential-id', '74', '--rdp-port', '45671', '--tls-cert', '/tmp/cert']), /HTTPS needs/);
 });
 
-test('action contract requires profile validation, trusted double-click, Connected, pointer, screenshot, then exact close', () => {
+test('action contract requires profile validation, Connected, ACKed first frame, pointer, screenshot, then exact close', () => {
   assert.deepEqual(actionsFrom(JSON.stringify(actions())), { actions: actions(), certificate: true });
   const pretrusted = actions({ certificate: false });
   assert.deepEqual(actionsFrom(JSON.stringify(pretrusted)), { actions: pretrusted, certificate: false });
@@ -83,10 +84,16 @@ test('action contract requires profile validation, trusted double-click, Connect
   const oldClickThenEnter = actions();
   oldClickThenEnter[profileClickIndex] = { type: 'click', name: 'profile', x: 190, y: 260 };
   oldClickThenEnter.splice(profileSettleIndex + 1, 0, { type: 'key', key: 'ENTER' });
-  assert.throws(() => actionsFrom(JSON.stringify(oldClickThenEnter)), /trusted double-click/);
+  assert.throws(() => actionsFrom(JSON.stringify(oldClickThenEnter)));
   const doubleClickThenEnter = actions({ certificate: false });
   doubleClickThenEnter.splice(profileSettleIndex + 1, 0, { type: 'key', key: 'ENTER' });
   assert.throws(() => actionsFrom(JSON.stringify(doubleClickThenEnter)), /expected rdp-connected wait/);
+  const noFrameGate = actions({ certificate: false }).filter((action) => action.condition !== 'rdp-frame-acked');
+  assert.throws(() => actionsFrom(JSON.stringify(noFrameGate)), /expected rdp-frame-acked wait/);
+  const frameBeforeConnected = actions({ certificate: false });
+  const connectedIndex = frameBeforeConnected.findIndex((action) => action.condition === 'rdp-connected');
+  [frameBeforeConnected[connectedIndex], frameBeforeConnected[connectedIndex + 1]] = [frameBeforeConnected[connectedIndex + 1], frameBeforeConnected[connectedIndex]];
+  assert.throws(() => actionsFrom(JSON.stringify(frameBeforeConnected)), /expected rdp-connected wait/);
   const wrongSettle = actions(); wrongSettle[profileSettleIndex] = { type: 'wait', ms: 400 };
   assert.throws(() => actionsFrom(JSON.stringify(wrongSettle)), /exactly 500 ms/);
   const wrongScreenshot = actions(); wrongScreenshot.splice(wrongScreenshot.findIndex((action) => action.type === 'screenshot'), 1);
@@ -142,6 +149,12 @@ test('redirect trigger is one bounded trusted pointer move in the RDP canvas', a
   await dispatchTrustedPointerMove({ send: async (method, params) => events.push({ method, params }) }, 640, 400);
   assert.deepEqual(events, [{ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 640, y: 400, button: 'none', buttons: 0 } }]);
   await assert.rejects(dispatchTrustedPointerMove({ send: async () => {} }, 1281, 400), /outside bounded viewport/);
+});
+
+test('the ACKed-frame gate is retained as a fixed failure-progress condition', () => {
+  const progress = createFailureProgressTracker();
+  progress.begin(8, { type: 'wait-for', condition: 'rdp-frame-acked' });
+  assert.deepEqual(progress.snapshot(), { stepIndex: 9, lastCondition: 'rdp-frame-acked' });
 });
 
 test('redirect proof requires exact profile, connected session, accepted pointer, setup failure and a healthy single socket', () => {

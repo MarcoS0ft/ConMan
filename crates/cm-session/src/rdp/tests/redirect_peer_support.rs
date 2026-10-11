@@ -1,8 +1,9 @@
 //! Scripted TLS/MCS RDP peer for the redirected-destination fail-closed test.
 //!
-//! All ordinary protocol messages use IronRDP's public PDU types and codecs.
-//! The only raw payload is Server Redirection: this vendored IronRDP version
-//! deliberately has no encoder/decoder for that Share Control PDU.
+//! Ordinary protocol messages use IronRDP's public PDU types and codecs. The
+//! fixture manually wraps the public bitmap codec because the pinned
+//! ShareDataPdu encoder does not implement raw Update payloads; Server
+//! Redirection is also raw because this version lacks its Share Control PDU.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -10,10 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ironrdp_core::{Encode, decode, encode_vec};
+use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
 use ironrdp_pdu::gcc::{
     RdpVersion, ServerCoreData, ServerCoreOptionalData, ServerGccBlocks, ServerNetworkData,
     ServerSecurityData,
 };
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::mcs::{self, McsMessage};
 use ironrdp_pdu::nego::SecurityProtocol;
 use ironrdp_pdu::rdp::capability_sets::{
@@ -215,6 +218,60 @@ async fn send_share_data<T: AsyncWrite + Unpin>(tls: &mut T, pdu: ShareDataPdu) 
         }),
     )
     .await;
+}
+
+/// A single non-zero 32-bit pixel gives the browser a valid drawable surface
+/// before the fixture advertises its active-input gate. The pinned
+/// ShareData encoder has no wrapper for raw Update payloads, so only the
+/// Share Control and Share Data headers are framed here; the bitmap itself
+/// uses IronRDP's public bitmap codec.
+pub(super) fn initial_bitmap_update_pdu() -> Vec<u8> {
+    let bitmap = encode_vec(&BitmapUpdateData {
+        rectangles: vec![BitmapData {
+            rectangle: InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            width: 1,
+            height: 1,
+            bits_per_pixel: 32,
+            compression_flags: Compression::empty(),
+            compressed_data_header: None,
+            bitmap_data: &[0x22, 0x44, 0x66, 0],
+        }],
+    })
+    .expect("encode one-pixel bitmap update");
+    // The public codec owns the complete TS_UPDATE_PDU_DATA representation,
+    // including any fields/padding emitted by this IronRDP version.
+    let update_len = bitmap.len();
+    let total_len = 18 + update_len;
+    let mut payload = Vec::with_capacity(total_len);
+    // Share Control header: DATA PDU, source user channel, share id.
+    payload.extend_from_slice(
+        &u16::try_from(total_len)
+            .expect("small initial bitmap")
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(&0x0017_u16.to_le_bytes());
+    payload.extend_from_slice(&USER_CHANNEL_ID.to_le_bytes());
+    payload.extend_from_slice(&SHARE_ID.to_le_bytes());
+    // Share Data header: medium priority, uncompressed bitmap update.
+    payload.extend_from_slice(&[0, 2]);
+    payload.extend_from_slice(
+        &u16::try_from(update_len)
+            .expect("small bitmap update")
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(&[2, 0]); // Update PDU, no compression flags/type.
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    payload.extend_from_slice(&bitmap);
+    payload
+}
+
+async fn send_initial_bitmap_update<T: AsyncWrite + Unpin>(tls: &mut T) {
+    send_data_indication(tls, initial_bitmap_update_pdu()).await;
 }
 
 pub(super) fn make_enhanced_redirect_pdu(target: &str) -> Vec<u8> {
@@ -512,6 +569,11 @@ pub(super) async fn run_active_peer(
     )
     .await;
     send_share_data(&mut tls, ShareDataPdu::FontMap(FontPdu::default())).await;
+
+    // A status-only Connected session has no drawable surface yet, so the
+    // browser correctly suppresses pointer input. Publish one bounded,
+    // valid pixel before the fixture waits for that input.
+    send_initial_bitmap_update(&mut tls).await;
 
     // Notify the supervisor after activation. The client must still admit and
     // send a real mouse event before the peer can send the redirect.
