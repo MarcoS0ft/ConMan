@@ -2,36 +2,23 @@
 //! (`row-selected`), double click / accessible-default-action launches
 //! (`row-activated`); the two must never be conflated.
 //!
-//! This harness has no raw-pointer/click-count simulation (every existing
-//! suite drives interaction via `invoke_accessible_default_action` or a
-//! callback's auto-generated `invoke_*` method -- grep the other suites, none
-//! synthesize a mouse click). Slint's own click-vs-double-click counting
-//! (`TouchArea::clicked`/`double-clicked`) is the *engine's* job, not
-//! something this suite re-proves; what belongs here is the NEW wiring this
-//! lane added: `row-selected` selects without launching, and `row-activated`
-//! (still the target of both the double-click handler and the accessible
-//! default action / keyboard Enter, unchanged) launches. Invoking each
-//! callback directly via its `invoke_*` method exercises the exact same
-//! Rust-side handler a real double click or a real single click would have
-//! triggered.
-//!
-//! Hover-icon-strip stability is not covered
-//! here for the same reason: it depends on real pointer `has-hover` tracking
-//! that this headless testing backend has no way to synthesize (confirmed by
-//! the same grep -- no suite anywhere touches hover state). That fix rests on
-//! the compile-time-checked, self-consistent OR formula in
-//! `ConnectionRow::action-hover` (app.slint) plus the full green run of the
-//! existing suites (proving no regression), not on a new automated test.
+//! This suite covers single-click selection and double-click/accessibility
+//! activation, plus a literal pointer regression for the connection-row Edit
+//! hover action. Pointer coordinates come from the laid-out row and its
+//! accessible Edit button so the test exercises Slint hit testing and the
+//! actual shared edit callback rather than invoking it directly.
 
 #![cfg(all(feature = "ui-introspection", not(target_arch = "wasm32")))]
 
 mod support;
 
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use cm_core::SessionStatus;
 use i_slint_backend_testing::ElementHandle;
-use slint::Model;
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 
 use support::{find_by_id, harness, nth_by_id, pump_ticks};
 
@@ -40,10 +27,165 @@ fn connections_tree_suite() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
 
     select_does_not_launch_but_activate_does();
+    pointer_clicking_edit_opens_existing_agent_profile();
     tree_row_status_dot_tracks_its_connection_s_live_tab();
     connection_row_still_carries_its_context_menu_area();
     delete_confirmation_preserves_on_cancel_and_recursively_deletes_on_accept();
     connection_delete_also_requires_confirmation();
+}
+
+fn dispatch_left_click(ui: &cm_ui::AppWindow, position: LogicalPosition) {
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+}
+
+fn row_with_label(ui: &cm_ui::AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_element_id(ui, "AppWindow::conn-row")
+        .find(|row| row.accessible_label().as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("connection row {label:?} not found"))
+}
+
+fn row_body_point(row: &ElementHandle) -> LogicalPosition {
+    let origin = row.absolute_position();
+    let size = row.size();
+    LogicalPosition::new(origin.x + 40.0, origin.y + size.height / 2.0)
+}
+
+fn accessible_descendant_summary(row: &ElementHandle) -> String {
+    let mut entries = Vec::new();
+    row.visit_descendants(|element| {
+        if entries.len() < 12 {
+            entries.push(format!(
+                "id={:?},type={:?},label={:?}",
+                element.id().map(|value| value.to_string()),
+                element.type_name().map(|value| value.to_string()),
+                element.accessible_label().map(|value| value.to_string()),
+            ));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    entries.join("; ")
+}
+
+fn center(element: &ElementHandle) -> LogicalPosition {
+    let origin = element.absolute_position();
+    let size = element.size();
+    LogicalPosition::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0)
+}
+
+/// A credential-free SSH Agent profile remains editable through the row's
+/// real hover pencil. This intentionally sends physical pointer events at
+/// the current Slint geometry, reproducing the browser failure where the
+/// hover strip vanished on click but `on_edit_conn` never opened the modal.
+fn pointer_clicking_edit_opens_existing_agent_profile() {
+    let (h, repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window().set_size(LogicalSize::new(1280.0, 760.0));
+    pump_ticks(2);
+
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "Agent metadata profile".into();
+    form.host = "agent.example.invalid".into();
+    form.auth_method = 2;
+    h.ui.set_profile_form(form);
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    assert!(!h.ui.get_profile_editor_open());
+
+    let saved = repo.list_connections().expect("saved Agent profile");
+    assert_eq!(saved.len(), 1);
+    let connection = &saved[0];
+    assert!(matches!(
+        &connection.settings,
+        cm_core::ConnectionSettings::Ssh(settings)
+            if matches!(settings.auth_method, cm_core::SshAuthMethod::Agent)
+    ));
+    assert!(connection.credential_source.is_none());
+    let row = row_with_label(&h.ui, "Agent metadata profile");
+
+    // Select via the visible row surface exactly as the production sequence
+    // does, then resolve the pencil from its post-hover accessible geometry.
+    let row_origin = row.absolute_position();
+    let row_size = row.size();
+    assert!(
+        row_size.width > 40.0 && row_size.height > 0.0,
+        "row must be laid out before pointer input: origin={row_origin:?}, size={row_size:?}"
+    );
+    let row_body = row_body_point(&row);
+    dispatch_left_click(&h.ui, row_body);
+    pump_ticks(1);
+    let row = row_with_label(&h.ui, "Agent metadata profile");
+    assert_eq!(row.accessible_item_selected(), Some(true));
+    assert!(!h.ui.get_profile_editor_open());
+
+    let away = LogicalPosition::new(4.0, 4.0);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: away });
+    pump_ticks(1);
+    let row = row_with_label(&h.ui, "Agent metadata profile");
+    let hovered_row_origin = row.absolute_position();
+    let hovered_row_size = row.size();
+    let row_body = row_body_point(&row);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: row_body });
+    pump_ticks(2);
+    // The action-hover conditional can remount descendants (and the row can
+    // be recycled by ListView), so search the newly settled accessibility
+    // tree instead of retaining the handle captured before hover.
+    let row = row_with_label(&h.ui, "Agent metadata profile");
+    let edit = support::find_descendant_by_label_opt(&row, "Edit").unwrap_or_else(|| {
+        panic!(
+            "row hover did not expose Edit: origin={hovered_row_origin:?}, size={hovered_row_size:?}, body={row_body:?}, live_origin={:?}, live_size={:?}, descendants=[{}]",
+            row.absolute_position(),
+            row.size(),
+            accessible_descendant_summary(&row),
+        )
+    });
+    let edit_origin = edit.absolute_position();
+    let edit_size = edit.size();
+    let edit_center = center(&edit);
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: edit_center,
+    });
+    pump_ticks(1);
+
+    // Re-query geometry after the hover update and click the center of the
+    // live Edit target. This avoids stale coordinates if the strip's layout
+    // changes as it appears. Include bounded geometry/state if the action
+    // vanishes during transfer to the button.
+    let row = row_with_label(&h.ui, "Agent metadata profile");
+    let edit = support::find_descendant_by_label_opt(&row, "Edit").unwrap_or_else(|| {
+        panic!(
+            "Edit vanished during hover transfer: pre-move target origin={edit_origin:?}, size={edit_size:?}, center={edit_center:?}, live row origin={:?}, size={:?}, descendants=[{}]",
+            row.absolute_position(),
+            row.size(),
+            accessible_descendant_summary(&row),
+        )
+    });
+    let edit_center = center(&edit);
+    dispatch_left_click(&h.ui, edit_center);
+    pump_ticks(1);
+
+    assert!(
+        h.ui.get_profile_editor_open(),
+        "a literal click on the connection-row Edit button must open the profile editor"
+    );
+    let edited = h.ui.get_profile_form();
+    let expected_id = connection.id.get().to_string();
+    assert_eq!(edited.id.as_str(), expected_id.as_str());
+    assert_eq!(
+        edited.auth_method, 2,
+        "Agent authentication remains selected"
+    );
+    assert_eq!(edited.cred_mode, 0, "Agent profile remains credential-free");
 }
 
 fn tab_count(ui: &cm_ui::AppWindow) -> usize {

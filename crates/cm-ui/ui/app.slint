@@ -1040,21 +1040,39 @@ component ConnectionRow inherits Rectangle {
     property <bool> edit-hover: false;
     property <bool> delete-hover: false;
 
-    // Whether ANY part of the row - background OR the action-icon strip
-    // itself - currently has the pointer over it. `touch` (below) no
-    // `content`'s comment), so this OR exists only to keep the strip
-    // latched-visible across the hand-off from `touch`'s cell to a button's
-    // own cell as the pointer crosses that (now non-overlapping) boundary -
-    // without it, `touch.has-hover` alone would drop to false the instant
-    // the cursor leaves `touch`'s cell and enters the icon strip's, which
-    // would destroy the `if root.action-hover` strip out from under the
-    // pointer (the original flicker bug). ORing in every button's
-    // latched hover state keeps the combined signal true continuously as
-    // the pointer crosses that boundary: exactly one of these TouchAreas is
-    // hovering the pointer at any instant, so the OR never has a gap.
-    property <bool> action-hover: touch.has-hover
+    // Whether a row or one of its action buttons is under the pointer.
+    // The body and action buttons occupy separate layout cells. When the
+    // pointer crosses between their TouchAreas, Slint can report the body's
+    // hover exit before the conditional action button reports its hover
+    // enter. Keep the strip mounted briefly across that event-order gap so
+    // the target button can receive the same pointer move and latch its own
+    // hover. Once the pointer is truly outside, the strip disappears after
+    // the short grace period. This is independent of selection state.
+    property <bool> action-hover-live: touch.has-hover
         || root.move-up-hover || root.move-down-hover || root.new-child-hover
         || root.edit-hover || root.delete-hover;
+    property <bool> action-hover-held: false;
+    property <bool> action-hover: root.action-hover-live || root.action-hover-held;
+
+    changed action-hover-live => {
+        if (root.action-hover-live) {
+            root.action-hover-held = true;
+            hover-transfer-timer.stop();
+        } else {
+            hover-transfer-timer.start();
+        }
+    }
+
+    hover-transfer-timer := Timer {
+        interval: 100ms;
+        running: false;
+        triggered => {
+            hover-transfer-timer.stop();
+            if (!root.action-hover-live) {
+                root.action-hover-held = false;
+            }
+        }
+    }
 
     height: Theme.tree-row-height;
     border-radius: Theme.radius-sm;
