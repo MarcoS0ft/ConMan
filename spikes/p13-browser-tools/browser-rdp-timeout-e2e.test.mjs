@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { PassThrough } from 'node:stream';
+import {
+  ackDropBootstrapSource, actionsFrom, createInputAcceptanceGate, createTimeoutTracker, isLoopbackHost,
+  parseArgs, readPassword, splitMarkerCommand, validateTimeoutProof,
+} from './browser-rdp-timeout-e2e.mjs';
+
+const sessionId = '01234567-89ab-cdef-0123-456789abcdef';
+const ids = ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000002', 'aaaaaaaa-0000-4000-8000-000000000003'];
+const sshId = '11111111-2222-4333-8444-555555555555';
+const actions = [
+  { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 1000 },
+  { type: 'wait-for', condition: 'rdp-connected', timeoutMs: 1000 },
+  { type: 'wait-for', condition: 'ssh-connected', timeoutMs: 1000 },
+  { type: 'rdp-key', key: 'x' },
+  { type: 'wait-for', condition: 'rdp-timeout-failed', timeoutMs: 20000 },
+  { type: 'ssh-marker-command' },
+  { type: 'wait-for', condition: 'ssh-marker-acked', timeoutMs: 1000 },
+  { type: 'wait-for', condition: 'rdp-session-closed', timeoutMs: 1000 },
+  { type: 'wait-for', condition: 'ssh-session-closed', timeoutMs: 1000 },
+];
+
+function fixture() {
+  const sent = [];
+  class MockWebSocket {
+    constructor(url) { this.url = url; this.closed = false; }
+    send(data) { sent.push(Buffer.from(data)); }
+    close() { this.closed = true; }
+  }
+  const context = { WebSocket: MockWebSocket, location: { protocol: 'http:', host: 'localhost:8765' }, URL, BigInt, Date, Uint8Array, ArrayBuffer, DataView, Object, Map, Set, String };
+  vm.runInNewContext(ackDropBootstrapSource(), context);
+  const socket = new MockWebSocket('ws://localhost:8765/api/v1/ws');
+  return { sent, socket, hook: context.__conmanRdpAckTimeout };
+}
+
+function record({ sequence, kind = 1, flag = 2, transferId = '00000000-0000-4000-8000-000000000000', payload = Buffer.alloc(0) }) {
+  const bytes = Buffer.alloc(60 + payload.length);
+  bytes.write('CMW2', 0, 'ascii'); bytes[4] = kind; bytes[5] = flag;
+  bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(payload.length, 8); bytes.writeUInt32LE(sequence, 12);
+  Buffer.from('bbbbbbbbbbbbbbbb', 'hex').copy(bytes, 16);
+  Buffer.from(transferId.replaceAll('-', ''), 'hex').copy(bytes, 32);
+  payload.copy(bytes, 60);
+  return bytes;
+}
+
+test('CLI requires one local RDP profile and one distinct SSH profile on loopback gateway', () => {
+  const parsed = parseArgs(['--base-url', 'https://[::1]:8443', '--tls-cert', '/tmp/gateway.pem', '--out-dir', '/tmp/proof',
+    '--actions-file', '/tmp/actions.json', '--rdp-connection-id', '1', '--ssh-connection-id', '2', '--ssh-profile-name', 'survivor', '--marker', 'TIMEOUT_PROOF']);
+  assert.equal(parsed.rdpConnectionId, '1');
+  assert.throws(() => parseArgs(['--base-url', 'https://example.com', '--tls-cert', '/tmp/cert', '--out-dir', '/tmp/proof', '--actions-file', '/tmp/a', '--rdp-connection-id', '1', '--ssh-connection-id', '2', '--ssh-profile-name', 's', '--marker', 'TIMEOUT_PROOF']), /loopback/);
+  assert.equal(isLoopbackHost('localhost'), true);
+  assert.equal(isLoopbackHost('127.55.1.2'), true);
+  assert.equal(isLoopbackHost('::1'), true);
+  assert.equal(isLoopbackHost('192.168.1.4'), false);
+  assert.equal(isLoopbackHost('localhost.attacker.invalid'), false);
+});
+
+test('action program requires exact ordered RDP timeout and post-timeout SSH marker', () => {
+  assert.deepEqual(actionsFrom(JSON.stringify(actions)), actions);
+  assert.throws(() => actionsFrom(JSON.stringify([{ type: 'key', key: 'TAB' }, ...actions])), /may not precede/);
+  assert.throws(() => actionsFrom(JSON.stringify(actions.map((item) => item.condition === 'ssh-connected' ? { ...item, timeoutMs: 1000, ignored: true } : item))), /invalid action/);
+  assert.throws(() => actionsFrom(JSON.stringify(actions.filter((item) => item.condition !== 'ssh-marker-acked'))), /wait for ssh-marker-acked/);
+});
+
+test('SSH marker input splits the unique marker across trusted printf arguments', () => {
+  const marker = 'TIMEOUT_PROOF_2026';
+  const result = splitMarkerCommand(marker);
+  assert.equal(result.output, marker);
+  assert.equal(result.command.includes(marker), false);
+  assert.match(result.command, /^printf '%s%s\\n' '[A-Z0-9_-]+' '[A-Z0-9_-]+'$/);
+  assert.throws(() => splitMarkerCommand('bad marker'), /trusted ASCII/);
+});
+
+test('page hook drops only three exact armed ACKs and resequences every forwarded record contiguously', () => {
+  const { sent, socket, hook } = fixture();
+  assert.equal(hook.configure(sessionId, '7'), true);
+  const output = (sequence, kind, flag, id) => socket.send(record({ sequence, kind, flag, transferId: id }));
+  output(0, 1, 2, ids[0]);
+  assert.equal(hook.arm(ids[0], sshId, '7'), false);
+  assert.equal(hook.arm(ids[0], sessionId, '8'), false);
+  for (let index = 0; index < 3; index++) {
+    assert.equal(hook.arm(ids[index], sessionId, '7'), true);
+    output(index * 2 + 1, 9, 4, ids[index]);
+    if (index < 2) output(index * 2 + 2, 1, 2, ids[(index + 1) % 3]);
+  }
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent.map((bytes) => bytes.readUInt32LE(12)), [0, 1, 2]);
+  assert.equal(hook.snapshot().drops.length, 3);
+  assert.equal(hook.snapshot().error, null);
+});
+
+test('pre-acceptance RDP frame ACK passes through; only later exact-session frames can arm the timeout drop', () => {
+  const gate = createInputAcceptanceGate({ sessionId, generation: '7', key: 'x' });
+  const { sent, socket, hook } = fixture();
+  assert.equal(hook.configure(sessionId, '7'), true);
+  const preAcceptance = { type: 'rdp_frame', session_id: sessionId, session_generation: '7', transfer_id: ids[0] };
+  assert.equal(gate.allowsFrame(preAcceptance), false);
+  socket.send(record({ sequence: 0, kind: 9, flag: 4, transferId: ids[0] }));
+  assert.equal(sent.length, 1);
+  assert.equal(hook.snapshot().drops.length, 0);
+  const requestId = 'bbbbbbbb-0000-4000-8000-000000000001';
+  const pointerRequestId = 'bbbbbbbb-0000-4000-8000-000000000002';
+  gate.observeRequest({ request_id: pointerRequestId, session_id: sessionId, session_generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move' }] } } });
+  gate.observeReply({ request_id: pointerRequestId, result: { type: 'session_input_accepted', sequence: '1' } });
+  assert.equal(gate.accepted, false, 'a delayed pointer acceptance must not satisfy the keyboard gate');
+  assert.equal(gate.allowsFrame({ ...preAcceptance, transfer_id: ids[1] }), false);
+  gate.observeRequest({ request_id: 'bbbbbbbb-0000-4000-8000-000000000003', session_id: sessionId, session_generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 0x2e, extended: false }] } } });
+  gate.observeReply({ request_id: 'bbbbbbbb-0000-4000-8000-000000000003', result: { type: 'session_input_accepted', sequence: '2' } });
+  assert.equal(gate.accepted, false, 'a different keyboard key must not satisfy the exact input gate');
+  gate.observeRequest({ request_id: requestId, session_id: sessionId, session_generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 0x2d, extended: false }] } } });
+  assert.equal(gate.allowsFrame({ ...preAcceptance, transfer_id: ids[1] }), false);
+  gate.observeReply({ request_id: requestId, result: { type: 'session_input_accepted', sequence: '1' } });
+  const acceptedFrame = { ...preAcceptance, transfer_id: ids[1] };
+  assert.equal(gate.allowsFrame(acceptedFrame), true);
+  assert.equal(gate.allowsFrame({ ...acceptedFrame, session_generation: '8' }), false);
+  assert.equal(hook.arm(ids[1], sessionId, '7'), true);
+  socket.send(record({ sequence: 1, kind: 9, flag: 4, transferId: ids[1] }));
+  assert.equal(sent.length, 1);
+  assert.equal(hook.snapshot().drops.length, 1);
+});
+
+test('unrelated kind-9 ACK is preserved and duplicate/reused arm and replacement socket fail closed', () => {
+  const { sent, socket, hook } = fixture();
+  assert.equal(hook.configure(sessionId, '7'), true);
+  socket.send(record({ sequence: 0, kind: 9, flag: 4, transferId: ids[0] }));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].readUInt32LE(12), 0);
+  assert.equal(hook.arm(ids[0], sessionId, '7'), true);
+  assert.equal(hook.arm(ids[0], sessionId, '7'), false);
+  socket.send(record({ sequence: 1, kind: 9, flag: 4, transferId: ids[0] }));
+  socket.send(record({ sequence: 2, kind: 9, flag: 4, transferId: ids[0] }));
+  assert.equal(socket.closed, true);
+  assert.match(hook.snapshot().error, /canceled target/);
+  assert.equal(hook.arm(ids[0], sessionId, '7'), false);
+
+  const replacement = new socket.constructor(socket.url);
+  replacement.send(record({ sequence: 2 }));
+  assert.equal(replacement.closed, true);
+  assert.match(hook.snapshot().error, /replaced/);
+});
+
+test('malformed outgoing WIRE2 closes the socket instead of pretending the timeout ran', () => {
+  const { socket, hook } = fixture();
+  socket.send(Buffer.from('not-a-wire-record'));
+  assert.equal(socket.closed, true);
+  assert.match(hook.snapshot().error, /malformed/);
+
+  const sequenceGap = fixture();
+  sequenceGap.socket.send(record({ sequence: 4 }));
+  sequenceGap.socket.send(record({ sequence: 6 }));
+  assert.equal(sequenceGap.socket.closed, true);
+  assert.match(sequenceGap.hook.snapshot().error, /discontinuous/);
+});
+
+test('timeout tracker accepts exact SessionFailed timeout and rejects other terminal outcomes', () => {
+  const tracker = createTimeoutTracker({ sessionId, generation: '7' });
+  tracker.observe({ notification: { type: 'rdp_frame', session_id: sessionId, session_generation: 7, transfer_id: ids[0], frame_epoch: '1', frame_sequence: '9', base_sequence: null } });
+  assert.equal(tracker.frames.size, 1);
+  tracker.observe({ notification: { type: 'session_failed', session_id: sessionId, session_generation: 7, reason: 'timeout' } });
+  assert.equal(tracker.failure.reason, 'timeout');
+  assert.equal(tracker.error, null);
+
+  const wrong = createTimeoutTracker({ sessionId, generation: '7' });
+  wrong.observe({ notification: { type: 'session_failed', session_id: sshId, session_generation: 7, reason: 'timeout' } });
+  assert.match(wrong.error, /not the one exact target timeout/);
+  const closed = createTimeoutTracker({ sessionId, generation: '7' });
+  closed.observe({ notification: { type: 'session_closed', session_id: sessionId, session_generation: 7 } });
+  assert.match(closed.error, /closed before explicit/);
+});
+
+test('proof requires three distinct frame IDs and all three five-second ACK deadlines', () => {
+  const drops = ids.map((transferId, index) => ({ transferId: transferId.replaceAll('-', ''), at: 1000 + index * 5000 }));
+  const failure = { type: 'session_failed', reason: 'timeout', at: 16000 };
+  assert.equal(validateTimeoutProof({ drops, frameIds: ids, failure, elapsedMs: failure.at - drops[0].at }), true);
+  assert.throws(() => validateTimeoutProof({ drops, frameIds: ids, failure, elapsedMs: 9000 }), /three distinct/);
+  assert.throws(() => validateTimeoutProof({ drops: [drops[0], drops[0], drops[2]], frameIds: ids, failure, elapsedMs: 15000 }), /three distinct/);
+});
+
+test('password stdin is bounded, single-line, and rejects EOF or trailing bytes', async () => {
+  const good = new PassThrough(); good.end('secret\n');
+  assert.equal(await readPassword(good), 'secret');
+  const oversized = new PassThrough(); oversized.end(`${'x'.repeat(1025)}\n`);
+  await assert.rejects(readPassword(oversized), /single-line bound/);
+  const trailing = new PassThrough(); trailing.end('secret\nextra');
+  await assert.rejects(readPassword(trailing), /trailing bytes/);
+  const splitTrailing = new PassThrough();
+  const splitTrailingRead = readPassword(splitTrailing);
+  splitTrailing.write('secret\n');
+  splitTrailing.end('extra');
+  await assert.rejects(splitTrailingRead, /trailing bytes/);
+  const eof = new PassThrough(); eof.end('secret');
+  await assert.rejects(readPassword(eof), /ended before a newline/);
+});

@@ -659,6 +659,33 @@ and request/epoch/lease correlation:
 `node --test browser-stream-fairness-e2e.test.mjs`.
 
 
+## Integrated RDP ACK timeout probe
+
+`browser-rdp-timeout-e2e.mjs` is an opt-in Chromium fault probe for one saved
+RDP profile and a separate saved SSH profile whose configured host is loopback.
+It drops three exact RDP frame ACKs across the existing five-second deadlines,
+requires the exact session's `SessionFailed(timeout)` notification, then proves
+fresh SSH output and its transfer ACK before closing both exact sessions. The
+marker command splits its output across arguments so echoed input cannot satisfy
+the output check. Unrelated WIRE2 records preserve contiguous sequence numbers.
+
+Run with `--base-url`, `--out-dir`, `--actions-file`, `--rdp-connection-id`,
+`--ssh-connection-id`, `--ssh-profile-name`, and `--marker`; HTTPS additionally
+requires an absolute `--tls-cert`. `--browser` selects Chromium. The owner password
+must arrive through stdin as one bounded newline-terminated line followed by EOF.
+Use a fresh private evidence directory outside the checkout and measured GUI
+coordinates. The action flow must open both sessions, perform `rdp-key`, wait for
+`rdp-timeout-failed`, select SSH, perform `ssh-marker-command`, wait for
+`ssh-marker-acked`, then close each session and wait for its corresponding
+`rdp-session-closed` or `ssh-session-closed` condition.
+
+Completion is `RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_REVIEW`, not a release
+PASS. Review the timeout screenshot for visible failure and verify native actor
+retirement independently; correlated browser close replies do not prove actor
+join. The hook and driver have automated Node coverage; packaged live timeout
+qualification remains pending.
+
+
 ## Gateway RDP overload diagnostics
 
 The gateway reports RDP frame coalescing and deferred delivery on stderr with a
