@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use crate::{
@@ -55,6 +56,478 @@ pub struct WorkspaceRevision(pub u64);
 pub struct SessionId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChallengeId(pub u64);
+
+/// Closed settings accepted by the browser password-authenticated Quick Connect path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickConnectSettings {
+    Ssh {
+        host: String,
+        port: u16,
+        username: String,
+    },
+    Rdp {
+        host: String,
+        port: u16,
+        username: String,
+        domain: Option<String>,
+        width: u16,
+        height: u16,
+        color_depth: u32,
+    },
+}
+
+impl QuickConnectSettings {
+    #[must_use]
+    pub const fn is_rdp(&self) -> bool {
+        matches!(self, Self::Rdp { .. })
+    }
+
+    #[must_use]
+    pub const fn matches_auth(&self, auth: &QuickConnectAuth) -> bool {
+        matches!(
+            (self, auth),
+            (Self::Ssh { .. }, QuickConnectAuth::SshPassword(_))
+                | (Self::Rdp { .. }, QuickConnectAuth::RdpPassword(_))
+        )
+    }
+}
+
+/// A password is transient and never formats its contents.
+pub enum QuickConnectAuth {
+    SshPassword(crate::Secret),
+    RdpPassword(crate::Secret),
+}
+
+impl fmt::Debug for QuickConnectAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SshPassword(_) => "SshPassword([REDACTED])",
+            Self::RdpPassword(_) => "RdpPassword([REDACTED])",
+        })
+    }
+}
+
+/// Bounded admission failures for the real application-service session table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OpenSessionAdmissionError {
+    #[error("session capacity is exhausted")]
+    ResourceLimit,
+    #[error("application service is stopping")]
+    ServiceStopping,
+    #[error("session reservation expired")]
+    Expired,
+    #[error("session reservation is stale")]
+    StaleReservation,
+    #[error("session target does not match its reservation")]
+    WrongTarget,
+    #[error("dispatch ticket is already in use")]
+    DispatchTicketUsed,
+}
+
+/// Opaque service-owned reservation token. The ID/generation allocation remains
+/// private to the application service; this handle is local to its owner thread.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpenSessionReservationToken(NonZeroU64);
+
+impl OpenSessionReservationToken {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for OpenSessionReservationToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenSessionReservationToken([OPAQUE])")
+    }
+}
+
+pub struct OpenSessionReservation {
+    token: OpenSessionReservationToken,
+    target: QuickConnectSettings,
+    _owner_thread: PhantomData<Rc<()>>,
+}
+
+impl OpenSessionReservation {
+    /// Creates the opaque handle at the service boundary from its private token.
+    #[must_use]
+    pub fn from_service_token(
+        token: OpenSessionReservationToken,
+        target: QuickConnectSettings,
+    ) -> Self {
+        Self {
+            token,
+            target,
+            _owner_thread: PhantomData,
+        }
+    }
+
+    /// Consumes the handle into the service's private lookup key and target.
+    #[must_use]
+    pub fn into_service_parts(self) -> (OpenSessionReservationToken, QuickConnectSettings) {
+        (self.token, self.target)
+    }
+}
+
+impl fmt::Debug for OpenSessionReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenSessionReservation([OPAQUE])")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSessionCancelReason {
+    RequestCancelled,
+    ControlTransferred,
+    LeaseAdvanced,
+    SocketClosed,
+    EpochChanged,
+    TimedOut,
+    AuthorityLost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSessionDispatchState {
+    Queued,
+    CancellationPendingBeforeProviderHandoff,
+    ProviderHandoffInProgress,
+    ProviderHandoffCancellationPending,
+    ProviderHandoffFinished,
+    ProviderHandoffFinishedCancellationPending,
+    CancelledBeforeProviderHandoff,
+    OpeningCancellationLatched,
+    Retiring,
+    CancelledAfterHandoff,
+    Completed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSessionCancelStatus {
+    PendingBeforeProviderHandoff,
+    PendingProviderHandoff,
+    PendingOpenResult,
+    Retiring,
+    CancelledBeforeProviderHandoff,
+    OpeningCancellationLatched,
+    CancelledAfterHandoff,
+    Completed,
+}
+
+struct OpenSessionDispatchInner {
+    state: OpenSessionDispatchState,
+    cancel_reason: Option<OpenSessionCancelReason>,
+    ticket_taken: bool,
+}
+
+struct OpenSessionDispatchShared {
+    inner: Mutex<OpenSessionDispatchInner>,
+}
+
+/// Atomic result of settling a dispatched open against cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSessionCompletionDisposition {
+    Completed { provider_handoff_started: bool },
+    CancelledBeforeProviderHandoff { reason: OpenSessionCancelReason },
+    CancelledAfterProviderHandoff { reason: OpenSessionCancelReason },
+}
+
+/// Opaque cross-thread cancellation handle for one Quick Connect dispatch.
+/// It carries no target or authentication data.
+#[derive(Clone)]
+pub struct OpenSessionRevocationHandle {
+    shared: Arc<OpenSessionDispatchShared>,
+}
+
+impl fmt::Debug for OpenSessionRevocationHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenSessionRevocationHandle([OPAQUE])")
+    }
+}
+
+impl OpenSessionRevocationHandle {
+    /// Synchronously latches cancellation on the same gate used by provider admission.
+    pub fn request_cancel(&self, reason: OpenSessionCancelReason) -> OpenSessionCancelStatus {
+        request_open_session_cancel(&self.shared, reason)
+    }
+}
+
+/// Opaque one-shot authority carried by the queued work item to its provider call.
+pub struct OpenSessionDispatchAuthority {
+    shared: Arc<OpenSessionDispatchShared>,
+}
+
+impl fmt::Debug for OpenSessionDispatchAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenSessionDispatchAuthority([OPAQUE])")
+    }
+}
+
+impl OpenSessionDispatchAuthority {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(OpenSessionDispatchShared {
+                inner: Mutex::new(OpenSessionDispatchInner {
+                    state: OpenSessionDispatchState::Queued,
+                    cancel_reason: None,
+                    ticket_taken: false,
+                }),
+            }),
+        }
+    }
+
+    /// Create an opaque sendable handle for synchronous auth-session revocation.
+    #[must_use]
+    pub fn revocation_handle(&self) -> OpenSessionRevocationHandle {
+        OpenSessionRevocationHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Returns the unique gateway-side ticket for this authority.
+    pub fn take_ticket(&self) -> Result<OpenSessionDispatchTicket, OpenSessionAdmissionError> {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.ticket_taken {
+            return Err(OpenSessionAdmissionError::DispatchTicketUsed);
+        }
+        inner.ticket_taken = true;
+        Ok(OpenSessionDispatchTicket {
+            shared: Arc::clone(&self.shared),
+            _owner_thread: PhantomData,
+        })
+    }
+
+    /// Revalidates the one-shot cancellation gate immediately around provider handoff.
+    /// The callback is skipped if cancellation won the queued state transition.
+    pub fn with_authorized_provider_handoff(
+        &self,
+        callback: &mut dyn FnMut(),
+    ) -> Result<(), OpenSessionHandoffDenied> {
+        {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.state == OpenSessionDispatchState::CancellationPendingBeforeProviderHandoff
+                || inner.cancel_reason.is_some()
+            {
+                inner.state = OpenSessionDispatchState::CancelledBeforeProviderHandoff;
+                return Err(OpenSessionHandoffDenied::Cancelled);
+            }
+            if inner.state != OpenSessionDispatchState::Queued {
+                return Err(OpenSessionHandoffDenied::Cancelled);
+            }
+            inner.state = OpenSessionDispatchState::ProviderHandoffInProgress;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state = if inner.cancel_reason.is_some() {
+            OpenSessionDispatchState::ProviderHandoffFinishedCancellationPending
+        } else {
+            OpenSessionDispatchState::ProviderHandoffFinished
+        };
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn cancellation_reason(&self) -> Option<OpenSessionCancelReason> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_reason
+    }
+
+    /// Worker acknowledgement for a queued item discarded before provider
+    /// setup. Once true, the shared gate permanently denies provider handoff.
+    pub fn acknowledge_cancelled_before_provider_handoff(&self) -> bool {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.cancel_reason.is_none()
+            || !matches!(
+                inner.state,
+                OpenSessionDispatchState::CancellationPendingBeforeProviderHandoff
+                    | OpenSessionDispatchState::Queued
+            )
+        {
+            return false;
+        }
+        inner.state = OpenSessionDispatchState::CancelledBeforeProviderHandoff;
+        true
+    }
+
+    pub fn mark_retiring(&self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state = OpenSessionDispatchState::Retiring;
+    }
+
+    /// Called only after the completion pump validates the exact returned
+    /// session ID/generation and observes a latched cancellation.
+    pub fn mark_opening_cancellation_latched(&self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.cancel_reason.is_some() {
+            inner.state = OpenSessionDispatchState::OpeningCancellationLatched;
+        }
+    }
+
+    pub fn mark_cancelled_after_handoff(&self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state = OpenSessionDispatchState::CancelledAfterHandoff;
+    }
+
+    /// Atomically settles completion against any concurrent cancellation request.
+    pub fn complete(&self) -> OpenSessionCompletionDisposition {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handoff_started = matches!(
+            inner.state,
+            OpenSessionDispatchState::ProviderHandoffInProgress
+                | OpenSessionDispatchState::ProviderHandoffCancellationPending
+                | OpenSessionDispatchState::ProviderHandoffFinished
+                | OpenSessionDispatchState::ProviderHandoffFinishedCancellationPending
+                | OpenSessionDispatchState::OpeningCancellationLatched
+                | OpenSessionDispatchState::Retiring
+                | OpenSessionDispatchState::CancelledAfterHandoff
+        );
+        let Some(reason) = inner.cancel_reason else {
+            inner.state = OpenSessionDispatchState::Completed;
+            return OpenSessionCompletionDisposition::Completed {
+                provider_handoff_started: handoff_started,
+            };
+        };
+        if handoff_started {
+            OpenSessionCompletionDisposition::CancelledAfterProviderHandoff { reason }
+        } else {
+            inner.state = OpenSessionDispatchState::CancelledBeforeProviderHandoff;
+            OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff { reason }
+        }
+    }
+}
+
+impl Default for OpenSessionDispatchAuthority {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OpenSessionHandoffDenied {
+    #[error("provider handoff was cancelled")]
+    Cancelled,
+}
+
+/// Gateway-owned ticket that linearizes cancellation with provider dispatch.
+pub struct OpenSessionDispatchTicket {
+    shared: Arc<OpenSessionDispatchShared>,
+    _owner_thread: PhantomData<Rc<()>>,
+}
+
+impl OpenSessionDispatchTicket {
+    /// Cancels before handoff or latches cancellation for exact post-handoff retirement.
+    pub fn request_cancel(&self, reason: OpenSessionCancelReason) -> OpenSessionCancelStatus {
+        request_open_session_cancel(&self.shared, reason)
+    }
+
+    #[must_use]
+    pub fn state(&self) -> OpenSessionDispatchState {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state
+    }
+}
+
+fn request_open_session_cancel(
+    shared: &Arc<OpenSessionDispatchShared>,
+    reason: OpenSessionCancelReason,
+) -> OpenSessionCancelStatus {
+    let mut inner = shared
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.state == OpenSessionDispatchState::Completed
+        || inner.state == OpenSessionDispatchState::CancelledAfterHandoff
+    {
+        return match inner.state {
+            OpenSessionDispatchState::CancelledAfterHandoff => {
+                OpenSessionCancelStatus::CancelledAfterHandoff
+            }
+            _ => OpenSessionCancelStatus::Completed,
+        };
+    }
+    inner.cancel_reason.get_or_insert(reason);
+    match inner.state {
+        OpenSessionDispatchState::Queued => {
+            inner.state = OpenSessionDispatchState::CancellationPendingBeforeProviderHandoff;
+            OpenSessionCancelStatus::PendingBeforeProviderHandoff
+        }
+        OpenSessionDispatchState::ProviderHandoffInProgress => {
+            inner.state = OpenSessionDispatchState::ProviderHandoffCancellationPending;
+            OpenSessionCancelStatus::PendingProviderHandoff
+        }
+        OpenSessionDispatchState::ProviderHandoffFinished => {
+            inner.state = OpenSessionDispatchState::ProviderHandoffFinishedCancellationPending;
+            OpenSessionCancelStatus::PendingOpenResult
+        }
+        OpenSessionDispatchState::ProviderHandoffFinishedCancellationPending => {
+            OpenSessionCancelStatus::PendingOpenResult
+        }
+        OpenSessionDispatchState::ProviderHandoffCancellationPending => {
+            OpenSessionCancelStatus::PendingProviderHandoff
+        }
+        OpenSessionDispatchState::CancellationPendingBeforeProviderHandoff => {
+            OpenSessionCancelStatus::PendingBeforeProviderHandoff
+        }
+        OpenSessionDispatchState::OpeningCancellationLatched => {
+            OpenSessionCancelStatus::OpeningCancellationLatched
+        }
+        OpenSessionDispatchState::Retiring => OpenSessionCancelStatus::Retiring,
+        OpenSessionDispatchState::CancelledBeforeProviderHandoff => {
+            OpenSessionCancelStatus::CancelledBeforeProviderHandoff
+        }
+        OpenSessionDispatchState::CancelledAfterHandoff => {
+            OpenSessionCancelStatus::CancelledAfterHandoff
+        }
+        OpenSessionDispatchState::Completed => OpenSessionCancelStatus::Completed,
+    }
+}
+
+impl fmt::Debug for OpenSessionDispatchTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenSessionDispatchTicket([OPAQUE])")
+    }
+}
 
 /// A session generation whose provider and actor teardown have completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -277,10 +750,12 @@ pub enum WorkspaceMutation {
     },
 }
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Frozen API owns the quick-connect profile directly.
 pub enum SessionTarget {
     Saved(ConnectionId),
-    QuickConnect(Connection),
+    QuickConnect {
+        target: QuickConnectSettings,
+        auth: QuickConnectAuth,
+    },
     GatewayTerminal,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,6 +960,7 @@ pub enum Capability {
     ControlTransfer,
     SecretStore,
     RdpResize,
+    QuickConnectPassword,
 }
 /// Whether this application instance currently has workspace write authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1068,6 +1544,35 @@ impl NotificationDelivery {
 pub trait ApplicationDeliverySource {
     fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError>;
     fn try_recv_delivery(&self) -> Option<ApplicationDeliveryEvent>;
+
+    /// Reserve one real slot in the application service's shared session table.
+    fn reserve_open_session(
+        &self,
+        target: QuickConnectSettings,
+        lifetime: Duration,
+    ) -> Result<OpenSessionReservation, OpenSessionAdmissionError>;
+
+    /// Queue the exact typed open command against its prior slot reservation.
+    fn submit_reserved_open_session(
+        &self,
+        reservation: OpenSessionReservation,
+        command: AppCommand,
+        authority: OpenSessionDispatchAuthority,
+    ) -> Result<(RequestId, OpenSessionDispatchTicket), OpenSessionAdmissionError>;
+
+    /// Release a reservation which has not been submitted.
+    fn cancel_reserved_open_session(
+        &self,
+        reservation: OpenSessionReservation,
+    ) -> Result<(), OpenSessionAdmissionError>;
+
+    /// Request revocation without blocking the owner thread. Poll the ticket
+    /// until the worker confirms a skipped handoff or exact retirement completes.
+    fn cancel_queued_open_session(
+        &self,
+        ticket: &OpenSessionDispatchTicket,
+        reason: OpenSessionCancelReason,
+    ) -> Result<OpenSessionCancelStatus, OpenSessionAdmissionError>;
 
     /// Return one generation whose worker/provider teardown completed.
     /// Implementations must not synthesize retirement from a close result or
@@ -2139,7 +2644,31 @@ fn add_workspace(total: &mut usize, value: &WorkspaceDto) -> Result<(), SubmitEr
 }
 fn add_session_target(total: &mut usize, value: &SessionTarget) -> Result<(), SubmitError> {
     match value {
-        SessionTarget::QuickConnect(v) => add_connection(total, v)?,
+        SessionTarget::QuickConnect { target, auth } => {
+            match target {
+                QuickConnectSettings::Ssh { host, username, .. } => {
+                    add_string(total, host)?;
+                    add_string(total, username)?;
+                }
+                QuickConnectSettings::Rdp {
+                    host,
+                    username,
+                    domain,
+                    ..
+                } => {
+                    add_string(total, host)?;
+                    add_string(total, username)?;
+                    if let Some(domain) = domain {
+                        add_string(total, domain)?;
+                    }
+                }
+            }
+            match auth {
+                QuickConnectAuth::SshPassword(secret) | QuickConnectAuth::RdpPassword(secret) => {
+                    add_secret(total, secret)?;
+                }
+            }
+        }
         SessionTarget::Saved(_) | SessionTarget::GatewayTerminal => {}
     }
     Ok(())
@@ -3925,5 +4454,249 @@ mod tests {
     fn secret_accessor_reports_capacity_not_length() {
         let secret = Secret::new(Vec::with_capacity(64));
         assert!(secret.allocated_bytes() >= 64);
+    }
+
+    #[test]
+    fn quick_connect_auth_redacts_password_and_target_pairing_is_closed() {
+        let auth = QuickConnectAuth::SshPassword(Secret::from_string("never-log-this".into()));
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains("never-log-this"));
+        assert!(debug.contains("REDACTED"));
+        let ssh = QuickConnectSettings::Ssh {
+            host: "host.invalid".into(),
+            port: 22,
+            username: "user".into(),
+        };
+        assert!(ssh.matches_auth(&auth));
+        assert!(
+            !QuickConnectSettings::Rdp {
+                host: "host.invalid".into(),
+                port: 3389,
+                username: "user".into(),
+                domain: None,
+                width: 1280,
+                height: 720,
+                color_depth: 32,
+            }
+            .matches_auth(&auth)
+        );
+    }
+
+    #[test]
+    fn dispatch_cancellation_before_gate_skips_provider_callback() {
+        let authority = OpenSessionDispatchAuthority::new();
+        let ticket = authority.take_ticket().unwrap();
+        assert_eq!(
+            ticket.request_cancel(OpenSessionCancelReason::LeaseAdvanced),
+            OpenSessionCancelStatus::PendingBeforeProviderHandoff
+        );
+        assert_eq!(
+            ticket.state(),
+            OpenSessionDispatchState::CancellationPendingBeforeProviderHandoff
+        );
+        let mut called = false;
+        assert_eq!(
+            authority.with_authorized_provider_handoff(&mut || called = true),
+            Err(OpenSessionHandoffDenied::Cancelled)
+        );
+        assert!(!called);
+        assert_eq!(
+            ticket.request_cancel(OpenSessionCancelReason::LeaseAdvanced),
+            OpenSessionCancelStatus::CancelledBeforeProviderHandoff
+        );
+    }
+
+    #[test]
+    fn dispatch_cancellation_after_gate_is_nonblocking_and_latches_opening() {
+        let authority = OpenSessionDispatchAuthority::new();
+        let ticket = authority.take_ticket().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut provider = || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            };
+            let result = authority.with_authorized_provider_handoff(&mut provider);
+            (result, authority)
+        });
+        entered_rx.recv().unwrap();
+        assert_eq!(
+            ticket.request_cancel(OpenSessionCancelReason::ControlTransferred),
+            OpenSessionCancelStatus::PendingProviderHandoff
+        );
+        assert_eq!(
+            ticket.state(),
+            OpenSessionDispatchState::ProviderHandoffCancellationPending
+        );
+        release_tx.send(()).unwrap();
+        let (result, authority) = worker.join().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(
+            ticket.request_cancel(OpenSessionCancelReason::ControlTransferred),
+            OpenSessionCancelStatus::PendingOpenResult
+        );
+        authority.mark_opening_cancellation_latched();
+        assert_eq!(
+            ticket.state(),
+            OpenSessionDispatchState::OpeningCancellationLatched
+        );
+        authority.mark_retiring();
+        assert_eq!(
+            ticket.request_cancel(OpenSessionCancelReason::ControlTransferred),
+            OpenSessionCancelStatus::Retiring
+        );
+    }
+
+    #[test]
+    fn auth_revocation_handle_is_send_sync_and_uses_the_provider_gate() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OpenSessionRevocationHandle>();
+
+        let authority = OpenSessionDispatchAuthority::new();
+        let revocation = authority.revocation_handle();
+        let ticket = authority.take_ticket().unwrap();
+        let mut status = None;
+        let mut provider = || {
+            // This would deadlock if the gate mutex were held across the callback.
+            status = Some(revocation.request_cancel(OpenSessionCancelReason::AuthorityLost));
+        };
+        assert!(
+            authority
+                .with_authorized_provider_handoff(&mut provider)
+                .is_ok()
+        );
+        assert_eq!(
+            status,
+            Some(OpenSessionCancelStatus::PendingProviderHandoff)
+        );
+        assert_eq!(
+            authority.complete(),
+            OpenSessionCompletionDisposition::CancelledAfterProviderHandoff {
+                reason: OpenSessionCancelReason::AuthorityLost,
+            }
+        );
+        authority.mark_opening_cancellation_latched();
+        authority.mark_retiring();
+        assert_eq!(ticket.state(), OpenSessionDispatchState::Retiring);
+        assert_eq!(
+            format!("{revocation:?}"),
+            "OpenSessionRevocationHandle([OPAQUE])"
+        );
+    }
+
+    #[test]
+    fn auth_revocation_racing_provider_handoff_has_one_gate_winner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        for _ in 0..32 {
+            let authority = Arc::new(OpenSessionDispatchAuthority::new());
+            let revocation = authority.revocation_handle();
+            let barrier = Arc::new(Barrier::new(2));
+            let callback_count = Arc::new(AtomicUsize::new(0));
+
+            let cancel_barrier = Arc::clone(&barrier);
+            let cancel_thread = std::thread::spawn(move || {
+                cancel_barrier.wait();
+                revocation.request_cancel(OpenSessionCancelReason::AuthorityLost)
+            });
+
+            let dispatch_barrier = Arc::clone(&barrier);
+            let dispatch_count = Arc::clone(&callback_count);
+            let dispatch_authority = Arc::clone(&authority);
+            let dispatch_thread = std::thread::spawn(move || {
+                dispatch_barrier.wait();
+                let mut callback = || {
+                    dispatch_count.fetch_add(1, Ordering::Relaxed);
+                };
+                let handoff = dispatch_authority
+                    .with_authorized_provider_handoff(&mut callback)
+                    .is_ok();
+                let disposition = dispatch_authority.complete();
+                (handoff, disposition)
+            });
+
+            let cancel_status = cancel_thread.join().unwrap();
+            let (handoff, disposition) = dispatch_thread.join().unwrap();
+            assert_eq!(
+                callback_count.load(Ordering::Relaxed),
+                if handoff { 1 } else { 0 }
+            );
+            match (handoff, disposition, cancel_status) {
+                (
+                    false,
+                    OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff {
+                        reason: OpenSessionCancelReason::AuthorityLost,
+                    },
+                    OpenSessionCancelStatus::PendingBeforeProviderHandoff
+                    | OpenSessionCancelStatus::CancelledBeforeProviderHandoff,
+                ) => {}
+                (
+                    true,
+                    OpenSessionCompletionDisposition::CancelledAfterProviderHandoff {
+                        reason: OpenSessionCancelReason::AuthorityLost,
+                    },
+                    OpenSessionCancelStatus::PendingProviderHandoff
+                    | OpenSessionCancelStatus::PendingOpenResult,
+                ) => {}
+                (
+                    true,
+                    OpenSessionCompletionDisposition::Completed {
+                        provider_handoff_started: true,
+                    },
+                    OpenSessionCancelStatus::Completed,
+                ) => {}
+                outcome => panic!("invalid auth-revocation/handoff race outcome: {outcome:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn auth_revocation_racing_completion_is_atomic() {
+        use std::sync::{Arc, Barrier};
+
+        for _ in 0..32 {
+            let authority = Arc::new(OpenSessionDispatchAuthority::new());
+            let revocation = authority.revocation_handle();
+            let mut callback = || {};
+            assert!(
+                authority
+                    .with_authorized_provider_handoff(&mut callback)
+                    .is_ok()
+            );
+            let barrier = Arc::new(Barrier::new(2));
+
+            let cancel_barrier = Arc::clone(&barrier);
+            let cancel_thread = std::thread::spawn(move || {
+                cancel_barrier.wait();
+                revocation.request_cancel(OpenSessionCancelReason::AuthorityLost)
+            });
+            let complete_barrier = Arc::clone(&barrier);
+            let complete_authority = Arc::clone(&authority);
+            let complete_thread = std::thread::spawn(move || {
+                complete_barrier.wait();
+                complete_authority.complete()
+            });
+
+            match (
+                cancel_thread.join().unwrap(),
+                complete_thread.join().unwrap(),
+            ) {
+                (
+                    OpenSessionCancelStatus::PendingOpenResult,
+                    OpenSessionCompletionDisposition::CancelledAfterProviderHandoff {
+                        reason: OpenSessionCancelReason::AuthorityLost,
+                    },
+                ) => {}
+                (
+                    OpenSessionCancelStatus::Completed,
+                    OpenSessionCompletionDisposition::Completed {
+                        provider_handoff_started: true,
+                    },
+                ) => {}
+                outcome => panic!("invalid auth-revocation/completion race outcome: {outcome:?}"),
+            }
+        }
     }
 }

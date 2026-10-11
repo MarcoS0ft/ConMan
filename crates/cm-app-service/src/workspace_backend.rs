@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use cm_core::application::{
     AppCommand, AppError, AppField, AppNotification, AppResult, ApplicationControl, BundledFont,
     Capability, CredentialSecretIntent, GatewayPreferences, InlineSecretIntent,
-    LocalSettingsIntent, MutationMeta, MutationOutcome, MutationResult, RequestId, SessionTarget,
-    WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
+    LocalSettingsIntent, MutationMeta, MutationOutcome, MutationResult, QuickConnectAuth,
+    QuickConnectSettings, RequestId, SessionTarget, WorkspaceDto, WorkspaceMutation,
+    WorkspaceRevision,
 };
 use cm_core::{
     AppConfigError, AppConfigStore, AppSettings, Connection, ConnectionKind, ConnectionRepository,
@@ -37,7 +38,10 @@ pub use secret_mutations::{
     prepare_credential_access_guard,
 };
 
-use crate::{BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation};
+use crate::{
+    BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation,
+    OpenSessionExecutionContext,
+};
 
 const OUTCOME_CAPACITY: usize = 1_024;
 const OUTCOME_RETENTION: Duration = Duration::from_secs(10 * 60);
@@ -292,10 +296,12 @@ fn coordinate_password_upsert(
         tx,
         id,
         change,
-        false,
-        creating,
-        metadata_unchanged,
-        None,
+        PasswordTransactionOptions {
+            delete_metadata: false,
+            creating,
+            metadata_unchanged,
+            recovery_operation: None,
+        },
     )
     .map(|changed| (id, changed))
 }
@@ -354,10 +360,12 @@ fn coordinate_password_delete(
         tx,
         id,
         cm_core::application::SecretChange::Clear,
-        true,
-        false,
-        false,
-        None,
+        PasswordTransactionOptions {
+            delete_metadata: true,
+            creating: false,
+            metadata_unchanged: false,
+            recovery_operation: None,
+        },
     )
     .map(|_| ())
 }
@@ -626,12 +634,21 @@ fn coordinate_unresolved_cleanup(
         tx,
         id,
         cm_core::application::SecretChange::Clear,
-        false,
-        false,
-        false,
-        Some(operation),
+        PasswordTransactionOptions {
+            delete_metadata: false,
+            creating: false,
+            metadata_unchanged: false,
+            recovery_operation: Some(operation),
+        },
     )
     .map(|_| ())
+}
+
+struct PasswordTransactionOptions {
+    delete_metadata: bool,
+    creating: bool,
+    metadata_unchanged: bool,
+    recovery_operation: Option<secret_mutations::Operation>,
 }
 
 fn run_password_transaction(
@@ -639,19 +656,22 @@ fn run_password_transaction(
     tx: Box<dyn SecretMutationTransaction + '_>,
     id: cm_core::CredentialId,
     change: cm_core::application::SecretChange,
-    delete_metadata: bool,
-    creating: bool,
-    metadata_unchanged: bool,
-    recovery_operation: Option<secret_mutations::Operation>,
+    options: PasswordTransactionOptions,
 ) -> Result<bool, CoordinatedFailure> {
     use cm_core::application::SecretChange;
+    let PasswordTransactionOptions {
+        delete_metadata,
+        creating,
+        metadata_unchanged,
+        recovery_operation,
+    } = options;
     let reference = cm_core::application::SecretRefId::Credential {
         id,
         purpose: CredentialPurpose::Password,
     };
     let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
     let unresolved = coordinator.degraded_reference();
-    let expected_operation = recovery_operation.unwrap_or_else(|| {
+    let expected_operation = recovery_operation.unwrap_or({
         if creating {
             secret_mutations::Operation::Create
         } else if delete_metadata {
@@ -957,9 +977,11 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         request_id: RequestId,
         session: Option<crate::NativeSessionAllocation>,
         command: AppCommand,
+        context: OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError> {
         self.import_previews.expire(Instant::now());
-        if matches!(&command, AppCommand::OpenSession { .. }) != session.is_some() {
+        let is_open = matches!(&command, AppCommand::OpenSession { .. });
+        if is_open != session.is_some() || (context.dispatch_authority().is_some() && !is_open) {
             return Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::Setup,
             });
@@ -1019,6 +1041,7 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                 session.expect("service allocates session opens"),
                 target,
                 size,
+                &context,
             ),
             AppCommand::CloseSession {
                 session_id,
@@ -1235,17 +1258,32 @@ impl WorkspaceCommandBackend {
         allocation: NativeSessionAllocation,
         target: SessionTarget,
         size: cm_core::TerminalSize,
+        context: &OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError> {
         let connection_id = match target {
             SessionTarget::Saved(connection_id) => connection_id,
-            SessionTarget::QuickConnect(connection) => {
-                connection.validate().map_err(map_connection_validation)?;
-                return Err(unavailable(capability_for_kind(connection.kind)));
+            SessionTarget::QuickConnect { target, auth } => {
+                if context.dispatch_authority().is_none() {
+                    return Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    });
+                }
+                return self.open_quick_connect_session(allocation, target, auth, size, context);
             }
             SessionTarget::GatewayTerminal => {
+                if context.dispatch_authority().is_some() {
+                    return Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    });
+                }
                 return Err(unavailable(Capability::GatewayTerminal));
             }
         };
+        if context.dispatch_authority().is_some() {
+            return Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            });
+        }
         let recovery_required = self
             .secret_access
             .unresolved_recovery_refs()
@@ -1390,6 +1428,265 @@ impl WorkspaceCommandBackend {
                 let _ = self.actor.abort(reservation);
                 Err(map_actor_error(error.reason))
             }
+        }
+    }
+
+    fn open_quick_connect_session(
+        &mut self,
+        allocation: NativeSessionAllocation,
+        target: QuickConnectSettings,
+        auth: QuickConnectAuth,
+        size: cm_core::TerminalSize,
+        context: &OpenSessionExecutionContext,
+    ) -> Result<AppResult, AppError> {
+        if !target.matches_auth(&auth) {
+            return Err(AppError::Validation {
+                field: AppField::Credential,
+            });
+        }
+        let key = SessionKey {
+            id: allocation.session_id,
+            generation: allocation.generation,
+        };
+        match (target, auth) {
+            (
+                QuickConnectSettings::Ssh {
+                    host,
+                    port,
+                    username,
+                },
+                QuickConnectAuth::SshPassword(password),
+            ) => {
+                validate_terminal_size(size.cols, size.rows)?;
+                if username.trim().is_empty() {
+                    return Err(AppError::Validation {
+                        field: AppField::Username,
+                    });
+                }
+                let settings = SshSettings {
+                    host,
+                    port,
+                    username,
+                    auth_method: SshAuthMethod::Password,
+                };
+                let authorized = self
+                    .dependencies
+                    .destination_authorizer
+                    .resolve(ConnectionKind::Ssh, &settings.host, settings.port)
+                    .map_err(map_destination_error)?;
+                let network_target = authorized.into_network_target();
+                network_target
+                    .validate_for_port(settings.port)
+                    .map_err(map_destination_error)?;
+                let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+                let verifier = match self.actor.challenge_router(reservation) {
+                    Ok(router) => router.host_key_verifier(),
+                    Err(error) => {
+                        let _ = self.actor.abort(reservation);
+                        return Err(map_actor_error(error));
+                    }
+                };
+                let provider = Arc::clone(&self.dependencies.session_provider);
+                let options = TerminalOptions {
+                    max_scrollback: self.preferences.scrollback_limit as usize,
+                };
+                let mut handoff_args = Some((network_target, password, verifier));
+                let mut provider_result = None;
+                let mut handoff = || {
+                    let (network_target, password, verifier) =
+                        handoff_args.take().expect("provider handoff runs once");
+                    provider_result = Some(provider.connect_ssh(
+                        &settings,
+                        network_target,
+                        cm_core::ssh::SshAuthInput::Password(password),
+                        verifier,
+                        size,
+                        options,
+                    ))
+                };
+                if context
+                    .with_authorized_provider_handoff(&mut handoff)
+                    .is_err()
+                {
+                    let _ = self.actor.abort(reservation);
+                    return Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    });
+                }
+                let session = match provider_result.expect("authorized provider callback ran") {
+                    Ok(session) => session,
+                    Err(_) => {
+                        let _ = self.actor.abort(reservation);
+                        return Err(AppError::SessionFailed {
+                            reason: cm_core::application::SessionFailureKind::Setup,
+                        });
+                    }
+                };
+                let status = status_to_application(session.status());
+                match self.actor.commit(reservation, session) {
+                    Ok(()) => {
+                        let slot = self
+                            .sessions
+                            .iter_mut()
+                            .find(|slot| slot.is_none())
+                            .expect("service and actor share the fixed eight-session bound");
+                        *slot = Some(key);
+                        Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                            id: key.id,
+                            generation: key.generation,
+                            kind: ConnectionKind::Ssh,
+                            status,
+                            rdp_resize_ready: false,
+                        }))
+                    }
+                    Err(error) => {
+                        let session = error.session;
+                        session.cancel_handle().cancel();
+                        session.shutdown();
+                        let _ = self.actor.abort(reservation);
+                        Err(map_actor_error(error.reason))
+                    }
+                }
+            }
+            (
+                QuickConnectSettings::Rdp {
+                    host,
+                    port,
+                    username,
+                    domain,
+                    width,
+                    height,
+                    color_depth,
+                },
+                QuickConnectAuth::RdpPassword(password),
+            ) => {
+                if self.rdp_sessions.iter().all(Option::is_some) {
+                    return Err(AppError::ResourceLimit);
+                }
+                if username.trim().is_empty() {
+                    return Err(AppError::Validation {
+                        field: AppField::Username,
+                    });
+                }
+                if width == 0 || height == 0 || width > MAX_RDP_WIDTH || height > MAX_RDP_HEIGHT {
+                    return Err(AppError::Validation {
+                        field: AppField::Settings,
+                    });
+                }
+                if self
+                    .aggregate_rdp_pixels(None, u32::from(width), u32::from(height))
+                    .is_none_or(|pixels| pixels > MAX_RDP_AGGREGATE_PIXELS)
+                {
+                    return Err(AppError::ResourceLimit);
+                }
+                let settings = cm_core::RdpSettings {
+                    host,
+                    port,
+                    domain: domain.clone(),
+                    username: Some(username.clone()),
+                    width,
+                    height,
+                    color_depth,
+                };
+                let authorized = self
+                    .dependencies
+                    .destination_authorizer
+                    .resolve(ConnectionKind::Rdp, &settings.host, settings.port)
+                    .map_err(map_destination_error)?;
+                let network_target = authorized.into_network_target();
+                network_target
+                    .validate_for_port(settings.port)
+                    .map_err(map_destination_error)?;
+                let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+                let verifier = match self.actor.challenge_router(reservation) {
+                    Ok(router) => router.rdp_cert_verifier(),
+                    Err(error) => {
+                        let _ = self.actor.abort(reservation);
+                        return Err(map_actor_error(error));
+                    }
+                };
+                let provider = Arc::clone(&self.dependencies.session_provider);
+                let mut handoff_args = Some((network_target, username, password, domain, verifier));
+                let mut provider_result = None;
+                let mut handoff = || {
+                    let (network_target, username, password, domain, verifier) =
+                        handoff_args.take().expect("provider handoff runs once");
+                    provider_result = Some(provider.connect_rdp(
+                        &settings,
+                        network_target,
+                        cm_core::rdp::RdpAuthInput {
+                            username,
+                            password,
+                            domain,
+                        },
+                        verifier,
+                        cm_core::SessionEndpointId(allocation.session_id.0),
+                    ))
+                };
+                if context
+                    .with_authorized_provider_handoff(&mut handoff)
+                    .is_err()
+                {
+                    let _ = self.actor.abort(reservation);
+                    return Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    });
+                }
+                let session = match provider_result.expect("authorized provider callback ran") {
+                    Ok(session) => session,
+                    Err(_) => {
+                        let _ = self.actor.abort(reservation);
+                        return Err(AppError::SessionFailed {
+                            reason: cm_core::application::SessionFailureKind::Setup,
+                        });
+                    }
+                };
+                let session_status = session.status();
+                let status = status_to_application(session_status.clone());
+                let rdp_resize_ready = session.rdp_resize_ready();
+                match self.actor.commit(reservation, session) {
+                    Ok(()) => {
+                        let slot = self
+                            .sessions
+                            .iter_mut()
+                            .find(|slot| slot.is_none())
+                            .expect("service and actor share the fixed eight-session bound");
+                        *slot = Some(key);
+                        let rdp_slot = self
+                            .rdp_sessions
+                            .iter_mut()
+                            .find(|slot| slot.is_none())
+                            .expect("RDP count is bounded before provider dispatch");
+                        *rdp_slot = Some(RdpSessionState {
+                            key,
+                            width,
+                            height,
+                            clipboard_authority: false,
+                            clipboard_revision: None,
+                        });
+                        if session_status == SessionStatus::Connected {
+                            self.activate_rdp_clipboard(key);
+                        }
+                        Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                            id: key.id,
+                            generation: key.generation,
+                            kind: ConnectionKind::Rdp,
+                            status,
+                            rdp_resize_ready,
+                        }))
+                    }
+                    Err(error) => {
+                        let session = error.session;
+                        session.cancel_handle().cancel();
+                        session.shutdown();
+                        let _ = self.actor.abort(reservation);
+                        Err(map_actor_error(error.reason))
+                    }
+                }
+            }
+            _ => Err(AppError::Validation {
+                field: AppField::Credential,
+            }),
         }
     }
 
@@ -1878,6 +2175,7 @@ impl WorkspaceCommandBackend {
         let mut capabilities = vec![
             Capability::Ssh,
             Capability::Rdp,
+            Capability::QuickConnectPassword,
             Capability::RdpResize,
             Capability::TextClipboard,
             Capability::Import,
@@ -1919,11 +2217,7 @@ impl WorkspaceCommandBackend {
                 },
                 max_import_bytes: 16 * 1024 * 1024,
                 max_clipboard_bytes: 1_048_576,
-                max_secret_bytes: if secret_mutations_available {
-                    secret_mutations::MAX_SECRET_BYTES as u32
-                } else {
-                    0
-                },
+                max_secret_bytes: secret_mutations::MAX_SECRET_BYTES as u32,
             },
         })
     }
@@ -3584,33 +3878,50 @@ mod tests {
         }
     }
 
+    fn test_session_provider(calls: Arc<AtomicUsize>, fail_ssh: bool) -> Arc<TestSessionProvider> {
+        Arc::new(TestSessionProvider {
+            calls,
+            rdp_calls: Arc::new(AtomicUsize::new(0)),
+            rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
+            fail_ssh,
+            rdp_resize_ready: Arc::new(AtomicBool::new(true)),
+            rdp_admitted: Arc::new(AtomicU64::new(0)),
+            rdp_connected: Arc::new(AtomicBool::new(false)),
+            rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
+            clipboard_admissions: Arc::new(AtomicUsize::new(0)),
+            clipboard_revision: Arc::new(AtomicU64::new(0)),
+            clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
+            clipboard_active: Arc::new(AtomicBool::new(false)),
+            clipboard_activations: Arc::new(AtomicUsize::new(0)),
+            clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
+            clipboard_event_queues: Arc::new(std::sync::Mutex::new(Vec::new())),
+            rdp_disconnected_sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+        })
+    }
+
     fn test_dependencies(deny: bool, calls: Arc<AtomicUsize>) -> WorkspaceBackendDependencies {
         WorkspaceBackendDependencies {
-            session_provider: Arc::new(TestSessionProvider {
-                calls,
-                rdp_calls: Arc::new(AtomicUsize::new(0)),
-                rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
-                fail_ssh: false,
-                rdp_resize_ready: Arc::new(AtomicBool::new(true)),
-                rdp_admitted: Arc::new(AtomicU64::new(0)),
-                rdp_connected: Arc::new(AtomicBool::new(false)),
-                rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
-                clipboard_admissions: Arc::new(AtomicUsize::new(0)),
-                clipboard_revision: Arc::new(AtomicU64::new(0)),
-                clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
-                clipboard_active: Arc::new(AtomicBool::new(false)),
-                clipboard_activations: Arc::new(AtomicUsize::new(0)),
-                clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
-                clipboard_event_queues: Arc::new(std::sync::Mutex::new(Vec::new())),
-                rdp_disconnected_sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
-                staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
-            }),
+            session_provider: test_session_provider(calls, false),
             credentials: Arc::new(TestCredentialStore {
                 password: std::sync::Mutex::new(None),
                 password_purpose_requested: None,
             }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
             challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
+        }
+    }
+
+    fn quick_connect_context() -> OpenSessionExecutionContext {
+        OpenSessionExecutionContext::new(Some(Arc::new(
+            cm_core::application::OpenSessionDispatchAuthority::new(),
+        )))
+    }
+
+    fn quick_connect_command(target: QuickConnectSettings, auth: QuickConnectAuth) -> AppCommand {
+        AppCommand::OpenSession {
+            target: SessionTarget::QuickConnect { target, auth },
+            size: cm_core::TerminalSize { cols: 80, rows: 24 },
         }
     }
 
@@ -3921,6 +4232,7 @@ mod tests {
                 },
                 operation,
             },
+            OpenSessionExecutionContext::default(),
         )
     }
 
@@ -4146,6 +4458,7 @@ mod tests {
                 target: SessionTarget::Saved(connection_id),
                 size: cm_core::TerminalSize { cols: 80, rows: 24 },
             },
+            OpenSessionExecutionContext::default(),
         );
         assert!(
             matches!(opened, Ok(AppResult::SessionOpened(_))),
@@ -4178,6 +4491,7 @@ mod tests {
                                     challenge_id: challenge.challenge_id,
                                     response: ChallengeResponse::AcceptSshHostKey,
                                 },
+                                OpenSessionExecutionContext::default(),
                             ),
                             Ok(AppResult::ChallengeResponded)
                         );
@@ -4233,6 +4547,7 @@ mod tests {
                     session_generation: allocation.generation,
                     input: cm_core::SessionInput::Paste(b"loopback-echo".to_vec()),
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionInputAccepted { .. })
         ));
@@ -4274,6 +4589,7 @@ mod tests {
                     session_generation: allocation.generation,
                     offset: same_viewport,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::ViewportSet)
         );
@@ -4314,6 +4630,7 @@ mod tests {
                     session_id: allocation.session_id,
                     session_generation: allocation.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -4352,6 +4669,7 @@ mod tests {
                 AppCommand::QueryOutcome {
                     original_request_id: request_id,
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("query outcome")
         {
@@ -4401,7 +4719,12 @@ mod tests {
         );
         let AppResult::Workspace(before_delete) = fixture
             .backend
-            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(2)[1],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -4459,7 +4782,12 @@ mod tests {
         assert_eq!(fixture.raw.store_calls.load(Ordering::SeqCst), 2);
         let AppResult::Workspace(after_delete) = fixture
             .backend
-            .execute(request_ids(3)[2], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(3)[2],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -4478,7 +4806,12 @@ mod tests {
             import_command_fixture(repository, &[(target.clone(), b"orphaned-secret")]);
         let AppResult::Workspace(orphan_snapshot) = fixture
             .backend
-            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(2)[1],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -4531,7 +4864,12 @@ mod tests {
         ));
         let AppResult::Workspace(after_delete) = fixture
             .backend
-            .execute(request_ids(3)[2], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(3)[2],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -4626,7 +4964,12 @@ mod tests {
         let (mut backend, path, _) = backend();
         let ids = request_ids(2);
         let bootstrap = backend
-            .execute(ids[0], None, AppCommand::Bootstrap)
+            .execute(
+                ids[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap();
         let AppResult::Bootstrap(bootstrap) = bootstrap else {
             panic!("expected bootstrap")
@@ -4641,6 +4984,7 @@ mod tests {
             [
                 Capability::Ssh,
                 Capability::Rdp,
+                Capability::QuickConnectPassword,
                 Capability::RdpResize,
                 Capability::TextClipboard,
                 Capability::Import,
@@ -4673,7 +5017,12 @@ mod tests {
         );
 
         let workspace = backend
-            .execute(ids[1], None, AppCommand::ListWorkspace)
+            .execute(
+                ids[1],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap();
         let AppResult::Workspace(workspace) = workspace else {
             panic!("expected workspace")
@@ -4684,7 +5033,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_secret_limit_is_zero_when_secret_mutations_are_unavailable() {
+    fn bootstrap_secret_limit_covers_transient_quick_connect_without_secret_mutations() {
         let config_path = config_path();
         let config = config_store(&config_path, "theme=system\n");
         let workspace = config_path.with_extension("unavailable-secret-workspace");
@@ -4698,7 +5047,12 @@ mod tests {
         let mut backend =
             WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared).unwrap();
         let result = backend
-            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap();
         let AppResult::Bootstrap(bootstrap) = result else {
             panic!("expected bootstrap")
@@ -4708,13 +5062,28 @@ mod tests {
             [
                 Capability::Ssh,
                 Capability::Rdp,
+                Capability::QuickConnectPassword,
                 Capability::RdpResize,
                 Capability::TextClipboard,
                 Capability::Import,
                 Capability::Export,
             ]
         );
-        assert_eq!(bootstrap.limits.max_secret_bytes, 0);
+        assert!(
+            bootstrap
+                .capabilities
+                .contains(&Capability::QuickConnectPassword)
+        );
+        assert!(!bootstrap.capabilities.contains(&Capability::SecretStore));
+        assert!(
+            !bootstrap
+                .capabilities
+                .contains(&Capability::SavedCredentials)
+        );
+        assert_eq!(
+            bootstrap.limits.max_secret_bytes,
+            secret_mutations::MAX_SECRET_BYTES as u32
+        );
         assert_eq!(bootstrap.limits.max_clipboard_bytes, 1_048_576);
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_dir_all(workspace);
@@ -4751,6 +5120,7 @@ mod tests {
                 // intentionally irrelevant to this provider dispatch.
                 size: cm_core::TerminalSize { cols: 0, rows: 0 },
             },
+            OpenSessionExecutionContext::default(),
         );
         assert!(matches!(
             opened,
@@ -4786,6 +5156,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 0, rows: 0 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionOpened(_))
         ));
@@ -4810,6 +5181,7 @@ mod tests {
                     width: 1280,
                     height: 720,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::RdpResizeAccepted {
                 width: 1280,
@@ -4826,6 +5198,7 @@ mod tests {
                     width: 800,
                     height: 600,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::RdpResizeAccepted {
                 width: 800,
@@ -4846,6 +5219,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 0, rows: 0 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit),
             "a third RDP session is rejected before provider dispatch"
@@ -4860,6 +5234,7 @@ mod tests {
                     session_id: second_key.id,
                     session_generation: second_key.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -4929,6 +5304,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 0, rows: 0 },
                 },
+                OpenSessionExecutionContext::default(),
             );
             if pending_id_matches {
                 assert_eq!(
@@ -4978,7 +5354,12 @@ mod tests {
             true,
         );
         let AppResult::Bootstrap(bootstrap) = backend
-            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
             .expect("bootstrap reports the service's current capabilities")
         else {
             panic!("expected bootstrap")
@@ -4999,6 +5380,7 @@ mod tests {
                 target: SessionTarget::Saved(connection_id),
                 size: cm_core::TerminalSize { cols: 0, rows: 0 },
             },
+            OpenSessionExecutionContext::default(),
         );
         assert!(matches!(opened, Ok(AppResult::SessionOpened(_))));
         let paste = |key: SessionKey, text| AppCommand::ClipboardPasteText {
@@ -5007,7 +5389,12 @@ mod tests {
             text,
         };
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, paste(key, "connecting".to_owned())),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(key, "connecting".to_owned()),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::Validation {
                 field: AppField::Input,
             })
@@ -5033,7 +5420,12 @@ mod tests {
         let rejected_command = paste(key, marker.to_owned());
         assert!(!format!("{rejected_command:?}").contains(marker));
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, rejected_command),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                rejected_command,
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::Validation {
                 field: AppField::Input,
             })
@@ -5043,7 +5435,12 @@ mod tests {
 
         rdp_clipboard_available.store(true, Ordering::SeqCst);
         let accepted = backend
-            .execute(request_ids(1)[0], None, paste(key, marker.to_owned()))
+            .execute(
+                request_ids(1)[0],
+                None,
+                paste(key, marker.to_owned()),
+                OpenSessionExecutionContext::default(),
+            )
             .expect("connected RDP clipboard command is admitted");
         assert_eq!(accepted, AppResult::ClipboardAccepted { sequence: 2 });
         assert!(!format!("{accepted:?}").contains(marker));
@@ -5057,7 +5454,12 @@ mod tests {
         let exact_text = "é".repeat(512 * 1024);
         let exact_checksum = test_clipboard_checksum(&exact_text);
         let exact_limit = backend
-            .execute(request_ids(1)[0], None, paste(key, exact_text))
+            .execute(
+                request_ids(1)[0],
+                None,
+                paste(key, exact_text),
+                OpenSessionExecutionContext::default(),
+            )
             .expect("UTF-8 payload at the 1 MiB byte limit is admitted");
         assert_eq!(exact_limit, AppResult::ClipboardAccepted { sequence: 3 });
         assert_eq!(clipboard_revision.load(Ordering::SeqCst), 3);
@@ -5067,7 +5469,12 @@ mod tests {
         );
 
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, paste(key, "nul\0text".to_owned())),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(key, "nul\0text".to_owned()),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::Validation {
                 field: AppField::Input,
             })
@@ -5077,6 +5484,7 @@ mod tests {
                 request_ids(1)[0],
                 None,
                 paste(key, "x".repeat(1024 * 1024 + 1)),
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit)
         );
@@ -5091,12 +5499,18 @@ mod tests {
                     },
                     "stale".to_owned(),
                 ),
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::StaleSession)
         );
         backend.rdp_state_mut(key).unwrap().clipboard_revision = Some(u64::MAX);
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, paste(key, "no-wrap".to_owned())),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(key, "no-wrap".to_owned()),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::ResourceLimit)
         );
         assert_eq!(clipboard_revision.load(Ordering::SeqCst), 3);
@@ -5118,7 +5532,8 @@ mod tests {
             backend.execute(
                 request_ids(1)[0],
                 None,
-                paste(key, "disconnected".to_owned())
+                paste(key, "disconnected".to_owned()),
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::Validation {
                 field: AppField::Input,
@@ -5133,6 +5548,7 @@ mod tests {
                     session_id: key.id,
                     session_generation: key.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -5167,6 +5583,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 0, rows: 0 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionOpened(_))
         ));
@@ -5185,7 +5602,8 @@ mod tests {
             backend.execute(
                 request_ids(1)[0],
                 None,
-                paste(key, "old-generation".to_owned())
+                paste(key, "old-generation".to_owned()),
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::StaleSession)
         );
@@ -5197,6 +5615,7 @@ mod tests {
                     session_id: replacement_key.id,
                     session_generation: replacement_key.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -5256,6 +5675,7 @@ mod tests {
                         target: SessionTarget::Saved(connection_id),
                         size: cm_core::TerminalSize { cols: 0, rows: 0 },
                     },
+                    OpenSessionExecutionContext::default(),
                 ),
                 Ok(AppResult::SessionOpened(_))
             ));
@@ -5352,7 +5772,12 @@ mod tests {
             text: text.to_owned(),
         };
         assert!(matches!(
-            backend.execute(request_ids(1)[0], None, paste(first, "first-a")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(first, "first-a"),
+                OpenSessionExecutionContext::default()
+            ),
             Ok(AppResult::ClipboardAccepted { .. })
         ));
         assert_eq!(
@@ -5365,7 +5790,12 @@ mod tests {
         );
         rdp_clipboard_available.store(false, Ordering::SeqCst);
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, paste(second, "second-rejected")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(second, "second-rejected"),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::Validation {
                 field: AppField::Input,
             })
@@ -5380,7 +5810,12 @@ mod tests {
         );
         rdp_clipboard_available.store(true, Ordering::SeqCst);
         assert!(matches!(
-            backend.execute(request_ids(1)[0], None, paste(second, "second-a")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(second, "second-a"),
+                OpenSessionExecutionContext::default()
+            ),
             Ok(AppResult::ClipboardAccepted { .. })
         ));
         assert_eq!(
@@ -5392,7 +5827,12 @@ mod tests {
             Some(2)
         );
         assert!(matches!(
-            backend.execute(request_ids(1)[0], None, paste(first, "first-b")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(first, "first-b"),
+                OpenSessionExecutionContext::default()
+            ),
             Ok(AppResult::ClipboardAccepted { .. })
         ));
         assert_eq!(
@@ -5454,6 +5894,7 @@ mod tests {
                     session_id: second.id,
                     session_generation: second.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -5484,11 +5925,17 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 0, rows: 0 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionOpened(_))
         ));
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, paste(second, "stale-generation")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(second, "stale-generation"),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::StaleSession)
         );
         let stale_deadline = Instant::now() + Duration::from_millis(100);
@@ -5541,7 +5988,12 @@ mod tests {
             state.clipboard_authority && state.clipboard_revision == Some(2)
         }));
         assert!(matches!(
-            backend.execute(request_ids(1)[0], None, paste(first, "first-c")),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(first, "first-c"),
+                OpenSessionExecutionContext::default()
+            ),
             Ok(AppResult::ClipboardAccepted { .. })
         ));
         assert_eq!(
@@ -5579,6 +6031,7 @@ mod tests {
                 target: SessionTarget::Saved(connection_id),
                 size: cm_core::TerminalSize { cols: 0, rows: 0 },
             },
+            OpenSessionExecutionContext::default(),
         );
         assert!(matches!(
             opened,
@@ -5594,7 +6047,12 @@ mod tests {
             height,
         };
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, resize(5, 1280, 720)),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                resize(5, 1280, 720),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::CapabilityUnavailable {
                 capability: Capability::RdpResize,
             })
@@ -5612,7 +6070,12 @@ mod tests {
         assert_eq!(rdp_admitted.load(Ordering::SeqCst), 0);
         rdp_ready.store(true, Ordering::SeqCst);
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, resize(5, 1280, 720)),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                resize(5, 1280, 720),
+                OpenSessionExecutionContext::default()
+            ),
             Ok(AppResult::RdpResizeAccepted {
                 width: 1280,
                 height: 720,
@@ -5630,11 +6093,21 @@ mod tests {
             1280
         );
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, resize(5, 0, 720)),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                resize(5, 0, 720),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::ResourceLimit)
         );
         assert_eq!(
-            backend.execute(request_ids(1)[0], None, resize(6, 1280, 720)),
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                resize(6, 1280, 720),
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::StaleSession)
         );
         assert_eq!(
@@ -5652,6 +6125,7 @@ mod tests {
                 request_ids(1)[0],
                 None,
                 resize(5, u32::from(MAX_RDP_WIDTH) + 1, 720),
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit)
         );
@@ -5660,6 +6134,7 @@ mod tests {
                 request_ids(1)[0],
                 None,
                 resize(5, 1280, u32::from(MAX_RDP_HEIGHT) + 1),
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit)
         );
@@ -5672,6 +6147,7 @@ mod tests {
                     session_id: allocation.session_id,
                     session_generation: allocation.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );
@@ -5714,6 +6190,7 @@ mod tests {
                     target: SessionTarget::Saved(username_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::Validation {
                 field: AppField::Username,
@@ -5740,6 +6217,7 @@ mod tests {
                     target: SessionTarget::Saved(password_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::Validation {
                 field: AppField::Credential,
@@ -5776,6 +6254,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::DestinationDenied,
@@ -5795,7 +6274,12 @@ mod tests {
             Arc::clone(&config),
         );
         let bootstrap = backend
-            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap();
         let AppResult::Bootstrap(bootstrap) = bootstrap else {
             panic!("expected bootstrap")
@@ -7339,7 +7823,12 @@ mod tests {
                     expected
                 );
                 let AppResult::Workspace(listed) = backend
-                    .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+                    .execute(
+                        request_ids(2)[1],
+                        None,
+                        AppCommand::ListWorkspace,
+                        OpenSessionExecutionContext::default(),
+                    )
                     .unwrap()
                 else {
                     panic!("expected workspace snapshot");
@@ -7469,7 +7958,12 @@ mod tests {
             expected
         );
         let AppResult::Workspace(listed) = recovered
-            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(2)[1],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -7576,7 +8070,12 @@ mod tests {
             expected
         );
         let AppResult::Workspace(listed) = backend
-            .execute(request_ids(1)[0], None, AppCommand::ListWorkspace)
+            .execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default(),
+            )
             .unwrap()
         else {
             panic!("expected workspace snapshot");
@@ -7588,7 +8087,12 @@ mod tests {
         coordinator.clear_degraded();
         assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
         assert_eq!(
-            backend.execute(request_ids(2)[1], None, AppCommand::ListWorkspace),
+            backend.execute(
+                request_ids(2)[1],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::PersistenceFailed)
         );
 
@@ -7601,7 +8105,12 @@ mod tests {
         coordinator.mark_degraded(id, false);
         assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
         assert_eq!(
-            backend.execute(request_ids(3)[2], None, AppCommand::ListWorkspace),
+            backend.execute(
+                request_ids(3)[2],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::PersistenceFailed)
         );
 
@@ -7614,7 +8123,12 @@ mod tests {
         .unwrap();
         assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
         assert_eq!(
-            backend.execute(request_ids(4)[3], None, AppCommand::ListWorkspace),
+            backend.execute(
+                request_ids(4)[3],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::PersistenceFailed)
         );
         let other = cm_core::CredentialRef::new(
@@ -7626,7 +8140,12 @@ mod tests {
             .set_import_references_for_test([other]);
         assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
         assert_eq!(
-            backend.execute(request_ids(5)[4], None, AppCommand::ListWorkspace),
+            backend.execute(
+                request_ids(5)[4],
+                None,
+                AppCommand::ListWorkspace,
+                OpenSessionExecutionContext::default()
+            ),
             Err(AppError::PersistenceFailed)
         );
         let _ = fs::remove_file(path);
@@ -8026,7 +8545,12 @@ mod tests {
         let (mut backend, path, _) = backend();
         let ids = request_ids(8);
         assert_eq!(
-            backend.execute(ids[0], None, AppCommand::RequestControl),
+            backend.execute(
+                ids[0],
+                None,
+                AppCommand::RequestControl,
+                OpenSessionExecutionContext::default()
+            ),
             Err(unavailable(Capability::ControlTransfer))
         );
         assert_eq!(
@@ -8039,7 +8563,8 @@ mod tests {
                 AppCommand::OpenSession {
                     target: SessionTarget::GatewayTerminal,
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(unavailable(Capability::GatewayTerminal))
         );
@@ -8053,7 +8578,8 @@ mod tests {
                 AppCommand::OpenSession {
                     target: SessionTarget::Saved(ConnectionId::new(999)),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::NotFound)
         );
@@ -8066,7 +8592,8 @@ mod tests {
                     session_generation: 1,
                     challenge_id: cm_core::ChallengeId(1),
                     response: cm_core::ChallengeResponse::Cancel,
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::StaleSession)
         );
@@ -8084,7 +8611,8 @@ mod tests {
                         column: 0,
                         surface_sequence: 0
                     },
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(unavailable(Capability::Search))
         );
@@ -8096,7 +8624,8 @@ mod tests {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
                     text: "x".to_owned(),
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::StaleSession)
         );
@@ -8154,7 +8683,8 @@ mod tests {
                     AppCommand::OpenSession {
                         target: SessionTarget::Saved(id),
                         size: cm_core::TerminalSize { cols: 80, rows: 24 },
-                    }
+                    },
+                    OpenSessionExecutionContext::default()
                 ),
                 if kind == ConnectionKind::Ssh {
                     Err(AppError::SessionFailed {
@@ -8183,7 +8713,8 @@ mod tests {
                         key: cm_core::Key::Enter,
                         mods: cm_core::KeyModifiers::default(),
                     }),
-                }
+                },
+                OpenSessionExecutionContext::default()
             ),
             Err(AppError::StaleSession)
         );
@@ -8195,7 +8726,12 @@ mod tests {
         let (mut backend, path, _) = backend();
         let ids = request_ids(5);
         let bootstrap = backend
-            .execute(ids[0], None, AppCommand::Bootstrap)
+            .execute(
+                ids[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
             .expect("bootstrap");
         let AppResult::Bootstrap(bootstrap) = bootstrap else {
             panic!("expected bootstrap result");
@@ -8214,6 +8750,7 @@ mod tests {
                     filename: "client-name-is-not-retained.json".to_owned(),
                     bytes: cm_core::Secret::new(payload),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("prepare preview");
         let AppResult::ImportPreview(preview) = preview else {
@@ -8283,7 +8820,12 @@ mod tests {
         );
 
         let exported = backend
-            .execute(ids[0], None, AppCommand::ExportSecretFree)
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ExportSecretFree,
+                OpenSessionExecutionContext::default(),
+            )
             .expect("secret-free export");
         let AppResult::Export(exported) = exported else {
             panic!("expected export result");
@@ -8330,7 +8872,12 @@ mod tests {
         let ids = request_ids(3);
         let preview = fixture
             .backend
-            .execute(ids[0], None, command)
+            .execute(
+                ids[0],
+                None,
+                command,
+                OpenSessionExecutionContext::default(),
+            )
             .expect("prepare secret-bearing preview");
         let AppResult::ImportPreview(preview) = preview else {
             panic!("expected import preview");
@@ -8418,6 +8965,7 @@ mod tests {
                     filename: "secret-import.json".to_owned(),
                     bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .unwrap();
         let AppResult::ImportPreview(preview) = preview_result else {
@@ -8490,6 +9038,7 @@ mod tests {
                     filename: "safe.json".to_owned(),
                     bytes: cm_core::Secret::new(safe),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("prepare safe preview");
         let AppResult::ImportPreview(preview) = result else {
@@ -8504,6 +9053,7 @@ mod tests {
                     filename: "secret.json".to_owned(),
                     bytes: cm_core::Secret::new(secret_bearing_import_payload(b"unavailable")),
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::SecretStoreUnavailable)
         );
@@ -8547,6 +9097,7 @@ mod tests {
                     filename: "secret.json".to_owned(),
                     bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("prepare secret preview");
         let AppResult::ImportPreview(preview) = result else {
@@ -8607,6 +9158,7 @@ mod tests {
                     filename: "new-import.json".to_owned(),
                     bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("prepare new secret preview");
         let AppResult::ImportPreview(preview) = result else {
@@ -8699,6 +9251,7 @@ mod tests {
                         br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec(),
                     ),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("prepare preview");
         let AppResult::ImportPreview(preview) = result else {
@@ -8748,6 +9301,7 @@ mod tests {
                     filename: "valid.json".to_owned(),
                     bytes: cm_core::Secret::new(valid),
                 },
+                OpenSessionExecutionContext::default(),
             )
             .expect("first preview");
         let AppResult::ImportPreview(preview) = preview else {
@@ -8762,6 +9316,7 @@ mod tests {
                     filename: "invalid.json".to_owned(),
                     bytes: cm_core::Secret::new(b"not json".to_vec()),
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::Validation {
                 field: AppField::Import,
@@ -8801,6 +9356,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::DestinationDenied,
@@ -8846,6 +9402,7 @@ mod tests {
                         rows: 1,
                     },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit)
         );
@@ -8863,6 +9420,7 @@ mod tests {
                         rows: MAX_TERMINAL_ROWS,
                     },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionOpened(_))
         ));
@@ -8878,6 +9436,7 @@ mod tests {
                     cols: MAX_TERMINAL_COLS,
                     rows: MAX_TERMINAL_ROWS,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionResized {
                 cols: MAX_TERMINAL_COLS,
@@ -8894,6 +9453,7 @@ mod tests {
                     cols: 1,
                     rows: MAX_TERMINAL_ROWS + 1,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::ResourceLimit)
         );
@@ -8913,25 +9473,7 @@ mod tests {
         let connection_id = repository.upsert_connection(&connection).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut dependencies = test_dependencies(false, Arc::clone(&calls));
-        dependencies.session_provider = Arc::new(TestSessionProvider {
-            calls: Arc::clone(&calls),
-            rdp_calls: Arc::new(AtomicUsize::new(0)),
-            rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
-            fail_ssh: true,
-            rdp_resize_ready: Arc::new(AtomicBool::new(true)),
-            rdp_admitted: Arc::new(AtomicU64::new(0)),
-            rdp_connected: Arc::new(AtomicBool::new(false)),
-            rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
-            clipboard_admissions: Arc::new(AtomicUsize::new(0)),
-            clipboard_revision: Arc::new(AtomicU64::new(0)),
-            clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
-            clipboard_active: Arc::new(AtomicBool::new(false)),
-            clipboard_activations: Arc::new(AtomicUsize::new(0)),
-            clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
-            clipboard_event_queues: Arc::new(std::sync::Mutex::new(Vec::new())),
-            rdp_disconnected_sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
-            staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
-        });
+        dependencies.session_provider = test_session_provider(Arc::clone(&calls), true);
         let mut backend = backend_with_dependencies(repository, config, dependencies);
         let allocation = crate::NativeSessionAllocation {
             session_id: cm_core::SessionId(3),
@@ -8946,6 +9488,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::Setup,
@@ -8955,6 +9498,193 @@ mod tests {
         assert_eq!(backend.actor.occupied_slots(), 0);
         assert!(backend.sessions.iter().all(Option::is_none));
         remove_config(&path);
+    }
+
+    #[test]
+    fn quick_connect_ssh_provider_failure_releases_slot_without_persisting_credentials() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let credential_store = Arc::new(TestCredentialStore {
+            password: std::sync::Mutex::new(None),
+            password_purpose_requested: None,
+        });
+        let mut dependencies = test_dependencies(false, Arc::clone(&calls));
+        dependencies.session_provider = test_session_provider(Arc::clone(&calls), true);
+        dependencies.credentials =
+            Arc::clone(&credential_store) as Arc<dyn cm_core::CredentialStore>;
+        let mut backend = backend_with_dependencies(repository, config, dependencies);
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(31),
+            generation: 4,
+        };
+        let target = QuickConnectSettings::Ssh {
+            host: "quick-connect.example.invalid".to_owned(),
+            port: 22,
+            username: "test-user".to_owned(),
+        };
+
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(allocation),
+                quick_connect_command(
+                    target,
+                    QuickConnectAuth::SshPassword(cm_core::Secret::from_string(
+                        "transient-only-password".to_owned(),
+                    )),
+                ),
+                quick_connect_context(),
+            ),
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.actor.occupied_slots(), 0);
+        assert!(backend.sessions.iter().all(Option::is_none));
+        assert!(backend.repository.list_connections().unwrap().is_empty());
+        assert!(credential_store.password.lock().unwrap().is_none());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn quick_connect_destination_denial_never_dispatches_or_persists_password() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let credential_store = Arc::new(TestCredentialStore {
+            password: std::sync::Mutex::new(None),
+            password_purpose_requested: None,
+        });
+        let mut dependencies = test_dependencies(true, Arc::clone(&calls));
+        dependencies.credentials =
+            Arc::clone(&credential_store) as Arc<dyn cm_core::CredentialStore>;
+        let mut backend = backend_with_dependencies(repository, config, dependencies);
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(32),
+            generation: 5,
+        };
+
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(allocation),
+                quick_connect_command(
+                    QuickConnectSettings::Ssh {
+                        host: "denied.example.invalid".to_owned(),
+                        port: 22,
+                        username: "test-user".to_owned(),
+                    },
+                    QuickConnectAuth::SshPassword(cm_core::Secret::from_string(
+                        "transient-only-password".to_owned(),
+                    )),
+                ),
+                quick_connect_context(),
+            ),
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::DestinationDenied,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.actor.occupied_slots(), 0);
+        assert!(backend.repository.list_connections().unwrap().is_empty());
+        assert!(credential_store.password.lock().unwrap().is_none());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn quick_connect_dispatches_typed_ssh_and_rdp_password_auth_to_providers() {
+        let ssh_path = config_path();
+        let ssh_config = config_store(&ssh_path, "theme=system\n");
+        let ssh_repository = SqliteRepository::open_in_memory().unwrap();
+        let ssh_calls = Arc::new(AtomicUsize::new(0));
+        let ssh_provider = test_session_provider(Arc::clone(&ssh_calls), false);
+        let mut ssh_dependencies = test_dependencies(false, Arc::clone(&ssh_calls));
+        ssh_dependencies.session_provider =
+            Arc::clone(&ssh_provider) as Arc<dyn cm_core::SessionProvider>;
+        let mut ssh_backend =
+            backend_with_dependencies(ssh_repository, ssh_config, ssh_dependencies);
+        let ssh_allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(71),
+            generation: 2,
+        };
+        assert!(matches!(
+            ssh_backend.execute(
+                request_ids(1)[0],
+                Some(ssh_allocation),
+                quick_connect_command(
+                    QuickConnectSettings::Ssh {
+                        host: "ssh.example.invalid".to_owned(),
+                        port: 22,
+                        username: "ssh-user".to_owned(),
+                    },
+                    QuickConnectAuth::SshPassword(cm_core::Secret::from_string(
+                        "test-only-ssh-password".to_owned(),
+                    )),
+                ),
+                quick_connect_context(),
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert_eq!(ssh_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            ssh_backend
+                .repository
+                .list_connections()
+                .unwrap()
+                .is_empty()
+        );
+        remove_config(&ssh_path);
+
+        let rdp_path = config_path();
+        let rdp_config = config_store(&rdp_path, "theme=system\n");
+        let rdp_repository = SqliteRepository::open_in_memory().unwrap();
+        let rdp_calls = Arc::new(AtomicUsize::new(0));
+        let rdp_provider = test_session_provider(Arc::clone(&rdp_calls), false);
+        let mut rdp_dependencies = test_dependencies(false, Arc::clone(&rdp_calls));
+        rdp_dependencies.session_provider =
+            Arc::clone(&rdp_provider) as Arc<dyn cm_core::SessionProvider>;
+        let mut rdp_backend =
+            backend_with_dependencies(rdp_repository, rdp_config, rdp_dependencies);
+        let rdp_allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(77),
+            generation: 2,
+        };
+        assert!(matches!(
+            rdp_backend.execute(
+                request_ids(1)[0],
+                Some(rdp_allocation),
+                quick_connect_command(
+                    QuickConnectSettings::Rdp {
+                        host: "rdp-target.example.invalid".to_owned(),
+                        port: 3389,
+                        username: "rdp-user".to_owned(),
+                        domain: Some("LAB".to_owned()),
+                        width: 1920,
+                        height: 1080,
+                        color_depth: 32,
+                    },
+                    QuickConnectAuth::RdpPassword(cm_core::Secret::from_string(
+                        "test-only-rdp-password".to_owned(),
+                    )),
+                ),
+                quick_connect_context(),
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert!(rdp_provider.rdp_parameters_valid.load(Ordering::Relaxed));
+        assert_eq!(rdp_provider.rdp_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            rdp_backend
+                .repository
+                .list_connections()
+                .unwrap()
+                .is_empty()
+        );
+        remove_config(&rdp_path);
     }
 
     #[test]
@@ -8988,6 +9718,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                 id: allocation.session_id,
@@ -9008,6 +9739,7 @@ mod tests {
                     width: 1024,
                     height: 768,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::Validation {
                 field: AppField::Input,
@@ -9033,6 +9765,7 @@ mod tests {
                         mods: cm_core::KeyModifiers::default(),
                     }),
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionInputAccepted { sequence: 1 })
         );
@@ -9046,6 +9779,7 @@ mod tests {
                     cols: 100,
                     rows: 30,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionResized {
                 cols: 100,
@@ -9061,6 +9795,7 @@ mod tests {
                     session_generation: allocation.generation,
                     offset: 12,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::ViewportSet)
         );
@@ -9077,6 +9812,7 @@ mod tests {
                     target: SessionTarget::Saved(connection_id),
                     size: cm_core::TerminalSize { cols: 80, rows: 24 },
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Err(AppError::StaleSession)
         );
@@ -9090,6 +9826,7 @@ mod tests {
                     session_id: allocation.session_id,
                     session_generation: allocation.generation,
                 },
+                OpenSessionExecutionContext::default(),
             ),
             Ok(AppResult::SessionClosed)
         );

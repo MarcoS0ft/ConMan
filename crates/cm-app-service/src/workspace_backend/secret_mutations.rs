@@ -806,6 +806,7 @@ impl SecretCoordinator {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_entry(
         &self,
         id: CredentialId,
@@ -903,6 +904,7 @@ impl SecretCoordinator {
     }
 }
 
+#[cfg(test)]
 fn target_for(id: CredentialId) -> String {
     target_for_reference(SecretRefId::Credential {
         id,

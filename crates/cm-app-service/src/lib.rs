@@ -8,19 +8,24 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use cm_core::application::SessionId;
 use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, Application,
     ApplicationDeliveryEvent, ApplicationDeliverySource, ApplicationFailureKind,
     ApplicationMailbox, CriticalOverflow, CriticalOverflowSignals, NotificationBudget,
-    NotificationDelivery, NotificationError, RequestId, ResultClass, SessionCancelError,
-    SessionResyncError, SessionRetirement, SubmitError,
+    NotificationDelivery, NotificationError, OpenSessionAdmissionError, OpenSessionCancelReason,
+    OpenSessionCancelStatus, OpenSessionCompletionDisposition, OpenSessionDispatchAuthority,
+    OpenSessionDispatchTicket, OpenSessionReservation, OpenSessionReservationToken,
+    QuickConnectSettings, RequestId, ResultClass, SessionCancelError, SessionResyncError,
+    SessionRetirement, SubmitError,
 };
 use cm_core::{FrameUpdate, GridSnapshot, StagedArc, StreamStagingBudget};
 use cm_platform::WorkspaceGuard;
@@ -34,6 +39,8 @@ pub use workspace_backend::{
 
 const CHANNEL_CAPACITY: usize = 64;
 const PUMP_BUDGET: usize = 64;
+static NEXT_OPEN_SESSION_RESERVATION_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 /// Backend implemented by a native command executor.
 ///
@@ -55,6 +62,7 @@ pub trait NativeCommandBackend: Send + 'static {
         request_id: RequestId,
         session: Option<NativeSessionAllocation>,
         command: AppCommand,
+        context: OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError>;
 
     /// Return one allocation whose provider/actor teardown has actually
@@ -74,6 +82,44 @@ pub trait NativeCommandBackend: Send + 'static {
     /// Fail closed if exact overflow events could not be retained. Backends
     /// must cancel or fail every active session/challenge owner.
     fn fail_closed_notification_overflow(&mut self);
+}
+
+/// Opaque service-owned execution authority for one admitted Quick Connect.
+/// Ordinary native commands receive an empty context.
+#[derive(Debug, Default)]
+pub struct OpenSessionExecutionContext {
+    dispatch_authority: Option<Arc<OpenSessionDispatchAuthority>>,
+}
+
+impl OpenSessionExecutionContext {
+    fn new(authority: Option<Arc<OpenSessionDispatchAuthority>>) -> Self {
+        Self {
+            dispatch_authority: authority,
+        }
+    }
+
+    /// Borrow the one-shot gate immediately around the provider call.
+    #[must_use]
+    pub(crate) fn dispatch_authority(&self) -> Option<&OpenSessionDispatchAuthority> {
+        self.dispatch_authority.as_deref()
+    }
+
+    /// Invoke a provider callback only after the dispatch gate admits it.
+    pub(crate) fn with_authorized_provider_handoff(
+        &self,
+        callback: &mut dyn FnMut(),
+    ) -> Result<(), cm_core::application::OpenSessionHandoffDenied> {
+        let authority = self
+            .dispatch_authority()
+            .ok_or(cm_core::application::OpenSessionHandoffDenied::Cancelled)?;
+        authority.with_authorized_provider_handoff(callback)
+    }
+
+    fn completion_copy(&self) -> Self {
+        Self {
+            dispatch_authority: self.dispatch_authority.as_ref().map(Arc::clone),
+        }
+    }
 }
 
 /// One event polled from the serialized native backend owner. Terminal
@@ -150,7 +196,9 @@ pub struct NativeSessionAllocation {
     pub generation: u64,
 }
 
-const MAX_SERVICE_SESSIONS: usize = 8;
+/// Maximum concurrent native C1 session allocations. The same bound sizes
+/// the worker retirement channel and the published retirement queue.
+pub const MAX_SERVICE_SESSIONS: usize = 8;
 
 /// Error reported while constructing a backend with workspace ownership held.
 #[derive(Debug)]
@@ -260,6 +308,143 @@ impl ApplicationDeliverySource for NativeApplicationDeliverySource {
         self.shared.borrow_mut().mailbox.try_recv_delivery()
     }
 
+    fn reserve_open_session(
+        &self,
+        target: QuickConnectSettings,
+        lifetime: Duration,
+    ) -> Result<OpenSessionReservation, OpenSessionAdmissionError> {
+        let mut shared = self.shared.borrow_mut();
+        if shared.closed {
+            return Err(OpenSessionAdmissionError::ServiceStopping);
+        }
+        if shared.sessions.iter().all(Option::is_some) {
+            return Err(OpenSessionAdmissionError::ResourceLimit);
+        }
+        let raw_token = NEXT_OPEN_SESSION_RESERVATION_TOKEN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| OpenSessionAdmissionError::ResourceLimit)?;
+        let token_value =
+            NonZeroU64::new(raw_token).ok_or(OpenSessionAdmissionError::ResourceLimit)?;
+        let token = OpenSessionReservationToken::new(token_value);
+        let allocation = reserve_session_slot(&mut shared, SessionSlotState::Reserved { token })
+            .map_err(|_| OpenSessionAdmissionError::ResourceLimit)?;
+        let expires_at = Instant::now()
+            .checked_add(lifetime.min(Duration::from_secs(30)))
+            .unwrap_or_else(Instant::now);
+        shared.reservations.insert(
+            token,
+            OpenReservationRecord {
+                allocation,
+                target: target.clone(),
+                expires_at,
+            },
+        );
+        Ok(OpenSessionReservation::from_service_token(token, target))
+    }
+
+    fn submit_reserved_open_session(
+        &self,
+        reservation: OpenSessionReservation,
+        command: AppCommand,
+        authority: OpenSessionDispatchAuthority,
+    ) -> Result<(RequestId, OpenSessionDispatchTicket), OpenSessionAdmissionError> {
+        let (token, target) = reservation.into_service_parts();
+        let mut shared = self.shared.borrow_mut();
+        if shared.closed {
+            release_reserved_slot(&mut shared, token);
+            return Err(OpenSessionAdmissionError::ServiceStopping);
+        }
+        let Some(record) = shared.reservations.get(&token) else {
+            return Err(OpenSessionAdmissionError::StaleReservation);
+        };
+        if record.expires_at <= Instant::now() {
+            release_reserved_slot(&mut shared, token);
+            return Err(OpenSessionAdmissionError::Expired);
+        }
+        let allocation = record.allocation;
+        if record.target != target {
+            release_reserved_slot(&mut shared, token);
+            return Err(OpenSessionAdmissionError::WrongTarget);
+        }
+        let command_matches = matches!(
+            &command,
+            AppCommand::OpenSession {
+                target: cm_core::application::SessionTarget::QuickConnect { target: command_target, auth },
+                ..
+            } if command_target == &target && target.matches_auth(auth)
+        );
+        if !command_matches {
+            release_reserved_slot(&mut shared, token);
+            return Err(OpenSessionAdmissionError::WrongTarget);
+        }
+        let ticket = match authority.take_ticket() {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                release_reserved_slot(&mut shared, token);
+                return Err(error);
+            }
+        };
+        let authority = Arc::new(authority);
+        let request_id = match shared.mailbox.accept(command) {
+            Ok(request_id) => request_id,
+            Err(SubmitError::Closed) => {
+                release_reserved_slot(&mut shared, token);
+                return Err(OpenSessionAdmissionError::ServiceStopping);
+            }
+            Err(
+                SubmitError::QueueFull
+                | SubmitError::ResourceLimit
+                | SubmitError::RequestIdsExhausted,
+            ) => {
+                release_reserved_slot(&mut shared, token);
+                return Err(OpenSessionAdmissionError::ResourceLimit);
+            }
+        };
+        let slot = shared
+            .sessions
+            .iter_mut()
+            .flatten()
+            .find(|slot| {
+                slot.allocation == allocation && slot.state == SessionSlotState::Reserved { token }
+            })
+            .expect("reserved session slot was validated under the same borrow");
+        slot.state = SessionSlotState::Opening { request_id };
+        shared.reservations.remove(&token);
+        shared
+            .reserved_dispatch
+            .insert(request_id, (allocation, Arc::clone(&authority)));
+        shared.dispatches.insert(allocation, authority);
+        let previous = shared.requests.insert(request_id, DispatchState::Queued);
+        debug_assert!(previous.is_none());
+        Ok((request_id, ticket))
+    }
+
+    fn cancel_reserved_open_session(
+        &self,
+        reservation: OpenSessionReservation,
+    ) -> Result<(), OpenSessionAdmissionError> {
+        let (token, _) = reservation.into_service_parts();
+        let mut shared = self.shared.borrow_mut();
+        if shared.closed {
+            release_reserved_slot(&mut shared, token);
+            return Err(OpenSessionAdmissionError::ServiceStopping);
+        }
+        if !release_reserved_slot(&mut shared, token) {
+            return Err(OpenSessionAdmissionError::StaleReservation);
+        }
+        Ok(())
+    }
+
+    fn cancel_queued_open_session(
+        &self,
+        ticket: &OpenSessionDispatchTicket,
+        reason: OpenSessionCancelReason,
+    ) -> Result<OpenSessionCancelStatus, OpenSessionAdmissionError> {
+        Ok(ticket.request_cancel(reason))
+    }
+
     fn try_recv_retired_session(&self) -> Option<SessionRetirement> {
         self.shared.borrow_mut().retirements.pop()
     }
@@ -280,6 +465,7 @@ impl ApplicationDeliverySource for NativeApplicationDeliverySource {
             return Err(SessionCancelError::NotFound);
         };
         match slot.state {
+            SessionSlotState::Reserved { .. } => return Err(SessionCancelError::NotFound),
             SessionSlotState::Opening { .. } => return Err(SessionCancelError::NotFound),
             SessionSlotState::Active => slot.state = SessionSlotState::Retiring,
             SessionSlotState::Retiring => return Ok(()),
@@ -358,6 +544,17 @@ struct Shared {
     sessions: [Option<SessionSlot>; MAX_SERVICE_SESSIONS],
     retirements: RetirementQueue,
     next_session_id: u64,
+    reservations: HashMap<OpenSessionReservationToken, OpenReservationRecord>,
+    reserved_dispatch:
+        HashMap<RequestId, (NativeSessionAllocation, Arc<OpenSessionDispatchAuthority>)>,
+    dispatches: HashMap<NativeSessionAllocation, Arc<OpenSessionDispatchAuthority>>,
+}
+
+#[derive(Debug)]
+struct OpenReservationRecord {
+    allocation: NativeSessionAllocation,
+    target: QuickConnectSettings,
+    expires_at: Instant,
 }
 
 #[derive(Debug)]
@@ -400,6 +597,7 @@ impl RetirementQueue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSlotState {
+    Reserved { token: OpenSessionReservationToken },
     Opening { request_id: RequestId },
     Active,
     Retiring,
@@ -420,6 +618,86 @@ impl Shared {
             sessions: [None; MAX_SERVICE_SESSIONS],
             retirements: RetirementQueue::new(),
             next_session_id: 1,
+            reservations: HashMap::with_capacity(MAX_SERVICE_SESSIONS),
+            reserved_dispatch: HashMap::with_capacity(MAX_SERVICE_SESSIONS),
+            dispatches: HashMap::with_capacity(MAX_SERVICE_SESSIONS),
+        }
+    }
+}
+
+fn release_reserved_slot(shared: &mut Shared, token: OpenSessionReservationToken) -> bool {
+    let Some(record) = shared.reservations.remove(&token) else {
+        return false;
+    };
+    let Some(index) = shared.sessions.iter().position(|slot| {
+        slot.is_some_and(|slot| {
+            slot.allocation == record.allocation
+                && slot.state == SessionSlotState::Reserved { token }
+        })
+    }) else {
+        return false;
+    };
+    shared.sessions[index] = None;
+    shared
+        .mailbox
+        .unregister_session_marker(record.allocation.session_id);
+    true
+}
+
+fn reserve_session_slot(
+    shared: &mut Shared,
+    state: SessionSlotState,
+) -> Result<NativeSessionAllocation, ()> {
+    let Some(slot_index) = shared.sessions.iter().position(Option::is_none) else {
+        return Err(());
+    };
+    let raw_id = shared.next_session_id;
+    let Some(next_id) = raw_id.checked_add(1) else {
+        return Err(());
+    };
+    let allocation = NativeSessionAllocation {
+        session_id: SessionId(raw_id),
+        generation: 1,
+    };
+    // Burn the identifier even if marker registration fails.
+    shared.next_session_id = next_id;
+    shared
+        .mailbox
+        .register_session_marker(allocation.session_id)
+        .map_err(|_| ())?;
+    shared.sessions[slot_index] = Some(SessionSlot { allocation, state });
+    Ok(allocation)
+}
+
+fn release_unsubmitted_reservations(shared: &mut Shared) {
+    let tokens: Vec<_> = shared.reservations.keys().copied().collect();
+    for token in tokens {
+        release_reserved_slot(shared, token);
+    }
+}
+
+fn clear_unsubmitted_dispatches(shared: &mut Shared) {
+    let queued = std::mem::take(&mut shared.reserved_dispatch);
+    for (_, (allocation, authority)) in queued {
+        match authority.complete() {
+            OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff { .. } => {
+                let _ = authority.acknowledge_cancelled_before_provider_handoff();
+            }
+            OpenSessionCompletionDisposition::CancelledAfterProviderHandoff { .. } => {
+                authority.mark_cancelled_after_handoff();
+            }
+            OpenSessionCompletionDisposition::Completed { .. } => {}
+        }
+        shared.dispatches.remove(&allocation);
+        if let Some(index) = shared
+            .sessions
+            .iter()
+            .position(|slot| slot.is_some_and(|slot| slot.allocation == allocation))
+        {
+            shared.sessions[index] = None;
+            shared
+                .mailbox
+                .unregister_session_marker(allocation.session_id);
         }
     }
 }
@@ -430,6 +708,7 @@ struct WorkItem {
     result_class: ResultClass,
     session: Option<NativeSessionAllocation>,
     closing_session: Option<NativeSessionAllocation>,
+    execution_context: OpenSessionExecutionContext,
     command: AppCommand,
 }
 
@@ -438,6 +717,7 @@ struct Completion {
     request_id: RequestId,
     session: Option<NativeSessionAllocation>,
     closing_session: Option<NativeSessionAllocation>,
+    execution_context: OpenSessionExecutionContext,
     result: Result<AppResult, AppError>,
 }
 
@@ -549,6 +829,7 @@ impl NativeApplicationService {
             return PumpReport::default();
         }
 
+        self.sweep_expired_reservations();
         let mut report = PumpReport::default();
         let mut budget = PUMP_BUDGET;
         if self.retirement_failure.load(Ordering::Acquire) {
@@ -591,23 +872,47 @@ impl NativeApplicationService {
                     .mailbox
                     .reserve_result(request_id, result_class);
                 if reservation.is_err() {
+                    let failed_reserved = {
+                        self.shared
+                            .borrow_mut()
+                            .reserved_dispatch
+                            .remove(&request_id)
+                    };
+                    if let Some((allocation, authority)) = failed_reserved {
+                        self.release_never_dispatched(allocation, Some(&authority));
+                    }
                     self.enqueue_completion(request_id, Err(AppError::ResourceLimit));
                     report.completed += 1;
                     continue;
                 }
 
-                let session = if matches!(&command, AppCommand::OpenSession { .. }) {
-                    match self.allocate_session(request_id) {
-                        Ok(allocation) => Some(allocation),
-                        Err(error) => {
-                            self.enqueue_completion(request_id, Err(error));
-                            report.completed += 1;
-                            continue;
+                let (session, execution_context) =
+                    if matches!(&command, AppCommand::OpenSession { .. }) {
+                        if let Some((allocation, authority)) = self
+                            .shared
+                            .borrow_mut()
+                            .reserved_dispatch
+                            .remove(&request_id)
+                        {
+                            (
+                                Some(allocation),
+                                OpenSessionExecutionContext::new(Some(authority)),
+                            )
+                        } else {
+                            match self.allocate_session(request_id) {
+                                Ok(allocation) => {
+                                    (Some(allocation), OpenSessionExecutionContext::default())
+                                }
+                                Err(error) => {
+                                    self.enqueue_completion(request_id, Err(error));
+                                    report.completed += 1;
+                                    continue;
+                                }
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        (None, OpenSessionExecutionContext::default())
+                    };
                 let closing_session = match &command {
                     AppCommand::CloseSession {
                         session_id,
@@ -621,6 +926,7 @@ impl NativeApplicationService {
                     result_class,
                     session,
                     closing_session,
+                    execution_context,
                     command,
                 };
                 match self
@@ -639,7 +945,10 @@ impl NativeApplicationService {
                         // has been broken. The taken request is still tracked.
                         self.set_dispatch_state(request_id, DispatchState::Queued);
                         if let Some(allocation) = work.session {
-                            self.release_session(allocation);
+                            self.release_never_dispatched(
+                                allocation,
+                                work.execution_context.dispatch_authority(),
+                            );
                         }
                         drop(work);
                         let disconnected = self.drain_worker_completions(&mut budget, &mut report);
@@ -651,7 +960,10 @@ impl NativeApplicationService {
                     Err(TrySendError::Disconnected(work)) => {
                         self.set_dispatch_state(request_id, DispatchState::Queued);
                         if let Some(allocation) = work.session {
-                            self.release_session(allocation);
+                            self.release_never_dispatched(
+                                allocation,
+                                work.execution_context.dispatch_authority(),
+                            );
                         }
                         drop(work);
                         let disconnected = self.drain_worker_completions(&mut budget, &mut report);
@@ -762,7 +1074,9 @@ impl NativeApplicationService {
             return;
         }
         self.stopping = true;
-        self.shared.borrow_mut().closed = true;
+        let mut shared = self.shared.borrow_mut();
+        shared.closed = true;
+        release_unsubmitted_reservations(&mut shared);
     }
 
     /// Pump pending work and report whether the worker exited. Never blocks.
@@ -822,50 +1136,58 @@ impl NativeApplicationService {
         }
     }
 
+    fn sweep_expired_reservations(&mut self) {
+        let now = Instant::now();
+        let mut shared = self.shared.borrow_mut();
+        let expired: Vec<_> = shared
+            .reservations
+            .iter()
+            .filter_map(|(token, record)| (record.expires_at <= now).then_some(*token))
+            .collect();
+        for token in expired {
+            release_reserved_slot(&mut shared, token);
+        }
+    }
+
     fn allocate_session(
         &mut self,
         request_id: RequestId,
     ) -> Result<NativeSessionAllocation, AppError> {
-        let mut shared = self.shared.borrow_mut();
-        let Some(slot_index) = shared.sessions.iter().position(Option::is_none) else {
-            return Err(AppError::ResourceLimit);
-        };
-        let raw_id = shared.next_session_id;
-        let Some(next_id) = raw_id.checked_add(1) else {
-            return Err(AppError::ResourceLimit);
-        };
-        let allocation = NativeSessionAllocation {
-            session_id: SessionId(raw_id),
-            generation: 1,
-        };
-        // Burn the identifier even if marker registration fails. No ID is
-        // ever reused within this service epoch.
-        shared.next_session_id = next_id;
-        shared
-            .mailbox
-            .register_session_marker(allocation.session_id)
-            .map_err(|_| AppError::ResourceLimit)?;
-        shared.sessions[slot_index] = Some(SessionSlot {
-            allocation,
-            state: SessionSlotState::Opening { request_id },
-        });
-        Ok(allocation)
+        reserve_session_slot(
+            &mut self.shared.borrow_mut(),
+            SessionSlotState::Opening { request_id },
+        )
+        .map_err(|_| AppError::ResourceLimit)
     }
 
-    fn release_session(&mut self, allocation: NativeSessionAllocation) -> bool {
+    fn release_never_dispatched(
+        &mut self,
+        allocation: NativeSessionAllocation,
+        authority: Option<&OpenSessionDispatchAuthority>,
+    ) {
+        if let Some(authority) = authority {
+            match authority.complete() {
+                OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff { .. } => {
+                    let _ = authority.acknowledge_cancelled_before_provider_handoff();
+                }
+                OpenSessionCompletionDisposition::CancelledAfterProviderHandoff { .. } => {
+                    authority.mark_cancelled_after_handoff();
+                }
+                OpenSessionCompletionDisposition::Completed { .. } => {}
+            }
+        }
         let mut shared = self.shared.borrow_mut();
-        let Some(index) = shared
+        if let Some(index) = shared
             .sessions
             .iter()
             .position(|slot| slot.is_some_and(|slot| slot.allocation == allocation))
-        else {
-            return false;
-        };
-        shared.sessions[index] = None;
-        shared
-            .mailbox
-            .unregister_session_marker(allocation.session_id);
-        true
+        {
+            shared.sessions[index] = None;
+            shared
+                .mailbox
+                .unregister_session_marker(allocation.session_id);
+        }
+        shared.dispatches.remove(&allocation);
     }
 
     fn find_session(
@@ -920,6 +1242,9 @@ impl NativeApplicationService {
             return false;
         }
         shared.sessions[index] = None;
+        if let Some(authority) = shared.dispatches.remove(&allocation) {
+            authority.mark_cancelled_after_handoff();
+        }
         shared
             .mailbox
             .unregister_session_marker(allocation.session_id);
@@ -942,6 +1267,7 @@ impl NativeApplicationService {
                         let result = self.validate_session_completion(
                             completion.request_id,
                             completion.session,
+                            &completion.execution_context,
                             completion.result,
                         );
                         if !self.failure_handled
@@ -974,6 +1300,7 @@ impl NativeApplicationService {
         &mut self,
         request_id: RequestId,
         allocation: Option<NativeSessionAllocation>,
+        context: &OpenSessionExecutionContext,
         result: Result<AppResult, AppError>,
     ) -> Result<AppResult, AppError> {
         let Some(allocation) = allocation else {
@@ -993,6 +1320,8 @@ impl NativeApplicationService {
                 reason: cm_core::application::SessionFailureKind::Setup,
             });
         };
+        let authority = context.dispatch_authority();
+        let disposition = authority.map(OpenSessionDispatchAuthority::complete);
         match result {
             Err(error) => {
                 // The backend contract makes Err a proof that all partial
@@ -1004,11 +1333,77 @@ impl NativeApplicationService {
                     }
                 });
                 shared.mailbox.unregister_session_marker(session_id);
+                if let Some(authority) = authority {
+                    match disposition.expect("authority disposition exists") {
+                        OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff {
+                            ..
+                        } => {
+                            let _ = authority.acknowledge_cancelled_before_provider_handoff();
+                        }
+                        OpenSessionCompletionDisposition::CancelledAfterProviderHandoff {
+                            ..
+                        } => {
+                            authority.mark_cancelled_after_handoff();
+                        }
+                        OpenSessionCompletionDisposition::Completed { .. } => {}
+                    }
+                    shared.dispatches.remove(&allocation);
+                }
                 Err(error)
             }
             Ok(AppResult::SessionOpened(dto))
                 if dto.id == allocation.session_id && dto.generation == allocation.generation =>
             {
+                if let Some(authority) = authority {
+                    match disposition.expect("authority disposition exists") {
+                        OpenSessionCompletionDisposition::CancelledAfterProviderHandoff {
+                            ..
+                        } => {
+                            authority.mark_opening_cancellation_latched();
+                            authority.mark_retiring();
+                            shared.sessions[index].as_mut().expect("matched slot").state =
+                                SessionSlotState::Retiring;
+                            drop(shared);
+                            self.overflow_signals.signal_worker(CriticalOverflow {
+                                session_id: allocation.session_id,
+                                generation: allocation.generation,
+                                action: cm_core::application::OverflowAction::CancelSession,
+                            });
+                            return Err(AppError::SessionFailed {
+                                reason: cm_core::application::SessionFailureKind::Cancelled,
+                            });
+                        }
+                        OpenSessionCompletionDisposition::CancelledBeforeProviderHandoff {
+                            ..
+                        } => {
+                            shared.sessions[index].as_mut().expect("matched slot").state =
+                                SessionSlotState::Retiring;
+                            drop(shared);
+                            self.retirement_failure.store(true, Ordering::Release);
+                            self.fail_service();
+                            return Err(AppError::SessionFailed {
+                                reason: cm_core::application::SessionFailureKind::Setup,
+                            });
+                        }
+                        OpenSessionCompletionDisposition::Completed {
+                            provider_handoff_started: true,
+                        } => {
+                            shared.dispatches.remove(&allocation);
+                        }
+                        OpenSessionCompletionDisposition::Completed {
+                            provider_handoff_started: false,
+                        } => {
+                            shared.sessions[index].as_mut().expect("matched slot").state =
+                                SessionSlotState::Retiring;
+                            drop(shared);
+                            self.retirement_failure.store(true, Ordering::Release);
+                            self.fail_service();
+                            return Err(AppError::SessionFailed {
+                                reason: cm_core::application::SessionFailureKind::Setup,
+                            });
+                        }
+                    }
+                }
                 shared.sessions[index].as_mut().expect("matched slot").state =
                     SessionSlotState::Active;
                 Ok(AppResult::SessionOpened(dto))
@@ -1042,6 +1437,8 @@ impl NativeApplicationService {
         self.stopping = true;
         let mut shared = self.shared.borrow_mut();
         shared.closed = true;
+        clear_unsubmitted_dispatches(&mut shared);
+        release_unsubmitted_reservations(&mut shared);
 
         // Discard commands still owned by the event-loop mailbox. The bounded
         // state map retains their IDs and C1 has already reserved each error.
@@ -1135,16 +1532,23 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
         match dispatch_rx.recv_timeout(std::time::Duration::from_millis(16)) {
             Ok(work) => {
                 debug_assert_eq!(work.result_class, work.command.result_class());
+                let completion_context = work.execution_context.completion_copy();
                 let result = resources
                     .backend
                     .as_mut()
                     .expect("backend lives through worker loop")
-                    .execute(work.request_id, work.session, work.command);
+                    .execute(
+                        work.request_id,
+                        work.session,
+                        work.command,
+                        work.execution_context,
+                    );
                 if completion_tx
                     .send(Completion {
                         request_id: work.request_id,
                         session: work.session,
                         closing_session: work.closing_session,
+                        execution_context: completion_context,
                         result,
                     })
                     .is_err()
@@ -1248,7 +1652,8 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
 mod tests {
     use super::*;
     use cm_core::application::{
-        Capability, CriticalOverflow, ImportFormat, SearchCursor, SearchDirection, SessionId,
+        Capability, CriticalOverflow, ImportFormat, QuickConnectAuth, SearchCursor,
+        SearchDirection, SessionId,
     };
     use cm_platform::WorkspaceLockError;
     use std::collections::VecDeque;
@@ -1295,6 +1700,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             Err(AppError::CapabilityUnavailable {
                 capability: Capability::ControlTransfer,
@@ -1332,6 +1738,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             Err(AppError::NotFound)
         }
@@ -1372,12 +1779,84 @@ mod tests {
         rollback_complete: Arc<AtomicBool>,
     }
 
+    struct QuickConnectGateBackend {
+        worker_entered: SyncSender<NativeSessionAllocation>,
+        provider_entered: SyncSender<()>,
+        release: Receiver<()>,
+        block_before_handoff: bool,
+        retired: Receiver<NativeSessionAllocation>,
+        cancellations: SyncSender<CriticalOverflow>,
+    }
+
+    impl NativeCommandBackend for QuickConnectGateBackend {
+        fn execute(
+            &mut self,
+            _request_id: RequestId,
+            allocation: Option<NativeSessionAllocation>,
+            command: AppCommand,
+            context: OpenSessionExecutionContext,
+        ) -> Result<AppResult, AppError> {
+            let allocation = allocation.expect("reserved Quick Connect has a service allocation");
+            assert!(matches!(command, AppCommand::OpenSession { .. }));
+            self.worker_entered.send(allocation).unwrap();
+            if self.block_before_handoff {
+                self.release.recv().unwrap();
+            }
+            let mut opened = false;
+            let mut provider = || {
+                opened = true;
+                self.provider_entered.send(()).unwrap();
+                if !self.block_before_handoff {
+                    self.release.recv().unwrap();
+                }
+            };
+            if context
+                .with_authorized_provider_handoff(&mut provider)
+                .is_err()
+            {
+                return Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Cancelled,
+                });
+            }
+            assert!(
+                opened,
+                "provider callback ran only after the gate admitted it"
+            );
+            Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: allocation.session_id,
+                generation: allocation.generation,
+                kind: cm_core::ConnectionKind::Ssh,
+                status: cm_core::ApplicationSessionStatus::Connecting,
+                rdp_resize_ready: false,
+            }))
+        }
+
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            self.retired.try_recv().ok()
+        }
+
+        fn handle_notification_overflow(
+            &mut self,
+            overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            let _ = self.cancellations.try_send(overflow);
+            None
+        }
+
+        fn fail_closed_notification_overflow(&mut self) {}
+    }
+
     impl NativeCommandBackend for SessionLifecycleBackend {
         fn execute(
             &mut self,
             _request_id: RequestId,
             allocation: Option<NativeSessionAllocation>,
             command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             if matches!(&command, AppCommand::CloseSession { .. }) {
                 return Ok(AppResult::SessionClosed);
@@ -1483,6 +1962,302 @@ mod tests {
             rollback_complete,
             cancellation_rx,
         )
+    }
+
+    type QuickConnectGateServiceParts = (
+        TempDir,
+        NativeApplicationService,
+        Receiver<NativeSessionAllocation>,
+        Receiver<()>,
+        SyncSender<()>,
+        SyncSender<NativeSessionAllocation>,
+        Receiver<CriticalOverflow>,
+    );
+
+    fn quick_connect_gate_service(block_before_handoff: bool) -> QuickConnectGateServiceParts {
+        let workspace = TempDir::new();
+        let path = workspace.canonical();
+        let (worker_entered_tx, worker_entered_rx) = mpsc::sync_channel(1);
+        let (provider_entered_tx, provider_entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (retired_tx, retired_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let (cancellation_tx, cancellation_rx) = mpsc::sync_channel(MAX_SERVICE_SESSIONS);
+        let service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&path).unwrap(),
+            test_stream_staging_budget(),
+            move || {
+                Ok(QuickConnectGateBackend {
+                    worker_entered: worker_entered_tx,
+                    provider_entered: provider_entered_tx,
+                    release: release_rx,
+                    block_before_handoff,
+                    retired: retired_rx,
+                    cancellations: cancellation_tx,
+                })
+            },
+        )
+        .unwrap();
+        (
+            workspace,
+            service,
+            worker_entered_rx,
+            provider_entered_rx,
+            release_tx,
+            retired_tx,
+            cancellation_rx,
+        )
+    }
+
+    fn quick_connect_target(host: &str) -> QuickConnectSettings {
+        QuickConnectSettings::Ssh {
+            host: host.to_owned(),
+            port: 22,
+            username: "browser-user".to_owned(),
+        }
+    }
+
+    fn quick_connect_command(target: QuickConnectSettings) -> AppCommand {
+        AppCommand::OpenSession {
+            target: cm_core::application::SessionTarget::QuickConnect {
+                target,
+                auth: QuickConnectAuth::SshPassword(cm_core::Secret::from_string(
+                    "never-log-this".to_owned(),
+                )),
+            },
+            size: cm_core::TerminalSize { cols: 80, rows: 24 },
+        }
+    }
+
+    #[test]
+    fn quick_connect_reservations_hold_the_real_eight_session_slots() {
+        let (_workspace, mut service, _started, _replies, _retired, _rollback, _cancellations) =
+            lifecycle_service();
+        let source = service.delivery_source();
+        let mut reservations = Vec::new();
+        for index in 0..MAX_SERVICE_SESSIONS {
+            reservations.push(
+                source
+                    .reserve_open_session(
+                        quick_connect_target(&format!("host-{index}.invalid")),
+                        Duration::from_secs(30),
+                    )
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            service.pump().dispatched,
+            0,
+            "reservation queues no fake command"
+        );
+        assert!(source.try_recv_delivery().is_none());
+        assert_eq!(service.shared.borrow().sessions.iter().flatten().count(), 8);
+        assert!(matches!(
+            source.reserve_open_session(
+                quick_connect_target("overflow.invalid"),
+                Duration::from_secs(30)
+            ),
+            Err(OpenSessionAdmissionError::ResourceLimit)
+        ));
+        for reservation in reservations {
+            source.cancel_reserved_open_session(reservation).unwrap();
+        }
+        assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn quick_connect_expiry_and_target_mismatch_release_the_reserved_slot() {
+        let (_workspace, mut service, _started, _replies, _retired, _rollback, _cancellations) =
+            lifecycle_service();
+        let source = service.delivery_source();
+        let expired_target = quick_connect_target("expired.invalid");
+        let expired = source
+            .reserve_open_session(expired_target.clone(), Duration::ZERO)
+            .unwrap();
+        assert!(matches!(
+            source.submit_reserved_open_session(
+                expired,
+                quick_connect_command(expired_target),
+                OpenSessionDispatchAuthority::new(),
+            ),
+            Err(OpenSessionAdmissionError::Expired)
+        ));
+
+        let reserved_target = quick_connect_target("reserved.invalid");
+        let reservation = source
+            .reserve_open_session(reserved_target, Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            source.submit_reserved_open_session(
+                reservation,
+                quick_connect_command(quick_connect_target("foreign.invalid")),
+                OpenSessionDispatchAuthority::new(),
+            ),
+            Err(OpenSessionAdmissionError::WrongTarget)
+        ));
+        assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn quick_connect_reservation_tokens_are_bound_to_the_issuing_service() {
+        let (_workspace_a, mut service_a, ..) = lifecycle_service();
+        let (_workspace_b, mut service_b, ..) = lifecycle_service();
+        let source_a = service_a.delivery_source();
+        let source_b = service_b.delivery_source();
+        let target = quick_connect_target("foreign-token.invalid");
+        let reservation = source_a
+            .reserve_open_session(target.clone(), Duration::ZERO)
+            .unwrap();
+        assert!(matches!(
+            source_b.submit_reserved_open_session(
+                reservation,
+                quick_connect_command(target),
+                OpenSessionDispatchAuthority::new(),
+            ),
+            Err(OpenSessionAdmissionError::StaleReservation)
+        ));
+        service_a.pump();
+        assert!(
+            service_a
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .all(Option::is_none)
+        );
+        service_a.begin_shutdown();
+        service_b.begin_shutdown();
+        wait_for_shutdown(&mut service_a);
+        wait_for_shutdown(&mut service_b);
+        service_a.finish_shutdown().unwrap();
+        service_b.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn quick_connect_cancellation_is_acknowledged_before_handoff_or_retired_after_it() {
+        let (
+            _workspace,
+            mut service,
+            worker_entered,
+            _provider_entered,
+            release,
+            _retired,
+            _cancellations,
+        ) = quick_connect_gate_service(true);
+        let source = service.delivery_source();
+        let target = quick_connect_target("before-gate.invalid");
+        let reservation = source
+            .reserve_open_session(target.clone(), Duration::from_secs(30))
+            .unwrap();
+        let (request_id, ticket) = source
+            .submit_reserved_open_session(
+                reservation,
+                quick_connect_command(target),
+                OpenSessionDispatchAuthority::new(),
+            )
+            .unwrap();
+        service.pump();
+        let allocation = worker_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            source
+                .cancel_queued_open_session(&ticket, OpenSessionCancelReason::RequestCancelled,)
+                .unwrap(),
+            OpenSessionCancelStatus::PendingBeforeProviderHandoff
+        );
+        assert!(
+            service
+                .shared
+                .borrow()
+                .sessions
+                .iter()
+                .flatten()
+                .any(|slot| slot.allocation == allocation)
+        );
+        release.send(()).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, request_id),
+            Err(AppError::SessionFailed { .. })
+        ));
+        assert_eq!(
+            ticket.state(),
+            cm_core::application::OpenSessionDispatchState::CancelledBeforeProviderHandoff
+        );
+        assert!(service.shared.borrow().sessions.iter().all(Option::is_none));
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+
+        let (
+            _workspace,
+            mut service,
+            worker_entered,
+            provider_entered,
+            release,
+            retired_tx,
+            cancellations,
+        ) = quick_connect_gate_service(false);
+        let source = service.delivery_source();
+        let target = quick_connect_target("inside-gate.invalid");
+        let reservation = source
+            .reserve_open_session(target.clone(), Duration::from_secs(30))
+            .unwrap();
+        let (request_id, ticket) = source
+            .submit_reserved_open_session(
+                reservation,
+                quick_connect_command(target),
+                OpenSessionDispatchAuthority::new(),
+            )
+            .unwrap();
+        service.pump();
+        let allocation = worker_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        provider_entered
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            source
+                .cancel_queued_open_session(&ticket, OpenSessionCancelReason::LeaseAdvanced,)
+                .unwrap(),
+            OpenSessionCancelStatus::PendingProviderHandoff
+        );
+        release.send(()).unwrap();
+        assert!(matches!(
+            wait_for_completion(&mut service, request_id),
+            Err(AppError::SessionFailed { .. })
+        ));
+        assert_eq!(
+            ticket.state(),
+            cm_core::application::OpenSessionDispatchState::Retiring
+        );
+        let cancellation = cancellations.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cancellation.session_id, allocation.session_id);
+        assert_eq!(cancellation.generation, allocation.generation);
+        retired_tx.send(allocation).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let retirement = loop {
+            service.pump();
+            if let Some(retirement) = source.try_recv_retired_session() {
+                break retirement;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "exact cancelled allocation retires"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(retirement.session_id, allocation.session_id);
+        assert_eq!(retirement.session_generation, allocation.generation);
+        assert_eq!(
+            ticket.state(),
+            cm_core::application::OpenSessionDispatchState::CancelledAfterHandoff
+        );
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
     }
 
     fn wait_for_completion(
@@ -2441,6 +3216,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             self.started.send(()).unwrap();
             self.release.recv().unwrap();
@@ -2474,6 +3250,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
         }
@@ -2739,6 +3516,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             Ok(AppResult::SessionClosed)
         }
@@ -2950,6 +3728,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             panic!("intentional worker failure test");
         }
@@ -3028,6 +3807,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             self.calls += 1;
             if self.calls == 1 {
@@ -3134,6 +3914,7 @@ mod tests {
             _request_id: RequestId,
             _session: Option<NativeSessionAllocation>,
             _command: AppCommand,
+            _context: OpenSessionExecutionContext,
         ) -> Result<AppResult, AppError> {
             let _ = self.entered_tx.send(());
             self.release.wait();
