@@ -126,6 +126,15 @@ impl TransferKindDto {
             Self::SecretPassword | Self::SecretSshKey | Self::SecretSshPassphrase
         )
     }
+
+    /// Transfer kinds whose DATA may carry confidential user content and
+    /// therefore must be zeroized at transport-buffer boundaries.
+    pub const fn contains_sensitive_payload(self) -> bool {
+        matches!(
+            self,
+            Self::Import | Self::SecretPassword | Self::SecretSshKey | Self::SecretSshPassphrase
+        )
+    }
 }
 
 /// Direction of DATA bytes relative to the gateway. ACK and CANCEL direction is
@@ -736,6 +745,52 @@ pub struct ClipboardTextRetention {
     _guard: Box<dyn Send + Sync + 'static>,
 }
 
+/// Bounded import bytes moved out of an authenticated WIRE2 transfer without
+/// copying. Keep the opaque retention value alive until the Core import
+/// command accepts the bytes.
+pub struct ImportPayload {
+    bytes: Zeroizing<Vec<u8>>,
+    retention: ImportPayloadRetention,
+}
+
+pub struct ImportPayloadRetention {
+    handoff_validity: Arc<AtomicBool>,
+    _guard: Box<dyn Send + Sync + 'static>,
+}
+
+impl ImportPayloadRetention {
+    #[must_use]
+    pub fn is_authority_valid(&self) -> bool {
+        self.handoff_validity.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for ImportPayloadRetention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportPayloadRetention")
+            .field("authority_valid", &self.is_authority_valid())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImportPayload {
+    pub fn into_parts(self) -> (Zeroizing<Vec<u8>>, ImportPayloadRetention) {
+        (self.bytes, self.retention)
+    }
+}
+
+impl fmt::Debug for ImportPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportPayload")
+            .field(
+                "bytes",
+                &format_args!("<redacted: {} bytes>", self.bytes.len()),
+            )
+            .field("retention", &self.retention)
+            .finish()
+    }
+}
+
 impl ClipboardTextRetention {
     /// Recheck transfer/socket authority immediately before Core admission.
     #[must_use]
@@ -829,6 +884,50 @@ impl ValidatedCompletedTransfer {
         })
     }
 
+    /// Consume an exact browser import upload and move its zeroizing byte
+    /// allocation and transfer credit to the next bounded owner.
+    pub fn into_import_payload(
+        self,
+        expected_request_id: &CanonicalUuid,
+    ) -> Result<ImportPayload, TransferError> {
+        if self.transfer.context.direction != TransferDirection::BrowserToGateway
+            || self.transfer.kind != TransferKindDto::Import
+            || self.transfer.consumer != TransferConsumer::ImportPreview
+            || self.transfer.request_id.as_ref() != Some(expected_request_id)
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        if !self.transfer.handoff_validity.load(Ordering::Acquire) {
+            return Err(TransferError::AuthorityChanged);
+        }
+        if self.transfer.bytes.len() > crate::MAX_IMPORT_BYTES {
+            return Err(TransferError::ResourceLimit);
+        }
+
+        let CompletedTransfer {
+            bytes,
+            _reservation,
+            _handoff,
+            handoff_validity,
+            ..
+        } = self.transfer;
+        let TransferPayload {
+            bytes,
+            _retention: payload_retention,
+        } = bytes;
+        Ok(ImportPayload {
+            bytes,
+            retention: ImportPayloadRetention {
+                handoff_validity,
+                _guard: Box::new(ImportHandoffRetention {
+                    _payload_retention: payload_retention,
+                    _reservation,
+                    _handoff,
+                }),
+            },
+        })
+    }
+
     /// Consume a validated, request-bound browser clipboard upload and move
     /// its existing byte allocation into a UTF-8 `String` without copying.
     /// The returned retention owner must stay alive until the next bounded
@@ -880,6 +979,12 @@ impl ValidatedCompletedTransfer {
 }
 
 struct ClipboardHandoffRetention {
+    _payload_retention: Option<Box<dyn Send + Sync + 'static>>,
+    _reservation: TransferReservation,
+    _handoff: HandoffLease,
+}
+
+struct ImportHandoffRetention {
     _payload_retention: Option<Box<dyn Send + Sync + 'static>>,
     _reservation: TransferReservation,
     _handoff: HandoffLease,
@@ -1440,10 +1545,10 @@ impl TransferRegistry {
         ) {
             let _ = self.close_connection(socket, now_ms);
         }
-        if bytes
-            .get(4)
-            .is_some_and(|kind| (0x04..=0x06).contains(kind))
-        {
+        if bytes.get(4).is_some_and(|kind| {
+            TransferKindDto::from_wire_value(*kind)
+                .is_ok_and(TransferKindDto::contains_sensitive_payload)
+        }) {
             bytes.zeroize();
         }
         result
@@ -2607,6 +2712,16 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_content_classification_does_not_change_secret_transfer_permission() {
+        assert!(TransferKindDto::Import.contains_sensitive_payload());
+        assert!(!TransferKindDto::Import.is_secret());
+        assert!(TransferKindDto::SecretPassword.contains_sensitive_payload());
+        assert!(TransferKindDto::SecretPassword.is_secret());
+        assert!(!TransferKindDto::Export.contains_sensitive_payload());
+        assert!(!TransferKindDto::Export.is_secret());
+    }
+
+    #[test]
     fn secret_parts_round_trip_without_copy_and_keep_retention_until_drop() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let bytes = Zeroizing::new(b"secret-payload".to_vec());
@@ -2687,6 +2802,18 @@ mod tests {
         }
     }
 
+    fn test_import_permit(transfer_id: u128, request_id: Option<u128>) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::Import,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::ImportPreview,
+            request_id: request_id.map(test_id),
+            lease_generation: 1,
+            session: None,
+        }
+    }
+
     fn test_record(
         header: BinaryRecordHeader,
         direction: TransferDirection,
@@ -2752,6 +2879,80 @@ mod tests {
             TransferDirection::GatewayToBrowser => test_clipboard_offer_permit(transfer_id),
         };
         acknowledge_test_inbound_transfer(registry, socket, permit, direction);
+    }
+
+    fn complete_test_import(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        transfer_id: u128,
+        with_request: bool,
+    ) -> ValidatedCompletedTransfer {
+        let permit = test_import_permit(transfer_id, with_request.then_some(transfer_id + 10_000));
+        registry.register_permit(socket, permit, 0).unwrap();
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::Import,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(transfer_id),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 7,
+            },
+            TransferDirection::BrowserToGateway,
+            b"import!",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut data, 1,),
+            Ok(TransferProgress::AckRequired)
+        );
+        let ack = registry
+            .prepare_ack(socket, test_id(transfer_id), 2)
+            .unwrap();
+        registry.outbound_record_sent(ack, 3).unwrap();
+        let completed = registry
+            .acknowledge_received(socket, test_id(transfer_id), 3)
+            .unwrap();
+        registry.validate_completed(completed, None).unwrap()
+    }
+
+    #[test]
+    fn import_payload_moves_zeroizing_allocation_and_transfer_credit() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let completed = complete_test_import(&mut registry, socket, 130, true);
+        let allocation = completed.as_bytes().as_ptr();
+        let payload = completed.into_import_payload(&test_id(10_130)).unwrap();
+        let (bytes, retention) = payload.into_parts();
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(bytes.as_slice(), b"import!");
+        assert!(retention.is_authority_valid());
+        assert_eq!(registry.usage().pending_handoffs, 1);
+        drop(retention);
+        assert_eq!(registry.usage().pending_handoffs, 0);
+    }
+
+    #[test]
+    fn import_payload_requires_exact_request_bound_browser_import() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let completed = complete_test_import(&mut registry, socket, 131, false);
+        assert_eq!(
+            completed.into_import_payload(&test_id(10_131)).unwrap_err(),
+            TransferError::InvalidPermit
+        );
+    }
+
+    #[test]
+    fn import_payload_rejects_a_different_request_even_with_import_permit() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let completed = complete_test_import(&mut registry, socket, 132, true);
+        assert_eq!(
+            completed.into_import_payload(&test_id(99_999)).unwrap_err(),
+            TransferError::InvalidPermit
+        );
     }
 
     fn test_rdp_surface_permit(transfer_id: u128) -> TransferPermit {

@@ -225,6 +225,10 @@ pub enum NotificationDto {
         session_id: CanonicalUuid,
         session_generation: DecimalU64,
     },
+    ImportUploadReady {
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -223,6 +223,7 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
         NotificationDto::ClipboardUploadReady {
             session_generation, ..
         } if session_generation.0 == 0 => Err(ProtocolError::InvalidRequest),
+        NotificationDto::ImportUploadReady { .. } => Ok(()),
         NotificationDto::ChallengeIssued { challenge } => {
             if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
                 return Err(ProtocolError::InvalidRequest);
@@ -413,6 +414,55 @@ mod tests {
             surface_sequence: DecimalU64(sequence),
             transfer_id: serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap(),
         }
+    }
+
+    #[test]
+    fn import_upload_ready_round_trips_and_correlates_to_preview_command() {
+        let request_id = "00000000-0000-4000-8000-000000000011";
+        let transfer_id = "00000000-0000-4000-8000-000000000012";
+        let epoch = "00000000-0000-4000-8000-000000000013";
+        let command_json = format!(
+            r#"{{"request_id":"{request_id}","gateway_epoch":"{epoch}","lease_generation":"4","session_id":null,"session_generation":null,"expected_revision":null,"idempotency_id":null,"command":{{"type":"import_preview","format":"con_man_json","filename":"backup.json","transfer_id":"{transfer_id}"}}}}"#
+        );
+        let notification_json = format!(
+            r#"{{"gateway_epoch":"{epoch}","lease_generation":"4","notification":{{"type":"import_upload_ready","request_id":"{request_id}","transfer_id":"{transfer_id}"}}}}"#
+        );
+        let command = parse_command(command_json.as_bytes()).unwrap();
+        let notification = parse_notification(notification_json.as_bytes()).unwrap();
+        let serialized = serde_json::to_vec(&notification).unwrap();
+        assert_eq!(parse_notification(&serialized).unwrap(), notification);
+        assert_eq!(
+            notification.notification,
+            NotificationDto::ImportUploadReady {
+                request_id: command.request_id.clone(),
+                transfer_id: match &command.command {
+                    crate::CommandDto::ImportPreview { transfer_id, .. } => transfer_id.clone(),
+                    _ => panic!("expected import preview command"),
+                },
+            }
+        );
+        assert_eq!(notification.gateway_epoch, command.gateway_epoch);
+        assert_eq!(notification.lease_generation, command.lease_generation);
+        assert!(parse_notification(
+            format!(
+                r#"{{"gateway_epoch":"{epoch}","lease_generation":"4","notification":{{"type":"import_upload_ready","request_id":"{request_id}","transfer_id":"{transfer_id}","kind":"import"}}}}"#
+            )
+            .as_bytes()
+        )
+        .is_err());
+        let mismatched_transfer =
+            notification_json.replace(transfer_id, "00000000-0000-4000-8000-000000000099");
+        let mismatched_transfer = parse_notification(mismatched_transfer.as_bytes()).unwrap();
+        assert_ne!(
+            mismatched_transfer.notification,
+            NotificationDto::ImportUploadReady {
+                request_id: command.request_id,
+                transfer_id: match command.command {
+                    crate::CommandDto::ImportPreview { transfer_id, .. } => transfer_id,
+                    _ => panic!("expected import preview command"),
+                },
+            }
+        );
     }
 
     #[test]
