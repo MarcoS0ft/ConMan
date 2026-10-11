@@ -5,6 +5,8 @@ import { createClipboardObserver } from './browser-clipboard-observer.mjs';
 const EPOCH = '11111111-1111-4111-8111-111111111111';
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const REQUEST = '33333333-3333-4333-8333-333333333333';
+const INPUT_REQUEST = '33333333-3333-4333-8333-333333333334';
+const REJECTED_INPUT_REQUEST = '33333333-3333-4333-8333-333333333335';
 const OPEN_REQUEST = '88888888-8888-4888-8888-888888888888';
 const CHALLENGE_REQUEST = '99999999-9999-4999-8999-999999999999';
 const CHALLENGE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -49,6 +51,12 @@ function record({ kind = 3, flag = 1, sequence, transferId, bytes = Buffer.alloc
 }
 function accepted(observer, { requestId = REQUEST, sequence = '42', epoch = EPOCH, lease = '9' } = {}) {
   observer.pushText('in', JSON.stringify({ request_id: requestId, gateway_epoch: epoch, lease_generation: lease, result: { type: 'clipboard_accepted', sequence } }));
+}
+function sessionInput(observer, requestId, { session = SESSION, generation = '7', epoch = EPOCH, lease = '9' } = {}) {
+  observer.pushText('out', JSON.stringify({ request_id: requestId, gateway_epoch: epoch, lease_generation: lease, session_id: session, session_generation: generation, command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', key: { type: 'char', value: 'fixture-only' } }] } } }));
+}
+function sessionInputReply(observer, requestId, { epoch = EPOCH, lease = '9', error = null } = {}) {
+  observer.pushText('in', JSON.stringify({ request_id: requestId, gateway_epoch: epoch, lease_generation: lease, ...(error ? { error } : { result: { type: 'session_input_accepted', sequence: '7' } }) }));
 }
 
 test('clipboard observer joins trusted paste request, upload-ready, exact transfer ACK and queue admission', () => {
@@ -211,6 +219,58 @@ test('ClipboardAccepted correlates by exact original request and validates its q
   for (const fields of [{ sequence: 'bad' }, { epoch: '77777777-7777-4777-8777-777777777777' }, { lease: '10' }]) {
     const value = observer(); command(value); ready(value); accepted(value, fields); assert.match(value.error, /ClipboardAccepted correlation invalid/);
   }
+});
+
+test('session input diagnostics correlate exact session authority, retire replies, and retain only bounded enums', () => {
+  let now = 10;
+  const value = createClipboardObserver({ expectedPasteText: PASTE_MARKER, expectedRemoteText: REMOTE_MARKER, connectionId: CONNECTION, clock: () => now });
+  value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN);
+  value.socketHandshake('ws1', 101);
+  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  sessionOpened(value);
+
+  sessionInput(value, INPUT_REQUEST);
+  sessionInput(value, '77777777-7777-4777-8777-777777777777', { session: '77777777-7777-4777-8777-777777777778' });
+  assert.equal(value.evidence.counts.sessionInputSent, 1);
+  assert.equal(value.evidence.counts.sessionInputReplied, 0);
+  assert.equal(value.evidence.counts.sessionInputAccepted, 0);
+  assert.equal(value.evidence.counts.sessionInputRejected, 0);
+  assert.equal(value.evidence.sessionInput.outstanding, 1);
+  assert.equal(value.evidence.sessionInput.peakOutstanding, 1);
+
+  sessionInputReply(value, INPUT_REQUEST, { lease: '10' });
+  assert.equal(value.evidence.counts.sessionInputCorrelationMismatches, 1);
+  assert.equal(value.evidence.sessionInput.outstanding, 1);
+  now = 42.125;
+  sessionInputReply(value, INPUT_REQUEST);
+  assert.equal(value.evidence.counts.sessionInputReplied, 1);
+  assert.equal(value.evidence.counts.sessionInputAccepted, 1);
+  assert.equal(value.evidence.sessionInput.outstanding, 0);
+  assert.equal(value.evidence.sessionInput.maxRttMs, 32.125);
+
+  sessionInput(value, REJECTED_INPUT_REQUEST);
+  sessionInputReply(value, REJECTED_INPUT_REQUEST, { error: { code: 'queue_full', message: 'sensitive text is never retained' } });
+  assert.equal(value.evidence.counts.sessionInputReplied, 2);
+  assert.equal(value.evidence.counts.sessionInputRejected, 1);
+  assert.deepEqual(value.evidence.sessionInput.errorCodes, { queue_full: 1 });
+  assert.equal(value.evidence.sessionInput.outstanding, 0);
+  assert.equal(JSON.stringify(value.evidence).includes('sensitive text'), false);
+  assert.equal(JSON.stringify(value.evidence).includes('fixture-only'), false);
+  assert.equal(value.error, null);
+});
+
+test('session input diagnostics cap retained correlation identities at 128', () => {
+  const value = observer();
+  for (let index = 0; index < 129; index++) {
+    const requestId = `33333333-3333-4333-8333-${(BigInt(index) + 1000n).toString(16).padStart(12, '0')}`;
+    sessionInput(value, requestId);
+  }
+  assert.equal(value.evidence.counts.sessionInputSent, 128);
+  assert.equal(value.evidence.counts.sessionInputUntracked, 1);
+  assert.equal(value.evidence.sessionInput.outstanding, 128);
+  assert.equal(value.evidence.sessionInput.peakOutstanding, 128);
+  assert.equal(JSON.stringify(value.evidence).includes('33333333-'), false);
 });
 
 test('clipboard record validation rejects duplicate ACK, early ACK, malformed UTF-8, wrong marker and bound overflow', () => {

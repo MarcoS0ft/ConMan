@@ -6,10 +6,23 @@ import { createHash } from 'node:crypto';
 const HEADER = 60;
 const MAX_CLIPBOARD_BYTES = 1024 * 1024;
 const CHUNK_BYTES = 256 * 1024;
+const MAX_TRACKED_SESSION_INPUTS = 128;
+const MAX_INPUT_DIAGNOSTIC_COUNT = 4096;
 const CAPABILITIES = new Set(['ssh', 'telnet', 'rdp', 'gateway_terminal', 'saved_credentials', 'import', 'export', 'text_clipboard', 'search', 'control_transfer', 'secret_store', 'rdp_resize']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const decimal = (value) => typeof value === 'string' && /^\d{1,20}$/.test(value) ? value : null;
 const positiveDecimal = (value) => decimal(value) !== null && BigInt(value) > 0n;
+const WIRE_ERROR_CODES = new Set([
+  'invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated',
+  'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch',
+  'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full',
+  'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable',
+  'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed',
+  'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit',
+  'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping',
+  'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error',
+]);
+const boundedIncrement = (value) => Math.min(MAX_INPUT_DIAGNOSTIC_COUNT, value + 1);
 function uuidBytes(bytes) {
   const hex = Buffer.from(bytes).toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
@@ -32,19 +45,68 @@ function parseRecord(input) {
   return { kind, flag, sequence: bytes.readUInt32LE(12), epoch: uuidBytes(bytes.subarray(16, 32)), transferId: uuidBytes(bytes.subarray(32, 48)), chunkIndex, chunkCount, totalBytes, payload };
 }
 
-export function createClipboardObserver({ expectedPasteText, expectedRemoteText, connectionId, maxBytes = MAX_CLIPBOARD_BYTES } = {}) {
+export function createClipboardObserver({ expectedPasteText, expectedRemoteText, connectionId, maxBytes = MAX_CLIPBOARD_BYTES, clock = () => globalThis.performance.now() } = {}) {
   if (typeof expectedPasteText !== 'string' || expectedPasteText.length === 0 || typeof expectedRemoteText !== 'string' || expectedRemoteText.length === 0 || expectedPasteText === expectedRemoteText || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_CLIPBOARD_BYTES
     || Buffer.byteLength(expectedPasteText, 'utf8') > maxBytes || Buffer.byteLength(expectedRemoteText, 'utf8') > maxBytes) throw new Error('invalid clipboard qualification fixture');
   if (typeof connectionId !== 'string' || !/^[1-9]\d{0,18}$/.test(connectionId) || BigInt(connectionId) > 9223372036854775807n) throw new Error('invalid clipboard profile fixture');
   const expectedPaste = Buffer.from(expectedPasteText, 'utf8'), expectedRemote = Buffer.from(expectedRemoteText, 'utf8');
-  const sockets = new Set(), requests = new Map(), ready = new Map(), offers = new Map(), openRequests = new Map(), sessionStates = new Map(), challenges = new Map(), challengeRequests = new Map();
+  const sockets = new Set(), requests = new Map(), ready = new Map(), offers = new Map(), openRequests = new Map(), sessionStates = new Map(), challenges = new Map(), challengeRequests = new Map(), sessionInputRequests = new Map();
   const revisions = new Map();
-  const counts = { pasteReady: 0, pasteDataRecords: 0, pasteAck: 0, pasteAccepted: 0, remoteOffers: 0, remoteDataRecords: 0, remoteAck: 0, certificateChallenges: 0, certificateAccepted: 0 };
+  const counts = { pasteReady: 0, pasteDataRecords: 0, pasteAck: 0, pasteAccepted: 0, remoteOffers: 0, remoteDataRecords: 0, remoteAck: 0, certificateChallenges: 0, certificateAccepted: 0, sessionInputSent: 0, sessionInputReplied: 0, sessionInputAccepted: 0, sessionInputRejected: 0, sessionInputCorrelationMismatches: 0, sessionInputUntracked: 0 };
+  const sessionInputErrorCodes = Object.create(null);
   const directions = { in: null, out: null };
   let activeRequestId = null, authenticated = false, authSent = false, epoch = null, lease = null, error = null;
   let sessionId = null, sessionGeneration = null, connected = false, controlState = null, negotiatedMaxBytes = maxBytes;
+  let sessionInputPeakOutstanding = 0, sessionInputMaxRttMs = 0, sessionInputOutstandingAtClose = 0;
   let pasteProof = null, remoteProof = null, remoteCopyArmAfterOffer = null, remoteCopyCandidate = null;
   const fail = (reason) => { error ??= reason; };
+  const readClock = () => {
+    try {
+      const value = clock();
+      return Number.isFinite(value) && value >= 0 ? value : 0;
+    } catch { return 0; }
+  };
+  const observeSessionInputRequest = (envelope) => {
+    if (!validEnvelope(envelope) || !connected || controlState !== 'controlled_by_this_browser'
+      || envelope.session_id !== sessionId || envelope.session_generation !== sessionGeneration
+      || !UUID_RE.test(envelope.request_id ?? '')) return;
+    if (sessionInputRequests.has(envelope.request_id) || sessionInputRequests.size >= MAX_TRACKED_SESSION_INPUTS) {
+      counts.sessionInputUntracked = boundedIncrement(counts.sessionInputUntracked);
+      return;
+    }
+    let startedAt;
+    try { startedAt = clock(); } catch { startedAt = 0; }
+    if (!Number.isFinite(startedAt) || startedAt < 0) startedAt = 0;
+    sessionInputRequests.set(envelope.request_id, {
+      epoch: envelope.gateway_epoch,
+      lease: envelope.lease_generation,
+      sessionId: envelope.session_id,
+      generation: envelope.session_generation,
+      startedAt,
+    });
+    counts.sessionInputSent = boundedIncrement(counts.sessionInputSent);
+    sessionInputPeakOutstanding = Math.max(sessionInputPeakOutstanding, sessionInputRequests.size);
+  };
+  const observeSessionInputReply = (envelope) => {
+    if (typeof envelope.request_id !== 'string') return;
+    const pending = sessionInputRequests.get(envelope.request_id);
+    if (!pending) return;
+    if (envelope.gateway_epoch !== pending.epoch || envelope.lease_generation !== pending.lease) {
+      counts.sessionInputCorrelationMismatches = boundedIncrement(counts.sessionInputCorrelationMismatches);
+      return;
+    }
+    sessionInputRequests.delete(envelope.request_id);
+    counts.sessionInputReplied = boundedIncrement(counts.sessionInputReplied);
+    const finishedAt = readClock();
+    if (finishedAt >= pending.startedAt) sessionInputMaxRttMs = Math.max(sessionInputMaxRttMs, finishedAt - pending.startedAt);
+    if (envelope.result?.type === 'session_input_accepted' && !envelope.error) {
+      counts.sessionInputAccepted = boundedIncrement(counts.sessionInputAccepted);
+      return;
+    }
+    counts.sessionInputRejected = boundedIncrement(counts.sessionInputRejected);
+    const code = WIRE_ERROR_CODES.has(envelope.error?.code) ? envelope.error.code : 'unknown';
+    sessionInputErrorCodes[code] = boundedIncrement(sessionInputErrorCodes[code] ?? 0);
+  };
   const validEnvelope = (item) => item?.gateway_epoch === epoch && item?.lease_generation === lease;
   const acceptPayload = (transfer, record, direction) => {
     if (!transfer || transfer.complete || transfer.parts.length !== record.chunkCount || transfer.total !== record.totalBytes || transfer.parts[record.chunkIndex]) return fail('clipboard transfer chunk identity invalid');
@@ -82,7 +144,7 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
     get certificateAccepted() { return [...challenges.values()].some((entry) => entry.sessionId === sessionId && entry.generation === sessionGeneration && entry.resolved && entry.accepted); },
     get pasteProof() { return pasteProof && { ...pasteProof }; },
     get remoteProof() { return remoteProof && { ...remoteProof }; },
-    get evidence() { return { counts: { ...counts }, sessionId, sessionGeneration, connectionId, connected, controlState, certificatePending: this.certificatePending, certificateAccepted: this.certificateAccepted, paste: pasteProof && { ...pasteProof, queueAdmission: requests.get(pasteProof.transferId)?.accepted === true, serverAck: requests.get(pasteProof.transferId)?.acked === true }, remote: remoteProof && { ...remoteProof, browserAck: offers.get(remoteProof.transferId)?.acked === true }, observerError: error }; },
+    get evidence() { return { counts: { ...counts }, sessionInput: { outstanding: sessionInputRequests.size, outstandingAtClose: sessionInputOutstandingAtClose, peakOutstanding: sessionInputPeakOutstanding, maxRttMs: Number(sessionInputMaxRttMs.toFixed(3)), errorCodes: { ...sessionInputErrorCodes } }, sessionId, sessionGeneration, connectionId, connected, controlState, certificatePending: this.certificatePending, certificateAccepted: this.certificateAccepted, paste: pasteProof && { ...pasteProof, queueAdmission: requests.get(pasteProof.transferId)?.accepted === true, serverAck: requests.get(pasteProof.transferId)?.acked === true }, remote: remoteProof && { ...remoteProof, browserAck: offers.get(remoteProof.transferId)?.acked === true }, observerError: error }; },
     armRemoteCopy() {
       if (error) throw new Error(error);
       if (!authenticated || !connected || controlState !== 'controlled_by_this_browser' || remoteCopyArmAfterOffer !== null) throw new Error('remote clipboard copy proof cannot be armed in the current observer state');
@@ -96,14 +158,15 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
     },
     socketHandshake(requestId, status) {
       if (!sockets.has(requestId) || status !== 101 || activeRequestId !== null) return fail('clipboard observer WebSocket handshake invalid'), false;
-      activeRequestId = requestId; authenticated = false; authSent = false; epoch = null; lease = null; directions.in = null; directions.out = null; return true;
+      activeRequestId = requestId; authenticated = false; authSent = false; epoch = null; lease = null; directions.in = null; directions.out = null; sessionInputRequests.clear(); sessionInputOutstandingAtClose = 0; return true;
     },
     socketClosed(requestId) {
       if (requestId !== activeRequestId) return;
       fail('clipboard WIRE2 socket closed during qualification');
+      sessionInputOutstandingAtClose = sessionInputRequests.size;
       activeRequestId = null; authenticated = false; authSent = false; epoch = null; lease = null;
       for (const transfer of [...requests.values(), ...offers.values()]) for (const part of transfer.parts ?? []) part?.fill(0);
-      requests.clear(); offers.clear(); ready.clear(); openRequests.clear(); sessionStates.clear(); challenges.clear(); challengeRequests.clear(); expectedPaste.fill(0); expectedRemote.fill(0); sessionId = null; sessionGeneration = null; connected = false; controlState = null;
+      requests.clear(); offers.clear(); ready.clear(); openRequests.clear(); sessionStates.clear(); challenges.clear(); challengeRequests.clear(); sessionInputRequests.clear(); expectedPaste.fill(0); expectedRemote.fill(0); sessionId = null; sessionGeneration = null; connected = false; controlState = null;
     },
     pushText(direction, payload) {
       if (error || !['in', 'out'].includes(direction) || typeof payload !== 'string' || payload.length > 1024 * 1024) return;
@@ -127,6 +190,8 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
       }
       if (!authenticated || activeRequestId === null) return;
       for (const envelope of list) {
+        if (direction === 'out' && envelope.command?.type === 'session_input') observeSessionInputRequest(envelope);
+        if (direction === 'in') observeSessionInputReply(envelope);
         if (direction === 'out' && envelope.command?.type === 'open_session') {
           const target = envelope.command.target;
           if (!validEnvelope(envelope) || envelope.session_id !== null || envelope.session_generation !== null || target?.type !== 'saved' || target.connection_id !== connectionId || !UUID_RE.test(envelope.request_id ?? '') || openRequests.size >= 4 || openRequests.has(envelope.request_id)) return fail('clipboard fixture RDP open request did not target its exact saved profile');
