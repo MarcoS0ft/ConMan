@@ -634,3 +634,26 @@ bounded post-failure window. Run the two tests with
 `cargo test -p cm-session --lib rdp::tests::rdp_redirect_peer::`.
 This is native approved-address/fail-closed protocol proof; it does not enable
 redirect support or establish browser presentation, soak or multi-session proof.
+
+## Mixed RDP/SSH ACK fault qualification
+
+`browser-stream-fairness-e2e.mjs` opens exact saved RDP and SSH profiles through
+trusted browser input. It holds one correlated RDP frame ACK for three seconds
+while requiring trusted SSH marker input, rendered output and its presentation
+ACK on the same gateway socket. The bounded transport wrapper copies binary
+records and adjusts their global record sequence while the ACK is held; it
+preserves payloads and fails closed on invalid or discontinuous records.
+The run then requires the released RDP ACK and exact GUI closure of both sessions.
+
+Run `node browser-stream-fairness-e2e.mjs --help` for fixture arguments. The
+private action file must wait for both sessions before `rdp-key`, then perform
+`ssh-marker-command` and wait for `ssh-marker-acked` during `fault-ack-held`.
+Use measured tab/profile coordinates and a fresh evidence directory. The gateway
+password is read from stdin. Chromium shutdown is verified before deleting its
+private profile. Evidence is explicitly labeled `FAULT_INJECTION`: this checks
+protocol fairness under a bounded ACK stall, not normal GUI acceptance, staging
+allocation limits, sustained throughput or the resource soak.
+
+The observer tests use the Rust WIRE2 golden fixtures to validate command nesting
+and request/epoch/lease correlation:
+`node --test browser-stream-fairness-e2e.test.mjs`.
