@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, splitMarkerCommand, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { dispatchTrustedAscii, observeWire } from './browser-ssh-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const TRANSFER = '33333333-3333-4333-8333-333333333333';
@@ -122,6 +123,45 @@ function record({ kind = 9, flag = 4, transfer = TRANSFER, epoch = EPOCH, sequen
   return bytes;
 }
 
+function terminalSnapshot(rows) {
+  const rowCount = 2, cols = 80, count = rowCount * cols;
+  const header = Buffer.alloc(32);
+  header.write('CMTS'); header.writeUInt16LE(1, 4); header.writeUInt16LE(rowCount, 6); header.writeUInt16LE(cols, 8);
+  header.writeUInt32LE(count, 24);
+  const cells = [];
+  for (let row = 0; row < rowCount; row++) {
+    const text = [...(rows[row] ?? '')];
+    for (let col = 0; col < cols; col++) {
+      const bytes = Buffer.from(text[col] ?? '', 'utf8');
+      const cell = Buffer.alloc(14 + bytes.length);
+      cell[10] = 1; cell.writeUInt16LE(bytes.length, 12); bytes.copy(cell, 14);
+      cells.push(cell);
+    }
+  }
+  return Buffer.concat([header, ...cells]);
+}
+
+function markerWireObserver() {
+  const wire = observeWire();
+  wire.profileName = 'P13 Fairness SSH Fixture';
+  const profileRequest = '55555555-5555-4555-8555-555555555551';
+  wire.pushText('out', JSON.stringify({ request_id: profileRequest, command: { type: 'mutate', operation: { type: 'upsert_connection', value: { name: wire.profileName } } } }));
+  wire.pushText('in', JSON.stringify({ request_id: profileRequest, result: { type: 'mutation_committed', result: { type: 'connection_id', id: 20 } } }));
+  const openRequest = '55555555-5555-4555-8555-555555555552';
+  wire.pushText('out', JSON.stringify({ request_id: openRequest, lease_generation: '1', command: { type: 'open_session', target: { type: 'saved', connection_id: '20' } } }));
+  wire.pushText('in', JSON.stringify({ request_id: openRequest, result: { type: 'session_opened', value: { id: OTHER, generation: '7', kind: 'ssh', status: { type: 'connecting' } } } }));
+  wire.pushText('in', JSON.stringify({ notification: { type: 'session_changed', session_id: OTHER, session_generation: '7', status: { type: 'connected' } } }));
+  return wire;
+}
+
+function pushMarkerSnapshot(wire, marker, transfer, sequence, lines) {
+  wire.pushText('in', JSON.stringify({ notification: { type: 'terminal_surface', transfer_id: transfer, session_id: OTHER, session_generation: '7', surface_sequence: String(sequence) } }));
+  const payload = terminalSnapshot(lines);
+  wire.push('in', record({ kind: 8, flag: 1, transfer, sequence, chunkIndex: 0, chunkCount: 1, totalBytes: payload.length, payload }).toString('base64'), marker);
+  payload.fill(0);
+  wire.push('out', record({ kind: 8, flag: 4, transfer, sequence }).toString('base64'), marker);
+}
+
 function tinyCmrf() {
   const png = Buffer.alloc(33); Buffer.from('89504e470d0a1a0a', 'hex').copy(png); png.writeUInt32BE(13, 8); png.write('IHDR', 12); png.writeUInt32BE(1, 16); png.writeUInt32BE(1, 20); png[24] = 8; png[25] = 6;
   const cmrf = Buffer.alloc(48 + 14 + png.length + 12); cmrf.write('CMRF'); cmrf.writeUInt16LE(1, 4); cmrf.writeUInt16LE(48, 6); cmrf.writeBigUInt64LE(2n, 12); cmrf.writeBigUInt64LE(19n, 20); cmrf.writeUInt16LE(1, 36); cmrf.writeUInt16LE(1, 38); cmrf.writeUInt16LE(1, 40); cmrf.writeUInt32LE(png.length, 44);
@@ -152,7 +192,9 @@ function pageHook(delayMs = 3000) {
   let now = 1000, timerId = 0;
   const timers = new Map();
   class MockWebSocket {
-    constructor(url = 'wss://localhost:8787/api/v1/ws') { this.url = url; this.sent = []; this.closed = null; this.throwOnSend = false; }
+    constructor(url = 'wss://localhost:8787/api/v1/ws') { this.url = url; this.sent = []; this.closed = null; this.throwOnSend = false; this.listeners = new Map(); }
+    addEventListener(type, listener, options = {}) { const rows = this.listeners.get(type) ?? []; rows.push({ listener, capture: options === true || options?.capture === true }); this.listeners.set(type, rows); }
+    dispatchMessage(data) { for (const row of [...(this.listeners.get('message') ?? [])].sort((a, b) => Number(b.capture) - Number(a.capture))) row.listener.call(this, { data, target: this }); }
     send(data) { if (this.throwOnSend) throw new Error('injected send failure'); this.sent.push(data); }
     close(code, reason) { this.closed = { code, reason }; }
   }
@@ -165,12 +207,25 @@ function pageHook(delayMs = 3000) {
     addEventListener() {},
   });
   vm.runInContext(ackFaultBootstrapSource(delayMs), context);
+  context.window = context;
   return {
     context,
     MockWebSocket,
     timers,
     advance(ms) { now += ms; for (const [id, timer] of [...timers]) { if (timer.dueAt <= now) { timers.delete(id); timer.fn(); } } },
   };
+}
+
+function pageApiSocket(context) { return new context.WebSocket(); }
+
+function nominatePageCandidate(context, ws, { sessionId = SESSION, generation = '7', transferId = TRANSFER } = {}) {
+  ws.dispatchMessage(JSON.stringify(bootstrapDto()));
+  assert.equal(vm.runInContext(`window.__conmanAckFault.configureRdpSession('${sessionId}','${generation}')`, context), true);
+  assert.equal(vm.runInContext('window.__conmanAckFault.beginInputGate()', context), true);
+  const requestId = '77777777-7777-4777-8777-777777777777';
+  ws.send(JSON.stringify(commandEnvelope({ requestId, sessionId, generation, command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }, { type: 'key_up', scancode: 30, extended: false }] } } })));
+  ws.dispatchMessage(JSON.stringify(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: '3' } })));
+  ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: transferId, session_id: sessionId, session_generation: generation, frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
 }
 
 function actions() {
@@ -307,18 +362,17 @@ test('RDP input and close commands bind exact session tuples; strict replies cor
 });
 
 test('page fault wrapper one-shot match holds for bounded time while unrelated binary traffic passes', () => {
-  const { context, MockWebSocket, timers, advance } = pageHook();
-  // `window` aliases the page global in Chromium; mirror that browser binding.
-  context.window = context;
-  const ws = new MockWebSocket();
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, context), true);
+  const { context, timers, advance } = pageHook();
+  const ws = pageApiSocket(context);
+  nominatePageCandidate(context, ws);
+  const baseline = ws.sent.length;
   const wrongTransfer = record({ transfer: OTHER }), wrongKind = record({ kind: 8 });
   ws.send(wrongTransfer); ws.send(wrongKind);
-  assert.equal(ws.sent.length, 2);
+  assert.equal(ws.sent.length, baseline + 2);
   const exact = record({ sequence: 10 });
   const originalExact = Buffer.from(exact);
   ws.send(exact);
-  assert.equal(ws.sent.length, 2);
+  assert.equal(ws.sent.length, baseline + 2);
   assert.equal(vm.runInContext('window.__conmanAckFault.snapshot().held', context), true);
   assert.equal(timers.size, 1);
   exact.fill(0);
@@ -326,36 +380,38 @@ test('page fault wrapper one-shot match holds for bounded time while unrelated b
   const originalSshAck = Buffer.from(sshAck);
   const nextBinary = record({ kind: 9, flag: 4, transfer: OTHER, sequence: 12 });
   ws.send(sshAck); ws.send(nextBinary);
-  assert.equal(ws.sent.length, 4);
-  const forwardedSshAck = Buffer.from(ws.sent[2]);
-  const forwardedOther = Buffer.from(ws.sent[3]);
+  assert.equal(ws.sent.length, baseline + 4);
+  const forwardedSshAck = Buffer.from(ws.sent[baseline + 2]);
+  const forwardedOther = Buffer.from(ws.sent[baseline + 3]);
   assert.equal(forwardedSshAck.readUInt32LE(12), 10);
   assert.equal(forwardedOther.readUInt32LE(12), 11);
   assert.equal(forwardedSshAck.subarray(0, 12).equals(sshAck.subarray(0, 12)), true);
   assert.equal(forwardedSshAck.subarray(16).equals(sshAck.subarray(16)), true, 'transport sequence is the only rewritten header field');
   assert.equal(sshAck.equals(originalSshAck), true, 'the original app-owned buffer remains unchanged');
   advance(2999);
-  assert.equal(ws.sent.length, 4);
+  assert.equal(ws.sent.length, baseline + 4);
   advance(1);
-  assert.equal(ws.sent.length, 5);
-  const releasedAck = Buffer.from(ws.sent[4]);
+  assert.equal(ws.sent.length, baseline + 5);
+  const releasedAck = Buffer.from(ws.sent[baseline + 4]);
   assert.equal(releasedAck.readUInt32LE(12), 12, 'the held RDP ACK is released after the forwarded SSH ACKs');
   assert.equal(releasedAck.subarray(0, 12).equals(originalExact.subarray(0, 12)), true);
   assert.equal(releasedAck.subarray(16).equals(originalExact.subarray(16)), true, 'held input was copied; only transport sequence is rewritten');
   const afterRelease = record({ sequence: 13 }); ws.send(afterRelease);
-  assert.equal(ws.sent.length, 6, 'the sequence mapping returns to identity after one release');
-  assert.equal(Buffer.from(ws.sent[5]).readUInt32LE(12), 13);
+  assert.equal(ws.sent.length, baseline + 6, 'the sequence mapping returns to identity after one release');
+  assert.equal(Buffer.from(ws.sent[baseline + 5]).readUInt32LE(12), 13);
   assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('window.__conmanAckFault.snapshot()', context))), {
     armed: false, held: false, released: true, holdCount: 1, releaseCount: 1, forwardedBinaryDuringHold: 2, sshAcksDuringHold: 1, startedAt: 1000, releasedAt: 4000, originalAckSequence: 10, releaseWireSequence: 12, transferId: TRANSFER.replaceAll('-', ''), sessionId: SESSION, generation: '7', error: null,
+    inputGateActive: false, inputAccepted: true, pendingInputCount: 0,
+    candidate: { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null },
   });
 });
 
 test('fault wrapper isolates non-API sockets and closes fail-closed on discontinuity or sequence overflow', () => {
-  const { context, MockWebSocket } = pageHook(); context.window = context;
-  const otherSocket = new MockWebSocket('wss://localhost:8787/other');
-  const ws = new MockWebSocket();
+  const { context } = pageHook();
+  const otherSocket = new context.WebSocket('wss://localhost:8787/other');
+  const ws = pageApiSocket(context);
   const malformed = Buffer.from('not a WIRE2 record');
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, context), true);
+  nominatePageCandidate(context, ws);
   otherSocket.send(malformed);
   assert.equal(otherSocket.sent[0], malformed, 'non-API socket uses the native send unchanged');
   ws.send(record({ sequence: 10 }));
@@ -363,33 +419,79 @@ test('fault wrapper isolates non-API sockets and closes fail-closed on discontin
   assert.equal(ws.closed?.code, 1002);
   assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', context), /sequence discontinuity/);
 
-  const overflow = pageHook(); overflow.context.window = overflow.context;
-  const overflowWs = new overflow.MockWebSocket();
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, overflow.context), true);
+  const overflow = pageHook();
+  const overflowWs = pageApiSocket(overflow.context);
+  nominatePageCandidate(overflow.context, overflowWs);
   overflowWs.send(record({ sequence: 0xffffffff }));
   assert.equal(overflowWs.closed?.code, 1002);
   assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', overflow.context), /sequence exhausted/);
 
-  const heldOverflow = pageHook(); heldOverflow.context.window = heldOverflow.context;
-  const heldOverflowWs = new heldOverflow.MockWebSocket();
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, heldOverflow.context), true);
+  const heldOverflow = pageHook();
+  const heldOverflowWs = pageApiSocket(heldOverflow.context);
+  nominatePageCandidate(heldOverflow.context, heldOverflowWs);
   heldOverflowWs.send(record({ sequence: 0xfffffffe }));
   heldOverflowWs.send(record({ transfer: OTHER, sequence: 0xffffffff }));
   assert.equal(heldOverflowWs.closed?.code, 1002);
   assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', heldOverflow.context), /sequence discontinuity/);
 
-  const switched = pageHook(); switched.context.window = switched.context;
-  const originalSocket = new switched.MockWebSocket(); const replacementSocket = new switched.MockWebSocket();
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, switched.context), true);
+  const switched = pageHook();
+  const originalSocket = pageApiSocket(switched.context);
+  nominatePageCandidate(switched.context, originalSocket);
+  const replacementSocket = pageApiSocket(switched.context);
   originalSocket.send(record({ sequence: 20 })); replacementSocket.send(record({ sequence: 21 }));
   assert.equal(originalSocket.closed?.code, 1002, 'socket ownership change closes the held socket');
-  assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', switched.context), /socket changed during hold/);
+  assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', switched.context), /not the captured socket/);
+});
+
+test('capture listener correlates an accepted designated RDP input before the application can send its ACK', () => {
+  const { context } = pageHook();
+  const ws = pageApiSocket(context);
+  ws.dispatchMessage(JSON.stringify(bootstrapDto()));
+  assert.equal(vm.runInContext(`window.__conmanAckFault.configureRdpSession('${SESSION}','7')`, context), true);
+  assert.equal(vm.runInContext('window.__conmanAckFault.beginInputGate()', context), true);
+  let appSawCandidateBeforeAck = false;
+  ws.addEventListener('message', (event) => {
+    const envelope = JSON.parse(event.data);
+    if (envelope.notification?.type === 'rdp_frame') {
+      const state = vm.runInContext('window.__conmanAckFault.snapshot()', context);
+      appSawCandidateBeforeAck = state.armed && state.candidate?.transferId === TRANSFER;
+      if (state.armed) ws.send(record({ sequence: 10 }));
+    }
+  });
+  const requestId = '77777777-7777-4777-8777-777777777777';
+  ws.send(JSON.stringify(commandEnvelope({ requestId, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: TRANSFER, session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
+  assert.equal(vm.runInContext('window.__conmanAckFault.snapshot().armed', context), false, 'an unaccepted input cannot arm the injected hold');
+  assert.equal(ws.sent.length, 1, 'no ACK can be fabricated from the unaccepted frame');
+  ws.dispatchMessage(JSON.stringify(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: '3' } })));
+  ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: TRANSFER, session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '20', base_sequence: null })));
+  const state = vm.runInContext('window.__conmanAckFault.snapshot()', context);
+  assert.equal(appSawCandidateBeforeAck, true, 'the capture listener arms before application message handlers run');
+  assert.equal(state.held, true, 'the exact ACK is synchronously intercepted in the application handler');
+  assert.equal(state.inputAccepted, true);
+  assert.equal(state.transferId, TRANSFER.replaceAll('-', ''));
+});
+
+test('malformed frame for the selected RDP session fails closed, while other sessions cannot arm the candidate', () => {
+  const { context } = pageHook();
+  const ws = pageApiSocket(context);
+  ws.dispatchMessage(JSON.stringify(bootstrapDto()));
+  assert.equal(vm.runInContext(`window.__conmanAckFault.configureRdpSession('${SESSION}','7')`, context), true);
+  assert.equal(vm.runInContext('window.__conmanAckFault.beginInputGate()', context), true);
+  const requestId = '77777777-7777-4777-8777-777777777777';
+  ws.send(JSON.stringify(commandEnvelope({ requestId, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  ws.dispatchMessage(JSON.stringify(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: '3' } })));
+  ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: TRANSFER, session_id: OTHER, session_generation: '7', frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
+  assert.equal(vm.runInContext('window.__conmanAckFault.snapshot().candidate', context), null);
+  ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: 'bad-id', session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '20', base_sequence: null })));
+  assert.equal(ws.closed?.code, 1002);
+  assert.match(vm.runInContext('window.__conmanAckFault.snapshot().error', context), /selected RDP frame notification was malformed/);
 });
 
 test('failed release is terminal, closes the owned socket, and never claims release success', () => {
-  const { context, MockWebSocket, advance } = pageHook(100); context.window = context;
-  const ws = new MockWebSocket();
-  assert.equal(vm.runInContext(`window.__conmanAckFault.arm('${TRANSFER}','${SESSION}','7')`, context), true);
+  const { context, advance } = pageHook(100);
+  const ws = pageApiSocket(context);
+  nominatePageCandidate(context, ws);
   ws.send(record({ sequence: 10 })); ws.throwOnSend = true;
   advance(100);
   const state = JSON.parse(JSON.stringify(vm.runInContext('window.__conmanAckFault.snapshot()', context)));
@@ -414,7 +516,7 @@ test('frame fault binding requires the validated connected RDP session identity 
   const validatedFrame = { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null, faultEligible: true, validated: true };
   const session = { kind: 'rdp', sessionId: SESSION, generation: '7', connected: true };
   const accepted = bindRdpFrameToSession({ validatedFrame, session, observerError: null });
-  assert.deepEqual(accepted, { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19' });
+  assert.deepEqual(accepted, { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null });
   assert.equal(bindRdpFrameToSession({ validatedFrame: { ...validatedFrame, validated: false }, session, observerError: null }), null);
   assert.equal(bindRdpFrameToSession({ validatedFrame: { ...validatedFrame, sessionId: OTHER }, session, observerError: null }), null);
   assert.equal(bindRdpFrameToSession({ validatedFrame, session: { ...session, connected: false }, observerError: null }), null);
@@ -458,6 +560,40 @@ test('actions require SSH output ACK to complete while the exact RDP ACK remains
   const missingAccept = actions();
   missingAccept.splice(missingAccept.findIndex((action) => action.condition === 'rdp-connected') - 1, 1);
   assert.throws(() => actionsFrom(JSON.stringify(missingAccept)), /trusted click after the UI settle wait/);
+});
+
+test('split marker printf emits the exact marker through the shared trusted ASCII dispatcher', async () => {
+  const marker = 'P13_FAIRNESS-55';
+  const { command, output } = splitMarkerCommand(marker);
+  assert.equal(output, marker);
+  assert.equal(command.includes(marker), false, 'typed command must not contain the contiguous marker');
+  assert.match(command, /^printf '%s%s\\n' '[A-Z0-9_-]+' '[A-Z0-9_-]+'$/);
+  if (process.platform !== 'win32') {
+    assert.equal(execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8' }), `${marker}\n`, 'printf must output precisely the marker followed by one newline');
+  }
+
+  const dispatched = [];
+  await dispatchTrustedAscii({ send: async (method, params) => dispatched.push({ method, params }) }, command);
+  const typed = dispatched.filter((event) => event.method === 'Input.dispatchKeyEvent' && event.params.type === 'keyDown')
+    .map((event) => event.params.text).join('');
+  assert.equal(typed, command, 'the real trusted dispatcher must support every character in the split command');
+  assert.ok(dispatched.some((event) => event.params.code === 'Minus' && event.params.text === '_'));
+  assert.ok(dispatched.some((event) => event.params.code === 'Minus' && event.params.text === '-'));
+  assert.throws(() => splitMarkerCommand('bad marker'), /trusted ASCII/);
+});
+
+test('SSH observer ignores an echoed command row and only ACKs a fresh exact marker output row', () => {
+  const marker = 'P13_FAIRNESS-55';
+  const wire = markerWireObserver();
+  pushMarkerSnapshot(wire, marker, TRANSFER, 1, [`echo ${marker}`]);
+  assert.equal(wire.hasTargetMarker(), false, 'a terminal row echoing the command is not exact marker output');
+  assert.equal(wire.hasTargetMarkerAck(), false, 'the echoed command row must not be acknowledged as marker proof');
+
+  pushMarkerSnapshot(wire, marker, UNEXPECTED, 2, [marker]);
+  assert.equal(wire.hasTargetMarker(), true);
+  assert.equal(wire.hasTargetMarkerAck(), true);
+  assert.equal(wire.counts.markerSnapshots, 1);
+  assert.equal(wire.counts.markerSnapshotAcks, 1);
 });
 
 test('Down Arrow action dispatches trusted browser key-down and key-up events', () => {

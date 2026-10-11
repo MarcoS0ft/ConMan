@@ -643,7 +643,13 @@ while requiring trusted SSH marker input, rendered output and its presentation
 ACK on the same gateway socket. The bounded transport wrapper copies binary
 records and adjusts their global record sequence while the ACK is held; it
 preserves payloads and fails closed on invalid or discontinuous records.
-The run then requires the released RDP ACK and exact GUI closure of both sessions.
+The SSH command prints two marker fragments through trusted ASCII key events,
+so the complete marker is absent from command input. Its exact output row must
+be acknowledged after Enter submission begins and while the RDP ACK remains held.
+A page capture listener correlates accepted input and the exact frame notification
+before application handlers can send its ACK; the driver independently validates
+the completed frame and matching session tuple. The run then requires the released
+RDP ACK and exact GUI closure of both sessions.
 
 Run `node browser-stream-fairness-e2e.mjs --help` for fixture arguments. The
 private action file must wait for both sessions before `rdp-key`, then perform
