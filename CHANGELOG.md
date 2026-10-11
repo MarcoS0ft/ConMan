@@ -52,6 +52,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Preserve admissible native session input during brief queue-bookkeeping
+  contention instead of reporting a spurious resource-limit failure.
 - Restore browser keyboard focus after a session-tab switch once the selected
   session surface has mounted.
 

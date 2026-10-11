@@ -1,6 +1,10 @@
 //! Bounded, sequenced native admission for user-visible session commands.
+//!
+//! Admission may briefly wait for this private mutex while another thread
+//! updates queue bookkeeping. The mutex is never held across engine, network,
+//! or caller processing; configured queue limits still reject immediately.
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use cm_core::StagingCredit;
 use cm_core::session::{AdmissionResult, SessionCommand, SessionCommandKind, SessionKind};
@@ -128,10 +132,13 @@ impl AdmissionProducer {
                 limit_bytes: MAX_COMMAND_BYTES,
             };
         }
-        let mut state = match self.0.state.try_lock() {
+        // This private lock protects only bounded in-memory bookkeeping. It
+        // never spans engine, network, or caller code. Waiting briefly for
+        // the consumer's pop/drop bookkeeping is preferable to reporting a
+        // spurious capacity failure and dropping an otherwise admissible key.
+        let mut state = match self.0.state.lock() {
             Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return AdmissionResult::Full,
-            Err(TryLockError::Poisoned(_)) => return AdmissionResult::Closed,
+            Err(_) => return AdmissionResult::Closed,
         };
         if state.closed {
             return AdmissionResult::Closed;
@@ -182,11 +189,15 @@ impl AdmissionProducer {
     pub(crate) fn close(&self) {
         if let Ok(mut state) = self.0.state.lock() {
             state.closed = true;
-            state.queue.clear();
-            state.overflow = None;
+            let queued = std::mem::take(&mut state.queue);
+            let overflow = state.overflow.take();
             state.queued_bytes = 0;
             state.overflow_bytes = 0;
             self.0.ready.notify_all();
+            drop(state);
+            // Payload destruction may deallocate bounded but large buffers;
+            // keep that work outside the queue bookkeeping critical section.
+            drop((queued, overflow));
         }
     }
 }
@@ -283,11 +294,13 @@ impl Drop for AdmissionConsumer {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.state.lock() {
             state.closed = true;
-            state.queue.clear();
-            state.overflow = None;
+            let queued = std::mem::take(&mut state.queue);
+            let overflow = state.overflow.take();
             state.queued_bytes = 0;
             state.overflow_bytes = 0;
             self.0.ready.notify_all();
+            drop(state);
+            drop((queued, overflow));
         }
     }
 }
@@ -346,9 +359,49 @@ fn supported(command: &SessionCommand, session: SessionKind) -> bool {
 mod tests {
     use super::*;
     use cm_core::session::SessionInput;
+    use std::sync::mpsc;
 
     fn resize() -> SessionCommand {
         SessionCommand::ResizeCells { cols: 80, rows: 24 }
+    }
+
+    fn key() -> SessionCommand {
+        SessionCommand::Input(SessionInput::Key(cm_core::KeyEvent {
+            key: cm_core::Key::Enter,
+            mods: cm_core::terminal::KeyModifiers::default(),
+        }))
+    }
+
+    #[test]
+    fn key_admission_waits_for_short_bookkeeping_lock_instead_of_rejecting() {
+        let (tx, rx) = channel();
+        let state_guard = tx.0.state.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let producer = tx.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = producer.try_admit(key(), SessionKind::Terminal);
+            result_tx.send(result).unwrap();
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("producer thread should start");
+        assert!(matches!(
+            result_rx.recv_timeout(std::time::Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(state_guard);
+
+        assert_eq!(
+            result_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap(),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        worker.join().unwrap();
+        assert_eq!(rx.recv().unwrap().sequence, 1);
     }
 
     #[test]

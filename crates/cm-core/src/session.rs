@@ -297,7 +297,10 @@ impl SessionInput {
     }
 }
 
-/// Synchronous outcome of a nonblocking session command admission attempt.
+/// Synchronous outcome of bounded session command admission.
+///
+/// Implementations may briefly acquire an internal bookkeeping lock, but do
+/// not wait for queue capacity, network progress, or external I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionResult {
     Accepted {
@@ -533,7 +536,11 @@ pub trait Session: Send {
     /// Provider-owned, signal-only cancellation for nonblocking owner paths.
     /// The returned handle is immutable and may be cloned by the actor.
     fn cancel_handle(&self) -> &SessionCancelHandle;
-    /// Admit one ordered command without waiting for capacity or I/O.
+    /// Admit one ordered command within the session's bounded capacity.
+    ///
+    /// This does not wait for queue capacity, network progress, or external
+    /// I/O. Implementations may briefly wait to acquire an internal
+    /// bookkeeping lock, which must not be held across external work.
     /// Rejections consume and synchronously drop the command and its payload.
     fn try_admit(&self, command: SessionCommand) -> AdmissionResult;
 
@@ -552,7 +559,6 @@ pub trait Session: Send {
     fn drain_rdp_clipboard_events(&self) -> Vec<RdpClipboardEvent> {
         Vec::new()
     }
-
 }
 
 // FailedSession
