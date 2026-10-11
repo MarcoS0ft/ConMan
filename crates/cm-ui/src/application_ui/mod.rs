@@ -5,8 +5,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use cm_core::application::{
-    AppCommand, Application, ApplicationControl, GatewayPreferences, RequestId, SessionId,
-    SubmitError,
+    AppCommand, Application, ApplicationControl, GatewayPreferences, ImportPreviewDto, RequestId,
+    SessionId, SubmitError,
 };
 use cm_core::{FrameUpdate, StreamStagingBudget, terminal::GridSnapshot};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -15,6 +15,7 @@ use crate::{AppWindow, BuildIdentity, ToastEntry};
 
 mod browser_clipboard;
 mod events;
+mod import_export;
 mod preferences;
 mod sessions;
 mod state;
@@ -108,6 +109,86 @@ pub trait BrowserClipboardGesturePort {
     fn set_observer(&self, observer: Rc<dyn BrowserClipboardUiObserver>);
 }
 
+/// Text-only state for the browser import/export dialog. Imported and
+/// exported bytes remain owned by the browser adapter and never enter Slint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserImportExportUiState {
+    Idle,
+    Selecting,
+    Uploading {
+        filename: String,
+        sent_bytes: usize,
+        total_bytes: usize,
+    },
+    Preview {
+        filename: String,
+        value: ImportPreviewDto,
+        base_revision: u64,
+        current_revision: u64,
+        can_commit: bool,
+    },
+    Committing {
+        filename: String,
+        preview: ImportPreviewDto,
+        expected_revision: u64,
+    },
+    ImportCommitted {
+        filename: String,
+        preview: ImportPreviewDto,
+        secrets_imported: u32,
+        new_revision: u64,
+    },
+    Exporting,
+    ExportReady {
+        filename: String,
+        content_type: String,
+        byte_count: usize,
+    },
+    Failed {
+        operation: BrowserImportExportOperation,
+        failure: BrowserImportExportFailure,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserImportExportOperation {
+    Import,
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserImportExportFailure {
+    PermissionDenied,
+    Unavailable,
+    TooLarge,
+    InvalidFile,
+    PreviewExpired,
+    RevisionConflict,
+    NotController,
+    ResourceLimit,
+    Transport,
+    OperationFailed,
+    OutcomeUncertain,
+    NeedsReconcile,
+}
+
+/// Text-free status observer for the browser-owned import/export workflow.
+pub trait BrowserImportExportUiObserver {
+    fn changed(&self, state: BrowserImportExportUiState);
+}
+
+/// Browser-only user-activation and transfer port for Import/Export.
+/// Implementations retain and clear all file bytes; the shared UI sees only
+/// bounded preview metadata and download metadata.
+pub trait BrowserImportExportPort {
+    fn begin_import_from_user_activation(&self);
+    fn commit_import(&self, expected_revision: u64);
+    fn cancel_import(&self);
+    fn begin_export_from_user_activation(&self);
+    fn download_export_from_user_activation(&self);
+    fn set_observer(&self, observer: Rc<dyn BrowserImportExportUiObserver>);
+}
+
 /// Observer used by native compositions that do not need transfer acknowledgements.
 #[derive(Debug, Default)]
 pub struct NoopRdpPresentationObserver;
@@ -129,6 +210,8 @@ pub struct CommonApplicationUiConfig {
     pub rdp_geometry_observer: Option<Rc<dyn RdpGeometryObserver>>,
     /// Optional browser gesture port. Native compositions must pass `None`.
     pub browser_clipboard: Option<Rc<dyn BrowserClipboardGesturePort>>,
+    /// Optional browser Import/Export transport and user-activation port.
+    pub browser_import_export: Option<Rc<dyn BrowserImportExportPort>>,
     /// Shared accounting ledger for decoded and rendered terminal and RDP images.
     pub stream_staging_budget: StreamStagingBudget,
     pub build_identity: BuildIdentity,
@@ -210,6 +293,7 @@ pub fn attach_application_ui(
     state.borrow_mut().rdp_presentation_observer = config.rdp_presentation_observer.clone();
     state.borrow_mut().rdp_geometry_observer = config.rdp_geometry_observer.clone();
     state.borrow_mut().browser_clipboard = config.browser_clipboard.clone();
+    state.borrow_mut().browser_import_export = config.browser_import_export.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
@@ -224,6 +308,7 @@ pub fn attach_application_ui(
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
+    import_export::initialize(window, &state, config.browser_import_export.as_ref());
     sessions::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
@@ -366,6 +451,7 @@ impl ApplicationUiController {
         );
         if let Some(ui) = self._ui.upgrade() {
             browser_clipboard::refresh(&ui, &self.state);
+            import_export::refresh_support(&ui, &self.state);
         }
         if let Some(ui) = self._ui.upgrade() {
             sessions::expire_challenge(&ui, &self.state);
@@ -429,6 +515,7 @@ mod tests {
                 rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,
                 browser_clipboard: None,
+                browser_import_export: None,
                 stream_staging_budget: StreamStagingBudget::with_limit(1024 * 1024),
                 build_identity: BuildIdentity::default(),
             },

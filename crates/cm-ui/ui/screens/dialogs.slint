@@ -594,6 +594,93 @@ export component ImportPasswordDialog inherits Rectangle {
     }
 }
 
+// Browser-owned, bounded import preview and secret-free export download.
+// Bytes remain in the browser adapter; this dialog receives scalar metadata.
+export component BrowserImportExportDialog inherits Rectangle {
+    in property <string> phase: "";
+    in property <string> file-name: "";
+    in property <string> summary: "";
+    in property <string> revision: "";
+    in property <string> expected-revision: "";
+    in property <string> details: "";
+    in property <string> error-message: "";
+    in property <bool> can-commit: false;
+    in property <bool> export-ready: false;
+    callback commit(string);
+    callback cancel();
+    callback download();
+
+    accessible-role: groupbox;
+    accessible-label: "Import and export dialog";
+    width: 500px;
+    background: Theme.color-base;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.color-stroke;
+    TouchArea {}
+
+    VerticalLayout {
+        padding: Theme.space-6;
+        spacing: Theme.space-3;
+        Text {
+            text: root.phase == "export_ready" ? "Export ready"
+                : root.phase == "import_committed" ? "Import complete" : "Import connections";
+            color: Theme.color-text;
+            font-size: Theme.font-lg;
+            font-family: Theme.font-family;
+            font-weight: 700;
+        }
+        Text {
+            text: root.file-name;
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-base;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.summary;
+            color: Theme.color-text;
+            font-size: Theme.font-base;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.revision;
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.details;
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+        if root.error-message != "" : Text {
+            text: root.error-message;
+            color: Theme.color-error;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: Theme.space-3;
+            Rectangle { horizontal-stretch: 1; }
+            SecondaryButton { text: "Cancel"; clicked => { root.cancel(); } }
+            if root.export-ready : PrimaryButton {
+                text: "Download";
+                clicked => { root.download(); }
+            }
+            if root.can-commit : PrimaryButton {
+                text: "Commit import";
+                clicked => { root.commit(root.expected-revision); }
+            }
+        }
+    }
+}
+
 // ── DeleteConfirmationDialog ────────────────────────────────────────────────
 // Both leaf connections and whole group subtrees pass through this explicit
 // destructive confirmation. Group counts include the selected root group.

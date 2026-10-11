@@ -120,6 +120,96 @@ export function clipboard_write_text(text, callback) {
     callback(clipboard_error_status(error));
   });
 }
+export function choose_import_file(callback) {
+  if (!globalThis.document || typeof globalThis.File !== 'function') {
+    callback(2, '', new Uint8Array(0));
+    return null;
+  }
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'application/json,.json';
+  input.hidden = true;
+  document.body.appendChild(input);
+  let settled = false;
+  let readPending = false;
+  let cancelled = false;
+  let timedOut = false;
+  let timeout = 0;
+  const finish = (status, filename, bytes) => {
+    if (settled) return;
+    if (readPending) {
+      if (status === 1) cancelled = true;
+      if (status === 4) timedOut = true;
+      clearTimeout(timeout);
+      input.remove();
+      return;
+    }
+    settled = true;
+    clearTimeout(timeout);
+    input.remove();
+    callback(status, filename, bytes);
+  };
+  timeout = setTimeout(() => finish(4, '', new Uint8Array(0)), 30000);
+  input.addEventListener('change', () => {
+    if (settled) return;
+    const file = input.files?.item(0);
+    if (!file) { finish(1, '', new Uint8Array(0)); return; }
+    const filename = String(file.name).split(/[\\/]/).pop().slice(0, 255);
+    if (!filename || file.size > 16777216) {
+      finish(3, filename, new Uint8Array(0));
+      return;
+    }
+    let read;
+    try { read = file.arrayBuffer(); }
+    catch { finish(4, filename, new Uint8Array(0)); return; }
+    readPending = true;
+    Promise.resolve(read).then(buffer => {
+      readPending = false;
+      const bytes = new Uint8Array(buffer);
+      const status = cancelled ? 1 : timedOut ? 4 : 0;
+      if (status !== 0) bytes.fill(0);
+      try {
+        finish(status, filename, status === 0 ? bytes : new Uint8Array(0));
+      }
+      finally { bytes.fill(0); }
+    }, () => {
+      readPending = false;
+      finish(cancelled ? 1 : 4, filename, new Uint8Array(0));
+    });
+  }, { once: true });
+  input.addEventListener('cancel', () => finish(1, '', new Uint8Array(0)), { once: true });
+  // The picker opens synchronously under the Slint user-activation callback.
+  input.click();
+  return () => queueMicrotask(() => finish(1, '', new Uint8Array(0)));
+}
+export function cancel_import_file(handle) {
+  if (typeof handle === 'function') {
+    try { handle(); } catch { }
+  }
+}
+export function download_export(bytes, filename, contentType) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > 16777216
+      || typeof filename !== 'string' || typeof contentType !== 'string') return false;
+  let url;
+  try {
+    const blob = new Blob([bytes], { type: contentType });
+    url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    return true;
+  } catch {
+    if (url) URL.revokeObjectURL(url);
+    return false;
+  } finally {
+    bytes.fill(0);
+  }
+}
 export function close_socket() {
   const socket = globalThis.__conmanWireSocket;
   try { socket?.close(4008); } catch { }
@@ -136,6 +226,9 @@ extern "C" {
     fn schedule_rdp_resize_frame(callback: &JsValue);
     fn clipboard_read_text(callback: &JsValue);
     fn clipboard_write_text(text: &str, callback: &JsValue);
+    fn choose_import_file(callback: &JsValue) -> JsValue;
+    fn cancel_import_file(handle: &JsValue);
+    fn download_export(bytes: &[u8], filename: &str, content_type: &str) -> bool;
 }
 
 struct BrowserClipboardAdapter {
@@ -174,6 +267,97 @@ impl cm_ui::BrowserClipboardGesturePort for BrowserClipboardAdapter {
 
     fn set_observer(&self, observer: Rc<dyn cm_ui::BrowserClipboardUiObserver>) {
         self.application.set_clipboard_observer(observer);
+    }
+}
+
+struct BrowserImportExportAdapter {
+    application: Rc<BrowserApplication>,
+    picker: Rc<RefCell<Option<(cm_web_protocol::CanonicalUuid, JsValue)>>>,
+}
+
+struct BrowserImportExportObserver {
+    observer: Rc<dyn cm_ui::BrowserImportExportUiObserver>,
+    picker: Rc<RefCell<Option<(cm_web_protocol::CanonicalUuid, JsValue)>>>,
+}
+
+fn cancel_import_picker(picker: &Rc<RefCell<Option<(cm_web_protocol::CanonicalUuid, JsValue)>>>) {
+    if let Some((_, handle)) = picker.borrow_mut().take() {
+        cancel_import_file(&handle);
+    }
+}
+
+impl cm_ui::BrowserImportExportUiObserver for BrowserImportExportObserver {
+    fn changed(&self, state: cm_ui::BrowserImportExportUiState) {
+        if !matches!(&state, cm_ui::BrowserImportExportUiState::Selecting) {
+            cancel_import_picker(&self.picker);
+        }
+        self.observer.changed(state);
+    }
+}
+
+impl cm_ui::BrowserImportExportPort for BrowserImportExportAdapter {
+    fn begin_import_from_user_activation(&self) {
+        let Some(selection_token) = self.application.begin_import_selection() else {
+            return;
+        };
+        let application = self.application.clone();
+        let picker = self.picker.clone();
+        let callback_token = selection_token.clone();
+        *picker.borrow_mut() = Some((selection_token.clone(), JsValue::NULL));
+        let callback = wasm_bindgen::closure::Closure::once_into_js(
+            move |status: u32, filename: String, bytes: Vec<u8>| {
+                application.complete_import_file_selection(
+                    callback_token.clone(),
+                    status,
+                    filename,
+                    bytes,
+                );
+                let mut slot = picker.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|(token, _)| token == &callback_token)
+                {
+                    *slot = None;
+                }
+            },
+        );
+        // Opening the picker is synchronous under this trusted Slint callback.
+        let handle = choose_import_file(&callback);
+        let mut slot = self.picker.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(token, _)| token == &selection_token)
+        {
+            *slot = Some((selection_token, handle));
+        }
+    }
+
+    fn commit_import(&self, expected_revision: u64) {
+        self.application.commit_import_preview(expected_revision);
+    }
+
+    fn cancel_import(&self) {
+        self.application.cancel_import_export();
+        cancel_import_picker(&self.picker);
+    }
+
+    fn begin_export_from_user_activation(&self) {
+        self.application.begin_export_request();
+    }
+
+    fn download_export_from_user_activation(&self) {
+        self.application
+            .with_export_payload(|bytes, filename, content_type| {
+                download_export(bytes, filename, content_type)
+            });
+    }
+
+    fn set_observer(&self, observer: Rc<dyn cm_ui::BrowserImportExportUiObserver>) {
+        self.application
+            .set_import_export_observer(Rc::new(BrowserImportExportObserver {
+                observer,
+                picker: self.picker.clone(),
+            }));
     }
 }
 
@@ -361,6 +545,26 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
         } else {
             None
         };
+        let import_export_app = if matches!(
+            header.kind,
+            TransferKindDto::Import | TransferKindDto::Export
+        ) {
+            runtime.application.clone()
+        } else {
+            None
+        };
+        if let Some(app) = import_export_app.as_ref()
+            && header.kind == TransferKindDto::Export
+            && matches!(header.record_type, BinaryRecordType::Data { .. })
+            && header.chunk_index == 0
+            && app
+                .reserve_export_payload(&header.transfer_id, header.total_bytes as usize)
+                .is_err()
+        {
+            app.cancel_import_export();
+            transport.close();
+            return Err(js_error("The export staging budget is exhausted."));
+        }
         if let Some(app) = terminal_app.as_ref()
             && matches!(header.record_type, BinaryRecordType::Data { .. })
             && header.chunk_index == 0
@@ -427,6 +631,23 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             && let Some(app) = clipboard_app.as_ref()
         {
             app.cancel_clipboard_offer(&header.transfer_id);
+        }
+        if progress == TransferProgress::Acknowledged
+            && header.kind == TransferKindDto::Import
+            && let Some(app) = import_export_app.as_ref()
+        {
+            app.import_upload_acked(&header.transfer_id)
+                .map_err(|_| js_error("The import upload acknowledgement is stale."))?;
+            return Ok(false);
+        }
+        if progress == TransferProgress::Cancelled
+            && matches!(
+                header.kind,
+                TransferKindDto::Import | TransferKindDto::Export
+            )
+            && let Some(app) = import_export_app.as_ref()
+        {
+            app.clear_import_export();
         }
         if progress != TransferProgress::AckRequired {
             return Ok(false);
@@ -693,6 +914,15 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             let validated = registry
                 .validate_completed(completed, None)
                 .map_err(|_| js_error("The gateway transfer authority changed."))?;
+            if header.kind == TransferKindDto::Export {
+                let app = runtime
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| js_error("An export arrived before the workspace."))?;
+                app.complete_export_transfer(validated)
+                    .map_err(|_| js_error("The export transfer is stale or invalid."))?;
+                return Ok(true);
+            }
             if runtime.application.is_none() {
                 if validated.transfer_id() != &runtime.authenticated.bootstrap.workspace_transfer_id
                     || validated.kind() != TransferKindDto::WorkspaceSnapshot
@@ -756,6 +986,11 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     Rc::new(BrowserClipboardAdapter {
                         application: app.clone(),
                     });
+                let import_export_adapter: Rc<dyn cm_ui::BrowserImportExportPort> =
+                    Rc::new(BrowserImportExportAdapter {
+                        application: app.clone(),
+                        picker: Rc::new(RefCell::new(None)),
+                    });
                 let window =
                     Rc::new(AppWindow::new().map_err(|_| {
                         js_error("The browser workspace window could not be created.")
@@ -775,6 +1010,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             geometry_observer as Rc<dyn cm_ui::RdpGeometryObserver>,
                         ),
                         browser_clipboard: Some(clipboard_adapter),
+                        browser_import_export: Some(import_export_adapter),
                         stream_staging_budget: runtime.stream_budget.clone(),
                         build_identity: BuildIdentity {
                             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -811,6 +1047,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             if let Some(app) = runtime.application.as_ref() {
                                 app.expire_secret_uploads(JsTransport.now_ms());
                                 app.expire_clipboard(JsTransport.now_ms());
+                                app.expire_import_export(JsTransport.now_ms());
                             }
                             let expired =
                                 runtime.transfers.borrow_mut().expire(JsTransport.now_ms());

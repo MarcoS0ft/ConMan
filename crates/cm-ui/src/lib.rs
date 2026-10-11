@@ -57,8 +57,10 @@ mod generated_ui {
 pub use application_ui::{
     ApplicationUiController, BrowserClipboardGesturePort, BrowserClipboardSessionKey,
     BrowserClipboardStatus, BrowserClipboardUiObserver, BrowserClipboardUiState,
-    CommonApplicationUiConfig, NoopRdpPresentationObserver, RdpGeometryObserver,
-    RdpPresentationObserver, TerminalPresentationObserver, UiAttachError, attach_application_ui,
+    BrowserImportExportFailure, BrowserImportExportOperation, BrowserImportExportPort,
+    BrowserImportExportUiObserver, BrowserImportExportUiState, CommonApplicationUiConfig,
+    NoopRdpPresentationObserver, RdpGeometryObserver, RdpPresentationObserver,
+    TerminalPresentationObserver, UiAttachError, attach_application_ui,
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, RecentItem, RemoteCursor,

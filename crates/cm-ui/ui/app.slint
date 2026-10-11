@@ -6,7 +6,7 @@ import {
     PrimaryButton, SecondaryButton, EmptyState, Toast, EditableFocus
 } from "components.slint";
 import { CheckBox, ListView, Palette, LineEdit } from "std-widgets.slint";
-import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialog, KbdPromptRow, ImportPasswordDialog, DeleteConfirmationDialog } from "screens/dialogs.slint";
+import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialog, KbdPromptRow, ImportPasswordDialog, BrowserImportExportDialog, DeleteConfirmationDialog } from "screens/dialogs.slint";
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 import { SettingsPanel } from "screens/settings_panel.slint";
 import { ConnectingOverlay, ErrorOverlay, SearchOverlay } from "screens/session_overlays.slint";
@@ -2041,6 +2041,25 @@ export component AppWindow inherits Window {
     callback import-password-submit();
     callback import-password-cancel();
 
+    // ── Browser Import/Export ──────────────────────────────────────
+    in property <bool> workspace-import-supported: false;
+    in property <bool> workspace-export-supported: false;
+    in-out property <bool> browser-import-export-open: false;
+    in property <string> browser-import-export-phase: "";
+    in property <string> browser-import-export-file-name: "";
+    in property <string> browser-import-export-summary: "";
+    in property <string> browser-import-export-revision: "";
+    in property <string> browser-import-export-expected-revision: "";
+    in property <string> browser-import-export-details: "";
+    in property <string> browser-import-export-error: "";
+    in property <bool> browser-import-export-can-commit: false;
+    in property <bool> browser-export-ready: false;
+    callback browser-import-requested();
+    callback browser-export-requested();
+    callback browser-import-commit(string);
+    callback browser-import-cancel();
+    callback browser-export-download();
+
     // ── Destructive deletion confirmation ────────────────────────────
     in-out property <bool> delete-confirm-open: false;
     in property <string> delete-confirm-target-name: "";
@@ -2492,6 +2511,20 @@ export component AppWindow inherits Window {
                             tooltip: "New connection";
                             enabled: root.workspace-writable && !root.workspace-refresh-required;
                             clicked => { root.new-connection(""); }
+                        }
+                        if root.workspace-import-supported : IconButton {
+                            glyph: "\u{F02FA}";
+                            size: 24px; glyph-size: Theme.icon-sm;
+                            tooltip: "Import connections";
+                            enabled: root.workspace-writable && !root.workspace-refresh-required;
+                            clicked => { root.browser-import-requested(); }
+                        }
+                        if root.workspace-export-supported : IconButton {
+                            glyph: "\u{EBAC}";
+                            size: 24px; glyph-size: Theme.icon-sm;
+                            tooltip: "Export connections";
+                            enabled: root.workspace-writable && !root.workspace-refresh-required;
+                            clicked => { root.browser-export-requested(); }
                         }
                     }
                     if root.workspace-loading : HorizontalLayout {
@@ -3760,6 +3793,25 @@ export component AppWindow inherits Window {
             password-edited(t) => { root.import-password-edited(t); }
             submit => { root.import-password-submit(); }
             cancel => { root.import-password-cancel(); }
+        }
+    }
+
+    Modal {
+        open: root.browser-import-export-open;
+        dismissed => { root.browser-import-cancel(); }
+        BrowserImportExportDialog {
+            phase: root.browser-import-export-phase;
+            file-name: root.browser-import-export-file-name;
+            summary: root.browser-import-export-summary;
+            revision: root.browser-import-export-revision;
+            expected-revision: root.browser-import-export-expected-revision;
+            details: root.browser-import-export-details;
+            error-message: root.browser-import-export-error;
+            can-commit: root.browser-import-export-can-commit;
+            export-ready: root.browser-export-ready;
+            commit(expected_revision) => { root.browser-import-commit(expected_revision); }
+            cancel => { root.browser-import-cancel(); }
+            download => { root.browser-export-download(); }
         }
     }
 

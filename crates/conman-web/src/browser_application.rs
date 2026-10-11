@@ -31,6 +31,8 @@ use cm_web_protocol::{
     parse_reply, parse_strict, serialize_control,
 };
 
+mod import_export;
+
 use crate::application_mapping;
 
 const MAX_PENDING: usize = 64;
@@ -696,6 +698,9 @@ struct Shared {
     clipboard_writes: HashMap<u64, PendingBrowserClipboardWrite>,
     clipboard_observer: Option<Rc<dyn cm_ui::BrowserClipboardUiObserver>>,
     clipboard_status: Option<(SessionId, u64, cm_ui::BrowserClipboardStatus)>,
+    import_available: bool,
+    export_available: bool,
+    import_export: import_export::ImportExportState,
     next_clipboard_token: u64,
     stream_budget: StreamStagingBudget,
     next_challenge_id: u64,
@@ -814,6 +819,9 @@ impl BrowserApplication {
                 clipboard_writes: HashMap::new(),
                 clipboard_observer: None,
                 clipboard_status: None,
+                import_available: bootstrap.capabilities.contains(&Capability::Import),
+                export_available: bootstrap.capabilities.contains(&Capability::Export),
+                import_export: import_export::ImportExportState::default(),
                 next_clipboard_token: 1,
                 stream_budget,
                 next_challenge_id: 1,
@@ -1624,7 +1632,13 @@ impl BrowserApplication {
         }
         let workspace = application_mapping::wire_workspace_to_c1(snapshot.workspace)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
-        self.shared.borrow_mut().workspace_revision = workspace.revision;
+        {
+            let mut shared = self.shared.borrow_mut();
+            if shared.workspace_revision != workspace.revision {
+                shared.import_export.invalidate_workspace_data();
+            }
+            shared.workspace_revision = workspace.revision;
+        }
         self.enqueue_completion(pending.local_id, Ok(AppResult::Workspace(workspace)))
     }
 
@@ -2658,6 +2672,9 @@ impl BrowserApplication {
     }
 
     fn receive_reply(&self, reply: ReplyEnvelope) -> Result<(), WireAdapterError> {
+        if self.handle_import_export_reply(&reply)? {
+            return Ok(());
+        }
         self.shared
             .borrow_mut()
             .secret_uploads
@@ -2774,7 +2791,11 @@ impl BrowserApplication {
                 _ => None,
             };
             if let Some(revision) = revision {
-                self.shared.borrow_mut().workspace_revision = revision;
+                let mut shared = self.shared.borrow_mut();
+                if revision > shared.workspace_revision {
+                    shared.import_export.invalidate_workspace_data();
+                    shared.workspace_revision = revision;
+                }
             }
         }
         self.finish_request(pending.local_id, outcome);
@@ -3055,6 +3076,18 @@ impl BrowserApplication {
                 request_id.clone(),
                 transfer_id.clone(),
                 *kind,
+                envelope.gateway_epoch.clone(),
+                envelope.lease_generation.0,
+            );
+        }
+        if let NotificationDto::ImportUploadReady {
+            request_id,
+            transfer_id,
+        } = &envelope.notification
+        {
+            return self.handle_import_upload_ready(
+                request_id.clone(),
+                transfer_id.clone(),
                 envelope.gateway_epoch.clone(),
                 envelope.lease_generation.0,
             );
@@ -3420,6 +3453,9 @@ impl BrowserApplication {
                         self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
                     }
                 }
+                if advances_lease || control != ApplicationControl::ControlledByThisApplication {
+                    shared.import_export.preserve_commit_after_control_change();
+                }
                 let _ = shared
                     .mailbox
                     .enqueue_notification(AppNotification::ControlChanged { control });
@@ -3471,6 +3507,7 @@ impl BrowserApplication {
             }
             NotificationDto::SecretUploadReady { .. }
             | NotificationDto::ClipboardUploadReady { .. }
+            | NotificationDto::ImportUploadReady { .. }
             | NotificationDto::RemoteClipboardOfferedText { .. } => {
                 unreachable!("handled above")
             }
