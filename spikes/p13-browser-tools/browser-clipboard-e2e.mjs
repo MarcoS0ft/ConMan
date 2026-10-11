@@ -167,16 +167,19 @@ export async function typeTrustedAscii(cdp, text, { waitForInputDrain, sleep = d
 }
 
 async function runActions(cdp, actions, observer, secrets, config, evidence) {
-  const waitForInputDrain = () => waitFor(() => observer.evidence.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
+  const sessionKey = () => observer.sessionKeyForConnection(config.connectionId);
+  const sessionEvidence = () => { const key = sessionKey(); return key ? observer.sessionEvidence(key) : null; };
+  const waitForInputDrain = () => waitFor(() => sessionEvidence()?.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
   const waitCondition = async (condition) => {
     observer.assertHealthy();
+    const current = sessionEvidence();
     switch (condition) {
       case 'gateway-ready': return observer.activeWs !== null && await evaluate(cdp, `(()=>{const root=document.documentElement,c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),s=c?getComputedStyle(c):null;return root.dataset.browserState==='workspace-ready'&&!!r&&r.width>0&&r.height>0&&!c.inert&&c.getAttribute('aria-hidden')!=='true'&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0})()`);
-      case 'certificate-pending': return observer.certificatePending === true;
-      case 'challenge-accepted': return observer.certificateAccepted === true;
-      case 'session-connected': return observer.session?.connected === true && observer.certificateAccepted === true;
-      case 'paste-admitted': return observer.pasteProof && observer.hasPasteAdmission(observer.pasteProof.transferId);
-      case 'remote-offer-acked': return observer.remoteProof && observer.hasRemoteTransferAcked(observer.remoteProof.transferId);
+      case 'certificate-pending': return current?.certificatePending === true;
+      case 'challenge-accepted': return current?.certificateAccepted === true;
+      case 'session-connected': return current?.connected === true && current?.certificateAccepted === true;
+      case 'paste-admitted': return !!sessionKey() && observer.hasPasteAccepted(sessionKey());
+      case 'remote-offer-acked': return !!sessionKey() && observer.hasRemoteTransferAcked(sessionKey());
       default: return false;
     }
   };
@@ -189,7 +192,8 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
   };
   for (const action of actions) {
     if (action.type === 'click') {
-      if (action.purpose === 'certificate-accept' && observer.certificatePending !== true) throw new Error('Certificate acceptance click requires the exact active session challenge to be pending');
+      if (action.purpose === 'certificate-accept' && sessionEvidence()?.certificatePending !== true) throw new Error('Certificate acceptance click requires the exact active session challenge to be pending');
+      if (action.purpose === 'paste-menu') evidence.checks.pasteArmed = observer.armPaste(sessionKey());
       await assertClickTarget(cdp, action.purpose, action.x, action.y);
       await click(cdp, action.x, action.y, action.clickCount ?? 1);
       if (action.purpose === 'login') secrets.gateway = '';
@@ -201,7 +205,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
     } else if (action.type === 'key') {
       await assertCanvasKeyboard(action.key);
       await waitForInputDrain();
-      if (action.key === 'CTRL+C') evidence.checks.remoteCopyArmed = observer.armRemoteCopy();
+      if (action.key === 'CTRL+C') evidence.checks.remoteCopyArmed = observer.armRemoteCopy(sessionKey());
       const events = trustedKeyEvents(action.key);
       if (events) for (const event of events) await cdp.send('Input.dispatchKeyEvent', event);
       else if (action.key === 'ENTER') {
@@ -226,8 +230,8 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
     } else if (action.type === 'wait-for') {
       await waitFor(() => waitCondition(action.condition), action.timeoutMs, action.condition);
       evidence.checks[action.condition] = true;
-      if (action.condition === 'paste-admitted') evidence.checks.pasteWire = observer.evidence.paste;
-      if (action.condition === 'remote-offer-acked') evidence.checks.remoteWire = observer.evidence.remote;
+      if (action.condition === 'paste-admitted') evidence.checks.pasteWire = sessionEvidence()?.paste;
+      if (action.condition === 'remote-offer-acked') evidence.checks.remoteWire = sessionEvidence()?.remote;
       if (action.condition === 'paste-admitted') await delay(1000);
     } else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'screenshot') {
@@ -261,7 +265,7 @@ async function main() {
   const realTemp = await realpath(tempRoot);
   if (!path.relative(ROOT, realTemp).startsWith('..')) throw new Error('browser profile must be outside the source tree');
   const profile = await mkdtemp(path.join(realTemp, 'conman-clipboard-browser-'));
-  const observer = createClipboardObserver({ expectedPasteText: config.pasteMarker, expectedRemoteText: config.remoteMarker, connectionId: config.connectionId });
+  const observer = createClipboardObserver({ profiles: [{ connectionId: config.connectionId, pasteMarker: config.pasteMarker, remoteMarker: config.remoteMarker }] });
   const runtimeDiagnostics = createRuntimeDiagnostics();
   const evidence = { result: 'RUNNING', connectionId: config.connectionId, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, runtimeDiagnostics, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
@@ -321,18 +325,21 @@ async function main() {
     evidence.checks.loginFormVisible = true;
     await runActions(cdp, actions, observer, secrets, config, evidence);
     observer.assertHealthy();
-    const wire = observer.evidence;
-    if (!wire.connected || wire.controlState !== 'controlled_by_this_browser' || wire.connectionId !== config.connectionId) throw new Error('Clipboard proof was not bound to the connected, controlled configured RDP profile');
-    if (wire.counts.certificateChallenges !== 1 || wire.counts.certificateAccepted !== 1 || !wire.certificateAccepted) throw new Error('The exact fresh-session RDP certificate challenge was not accepted through trusted UI input and correlated WIRE reply');
-    if (!observer.pasteProof?.matchesFixtureMarker || !wire.paste?.queueAdmission || !wire.paste?.serverAck) throw new Error('Browser-to-remote path lacks exact clipboard payload, WIRE2 ACK, and ClipboardAccepted admission');
-    if (!observer.remoteProof?.matchesFixtureMarker || !wire.remote?.browserAck || !evidence.checks.remoteClipboardReadbackMatches) throw new Error('Remote-to-browser path lacks exact offer, acknowledged transfer, and marker readback');
+    const sessionKey = observer.sessionKeyForConnection(config.connectionId);
+    const sessionWire = sessionKey ? observer.sessionEvidence(sessionKey) : null;
+    if (!sessionWire?.connected || sessionWire.controlState !== 'controlled_by_this_browser' || sessionWire.connectionId !== config.connectionId) throw new Error('Clipboard proof was not bound to the connected, controlled configured RDP profile');
+    if (sessionWire.counts.certificateChallenges !== 1 || sessionWire.counts.certificateAccepted !== 1 || !sessionWire.certificateAccepted) throw new Error('The exact fresh-session RDP certificate challenge was not accepted through trusted UI input and correlated WIRE reply');
+    if (!sessionWire.paste?.matchesFixtureMarker || !sessionWire.paste?.queueAdmission || !sessionWire.paste?.serverAck) throw new Error('Browser-to-remote path lacks exact clipboard payload, WIRE2 ACK, and ClipboardAccepted admission');
+    if (!sessionWire.remote?.matchesFixtureMarker || !sessionWire.remote?.browserAck || !evidence.checks.remoteClipboardReadbackMatches) throw new Error('Remote-to-browser path lacks exact offer, acknowledged transfer, and marker readback');
     if (evidence.screenshots['notepad-open.png'] === undefined || evidence.screenshots['browser-to-remote.png'] === undefined || evidence.screenshots['remote-to-browser.png'] === undefined) throw new Error('Clipboard evidence screenshots are incomplete');
-    evidence.wire = wire;
+    evidence.wire = sessionWire;
     evidence.checks.clipboardTransfersCorrelated = true;
     evidence.checks.queueAdmissionOnly = 'ClipboardAccepted indicates native actor admission; visible Notepad screenshot requires human review';
     evidence.result = 'PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED';
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240); evidence.wire = observer.evidence;
+    evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
+    const sessionKey = observer.sessionKeyForConnection(config.connectionId);
+    evidence.wire = (sessionKey && observer.sessionEvidence(sessionKey)) ?? observer.evidence.profiles[0] ?? observer.evidence;
     if (cdp) {
       try {
         const passwordPresent = await evaluate(cdp, `Array.from(document.querySelectorAll('input[type="password"]')).some((e)=>e.value.length>0)`);

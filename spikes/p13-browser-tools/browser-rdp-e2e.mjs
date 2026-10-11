@@ -263,8 +263,8 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
     const first = sessionAt(observer, 0), accepted = sessionAt(observer, 1), reopened = sessionAt(observer, 2);
     switch (condition) {
       case 'gateway-ready': return observer.activeWs !== null;
-      case 'profile-saved': return observer.profileCommitted && observer.targetHostMatched;
-      case 'profile-visible': return observer.profileVisible && observer.profileUsesCredential;
+      case 'profile-saved': return observer.profileEvidence(config.connectionId)?.committed && observer.profileEvidence(config.connectionId)?.hostMatched;
+      case 'profile-visible': return observer.profileEvidence(config.connectionId)?.visible && observer.profileEvidence(config.connectionId)?.usesCredential;
       case 'first-session-opened': return sessions.length >= 1 && first;
       case 'first-certificate': return first && observer.challengePending(first);
       case 'first-trust-rejected': return first && observer.hasFailedSession(first) && observer.challengeCount(first, false) > 0;
@@ -286,8 +286,8 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
   for (const a of actions) {
     if (a.type === 'click') {
       await click(cdp, a.x, a.y, a.clickCount ?? 1, a.button ?? 'left');
-      if ((a.button ?? 'left') === 'right' && !profileSaved && !observer.profileCommitted) profileContextMenuOpen = true;
-      else if ((a.button ?? 'left') === 'left' && profileContextMenuOpen && !profileSaved && !observer.profileCommitted) { profileEditActive = true; profileContextMenuOpen = false; }
+      if ((a.button ?? 'left') === 'right' && !profileSaved && !observer.profileEvidence(config.connectionId)?.committed) profileContextMenuOpen = true;
+      else if ((a.button ?? 'left') === 'left' && profileContextMenuOpen && !profileSaved && !observer.profileEvidence(config.connectionId)?.committed) { profileEditActive = true; profileContextMenuOpen = false; }
     }
     else if (a.type === 'pointer') {
       const onCanvas = await evaluate(cdp, `(()=>{const c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),e=document.elementFromPoint(${Number(a.x)},${Number(a.y)});return !!c&&!!r&&r.width>0&&r.height>0&&${Number(a.x)}>=r.left&&${Number(a.x)}<=r.right&&${Number(a.y)}>=r.top&&${Number(a.y)}<=r.bottom&&e===c})()`);
@@ -319,11 +319,11 @@ async function runActions(cdp, actions, observer, secrets, outDir, evidence) {
       focus.slintImeInput = isSlintImeInput(focus);
       evidence.keyboardFocus ??= [];
       if (evidence.keyboardFocus.length < 32) evidence.keyboardFocus.push({ key: a.key, documentFocused: focus.documentFocused, visibility: focus.visibility, activeTag: focus.activeTag, activeType: focus.activeType, activeIdPresent: focus.activeIdPresent, nextSiblingIsCanvas: focus.nextSiblingIsCanvas, inputAutocapitalize: focus.inputAutocapitalize, inputPosition: focus.inputPosition, inputZIndex: focus.inputZIndex, inputOpacity: focus.inputOpacity, inputVisibility: focus.inputVisibility, slintImeInput: focus.slintImeInput, canvasFocused: focus.canvasFocused });
-      if (!keyboardFocusAllowed({ key: a.key, ...focus, profileEditActive, profileSaved: profileSaved || observer.profileCommitted, profileSelectAllUsed })) {
+      if (!keyboardFocusAllowed({ key: a.key, ...focus, profileEditActive, profileSaved: profileSaved || observer.profileEvidence(config.connectionId)?.committed, profileSelectAllUsed })) {
         throw new Error(a.key === 'CTRL+A' && profileEditActive ? 'Profile editor select-all requires the visible focused non-password input within the application canvas' : 'RDP keyboard action requires the visible application canvas to have focus');
       }
       if (a.key === 'CTRL+A') {
-        if (profileEditActive && !profileSaved && !observer.profileCommitted) profileSelectAllUsed = true;
+        if (profileEditActive && !profileSaved && !observer.profileEvidence(config.connectionId)?.committed) profileSelectAllUsed = true;
         for (const event of trustedKeyEvents(a.key)) await cdp.send('Input.dispatchKeyEvent', event);
       } else if (a.key === 'CTRL+ESC') {
         for (const event of trustedKeyEvents(a.key)) await cdp.send('Input.dispatchKeyEvent', event);
@@ -398,7 +398,7 @@ async function main() {
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
   if (config.tlsCert) browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname)}`);
   const evidence = { result: 'RUNNING', marker: config.marker, connectionId: config.connectionId, credentialId: config.credentialId, baseOrigin: config.base.origin, browserVersion: null, checks: {}, screenshots: {}, wire: null, startedAt: new Date().toISOString() };
-  const observer = createRdpObserver({ connectionId: config.connectionId, credentialId: config.credentialId }); observer.profileMarker = config.marker;
+  const observer = createRdpObserver({ profiles: [{ connectionId: config.connectionId, credentialId: config.credentialId, expectedHost: '10.200.0.103' }] }); observer.setProfileMarker(config.connectionId, config.marker);
   let browser, ws, cdp;
   try {
     browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
@@ -440,13 +440,13 @@ async function main() {
     const accepted = all.sessions[1], reopened = all.sessions[2];
     evidence.checks.inputWasAdmitted = accepted ? observer.inputSummary(sessionEvidenceKey(accepted)) : null;
     if (!all.currentAuthenticatedSocketObserved || all.counts.challengeRejected < 1 || all.counts.challengeAccepted < 1) throw new Error('Authenticated socket and both explicit RDP certificate decisions were not observed');
-    if (!observer.profileCommitted || !observer.profileVisible || !observer.profileUsesCredential || !observer.targetHostMatched) throw new Error('The existing target profile Keep mutation, exact preseeded password credential reference, and later snapshot were not correlated');
+    if (!!observer.profileEvidence(config.connectionId)?.committed || !observer.profileEvidence(config.connectionId)?.visible || !observer.profileEvidence(config.connectionId)?.usesCredential || !observer.profileEvidence(config.connectionId)?.hostMatched) throw new Error('The existing target profile Keep mutation, exact preseeded password credential reference, and later snapshot were not correlated');
     if (!accepted || !reopened || sessionEvidenceKey(accepted) === sessionEvidenceKey(reopened)) throw new Error('Close/reopen did not create a fresh RDP session identity and generation');
     if (accepted.connectionId !== config.connectionId || reopened.connectionId !== config.connectionId || !accepted.connected || !reopened.connected) throw new Error('NLA connection was not correlated to the exact preseeded profile on both session identities');
     if (!observer.hasAckedKeyframe(sessionEvidenceKey(accepted)) || !observer.hasAckedDelta(sessionEvidenceKey(accepted)) || !observer.hasAckedKeyframe(sessionEvidenceKey(reopened))) throw new Error('Keyframe/delta/reopen presentation ACK proof incomplete');
     if (actions.some((action) => action.type === 'viewport') && (!Array.isArray(evidence.rdpResize) || evidence.rdpResize.length !== actions.filter((action) => action.type === 'viewport').length || evidence.rdpResize.some((proof) => !proof.admission || !proof.frame?.acked || !proof.resizeProof))) throw new Error('Not every viewport action has exact resize admission and changed-dimension keyframe ACK evidence');
     evidence.checks.firstCertificateRejected = true; evidence.checks.secondCertificateAccepted = true; evidence.checks.keyframeAndDeltaAcked = true; evidence.checks.reopenFreshKeyframeAcked = true;
-    evidence.checks.preseededCredential = { profileCredentialReferenceMatched: true, credentialId: config.credentialId, usernameFromMetadata: all.profileUsername, connectedSessionId: accepted.sessionId, connectedSessionGeneration: accepted.generation, windowsDesktopScreenshots: ['rdp-before-input.png', 'rdp-after-input.png', 'rdp-reopened.png'], secretPresenceProvenBySnapshot: false, windowsVisualReviewRequired: true };
+    evidence.checks.preseededCredential = { profileCredentialReferenceMatched: true, credentialId: config.credentialId, usernameFromMetadata: observer.profileEvidence(config.connectionId)?.username, connectedSessionId: accepted.sessionId, connectedSessionGeneration: accepted.generation, windowsDesktopScreenshots: ['rdp-before-input.png', 'rdp-after-input.png', 'rdp-reopened.png'], secretPresenceProvenBySnapshot: false, windowsVisualReviewRequired: true };
     evidence.wire = all; evidence.result = 'PASS'; evidence.finishedAt = new Date().toISOString();
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240); evidence.wire = observer.evidence;

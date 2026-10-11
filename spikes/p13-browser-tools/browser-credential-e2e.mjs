@@ -173,8 +173,8 @@ async function condition(name, secretObserver, rdpObserver, state, config) {
     case 'credential-replaced': return credentialExists && mutation('replace');
     case 'replace-upload-committed': return committedCredentialUpload(wire, credId, 'replace', 1);
     case 'replace-verified': return committedCredentialUpload(wire, credId, 'replace', 1);
-    case 'profile-saved': return rdpObserver.profileCommitted && rdpObserver.targetHostMatched && connection?.credentialId === credId;
-    case 'profile-visible': return rdpObserver.profileVisible && rdpObserver.profileUsesCredential && connection?.credentialId === credId;
+    case 'profile-saved': return rdpObserver.profileEvidence(config.connectionId)?.committed && rdpObserver.profileEvidence(config.connectionId)?.hostMatched && connection?.credentialId === credId;
+    case 'profile-visible': return rdpObserver.profileEvidence(config.connectionId)?.visible && rdpObserver.profileEvidence(config.connectionId)?.usesCredential && connection?.credentialId === credId;
     case 'certificate-pending': return first && (rdpObserver.challengePending(first) || rdpObserver.session(first)?.connected);
     case 'challenge-accepted': return first && !rdpObserver.challengePending(first)
       && (rdpObserver.challengeIssuedCount(first) === 0
@@ -188,7 +188,7 @@ async function condition(name, secretObserver, rdpObserver, state, config) {
     case 'credential-replaced-again': return committedCredentialUpload(wire, credId, 'replace', 2);
     case 'replace-again-verified': return committedCredentialUpload(wire, credId, 'replace', 2);
     case 'credential-deleted': return mutation('delete');
-    case 'profile-unlinked': return Boolean(rdpObserver.profileUnlinked && connection && connection.credentialId !== credId && wire.mutations.some((row) => row.operation === 'connection_upsert' && row.id === config.connectionId && row.credentialId === null && row.committed));
+    case 'profile-unlinked': return Boolean(rdpObserver.profileEvidence(config.connectionId)?.unlinked && connection && connection.credentialId !== credId && wire.mutations.some((row) => row.operation === 'connection_upsert' && row.id === config.connectionId && row.credentialId === null && row.committed));
     case 'delete-verified': return mutation('delete');
     case 'metadata-clean': return !wire.workspace?.credentials.some((row) => row.id === credId) && !wire.workspace?.connections.some((row) => row.credentialId === credId);
     default: return false;
@@ -264,7 +264,7 @@ async function runActions(cdp, actions, secrets, config, outDir, evidence, secre
       if (action.condition === 'gateway-ready') state.transportRequestId = secretObserver.activeWs;
       if (action.condition === 'credential-created') {
         state.credentialId = currentCredentialId(secretObserver);
-        if (!state.credentialId || state.credentialId !== config.expectedCredentialId || !rdpObserver.setCredentialId(state.credentialId)) throw new Error('Committed credential ID did not match the reserved fixture ID or could not be bound to the RDP observer exactly once');
+        if (!state.credentialId || state.credentialId !== config.expectedCredentialId) throw new Error('Committed credential ID did not match the reserved fixture ID or could not be bound to the RDP observer exactly once');
       }
       if (action.condition === 'create-verified') {
         const result = await verifyCredential({ executable: config.verifier, workspace: config.workspace, credentialId: state.credentialId, operation: 'verify', expectedPassword: initialSecret });
@@ -314,7 +314,7 @@ async function main() {
   if (config.tlsCert) args.splice(1, 0, `--ignore-certificate-errors-spki-list=${certPin(config.tlsCert, config.base.hostname)}`);
   const evidence = { result: 'RUNNING', marker: config.marker, connectionId: config.connectionId, baseOrigin: config.base.origin, browserVersion: null, checks: {}, screenshots: {}, secretTransfers: [], startedAt: new Date().toISOString() };
   const secretObserver = new SecretUploadObserver();
-  const rdpObserver = createRdpObserver({ connectionId: config.connectionId }); rdpObserver.profileMarker = config.marker;
+  const rdpObserver = createRdpObserver({ profiles: [{ connectionId: config.connectionId, credentialId: config.expectedCredentialId, expectedHost: '10.200.0.103' }] }); rdpObserver.setProfileMarker(config.connectionId, config.marker);
   const state = { credentialId: null, verifiedCreate: false, verifiedReplace: false, verifiedClear: false, verifiedReplaceAgain: false, verifiedDelete: false, secretSlotActive: false, targetForVerify: '', targetForVerifyAgain: '', pendingTargetForVerify: '', pendingTargetForVerifyAgain: '' };
   let browser, ws, cdp;
   try {
@@ -348,7 +348,7 @@ async function main() {
     secretObserver.assertHealthy(); rdpObserver.assertHealthy();
     const finalWire = secretObserver.snapshot(), rdp = rdpObserver.evidence;
     if (!state.verifiedCreate || !state.verifiedReplace || !state.verifiedClear || !state.verifiedReplaceAgain || !state.verifiedDelete) throw new Error('Private native credential verification is incomplete');
-    if (!rdp.currentAuthenticatedSocketObserved || !rdpObserver.profileCommitted || !rdpObserver.profileVisible || !rdpObserver.profileUsesCredential || !rdpObserver.targetHostMatched) throw new Error('Exact RDP profile metadata was not committed and observed in a later workspace snapshot');
+    if (!rdp.currentAuthenticatedSocketObserved || !rdpObserver.profileEvidence(config.connectionId)?.committed || !rdpObserver.profileEvidence(config.connectionId)?.visible || !rdpObserver.profileEvidence(config.connectionId)?.usesCredential || !rdpObserver.profileEvidence(config.connectionId)?.hostMatched) throw new Error('Exact RDP profile metadata was not committed and observed in a later workspace snapshot');
     const active = rdp.sessions[0];
     if (!active?.connected || !rdpObserver.hasAckedKeyframe(`${active.sessionId}/${active.sessionGeneration ?? active.generation}`)) throw new Error('Connected RDP session and acknowledged keyframe proof is incomplete');
     if (finalWire.workspace?.credentials.some((row) => row.id === state.credentialId) || finalWire.workspace?.connections.some((row) => row.credentialId === state.credentialId)) throw new Error('Deleted credential or reference remains in the final metadata snapshot');

@@ -212,9 +212,21 @@ export function inspectCmrf(bytes) {
 function decimal(v) { return typeof v === 'string' && /^\d{1,20}$/.test(v) ? v : null; }
 function sessionKey(id, generation) { return `${id}/${generation}`; }
 
-export function createRdpObserver({ connectionId, credentialId } = {}) {
+export function createRdpObserver({ profiles } = {}) {
   const validId = (value) => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
-  if (!validId(connectionId) || (credentialId !== undefined && !validId(credentialId))) throw new Error('expected positive connectionId and credentialId');
+  if (!Array.isArray(profiles) || profiles.length < 1 || profiles.length > 2) throw new Error('expected one or two RDP profiles');
+  const profileStates = new Map();
+  for (const profile of profiles) {
+    if (!profile || !validId(profile.connectionId) || !validId(profile.credentialId)
+      || typeof profile.expectedHost !== 'string' || !profile.expectedHost.trim()
+      || profileStates.has(profile.connectionId)) throw new Error('RDP profile identity, credential, expected host, or uniqueness invalid');
+    profileStates.set(profile.connectionId, {
+      connectionId: profile.connectionId, credentialId: profile.credentialId, expectedHost: profile.expectedHost.toLowerCase(),
+      marker: null, committed: false, visible: false, usesCredential: false, unlinked: false, hostMatched: false,
+      username: null, mutationOrdinal: null,
+    });
+  }
+  const profileFor = (id) => profileStates.get(id) ?? null;
   const counts = { rdpNotifications: 0, rdpDataRecords: 0, rdpAcks: 0, challengeIssued: 0, challengeRejected: 0, challengeAccepted: 0, sessionOpened: 0, sessionClosed: 0, connected: 0 };
   const pending = new Map();
   const notifications = new Map();
@@ -234,8 +246,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
   const inputRequests = new Map();
   const inputEvidence = new Map();
   let wireOrdinal = 0;
-  let profileConnectionId = null, profileCommitted = false, profileVisible = false, profileUsesCredential = false, profileUnlinked = false;
-  let targetHostMatched = false, profileUsername = null, profileMutationOrdinal = null;
+
   const wsIds = new Set();
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
   const latestFrames = new Map(), latestAcknowledgedFrames = new Map(), epochDimensions = new Map();
@@ -310,26 +321,25 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
     if (assembled.size > 32) { const first = assembled.keys().next().value; assembled.delete(first); }
   };
   return {
-    setCredentialId(id) {
-      if (credentialId !== undefined || !validId(id) || BigInt(id) < (1n << 40n) || BigInt(id) >= (1n << 48n)) return false;
-      credentialId = id;
+    setProfileMarker(connectionId, marker) {
+      const profile = profileFor(connectionId);
+      if (!profile || typeof marker !== 'string' || marker.length < 1 || marker.length > 128 || profile.marker !== null) return false;
+      profile.marker = marker;
       return true;
+    },
+    profileEvidence(connectionId) {
+      const p = profileFor(connectionId);
+      return p ? { connectionId: p.connectionId, credentialId: p.credentialId, expectedHost: p.expectedHost, committed: p.committed, visible: p.visible, usesCredential: p.usesCredential, unlinked: p.unlinked, hostMatched: p.hostMatched, username: p.username } : null;
     },
     counts,
     get error() { return error; },
     get activeWs() { return authenticated ? activeRequestId : null; },
     get bootstrapCapabilities() { return bootstrapCapabilities ? [...bootstrapCapabilities] : null; },
     get transportRequestId() { return activeRequestId; },
-    get profileConnectionId() { return profileConnectionId; },
-    get profileVisible() { return profileVisible; },
-    get targetHostMatched() { return targetHostMatched; },
-    get profileCommitted() { return profileCommitted; },
-    get profileUsesCredential() { return profileUsesCredential; },
-    get profileUnlinked() { return profileUnlinked; },
     get bufferedBytes() { return buffered; },
     get reservedTransferBytes() { return reservedBytes; },
     get evidence() {
-      return { counts: { ...counts }, profileCommitted, profileVisible, profileUsesCredential, profileUnlinked, targetHostMatched, profileConnectionId, profileCredentialId: credentialId, profileUsername, sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), resizeAdmissions: [...resizeAdmissions.values()].map(({ requestId, sessionId, generation, width, height }) => ({ requestId, sessionId, generation, width, height })), resizeProofs: this.resizeProofs(), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
+      return { counts: { ...counts }, profiles: [...profileStates.values()].map((p) => this.profileEvidence(p.connectionId)), sessions: [...sessions.values()].map((s) => ({ ...s })), frames: [...assembled.values()].map((f) => ({ sessionId: f.sessionId, sessionGeneration: f.generation, frameEpoch: f.epoch, frameSequence: f.sequence, baseSequence: f.base, keyframe: f.keyframe, width: f.width, height: f.height, rectangleCount: f.rectangleCount, bytes: f.bytes, payloadSha256: f.payloadSha256, presented: f.presented, acked: f.acked })), resizeAdmissions: [...resizeAdmissions.values()].map(({ requestId, sessionId, generation, width, height }) => ({ requestId, sessionId, generation, width, height })), resizeProofs: this.resizeProofs(), commandDiagnostics: commandDiagnostics.snapshot(), sessionInputDiagnostics: sessionInputDiagnostics.snapshot(), currentAuthenticatedSocketObserved: authenticated && activeRequestId !== null, observerError: error };
     },
     socketCreated(requestId, url, origin) {
       try { const u = new URL(url); if (u.origin !== origin || u.pathname !== '/api/v1/ws') return false; } catch { return false; }
@@ -382,8 +392,8 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'in' && item.type === 'session_changed') {
           const key = observeSession(item.session_id, item.session_generation);
           const prior = key && sessions.get(key);
-          if (prior && prior.connectionId === connectionId && item.status?.type === 'connected' && !prior.closed && !prior.failed && !prior.connected) { prior.connected = true; this.counts.connected++; }
-          if (prior && prior.connectionId === connectionId && item.status?.type === 'failed' && !prior.closed) {
+          if (prior && profileFor(prior.connectionId) !== null && item.status?.type === 'connected' && !prior.closed && !prior.failed && !prior.connected) { prior.connected = true; this.counts.connected++; }
+          if (prior && profileFor(prior.connectionId) !== null && item.status?.type === 'failed' && !prior.closed) {
             prior.failed = true;
             prior.failureReason = typeof item.status.reason === 'string' ? item.status.reason : null;
           }
@@ -391,10 +401,16 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'in' && item.type === 'session_failed') {
           const key = observeSession(item.session_id, item.session_generation);
           const session = key && sessions.get(key);
-          if (session && session.connectionId === connectionId && typeof item.reason === 'string') {
+          if (session && profileFor(session.connectionId) !== null && typeof item.reason === 'string') {
             session.failed = true;
             session.failureReason = item.reason;
           }
+        }
+        if (direction === 'in' && item.type === 'rdp_resize_ready') {
+          const key = observeSession(item.session_id, item.session_generation);
+          const session = key && sessions.get(key);
+          if (!session || session.closed || session.connectionId === null) return fail('RDP resize readiness belongs to an unopened or closed session');
+          session.resizeReady = true;
         }
         if (direction === 'out' && item.type === 'respond_challenge' && typeof item.challenge_id === 'string') {
           const challenge = challenges.get(item.challenge_id), response = item.response?.type;
@@ -448,25 +464,27 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'mutate'
           && envelope.command.operation?.type === 'upsert_connection') {
           const operation = envelope.command.operation, c = operation.value;
-          if ((c?.id === connectionId || c?.id === '0') && c.name === this.profileMarker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
-            const hostMatched = c.settings.value?.port === 3389 && ['win11-target', '10.200.0.103'].includes(String(c.settings.value?.host).toLowerCase());
+          const configured = profileFor(c?.id) ?? (c?.id === '0' ? [...profileStates.values()].find((candidate) => candidate.marker !== null && candidate.marker === c?.name) ?? null : null);
+          if (configured && c.name === configured.marker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
+            const hostMatched = c.settings.value?.port === 3389 && String(c.settings.value?.host).toLowerCase() === configured.expectedHost;
             const source = c.credential_source;
-            const usesCredential = source?.kind === 'object' && source.value === credentialId;
+            const usesCredential = source?.kind === 'object' && source.value === configured.credentialId;
             const keepsSecret = operation.secret_intent?.type === 'keep';
-            const unlink = profileCommitted && hostMatched && !usesCredential && ['prompt', undefined].includes(source?.kind) && [...sessions.values()].every((session) => session.closed || session.failed);
-            if (!hostMatched || (!unlink && (!usesCredential || !keepsSecret))) return fail('RDP profile must use the exact target credential with Keep intent or a closed-session credential unlink');
-            if (!unlink) targetHostMatched = true;
+            const unlink = configured.committed && hostMatched && !usesCredential && ['prompt', undefined].includes(source?.kind) && [...sessions.values()].filter((session) => session.connectionId === configured.connectionId).every((session) => session.closed || session.failed);
+            if (!hostMatched || (!unlink && (!usesCredential || !keepsSecret))) return fail('RDP profile must use its exact configured host and credential with Keep intent or a closed-session credential unlink');
+            if (!unlink) configured.hostMatched = true;
             if (profileMutationRequests.size >= 8 || profileMutationRequests.has(envelope.request_id)) return fail('Profile mutation observer bound exceeded');
-            profileMutationRequests.set(envelope.request_id, { unlink });
+            profileMutationRequests.set(envelope.request_id, { unlink, connectionId: configured.connectionId });
           }
         }
         if (direction === 'in' && typeof envelope.request_id === 'string' && profileMutationRequests.has(envelope.request_id)) {
           const result = envelope.result;
           const request = profileMutationRequests.get(envelope.request_id);
-          if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId && request.unlink) {
-            profileUnlinked = true;
-          } else if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === connectionId) {
-            profileConnectionId = result.result.id; profileCommitted = true; profileMutationOrdinal = textOrdinal;
+          const configured = profileFor(request.connectionId);
+          if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === request.connectionId && request.unlink && configured) {
+            configured.unlinked = true;
+          } else if (result?.type === 'mutation_committed' && result.result?.type === 'connection_id' && result.result.id === request.connectionId && configured) {
+            configured.committed = true; configured.mutationOrdinal = textOrdinal;
           } else {
             fail('RDP profile metadata mutation did not commit the expected connection ID');
           }
@@ -490,7 +508,8 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
         }
         if (direction === 'out' && typeof envelope.request_id === 'string' && envelope.command?.type === 'open_session') {
           const target = envelope.command.target;
-          if (target?.type === 'saved' && profileConnectionId === connectionId && target.connection_id === connectionId && profileVisible && profileUsesCredential) {
+          const configured = profileFor(target?.connection_id);
+          if (target?.type === 'saved' && configured?.visible && configured.usesCredential && target.connection_id === configured.connectionId) {
             if (openRequests.size >= 16 || openRequests.has(envelope.request_id)) return fail('RDP open request bound or identity invalid');
             if (!commandDiagnostics.sent({ commandType: 'open_session', requestId: envelope.request_id, targetConnectionId: target.connection_id })) return fail('RDP open diagnostic bound or identity invalid');
             openRequests.set(envelope.request_id, target.connection_id);
@@ -505,7 +524,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
             if (!validSessionDto(v)) return fail('RDP session-opened readiness fields invalid');
             const key = observeSession(v.id, v.generation);
             if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
-            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', failed: v.status?.type === 'failed', failureReason: v.status?.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, closed: false }); this.counts.sessionOpened++; }
+            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), connected: v.status?.type === 'connected', failed: v.status?.type === 'failed', failureReason: v.status?.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, resizeReady: v.rdp_resize_ready, closed: false }); this.counts.sessionOpened++; }
           }
           openRequests.delete(envelope.request_id);
         }
@@ -529,7 +548,7 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       const binaryOrdinal = ++wireOrdinal;
       if (r.kind === 0x07 && direction === 'in' && (r.flag === 0 || r.flag === 1)) {
         let part = workspacePartial.get(r.transferId);
-        if (!part) { if (workspacePartial.size >= 2 || reservedBytes + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), receivedCount: 0, bytes: 0, recordEpoch: r.gatewayEpoch, startedAfterProfileMutation: profileMutationOrdinal !== null && binaryOrdinal > profileMutationOrdinal }; workspacePartial.set(r.transferId, part); reservedBytes += r.totalBytes; }
+        if (!part) { if (workspacePartial.size >= 2 || reservedBytes + r.totalBytes > MAX_BUFFERED) return fail('Workspace transfer observer bound exceeded'); part = { count: r.chunkCount, total: r.totalBytes, chunks: new Array(r.chunkCount), receivedCount: 0, bytes: 0, recordEpoch: r.gatewayEpoch, startedOrdinal: binaryOrdinal }; workspacePartial.set(r.transferId, part); reservedBytes += r.totalBytes; }
         if (part.count !== r.chunkCount || part.total !== r.totalBytes || part.recordEpoch !== r.gatewayEpoch || part.chunks[r.chunkIndex]) return fail('Workspace snapshot chunk identity invalid');
         if (buffered + r.payload.length > MAX_BUFFERED) return fail('Workspace transfer buffered-byte bound exceeded');
         // The caller owns the WebSocket Buffer and may zero it immediately
@@ -540,19 +559,22 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
           if (part.bytes !== part.total) return fail('Workspace transfer byte total mismatch');
           const data = Buffer.concat(part.chunks, part.bytes); workspacePartial.delete(r.transferId); buffered = Math.max(0, buffered - part.bytes);
           reservedBytes = Math.max(0, reservedBytes - part.total);
-          if (profileCommitted && part.startedAfterProfileMutation) {
+          {
             try {
               const decoded = new TextDecoder('utf-8', { fatal: true }).decode(data), snap = JSON.parse(decoded), conns = snap?.workspace?.connections;
-              if (Array.isArray(conns)) {
-                const profile = conns.find((c) => c?.id === connectionId && c.name === this.profileMarker && c.kind === 'rdp');
-                if (profile) {
-                  profileVisible = true;
-                  const source = profile.credential_source;
-                  const credential = snap.workspace.credentials?.find((c) => c?.id === credentialId && c.kind === 'password' && typeof c.username === 'string' && c.username.trim().length > 0);
-                  if (source?.kind === 'object' && source.value === credentialId && credential) {
-                    profileUsesCredential = true;
-                    profileUsername = credential.username;
-                  }
+              if (Array.isArray(conns)) for (const configured of profileStates.values()) {
+                if (configured.mutationOrdinal !== null && part.startedOrdinal <= configured.mutationOrdinal) continue;
+                const row = conns.find((c) => c?.id === configured.connectionId && c.kind === 'rdp'
+                  && c.settings?.type === 'rdp' && c.settings.value?.port === 3389
+                  && String(c.settings.value?.host).toLowerCase() === configured.expectedHost);
+                if (!row) continue;
+                configured.visible = true;
+                configured.hostMatched = true;
+                const source = row.credential_source;
+                const credential = snap.workspace.credentials?.find((c) => c?.id === configured.credentialId && c.kind === 'password' && typeof c.username === 'string' && c.username.trim().length > 0);
+                if (source?.kind === 'object' && source.value === configured.credentialId && credential) {
+                  configured.usesCredential = true;
+                  configured.username = credential.username;
                 }
               }
             } catch {}
@@ -610,8 +632,10 @@ export function createRdpObserver({ connectionId, credentialId } = {}) {
       return latest;
     },
     hasAckedDelta(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && !f.keyframe && f.acked && [...assembled.values()].some((base) => base.sessionKey === sessionKey && base.epoch === f.epoch && base.sequence === f.base && base.acked)); },
-    profileMarker: null,
+
     sessionKeys() { return [...sessions.keys()]; },
+    sessionKeyForConnection(connectionId) { const entry = [...sessions.entries()].find(([, session]) => session.connectionId === connectionId && !session.closed); return entry?.[0] ?? null; },
+    supportsCapability(name) { return bootstrapCapabilities?.has(name) === true; },
     session(sessionKey) { const value = sessions.get(sessionKey); return value ? { ...value } : null; },
     challengeCount(sessionKey, accepted) { return [...challenges.values()].filter((c) => c.sessionKey === sessionKey && c.resolved && c.accepted === accepted).length; },
     challengePending(sessionKey) { return [...challenges.values()].some((c) => c.sessionKey === sessionKey && !c.resolved); },

@@ -669,3 +669,25 @@ streams, and shared staging ledger used/peak/limit. No payload, destination, ses
 or transfer identity is logged. Staging counts cover explicitly credited allocations
 and remain separate from RSS. Three repeated frame-ACK timeouts produce the
 existing visible session Timeout failure and cancel only that generation.
+
+## Concurrent two-RDP qualification
+
+`browser-rdp-two-session-e2e.mjs` requires two distinct saved profile IDs,
+credential IDs and expected hosts. Use `--connection-id-a`, `--credential-id-a`,
+`--expected-host-a` and the matching `-b` arguments, alongside `--base-url`,
+`--tls-cert`, `--out-dir` and `--coordinates-file`. The gateway password is read
+from stdin. Profiles and native credentials belong to the private fixture.
+The package must advertise RDP, pixel resize and text clipboard.
+
+The strict private coordinate JSON contains `{x,y}` points named
+`passwordField`, `login`, `profileA`, `profileB`, `certificateA`, `certificateB`,
+`tabA`, `tabB`, `canvasA`, `canvasB`, `pasteMenu`, `pasteText`, `copyMenu`,
+`copyOffered`, `closeA` and `closeB`. Its `viewports` object contains separate
+`a` and `b` values, each `{width,height,dpr}`. Keep CSS dimensions and measured
+points consistent while choosing distinct resize targets.
+
+The driver requires overlapping connected sessions and complete frame ACKs,
+per-session trusted input, resize and explicit clipboard round trips. After B
+closes, A must pass fresh input/frame and clipboard checks before closing.
+`PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED` remains provisional until root reviews
+all foreground screenshots. Protocol ACKs alone do not prove visible delivery.
