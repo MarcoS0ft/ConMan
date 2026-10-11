@@ -38,6 +38,11 @@ async fn main() {
 }
 
 async fn run() -> Result<(), &'static str> {
+    // This standalone process does not run the RDP driver's TLS bootstrap.
+    // ironrdp-tls enables both rustls providers, so select ring before any
+    // ServerConfig builder runs in the peer task.
+    install_ring_provider();
+
     let initial = Arc::new(
         TcpListener::bind("127.0.0.1:0")
             .await
@@ -191,6 +196,11 @@ async fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn install_ring_provider() {
+    // Match the native RDP driver's idempotent process-level initialization.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn stage_name(step: &PeerStep) -> &'static str {
     match step {
         PeerStep::X224Negotiation => "x224",
@@ -310,6 +320,12 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
+
+    #[test]
+    fn standalone_tls_builder_works_after_ring_bootstrap() {
+        install_ring_provider();
+        let _config = rustls::ServerConfig::builder().with_no_client_auth();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn startup_stop_is_bounded_and_joins_the_waiting_peer() {
