@@ -843,6 +843,17 @@ An absent authenticated runtime returns `undefined`, distinct from an idle zero.
 Read both after exact session closes and before logout drops the runtime; do not
 call initialization again when importing the already-loaded module.
 
+The same module exports `browser_rdp_geometry_diagnostic_enable(enabled)` and
+`browser_rdp_geometry_diagnostic()`. The diagnostic defaults off; enable it
+after the authenticated runtime exists. Its fixed scalar record contains the
+active session ID/generation, surface CSS coordinates and dimensions, DPR,
+and the latest acknowledged frame epoch/sequence/dimensions. It returns
+`undefined` when disabled or when geometry, authority, transport or frame
+identity is unavailable. Invalid geometry and session/control transitions
+invalidate the cached sample. Diagnostic bounds do not change normal resizing.
+Use this record to investigate capture failures; it does not prove exact pixel
+equality, compositor presentation or input-to-display latency.
+
 An RDP session close must leave the authenticated WebSocket open. The gateway
 cancels partially sent frames before its close reply and retains fully sent
 frames under their existing transfer permits until exact ACK, CANCEL, expiry,

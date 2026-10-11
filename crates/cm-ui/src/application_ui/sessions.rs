@@ -387,6 +387,9 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
     }
     let was_active = current_key(shared) == Some(key);
+    if was_active {
+        invalidate_rdp_geometry(shared);
+    }
     let (retired, removed_active_challenge) = {
         let mut state = shared.borrow_mut();
         state
@@ -526,6 +529,7 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
             state.sessions.current.as_ref().map(|view| view.kind),
         )
     };
+    invalidate_rdp_geometry(shared);
     // Balance remote keys and a captured pointer before changing which session
     // owns the input surface.
     if let Some(old_key) = old_key
@@ -774,26 +778,25 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
 
     ui.on_rdp_surface_geometry_changed({
         let shared = shared.clone();
-        move |session_id, generation, width, height| {
-            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                return;
-            }
+        move |session_id, generation, x, y, width, height| {
             let (Ok(id), Ok(generation)) = (
                 session_id.as_str().parse::<u64>(),
                 generation.as_str().parse::<u64>(),
             ) else {
                 return;
             };
-            let (observer, matches_active) = {
+            let (observer, matches_active, may_observe) = {
                 let state = shared.borrow();
                 let Some(view) = state.sessions.current.as_ref() else {
                     return;
                 };
+                let matches_active = view.key.id.0 == id
+                    && view.key.generation == generation
+                    && view.kind == ConnectionKind::Rdp;
                 (
                     state.rdp_geometry_observer.clone(),
-                    view.key.id.0 == id
-                        && view.key.generation == generation
-                        && view.kind == ConnectionKind::Rdp
+                    matches_active,
+                    matches_active
                         && view.status != "error"
                         && !state.authority_latched_closed
                         && state.control
@@ -801,7 +804,22 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 )
             };
             if matches_active && let Some(observer) = observer {
-                observer.observed(SessionId(id), generation, width, height);
+                let valid = may_observe
+                    && x.is_finite()
+                    && y.is_finite()
+                    && x.abs() <= 16_384.0
+                    && y.abs() <= 16_384.0
+                    && width.is_finite()
+                    && height.is_finite()
+                    && width > 0.0
+                    && height > 0.0
+                    && width <= 16_384.0
+                    && height <= 16_384.0;
+                if valid {
+                    observer.observed(SessionId(id), generation, x, y, width, height);
+                } else {
+                    observer.invalidated();
+                }
             }
         }
     });
@@ -1905,6 +1923,7 @@ pub(super) fn handle_completion(
                 can_duplicate: false,
             });
             ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+            invalidate_rdp_geometry(shared);
             ui.set_active_tab(tab_index as i32);
             ui.set_session_identity(title);
             ui.set_session_status(status_text(initial_status).into());
@@ -2738,6 +2757,13 @@ fn current_key(shared: &SharedUiState) -> Option<SessionKey> {
     shared.borrow().sessions.current.as_ref().map(|v| v.key)
 }
 
+pub(super) fn invalidate_rdp_geometry(shared: &SharedUiState) {
+    let observer = shared.borrow().rdp_geometry_observer.clone();
+    if let Some(observer) = observer {
+        observer.invalidated();
+    }
+}
+
 fn status_text(status: cm_core::application::ApplicationSessionStatus) -> &'static str {
     use cm_core::application::ApplicationSessionStatus as S;
     match status {
@@ -2906,14 +2932,44 @@ mod tests {
         (ui, app, shared)
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct RecordedRdpGeometry {
+        session_id: SessionId,
+        generation: u64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
     #[derive(Default)]
-    struct RecordingRdpGeometryObserver(RefCell<Vec<(SessionId, u64, f32, f32)>>);
+    struct RecordingRdpGeometryObserver {
+        observations: RefCell<Vec<RecordedRdpGeometry>>,
+        invalidations: RefCell<usize>,
+    }
 
     impl super::super::RdpGeometryObserver for RecordingRdpGeometryObserver {
-        fn observed(&self, session_id: SessionId, generation: u64, width: f32, height: f32) {
-            self.0
-                .borrow_mut()
-                .push((session_id, generation, width, height));
+        fn observed(
+            &self,
+            session_id: SessionId,
+            generation: u64,
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        ) {
+            self.observations.borrow_mut().push(RecordedRdpGeometry {
+                session_id,
+                generation,
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+
+        fn invalidated(&self) {
+            *self.invalidations.borrow_mut() += 1;
         }
     }
 
@@ -3061,10 +3117,33 @@ mod tests {
     fn closing_middle_and_last_tabs_selects_the_correct_survivor() {
         let observer = Rc::new(RecordingRdpPresentationObserver::default());
         let (ui, app, shared) = rdp_test_ui(observer);
-        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let geometry = Rc::new(RecordingRdpGeometryObserver::default());
+        {
+            let mut state = shared.borrow_mut();
+            state.bootstrap = Some(test_bootstrap_limits(8, 2));
+            state.rdp_geometry_observer = Some(geometry.clone());
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
         let a = open_test_rdp_session(&ui, &app, &shared, SessionId(801), 1);
         let b = open_test_rdp_session(&ui, &app, &shared, SessionId(802), 1);
         let c = open_test_ssh_session(&ui, &app, &shared, SessionId(803), 1);
+        select_session_tab(&ui, &shared, 1);
+        assert_eq!(current_key(&shared), Some(b));
+        ui.invoke_rdp_surface_geometry_changed(
+            b.id.0.to_string().into(),
+            b.generation.to_string().into(),
+            10.0,
+            20.0,
+            800.0,
+            600.0,
+        );
+        assert_eq!(geometry.observations.borrow().len(), 1);
+        let invalidations_before_switch = *geometry.invalidations.borrow();
+        select_session_tab(&ui, &shared, 2);
+        assert_eq!(current_key(&shared), Some(c));
+        assert!(*geometry.invalidations.borrow() > invalidations_before_switch);
         select_session_tab(&ui, &shared, 1);
         assert_eq!(current_key(&shared), Some(b));
 
@@ -3414,6 +3493,7 @@ mod tests {
         }
 
         let key = open_test_rdp_session(&ui, &app, &shared, SessionId(u64::MAX), u64::MAX - 2);
+        let invalidations_after_open = *geometry.invalidations.borrow();
         // The first geometry is valid while the session is still connecting
         // and before a framebuffer exists. No Connected/frame gate is needed
         // for the browser to learn the actual available RdpSurface viewport.
@@ -3424,12 +3504,21 @@ mod tests {
         ui.invoke_rdp_surface_geometry_changed(
             key.id.0.to_string().into(),
             key.generation.to_string().into(),
+            12.5,
+            30.25,
             801.5,
             603.25,
         );
         assert_eq!(
-            geometry.0.borrow().as_slice(),
-            &[(key.id, key.generation, 801.5, 603.25)]
+            geometry.observations.borrow().as_slice(),
+            &[RecordedRdpGeometry {
+                session_id: key.id,
+                generation: key.generation,
+                x: 12.5,
+                y: 30.25,
+                width: 801.5,
+                height: 603.25,
+            }]
         );
 
         // A delayed callback from the prior generation cannot retarget the
@@ -3437,26 +3526,73 @@ mod tests {
         ui.invoke_rdp_surface_geometry_changed(
             key.id.0.to_string().into(),
             (key.generation - 1).to_string().into(),
-            900.0,
-            700.0,
+            20_000.0,
+            0.0,
+            0.0,
+            0.0,
         );
+        assert_eq!(*geometry.invalidations.borrow(), invalidations_after_open);
+        ui.invoke_rdp_surface_geometry_changed(
+            (key.id.0 - 1).to_string().into(),
+            key.generation.to_string().into(),
+            20_000.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(*geometry.invalidations.borrow(), invalidations_after_open);
+        // Position-only changes are observable even if the content box size
+        // remains identical.
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            key.generation.to_string().into(),
+            13.5,
+            30.25,
+            801.5,
+            603.25,
+        );
+        assert_eq!(geometry.observations.borrow().len(), 2);
         ui.invoke_rdp_surface_geometry_changed(
             key.id.0.to_string().into(),
             key.generation.to_string().into(),
             0.0,
+            0.0,
+            0.0,
             700.0,
         );
-        assert_eq!(geometry.0.borrow().len(), 1);
+        assert_eq!(geometry.observations.borrow().len(), 2);
+        assert_eq!(
+            *geometry.invalidations.borrow(),
+            invalidations_after_open + 1
+        );
+        ui.invoke_rdp_surface_geometry_changed(
+            key.id.0.to_string().into(),
+            key.generation.to_string().into(),
+            16_385.0,
+            0.0,
+            801.5,
+            603.25,
+        );
+        assert_eq!(
+            *geometry.invalidations.borrow(),
+            invalidations_after_open + 2
+        );
 
         shared.borrow_mut().control =
             Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
         ui.invoke_rdp_surface_geometry_changed(
             key.id.0.to_string().into(),
             key.generation.to_string().into(),
+            0.0,
+            0.0,
             1000.0,
             700.0,
         );
-        assert_eq!(geometry.0.borrow().len(), 1);
+        assert_eq!(geometry.observations.borrow().len(), 2);
+        assert_eq!(
+            *geometry.invalidations.borrow(),
+            invalidations_after_open + 3
+        );
     }
 
     #[test]
@@ -3489,12 +3625,16 @@ mod tests {
         i_slint_backend_testing::mock_elapsed_time(LocalDuration::ZERO);
         i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(2));
 
-        let observations = geometry.0.borrow();
-        let (_, _, width, height) = observations
+        let observations = geometry.observations.borrow();
+        let observed = observations
             .iter()
-            .find(|(id, generation, _, _)| *id == key.id && *generation == key.generation)
+            .find(|observation| {
+                observation.session_id == key.id && observation.generation == key.generation
+            })
             .copied()
             .expect("mounted RdpSurface reports initial geometry");
+        let width = observed.width;
+        let height = observed.height;
         assert!(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0);
         assert!(
             width < 1280.0 && height < 800.0,

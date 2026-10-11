@@ -73,6 +73,8 @@ fn handle_action(
             state.authority_observed = true;
             state.control = Some(ApplicationControl::ReadOnlyOtherApplication);
             ui.set_workspace_writable(false);
+            drop(state);
+            super::sessions::invalidate_rdp_geometry(shared);
         }
         Err(AppError::StaleEpoch) => {
             let mut state = shared.borrow_mut();
@@ -80,6 +82,8 @@ fn handle_action(
             state.authority_latched_closed = true;
             state.control = None;
             ui.set_workspace_writable(false);
+            drop(state);
+            super::sessions::invalidate_rdp_geometry(shared);
         }
         _ => {}
     }
@@ -926,6 +930,9 @@ fn handle_notification(
                 )
             };
             ui.set_workspace_writable(writable);
+            if !writable {
+                super::sessions::invalidate_rdp_geometry(shared);
+            }
             super::sessions::refresh_session_actions(ui, shared);
             if writable && !was_writable {
                 super::sessions::resample_rdp_surface(ui);
@@ -952,6 +959,7 @@ fn handle_notification(
                 state.control_request = None;
                 state.sessions.clear_rdp_pointer_capture();
             }
+            super::sessions::invalidate_rdp_geometry(shared);
             ui.set_workspace_writable(false);
             super::sessions::refresh_session_actions(ui, shared);
             ui.set_workspace_control_request_pending(false);

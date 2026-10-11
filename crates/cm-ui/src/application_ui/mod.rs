@@ -54,11 +54,23 @@ pub trait RdpPresentationObserver {
     fn retired(&self, session_id: SessionId, generation: u64, frame: Arc<FrameUpdate>);
 }
 
-/// Reports the CSS content-box size of the active, unsplit RDP surface.
-/// Browser adapters combine it with the current device-pixel ratio; native
-/// compositions leave the observer unset and continue using native resize.
+/// Reports the window-relative CSS position and content-box size of the active
+/// RDP surface. Browser adapters combine the dimensions with the current
+/// device-pixel ratio; native compositions leave the observer unset and
+/// continue using native resize.
 pub trait RdpGeometryObserver {
-    fn observed(&self, session_id: SessionId, generation: u64, width: f32, height: f32);
+    fn observed(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        css_x: f32,
+        css_y: f32,
+        width: f32,
+        height: f32,
+    );
+
+    /// Invalidate geometry when the active surface changes or is removed.
+    fn invalidated(&self);
 }
 
 /// Exact generation-scoped session identity used by the browser clipboard

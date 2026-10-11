@@ -20,7 +20,10 @@ use cm_web_protocol::{
 use slint::{ComponentHandle, Timer, TimerMode};
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
-use crate::{application_mapping, browser_application::BrowserApplication};
+use crate::{
+    application_mapping,
+    browser_application::{BrowserApplication, RdpSurfaceGeometry},
+};
 
 const BUILD_ID: &str = env!("CONMAN_BROWSER_BUILD_ID");
 
@@ -42,6 +45,9 @@ export function socket_send_binary(bytes) {
 export function random_uuid() { return crypto.randomUUID(); }
 export function monotonic_millis() { return performance.now(); }
 export function window_device_pixel_ratio() { return Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1; }
+export function make_rdp_geometry_diagnostic(sessionId, generation, cssX, cssY, cssWidth, cssHeight, dpr, epoch, sequence, width, height) {
+  return { sessionId, generation, cssX, cssY, cssWidth, cssHeight, dpr, epoch, sequence, width, height };
+}
 let rdp_resize_frame_pending = false;
 export function schedule_rdp_resize_frame(callback) {
   if (rdp_resize_frame_pending) return;
@@ -223,6 +229,19 @@ extern "C" {
     fn random_uuid() -> String;
     fn monotonic_millis() -> f64;
     fn window_device_pixel_ratio() -> f64;
+    fn make_rdp_geometry_diagnostic(
+        session_id: &str,
+        generation: &str,
+        css_x: f64,
+        css_y: f64,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+        epoch: &str,
+        sequence: &str,
+        width: u32,
+        height: u32,
+    ) -> JsValue;
     fn schedule_rdp_resize_frame(callback: &JsValue);
     fn clipboard_read_text(callback: &JsValue);
     fn clipboard_write_text(text: &str, callback: &JsValue);
@@ -361,15 +380,37 @@ impl cm_ui::BrowserImportExportPort for BrowserImportExportAdapter {
     }
 }
 
-type RdpGeometry = (cm_core::SessionId, u64, f32, f32);
+type RdpGeometry = (cm_core::SessionId, u64, f32, f32, f32, f32);
 struct BrowserRdpGeometryObserver {
     latest: Rc<RefCell<Option<RdpGeometry>>>,
     callback: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+    application: Rc<BrowserApplication>,
 }
 impl cm_ui::RdpGeometryObserver for BrowserRdpGeometryObserver {
-    fn observed(&self, session_id: cm_core::SessionId, generation: u64, width: f32, height: f32) {
-        *self.latest.borrow_mut() = Some((session_id, generation, width, height));
+    fn observed(
+        &self,
+        session_id: cm_core::SessionId,
+        generation: u64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) {
+        *self.latest.borrow_mut() = Some((session_id, generation, x, y, width, height));
         schedule_rdp_resize_frame(self.callback.as_ref());
+    }
+
+    fn invalidated(&self) {
+        *self.latest.borrow_mut() = None;
+        self.application.invalidate_rdp_geometry_diagnostic();
+    }
+}
+
+impl BrowserRdpGeometryObserver {
+    fn request_sample(&self) {
+        if self.latest.borrow().is_some() {
+            schedule_rdp_resize_frame(self.callback.as_ref());
+        }
     }
 }
 
@@ -410,6 +451,7 @@ struct BrowserRuntime {
     stream_budget: StreamStagingBudget,
     socket: TransferSocketId,
     application: Option<Rc<BrowserApplication>>,
+    geometry_observer: Option<Rc<BrowserRdpGeometryObserver>>,
     window: Option<Rc<AppWindow>>,
     controller: Option<cm_ui::ApplicationUiController>,
     timer: Option<Timer>,
@@ -500,6 +542,7 @@ pub fn accept_authenticated(message: &str) -> Result<(), JsValue> {
             stream_budget,
             socket,
             application: None,
+            geometry_observer: None,
             window: None,
             controller: None,
             timer: None,
@@ -981,6 +1024,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 let geometry_observer = Rc::new(BrowserRdpGeometryObserver {
                     latest: latest_geometry.clone(),
                     callback: resize_callback,
+                    application: app.clone(),
                 });
                 let clipboard_adapter: Rc<dyn cm_ui::BrowserClipboardGesturePort> =
                     Rc::new(BrowserClipboardAdapter {
@@ -1007,7 +1051,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                         rdp_presentation_observer: app.clone()
                             as Rc<dyn cm_ui::RdpPresentationObserver>,
                         rdp_geometry_observer: Some(
-                            geometry_observer as Rc<dyn cm_ui::RdpGeometryObserver>,
+                            geometry_observer.clone() as Rc<dyn cm_ui::RdpGeometryObserver>
                         ),
                         browser_clipboard: Some(clipboard_adapter),
                         browser_import_export: Some(import_export_adapter),
@@ -1027,15 +1071,19 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     let dpr = window_device_pixel_ratio();
                     if resize_pending.replace(false) || sampled_dpr_tick.get() != dpr {
                         sampled_dpr_tick.set(dpr);
-                        if let Some((session_id, generation, width, height)) =
+                        if let Some((session_id, generation, x, y, width, height)) =
                             *latest_geometry.borrow()
                         {
-                            resize_app.observe_rdp_resize_geometry(
+                            resize_app.observe_rdp_surface_geometry(
                                 session_id,
                                 generation,
-                                width as f64,
-                                height as f64,
-                                dpr,
+                                RdpSurfaceGeometry {
+                                    css_x: x as f64,
+                                    css_y: y as f64,
+                                    css_width: width as f64,
+                                    css_height: height as f64,
+                                    dpr,
+                                },
                             );
                         }
                     }
@@ -1066,6 +1114,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     });
                 });
                 runtime.application = Some(app);
+                runtime.geometry_observer = Some(geometry_observer);
                 runtime.window = Some(window);
                 runtime.controller = Some(controller);
                 runtime.timer = Some(timer);
@@ -1194,6 +1243,53 @@ pub fn browser_staging_used_bytes() -> Option<u32> {
         let runtime = slot.borrow();
         let budget = &runtime.as_ref()?.stream_budget;
         staging_bytes_u32(budget.used_bytes())
+    })
+}
+
+/// Enable the bounded, opt-in RDP surface geometry diagnostic.
+#[wasm_bindgen]
+pub fn browser_rdp_geometry_diagnostic_enable(enabled: bool) {
+    RUNTIME.with(|slot| {
+        let runtime = slot.borrow();
+        if let Some(application) = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.application.as_ref())
+        {
+            application.set_rdp_geometry_diagnostic_enabled(enabled);
+        }
+        if enabled
+            && let Some(observer) = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.geometry_observer.as_ref())
+        {
+            observer.request_sample();
+        }
+    });
+}
+
+/// Return only the latest active, presented RDP surface geometry scalars.
+#[wasm_bindgen]
+pub fn browser_rdp_geometry_diagnostic() -> Option<JsValue> {
+    RUNTIME.with(|slot| {
+        let runtime = slot.borrow();
+        let diagnostic = runtime
+            .as_ref()?
+            .application
+            .as_ref()?
+            .rdp_geometry_diagnostic()?;
+        Some(make_rdp_geometry_diagnostic(
+            &diagnostic.session_id,
+            &diagnostic.generation,
+            diagnostic.css_x,
+            diagnostic.css_y,
+            diagnostic.css_width,
+            diagnostic.css_height,
+            diagnostic.dpr,
+            &diagnostic.epoch,
+            &diagnostic.sequence,
+            diagnostic.width,
+            diagnostic.height,
+        ))
     })
 }
 

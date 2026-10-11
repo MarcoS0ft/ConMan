@@ -50,6 +50,7 @@ const MAX_RDP_DECODER_WORKING_BYTES: usize = 64 * 1024;
 const RDP_PRESENTATION_TIMEOUT_MS: u64 = 5_000;
 const MAX_RDP_RESIZE_WIDTH: f64 = 1920.0;
 const MAX_RDP_RESIZE_HEIGHT: f64 = 1080.0;
+const MAX_RDP_GEOMETRY_DPR: f64 = 16.0;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 const CLIPBOARD_PASTE_READ_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
 const CLIPBOARD_PASTE_TTL_MS: u64 = 30_000;
@@ -402,6 +403,42 @@ struct PresentedRdpBaseline {
     _frame_credit: StagingCredit,
 }
 
+#[derive(Clone)]
+struct BrowserRdpGeometrySample {
+    session_id: SessionId,
+    generation: u64,
+    css_x: f64,
+    css_y: f64,
+    css_width: f64,
+    css_height: f64,
+    dpr: f64,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+}
+
+pub(crate) struct RdpGeometryDiagnostic {
+    pub(crate) session_id: String,
+    pub(crate) generation: String,
+    pub(crate) css_x: f64,
+    pub(crate) css_y: f64,
+    pub(crate) css_width: f64,
+    pub(crate) css_height: f64,
+    pub(crate) dpr: f64,
+    pub(crate) epoch: String,
+    pub(crate) sequence: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RdpSurfaceGeometry {
+    pub(crate) css_x: f64,
+    pub(crate) css_y: f64,
+    pub(crate) css_width: f64,
+    pub(crate) css_height: f64,
+    pub(crate) dpr: f64,
+}
+
 struct RetiredRdpFrame {
     local_session_id: SessionId,
     generation: u64,
@@ -685,6 +722,8 @@ struct Shared {
     last_surface_sequence: HashMap<CanonicalUuid, (u64, u64)>,
     rdp_surfaces: HashMap<CanonicalUuid, PendingRdpSurface>,
     rdp_baselines: HashMap<CanonicalUuid, PresentedRdpBaseline>,
+    rdp_geometry_diagnostic_enabled: bool,
+    rdp_geometry_sample: Option<BrowserRdpGeometrySample>,
     retired_rdp_baselines: HashMap<usize, PresentedRdpBaseline>,
     retired_rdp_candidates: HashMap<usize, RetiredRdpFrame>,
     rdp_dimensions: HashMap<CanonicalUuid, (u64, u16, u16)>,
@@ -806,6 +845,8 @@ impl BrowserApplication {
                 last_surface_sequence: HashMap::new(),
                 rdp_surfaces: HashMap::new(),
                 rdp_baselines: HashMap::new(),
+                rdp_geometry_diagnostic_enabled: false,
+                rdp_geometry_sample: None,
                 retired_rdp_baselines: HashMap::new(),
                 retired_rdp_candidates: HashMap::new(),
                 rdp_dimensions: HashMap::new(),
@@ -1852,6 +1893,141 @@ impl BrowserApplication {
             return;
         };
         self.observe_rdp_resize_target(session_id, generation, RdpResizeTarget { width, height });
+    }
+
+    pub(crate) fn set_rdp_geometry_diagnostic_enabled(&self, enabled: bool) {
+        let mut shared = self.shared.borrow_mut();
+        shared.rdp_geometry_diagnostic_enabled = enabled;
+        if !enabled {
+            shared.rdp_geometry_sample = None;
+        }
+    }
+
+    pub(crate) fn invalidate_rdp_geometry_diagnostic(&self) {
+        self.shared.borrow_mut().rdp_geometry_sample = None;
+    }
+
+    pub(crate) fn observe_rdp_surface_geometry(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        geometry: RdpSurfaceGeometry,
+    ) {
+        let (is_exact_rdp_session, has_authority) = {
+            let shared = self.shared.borrow();
+            let is_exact_rdp_session =
+                shared
+                    .session_ids
+                    .iter()
+                    .any(|(wire_id, (local_id, active_generation))| {
+                        *local_id == session_id
+                            && *active_generation == generation
+                            && shared.rdp_session_ids.contains(wire_id)
+                    });
+            (
+                is_exact_rdp_session,
+                !shared.closed && shared.control == ApplicationControl::ControlledByThisApplication,
+            )
+        };
+        if !is_exact_rdp_session {
+            return;
+        }
+        if !has_authority {
+            self.invalidate_rdp_geometry_diagnostic();
+            return;
+        }
+        let diagnostic_geometry_is_valid = geometry.css_x.is_finite()
+            && geometry.css_y.is_finite()
+            && geometry.css_x.abs() <= 16_384.0
+            && geometry.css_y.abs() <= 16_384.0
+            && geometry.css_width.is_finite()
+            && geometry.css_height.is_finite()
+            && geometry.css_width > 0.0
+            && geometry.css_height > 0.0
+            && geometry.css_width <= 16_384.0
+            && geometry.css_height <= 16_384.0
+            && geometry.dpr.is_finite()
+            && geometry.dpr > 0.0
+            && geometry.dpr <= MAX_RDP_GEOMETRY_DPR;
+        {
+            let mut shared = self.shared.borrow_mut();
+            if shared.rdp_geometry_diagnostic_enabled {
+                let sample = diagnostic_geometry_is_valid.then(|| BrowserRdpGeometrySample {
+                    session_id,
+                    generation,
+                    css_x: geometry.css_x,
+                    css_y: geometry.css_y,
+                    css_width: geometry.css_width,
+                    css_height: geometry.css_height,
+                    dpr: geometry.dpr,
+                    gateway_epoch: shared.gateway_epoch.clone(),
+                    lease_generation: shared.lease_generation,
+                });
+                shared.rdp_geometry_sample = sample;
+            }
+        }
+        self.observe_rdp_resize_geometry(
+            session_id,
+            generation,
+            geometry.css_width,
+            geometry.css_height,
+            geometry.dpr,
+        );
+    }
+
+    pub(crate) fn rdp_geometry_diagnostic(&self) -> Option<RdpGeometryDiagnostic> {
+        if !self.transport.ready() {
+            self.invalidate_rdp_geometry_diagnostic();
+            return None;
+        }
+        let diagnostic =
+            {
+                let shared = self.shared.borrow();
+                if !shared.rdp_geometry_diagnostic_enabled
+                    || shared.closed
+                    || shared.control != ApplicationControl::ControlledByThisApplication
+                {
+                    None
+                } else {
+                    shared.rdp_geometry_sample.as_ref().and_then(|sample| {
+                        if sample.gateway_epoch != shared.gateway_epoch
+                            || sample.lease_generation != shared.lease_generation
+                        {
+                            return None;
+                        }
+                        let (wire_id, _) = shared.session_ids.iter().find(
+                            |(wire_id, (local_id, generation))| {
+                                *local_id == sample.session_id
+                                    && *generation == sample.generation
+                                    && shared.rdp_session_ids.contains(*wire_id)
+                            },
+                        )?;
+                        let baseline = shared.rdp_baselines.get(wire_id)?;
+                        if baseline.local_session_id != sample.session_id
+                            || baseline.generation != sample.generation
+                        {
+                            return None;
+                        }
+                        Some(RdpGeometryDiagnostic {
+                            session_id: sample.session_id.0.to_string(),
+                            generation: sample.generation.to_string(),
+                            css_x: sample.css_x,
+                            css_y: sample.css_y,
+                            css_width: sample.css_width,
+                            css_height: sample.css_height,
+                            dpr: sample.dpr,
+                            epoch: baseline.frame_epoch.to_string(),
+                            sequence: baseline.frame_sequence.to_string(),
+                            width: u32::from(baseline.frame.width),
+                            height: u32::from(baseline.frame.height),
+                        })
+                    })
+                }
+            };
+        if diagnostic.is_none() {
+            self.invalidate_rdp_geometry_diagnostic();
+        }
+        diagnostic
     }
 
     fn observe_rdp_resize_target(
@@ -5351,7 +5527,7 @@ mod tests {
         CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, ClipboardAuthorityKey,
         ClipboardTextError, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
         PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
-        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState,
+        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState, RdpSurfaceGeometry,
         TerminalPresentationAckStage, TransferSocketId, WireAdapterError,
         calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
         clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
@@ -6262,12 +6438,13 @@ mod tests {
         sent_binary: RefCell<Vec<Vec<u8>>>,
         sent_text: RefCell<Vec<Vec<u8>>>,
         fail_binary: Cell<bool>,
+        unavailable: Cell<bool>,
         close_calls: Cell<u32>,
     }
 
     impl BrowserTransport for TestTransport {
         fn ready(&self) -> bool {
-            true
+            !self.unavailable.get()
         }
         fn send_text(&self, bytes: &[u8]) -> bool {
             self.sent_text.borrow_mut().push(bytes.to_vec());
@@ -6385,6 +6562,269 @@ mod tests {
             socket,
             budget,
         }
+    }
+
+    fn install_test_rdp_baseline(fixture: &TestApplication, wire_id: CanonicalUuid) {
+        let rgba = vec![0; 800 * 600 * 4];
+        let frame_credit = fixture
+            .budget
+            .try_reserve(rgba.capacity())
+            .unwrap()
+            .commit();
+        let frame = Arc::new(FrameUpdate {
+            width: 800,
+            height: 600,
+            rgba,
+        });
+        fixture.app.shared.borrow_mut().rdp_baselines.insert(
+            wire_id,
+            super::PresentedRdpBaseline {
+                local_session_id: cm_core::SessionId(7),
+                generation: 4,
+                frame_epoch: 9,
+                frame_sequence: 17,
+                frame,
+                _frame_credit: frame_credit,
+            },
+        );
+    }
+
+    #[test]
+    fn rdp_geometry_diagnostic_is_opt_in_and_matches_exact_presented_baseline() {
+        let wire_id = idempotency_id();
+        let fixture = test_rdp_application(wire_id.clone(), idempotency_id());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ControlledByThisApplication;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+        fixture.app.set_rdp_geometry_diagnostic_enabled(true);
+        fixture.app.observe_rdp_surface_geometry(
+            cm_core::SessionId(7),
+            4,
+            RdpSurfaceGeometry {
+                css_x: 12.5,
+                css_y: 30.25,
+                css_width: 800.0,
+                css_height: 600.0,
+                dpr: 2.0,
+            },
+        );
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+
+        install_test_rdp_baseline(&fixture, wire_id);
+        fixture.app.observe_rdp_surface_geometry(
+            cm_core::SessionId(7),
+            4,
+            RdpSurfaceGeometry {
+                css_x: 12.5,
+                css_y: 30.25,
+                css_width: 800.0,
+                css_height: 600.0,
+                dpr: 2.0,
+            },
+        );
+        let diagnostic = fixture
+            .app
+            .rdp_geometry_diagnostic()
+            .expect("opted-in sample paired with current presented baseline");
+        assert_eq!(diagnostic.session_id, "7");
+        assert_eq!(diagnostic.generation, "4");
+        assert_eq!(diagnostic.css_x, 12.5);
+        assert_eq!(diagnostic.css_y, 30.25);
+        assert_eq!(diagnostic.css_width, 800.0);
+        assert_eq!(diagnostic.css_height, 600.0);
+        assert_eq!(diagnostic.dpr, 2.0);
+        assert_eq!(diagnostic.epoch, "9");
+        assert_eq!(diagnostic.sequence, "17");
+        assert_eq!((diagnostic.width, diagnostic.height), (800, 600));
+
+        fixture.app.set_rdp_geometry_diagnostic_enabled(false);
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+        fixture.app.set_rdp_geometry_diagnostic_enabled(true);
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture.app.observe_rdp_surface_geometry(
+            cm_core::SessionId(7),
+            4,
+            RdpSurfaceGeometry {
+                css_x: 12.5,
+                css_y: 30.25,
+                css_width: 800.0,
+                css_height: 600.0,
+                dpr: 2.0,
+            },
+        );
+        assert!(fixture.app.rdp_geometry_diagnostic().is_some());
+    }
+
+    #[test]
+    fn rdp_geometry_diagnostic_drops_stale_authority_lease_session_and_baseline() {
+        let wire_id = idempotency_id();
+        let fixture = test_rdp_application(wire_id.clone(), idempotency_id());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ControlledByThisApplication;
+        fixture.app.set_rdp_geometry_diagnostic_enabled(true);
+        install_test_rdp_baseline(&fixture, wire_id.clone());
+
+        let observe = || {
+            fixture.app.observe_rdp_surface_geometry(
+                cm_core::SessionId(7),
+                4,
+                RdpSurfaceGeometry {
+                    css_x: 1.0,
+                    css_y: 2.0,
+                    css_width: 800.0,
+                    css_height: 600.0,
+                    dpr: 1.0,
+                },
+            );
+        };
+        observe();
+        assert!(fixture.app.rdp_geometry_diagnostic().is_some());
+        fixture.app.invalidate_rdp_geometry_diagnostic();
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        fixture.transport.unavailable.set(true);
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture.transport.unavailable.set(false);
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        fixture.app.shared.borrow_mut().lease_generation += 1;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture.app.shared.borrow_mut().lease_generation -= 1;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        let original_epoch = fixture.app.shared.borrow().gateway_epoch.clone();
+        fixture.app.shared.borrow_mut().gateway_epoch =
+            serde_json::from_str("\"00000000-0000-4000-8000-000000000002\"").unwrap();
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture.app.shared.borrow_mut().gateway_epoch = original_epoch;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ReadOnlyOtherApplication;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ControlledByThisApplication;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        fixture
+            .app
+            .shared
+            .borrow_mut()
+            .session_ids
+            .get_mut(&wire_id)
+            .expect("exact test session")
+            .1 = 5;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        fixture
+            .app
+            .shared
+            .borrow_mut()
+            .session_ids
+            .get_mut(&wire_id)
+            .expect("exact test session")
+            .1 = 4;
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        observe();
+
+        fixture.app.shared.borrow_mut().rdp_baselines.clear();
+        assert!(fixture.app.rdp_geometry_diagnostic().is_none());
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+    }
+
+    #[test]
+    fn invalid_active_rdp_geometry_and_dpr_clear_the_retained_sample() {
+        let fixture = test_rdp_application(idempotency_id(), idempotency_id());
+        fixture.app.shared.borrow_mut().control =
+            cm_core::application::ApplicationControl::ControlledByThisApplication;
+        fixture.app.set_rdp_geometry_diagnostic_enabled(true);
+        let observe = |x, width, dpr| {
+            fixture.app.observe_rdp_surface_geometry(
+                cm_core::SessionId(7),
+                4,
+                RdpSurfaceGeometry {
+                    css_x: x,
+                    css_y: 2.0,
+                    css_width: width,
+                    css_height: 600.0,
+                    dpr,
+                },
+            );
+        };
+
+        observe(1.0, 800.0, 1.0);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_some());
+        fixture.app.observe_rdp_surface_geometry(
+            cm_core::SessionId(8),
+            4,
+            RdpSurfaceGeometry {
+                css_x: 16_385.0,
+                css_y: 2.0,
+                css_width: 0.0,
+                css_height: 600.0,
+                dpr: 1.0,
+            },
+        );
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_some());
+        observe(1.0, 0.0, 1.0);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+
+        observe(1.0, 800.0, 1.0);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_some());
+        observe(1.0, 800.0, 16.01);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+
+        observe(16_385.0, 800.0, 1.0);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+        observe(16_384.0, 800.0, 16.0);
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_some());
+    }
+
+    #[test]
+    fn diagnostic_dpr_bound_does_not_change_normal_capped_resize_behavior() {
+        let fixture = test_rdp_application(idempotency_id(), idempotency_id());
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+            shared.rdp_resize_available = true;
+            shared.rdp_resize_states.insert(
+                cm_core::SessionId(7),
+                super::RdpResizeState::new(4, true, true),
+            );
+        }
+
+        fixture.app.observe_rdp_surface_geometry(
+            cm_core::SessionId(7),
+            4,
+            RdpSurfaceGeometry {
+                css_x: 0.0,
+                css_y: 0.0,
+                css_width: 1920.0,
+                css_height: 1080.0,
+                dpr: 32.0,
+            },
+        );
+
+        assert!(fixture.app.shared.borrow().rdp_geometry_sample.is_none());
+        let sent = fixture.transport.sent_text.borrow();
+        let command: CommandEnvelope = serde_json::from_slice(
+            sent.last()
+                .expect("resize request sent even though diagnostic DPR is out of bounds"),
+        )
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            CommandDto::ResizeRdpSession {
+                width: 1920,
+                height: 1080
+            }
+        ));
     }
 
     fn password_replace_command(secret: &str) -> AppCommand {

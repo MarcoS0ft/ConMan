@@ -417,6 +417,8 @@ component RdpSurface inherits Rectangle {
     in property <int> geometry-refresh: 0;
     property <string> reported-session-id: "";
     property <string> reported-session-generation: "";
+    property <length> reported-x: 0px;
+    property <length> reported-y: 0px;
     property <length> reported-width: 0px;
     property <length> reported-height: 0px;
     clip: true;
@@ -437,19 +439,24 @@ component RdpSurface inherits Rectangle {
     // a resize callback having run after this surface was mounted.
     callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
     callback resized(length /* w */, length /* h */);
-    callback geometry-changed(string /* session id */, string /* session generation */, length /* css width */, length /* css height */);
+    callback geometry-changed(string /* session id */, string /* session generation */, length /* css x */, length /* css y */, length /* css width */, length /* css height */);
     in property <int> focus-request: 0;
 
     function report-geometry(force: bool) {
-        if (self.width > 0px && self.height > 0px
-            && (force || root.session-id != root.reported-session-id
+        // Report raw values even when invalid so the exact active surface can
+        // revoke a previously retained diagnostic sample immediately.
+        if (force || root.session-id != root.reported-session-id
                 || root.session-generation != root.reported-session-generation
-                || self.width != root.reported-width || self.height != root.reported-height)) {
+                || self.absolute-position.x != root.reported-x
+                || self.absolute-position.y != root.reported-y
+                || self.width != root.reported-width || self.height != root.reported-height) {
             root.reported-session-id = root.session-id;
             root.reported-session-generation = root.session-generation;
+            root.reported-x = self.absolute-position.x;
+            root.reported-y = self.absolute-position.y;
             root.reported-width = self.width;
             root.reported-height = self.height;
-            root.geometry-changed(root.session-id, root.session-generation, self.width, self.height);
+            root.geometry-changed(root.session-id, root.session-generation, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
         }
     }
 
@@ -608,6 +615,9 @@ component RdpSurface inherits Rectangle {
     }
     changed height => {
         root.resized(self.width, self.height);
+        root.report-geometry(false);
+    }
+    changed absolute-position => {
         root.report-geometry(false);
     }
     changed session-id => {
@@ -2379,7 +2389,7 @@ export component AppWindow inherits Window {
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
     callback surface-resized(length, length);
-    callback rdp-surface-geometry-changed(string, string, length, length);
+    callback rdp-surface-geometry-changed(string, string, length, length, length, length);
     // RDP scroll with actual pointer coordinates .
     callback rdp-scroll(length /* x */, length /* y */, length /* dx */, length /* dy */, length /* surface width */, length /* surface height */);
 
@@ -3255,8 +3265,8 @@ export component AppWindow inherits Window {
                     pointer(b, k, x, y, m, w, h) => { root.rdp-pointer(b, k, x, y, m, w, h); }
                     rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
                     resized(w, h)     => { root.surface-resized(w, h); }
-                    geometry-changed(id, generation, w, h) => {
-                        root.rdp-surface-geometry-changed(id, generation, w, h);
+                    geometry-changed(id, generation, x, y, w, h) => {
+                        root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
                     }
                 }
 
