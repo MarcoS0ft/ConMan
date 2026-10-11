@@ -216,6 +216,10 @@ impl RdpPresentationObserver for NoopRdpPresentationObserver {
 #[derive(Clone)]
 pub struct CommonApplicationUiConfig {
     pub application: Rc<dyn Application>,
+    /// Local shell availability supplied by the native composition. Browser
+    /// roots always set false and derive their effective value from each
+    /// authenticated GatewayTerminal capability.
+    pub native_local_terminal_available: bool,
     pub terminal_presentation_observer: Rc<dyn TerminalPresentationObserver>,
     pub rdp_presentation_observer: Rc<dyn RdpPresentationObserver>,
     /// Optional browser viewport sampling. `None` keeps native sizing owned
@@ -305,6 +309,7 @@ pub fn attach_application_ui(
     )));
     state.borrow_mut().rdp_presentation_observer = config.rdp_presentation_observer.clone();
     state.borrow_mut().rdp_geometry_observer = config.rdp_geometry_observer.clone();
+    state.borrow_mut().native_local_terminal_available = config.native_local_terminal_available;
     state.borrow_mut().browser_clipboard = config.browser_clipboard.clone();
     state.borrow_mut().browser_import_export = config.browser_import_export.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
@@ -320,6 +325,7 @@ pub fn attach_application_ui(
     window.set_workspace_secret_store_supported(false);
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
+    window.set_local_terminal_available(config.native_local_terminal_available);
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     import_export::initialize(window, &state, config.browser_import_export.as_ref());
     sessions::wire(window, &state);
@@ -526,6 +532,7 @@ mod tests {
             &window,
             CommonApplicationUiConfig {
                 application: app.clone(),
+                native_local_terminal_available: true,
                 terminal_presentation_observer: Rc::new(state::NoopTerminalPresentationObserver),
                 rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
                 rdp_geometry_observer: None,

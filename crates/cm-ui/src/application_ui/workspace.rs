@@ -1767,6 +1767,7 @@ mod tests {
             &ui,
             super::super::CommonApplicationUiConfig {
                 application: application.clone(),
+                native_local_terminal_available: false,
                 terminal_presentation_observer: Rc::new(
                     super::super::state::NoopTerminalPresentationObserver,
                 ),
@@ -1807,6 +1808,7 @@ mod tests {
             &ui,
             super::super::CommonApplicationUiConfig {
                 application: application.clone(),
+                native_local_terminal_available: false,
                 terminal_presentation_observer: Rc::new(
                     super::super::state::NoopTerminalPresentationObserver,
                 ),
@@ -2156,6 +2158,7 @@ mod tests {
             &ui,
             super::super::CommonApplicationUiConfig {
                 application: application.clone(),
+                native_local_terminal_available: false,
                 terminal_presentation_observer: Rc::new(
                     super::super::state::NoopTerminalPresentationObserver,
                 ),

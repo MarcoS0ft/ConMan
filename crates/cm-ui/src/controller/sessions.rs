@@ -1432,6 +1432,8 @@ fn wire_qc_connect(ctx: &Ctx) {
     ctx.ui.on_qc_connect({
         let state = ctx.state.clone();
         let tab_model = ctx.tab_model.clone();
+        let toast_model = ctx.toast_model.clone();
+        let toast_next_id = ctx.toast_next_id.clone();
         let weak = ctx.ui.as_weak();
         let hk_pending = ctx.hk_pending.clone();
         let cert_pending = ctx.cert_pending.clone();
@@ -1444,7 +1446,9 @@ fn wire_qc_connect(ctx: &Ctx) {
                 }
                 QcKind::Rdp => qc_connect_rdp(&state, &tab_model, &ui, &weak, &cert_pending),
                 QcKind::Telnet => qc_connect_telnet(&state, &tab_model, &ui),
-                QcKind::Local => qc_connect_local(&state, &tab_model, &ui),
+                QcKind::Local => {
+                    qc_connect_local(&state, &tab_model, &ui, &toast_model, &toast_next_id)
+                }
             }
         }
     });
@@ -1685,13 +1689,34 @@ pub(super) fn qc_connect_local(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
 ) {
+    if !local_terminal_available(ui, toast_model, toast_next_id) {
+        return;
+    }
     let program = ui.get_qc_local_program().to_string();
     let args = ui.get_qc_local_args().to_string();
     let cwd = ui.get_qc_local_cwd().to_string();
     let ls = qc_local_settings(&program, &args, &cwd);
     ui.set_quick_connect_open(false);
     tabs::open_local_tab_quick(state, tab_model, ui, ls);
+}
+
+fn local_terminal_available(
+    ui: &AppWindow,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) -> bool {
+    if ui.get_local_terminal_available() {
+        return true;
+    }
+    super::push_error_toast(
+        toast_model,
+        toast_next_id,
+        "Local terminal is unavailable in this workspace.",
+    );
+    false
 }
 
 fn wire_host_key_accept(ctx: &Ctx) {

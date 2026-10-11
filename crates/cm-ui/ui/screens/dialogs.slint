@@ -61,6 +61,7 @@ export component QuickConnectForm inherits Rectangle {
     in-out property <string> local-program;
     in-out property <string> local-args;
     in-out property <string> local-cwd;
+    in property <bool> local-terminal-available: true;
     callback connect();
     callback cancel();
 
@@ -121,8 +122,19 @@ export component QuickConnectForm inherits Rectangle {
                 font-size: Theme.font-sm; font-family: Theme.font-family; font-weight: 600; }
             SegmentedControl {
                 options: ["SSH", "RDP", "Telnet", "Local"];
+                disabled-option-index: root.local-terminal-available ? -1 : 3;
                 selected <=> root.kind;
             }
+        }
+
+        if !root.local-terminal-available : Text {
+            text: "Local terminal is unavailable in this workspace.";
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: "Local terminal is unavailable in this workspace.";
         }
 
         // ── Host + port (SSH + RDP) ────────────────────────────────────
@@ -221,7 +233,15 @@ export component QuickConnectForm inherits Rectangle {
             spacing: Theme.space-3;
             Rectangle { horizontal-stretch: 1; }
             qc-cancel-btn := SecondaryButton { text: "Cancel"; clicked => { root.cancel(); } }
-            qc-connect-btn := PrimaryButton { text: "Connect"; clicked => { root.connect(); } }
+            qc-connect-btn := PrimaryButton {
+                text: "Connect";
+                enabled: root.kind != 3 || root.local-terminal-available;
+                clicked => {
+                    if root.kind != 3 || root.local-terminal-available {
+                        root.connect();
+                    }
+                }
+            }
         }
     }
 }

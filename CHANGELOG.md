@@ -65,6 +65,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Disable Quick Connect's Local option when browser terminal capability is
+  unavailable, including keyboard and accessibility actions.
 - Allow browser deletion of connections without inline secrets while preserving
   reusable credentials and their stored secrets.
 - Refresh the browser workspace after a confirmed import so newly imported

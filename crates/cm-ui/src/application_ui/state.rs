@@ -99,6 +99,9 @@ pub(crate) struct UiState {
     pub rdp_geometry_observer: Option<Rc<dyn super::RdpGeometryObserver>>,
     pub browser_clipboard: Option<Rc<dyn super::BrowserClipboardGesturePort>>,
     pub browser_import_export: Option<Rc<dyn super::BrowserImportExportPort>>,
+    /// Native compositions can provide their local shell independently of
+    /// the gateway's remotely advertised GatewayTerminal capability.
+    pub native_local_terminal_available: bool,
     pub browser_clipboard_state: Option<super::BrowserClipboardUiState>,
     pub browser_clipboard_bound_key: Option<super::BrowserClipboardSessionKey>,
     pub stream_staging_budget: cm_core::StreamStagingBudget,
@@ -154,6 +157,7 @@ impl UiState {
             rdp_geometry_observer: None,
             browser_clipboard: None,
             browser_import_export: None,
+            native_local_terminal_available: false,
             browser_clipboard_state: None,
             browser_clipboard_bound_key: None,
             stream_staging_budget,

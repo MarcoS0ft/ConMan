@@ -612,6 +612,10 @@ fn install_bootstrap(
     let secret_store_supported = value
         .capabilities
         .contains(&cm_core::application::Capability::SecretStore);
+    let local_terminal_available = shared.borrow().native_local_terminal_available
+        || value
+            .capabilities
+            .contains(&cm_core::application::Capability::GatewayTerminal);
     let (was_writable, writable);
     {
         let mut state = shared.borrow_mut();
@@ -631,6 +635,7 @@ fn install_bootstrap(
     ui.set_workspace_control_transfer_supported(control_transfer_supported);
     ui.set_workspace_saved_credentials_supported(saved_credentials_supported);
     ui.set_workspace_secret_store_supported(secret_store_supported);
+    ui.set_local_terminal_available(local_terminal_available);
     ui.set_workspace_writable(writable);
     if writable && !was_writable {
         super::sessions::resample_rdp_surface(ui);
@@ -1075,6 +1080,60 @@ mod tests {
         shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
         ui.set_workspace_writable(true);
         (ui, app, shared)
+    }
+
+    #[test]
+    fn local_terminal_availability_tracks_bootstrap_capability_and_native_source() {
+        let (ui, _app, shared) = setup();
+        shared.borrow_mut().native_local_terminal_available = false;
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ControlledByThisApplication,
+                vec![],
+            ),
+            None,
+        );
+        assert!(!ui.get_local_terminal_available());
+
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ControlledByThisApplication,
+                vec![Capability::GatewayTerminal],
+            ),
+            None,
+        );
+        assert!(ui.get_local_terminal_available());
+
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ControlledByThisApplication,
+                vec![],
+            ),
+            None,
+        );
+        assert!(!ui.get_local_terminal_available());
+
+        shared.borrow_mut().native_local_terminal_available = true;
+        super::install_bootstrap(
+            &ui,
+            &shared,
+            bootstrap_with(
+                prefs(),
+                ApplicationControl::ControlledByThisApplication,
+                vec![],
+            ),
+            None,
+        );
+        assert!(ui.get_local_terminal_available());
     }
 
     #[test]

@@ -345,7 +345,13 @@ fn wire_open_quickconnect(ctx: &Ctx) {
 // quick-connect reaching a live shell" without synthesizing clicks.
 fn wire_local_qc_autoconnect(ctx: &Ctx) {
     if std::env::var("CONMAN_LOCAL_QC_AUTOCONNECT").as_deref() == Ok("1") {
-        sessions::qc_connect_local(&ctx.state, &ctx.tab_model, &ctx.ui);
+        sessions::qc_connect_local(
+            &ctx.state,
+            &ctx.tab_model,
+            &ctx.ui,
+            &ctx.toast_model,
+            &ctx.toast_next_id,
+        );
     }
 }
 

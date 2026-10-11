@@ -2042,6 +2042,7 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-program: "";
     in-out property <string> qc-local-args: "";
     in-out property <string> qc-local-cwd: "";
+    in property <bool> local-terminal-available: true;
     callback qc-connect();
 
     // ── Host-key dialog ────────────────────────────────────────
@@ -3794,7 +3795,12 @@ export component AppWindow inherits Window {
             local-program <=> root.qc-local-program;
             local-args <=> root.qc-local-args;
             local-cwd <=> root.qc-local-cwd;
-            connect => { root.qc-connect(); }
+            local-terminal-available: root.local-terminal-available;
+            connect => {
+                if root.qc-kind != 3 || root.local-terminal-available {
+                    root.qc-connect();
+                }
+            }
             cancel  => { root.quick-connect-open = false; }
         }
     }

@@ -1002,6 +1002,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     .filter(|session| session.kind == cm_web_protocol::SessionKindDto::Rdp)
                     .map(|session| session.id.clone())
                     .collect();
+                let local_terminal_available = bootstrap
+                    .capabilities
+                    .contains(&cm_core::application::Capability::GatewayTerminal);
                 let app = BrowserApplication::new(
                     bootstrap,
                     session_ids,
@@ -1039,13 +1042,11 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     Rc::new(AppWindow::new().map_err(|_| {
                         js_error("The browser workspace window could not be created.")
                     })?);
-                window
-                    .show()
-                    .map_err(|_| js_error("The browser workspace window could not be shown."))?;
                 let controller = attach_application_ui(
                     &window,
                     CommonApplicationUiConfig {
                         application: app.clone() as Rc<dyn Application>,
+                        native_local_terminal_available: false,
                         terminal_presentation_observer: app.clone()
                             as Rc<dyn cm_ui::TerminalPresentationObserver>,
                         rdp_presentation_observer: app.clone()
@@ -1063,6 +1064,12 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     },
                 )
                 .map_err(|_| js_error("The common workspace controller could not be attached."))?;
+                // Set the authenticated GatewayTerminal snapshot after attach
+                // (which records the native-shell source) and before showing.
+                window.set_local_terminal_available(local_terminal_available);
+                window
+                    .show()
+                    .map_err(|_| js_error("The browser workspace window could not be shown."))?;
                 let timer = Timer::default();
                 let resize_app = app.clone();
                 let sampled_dpr = Rc::new(Cell::new(0.0));

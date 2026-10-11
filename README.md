@@ -27,6 +27,8 @@ password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
 qualification remains pending. Sessions have independent tabs, background frame
 updates and authentication prompts; closing one preserves the others.
+Quick Connect disables Local when the gateway does not advertise terminal
+support and shows the reason in the dialog.
 The browser UI also supports bounded saved Password
 credential creation, replacement, clearing, and deletion. These operations
 use the headless gateway's operating-system credential store; on Linux, the
