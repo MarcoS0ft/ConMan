@@ -153,8 +153,10 @@ the accepted session's first acknowledged keyframe and before the pre-input
 screenshot. It changes only Chromium's emulated viewport; it does not inject
 application or WIRE commands. Use integer CSS dimensions 320–1920 by 240–1080,
 DPR 0.5–2, and a physical viewport area no greater than 1920×1080×4 pixels.
-The DPR may change while CSS width and height remain the same. Each viewport
-action must be followed by `rdp-resize-admitted` and
+The DPR may change while CSS width and height remain the same. A viewport action
+produces a target from the RDP pane's physical size; the browser rounds its
+target width down to an even value to match DisplayControl encoding.
+Follow each action with `rdp-resize-admitted` and
 `rdp-resize-frame-acked` waits before another viewport action or the pre-input
 screenshot. The observer correlates `ResizeRdpSession` and exact
 `RdpResizeAccepted` dimensions to the active session generation, then requires

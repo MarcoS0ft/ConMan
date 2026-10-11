@@ -221,8 +221,15 @@ pub(crate) fn calculate_rdp_resize_target(
     let scale = 1.0_f64
         .min(MAX_RDP_RESIZE_WIDTH / raw_width)
         .min(MAX_RDP_RESIZE_HEIGHT / raw_height);
+    let mut width = (raw_width * scale).round().clamp(2.0, MAX_RDP_RESIZE_WIDTH) as u32;
+    // MS-RDPEDISP requires an even monitor width. Normalize here so the
+    // browser's admitted target matches the dimensions the native encoder
+    // places on the wire instead of letting that layer silently adjust it.
+    if !width.is_multiple_of(2) {
+        width -= 1;
+    }
     Some((
-        (raw_width * scale).round().clamp(1.0, MAX_RDP_RESIZE_WIDTH) as u32,
+        width,
         (raw_height * scale)
             .round()
             .clamp(1.0, MAX_RDP_RESIZE_HEIGHT) as u32,
@@ -5402,6 +5409,15 @@ mod tests {
         assert_eq!(calculate_rdp_resize_target(100.0, 100.0, f64::NAN), None);
         assert_eq!(calculate_rdp_resize_target(5.5, 3.5, 1.5), Some((8, 5)));
         assert_eq!(
+            calculate_rdp_resize_target(975.0, 734.0, 1.0),
+            Some((974, 734))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(650.0, 400.0, 1.5),
+            Some((974, 600))
+        );
+        assert_eq!(calculate_rdp_resize_target(0.01, 10.0, 1.0), Some((2, 10)));
+        assert_eq!(
             calculate_rdp_resize_target(1920.0, 1080.0, 1.0),
             Some((1920, 1080))
         );
@@ -5416,6 +5432,10 @@ mod tests {
         assert_eq!(
             calculate_rdp_resize_target(6000.0, 4000.0, 2.0),
             Some((1620, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(3998.0, 4000.0, 1.0),
+            Some((1078, 1080))
         );
     }
 
