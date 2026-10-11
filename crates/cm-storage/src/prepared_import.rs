@@ -7,6 +7,7 @@
 //! directly to the zeroizing visitor instead of materializing parser scratch.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::marker::PhantomData;
 
 use crate::json_io::ImportStats;
@@ -25,6 +26,9 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 4096;
 const MAX_STRING_BYTES: usize = 64 * 1024;
+// Keep in step with the source bounds enforced by `snapshot.rs`.
+const MAX_SNAPSHOT_TEXT_CELL_BYTES: usize = 256 * 1024;
+const MAX_SNAPSHOT_SETTINGS_JSON_BYTES: usize = 128 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_IMPORT_SECRET_TARGETS: usize = MAX_ITEMS * 2;
 const MAX_RECONCILIATION_REFS: usize = 32;
@@ -128,6 +132,14 @@ impl PreparedImport {
 
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
+    }
+
+    /// Checks that every imported connection can be read back by the bounded
+    /// workspace snapshot reader. Settings are serialized into a counting
+    /// writer one row at a time; no JSON strings or row-sized byte buffers are
+    /// retained.
+    pub fn validate_workspace_snapshot_compatibility(&self) -> Result<(), ImportPrepareError> {
+        validate_snapshot_compatibility(&self.connections)
     }
 }
 
@@ -663,6 +675,7 @@ pub fn prepare_import(
         credential_folders: folders.len() as u32,
     };
     let contains_secrets = !credential_secrets.is_empty() || !connection_secrets.is_empty();
+    validate_snapshot_compatibility(&connections)?;
     let allocated_bytes = allocated_bytes(
         &folders,
         &credentials,
@@ -690,6 +703,72 @@ pub fn prepare_import(
         },
         allocated_bytes,
     })
+}
+
+fn validate_snapshot_compatibility(connections: &[Connection]) -> Result<(), ImportPrepareError> {
+    for connection in connections {
+        if connection.name.len() > MAX_SNAPSHOT_TEXT_CELL_BYTES {
+            return Err(ImportPrepareError::Invalid);
+        }
+        if let Some(CredentialSource::Inline {
+            username, domain, ..
+        }) = &connection.credential_source
+            && (username.len() > MAX_SNAPSHOT_TEXT_CELL_BYTES
+                || domain
+                    .as_ref()
+                    .is_some_and(|value| value.len() > MAX_SNAPSHOT_TEXT_CELL_BYTES))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+        let mut writer = BoundedJsonSizer::new(MAX_SNAPSHOT_SETTINGS_JSON_BYTES);
+        if serde_json::to_writer(&mut writer, &connection.settings).is_err() || writer.exceeded {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Counts serializer output without retaining it. The bounded per-row writer
+/// prevents one settings object from exceeding the snapshot decoder's limit.
+struct BoundedJsonSizer {
+    bytes: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonSizer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedJsonSizer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(next) = self.bytes.checked_add(bytes.len()) else {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "snapshot row limit",
+            ));
+        };
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "snapshot row limit",
+            ));
+        }
+        self.bytes = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn parse_purpose(p: &str) -> Option<CredentialPurpose> {
@@ -1603,6 +1682,17 @@ mod tests {
         r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[{"id":1,"name":"object","kind":"password","folder_id":null,"username":"u"}],"groups":[],"connections":[{"id":2,"group_id":null,"name":"inline","kind":"rdp","settings":{"rdp":{"host":"localhost","port":3389,"domain":null,"username":null,"width":1280,"height":720,"color_depth":32}},"credential_source":{"kind":"inline","value":{"username":"u","domain":null,"has_secret":true}},"sort":0,"created_at":0,"updated_at":0}],"credential_secrets":[{"credential_id":1,"purpose":"password","secret_hex":"70617373"}],"connection_secrets":[{"connection_id":2,"purpose":"password","secret_hex":"6869"}]}"#.to_owned()
     }
 
+    fn local_settings_import(args: &[&str], name: &str) -> String {
+        let args = args
+            .iter()
+            .map(|arg| format!("\"{arg}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[{{"id":1,"group_id":null,"name":"{name}","kind":"local","settings":{{"local":{{"program":null,"args":[{args}],"working_dir":null,"env":[]}}}},"credential_source":null,"sort":0,"created_at":0,"updated_at":0}}]}}"#
+        )
+    }
+
     fn topology_import() -> String {
         r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[{"id":11,"parent_id":10,"name":"child-folder","sort":1},{"id":10,"parent_id":null,"name":"root-folder","sort":0}],"credentials":[{"id":30,"name":"ssh-key","kind":"ssh-key","folder_id":11,"username":"ssh-user"}],"groups":[{"id":51,"parent_id":50,"name":"child-group","sort":1,"default_credential":30},{"id":50,"parent_id":null,"name":"root-group","sort":0,"default_credential":null}],"connections":[{"id":70,"group_id":51,"name":"ssh","kind":"ssh","settings":{"ssh":{"host":"localhost","port":22,"username":"ssh-user","auth_method":{"method":"public_key","key_ref":{"service":"conman","account":"cred:30:ssh-key"}}}},"credential_source":{"kind":"object","value":30},"sort":0,"created_at":0,"updated_at":0}]}"#.to_owned()
     }
@@ -2266,5 +2356,27 @@ mod tests {
             "[".repeat(MAX_DEPTH) + "0" + &"]".repeat(MAX_DEPTH)
         );
         invalid(parse(deep));
+    }
+
+    #[test]
+    fn snapshot_compatibility_checks_each_serialized_settings_row_without_retaining_json() {
+        let max_string = "a".repeat(MAX_STRING_BYTES);
+        let valid = parse(local_settings_import(&[&max_string], "profile"))
+            .expect("one bounded local argument fits the snapshot settings cap");
+        assert!(valid.validate_workspace_snapshot_compatibility().is_ok());
+
+        let oversized = "a".repeat(MAX_STRING_BYTES);
+        invalid(parse(local_settings_import(
+            &[&oversized, &oversized],
+            "profile",
+        )));
+    }
+
+    #[test]
+    fn imported_text_cell_limits_are_below_snapshot_reader_limits() {
+        let max_name = "n".repeat(MAX_STRING_BYTES);
+        let valid = parse(local_settings_import(&[], &max_name))
+            .expect("parser string cap is stricter than snapshot text-cell cap");
+        assert!(valid.validate_workspace_snapshot_compatibility().is_ok());
     }
 }

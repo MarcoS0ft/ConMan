@@ -1080,6 +1080,107 @@ impl Drop for SqliteSecretMutationTransaction<'_> {
 }
 
 impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
+    fn get_connection(&self, id: ConnectionId) -> Result<Option<Connection>, RepositoryError> {
+        self.conn
+            .query_row(
+                "SELECT id, group_id, kind, name, settings_json, credential_id, \
+                 cred_source_kind, inline_username, inline_domain, inline_has_secret, \
+                 sort, created_at, updated_at \
+                 FROM connections WHERE id = ?1",
+                [id.get()],
+                map_connection_row,
+            )
+            .optional()
+            .map_err(|_| secret_mutation_transaction_error())?
+            .map(|row| row.into_connection())
+            .transpose()
+            .map_err(|_| secret_mutation_transaction_error())
+    }
+
+    fn upsert_connection(
+        &mut self,
+        connection: &Connection,
+    ) -> Result<ConnectionId, RepositoryError> {
+        let kind = connection_kind_str(connection.kind);
+        let settings_json = serde_json::to_string(&connection.settings)
+            .map_err(|_| secret_mutation_transaction_error())?;
+        let (host, port) = extract_host_port(&connection.settings);
+        let (source_kind, credential_id, inline_username, inline_domain, inline_has_secret) =
+            cred_source_columns(&connection.credential_source);
+
+        if connection.id.is_unsaved() {
+            self.conn
+                .execute(
+                    "INSERT INTO connections \
+                     (group_id, kind, name, host, port, settings_json, credential_id, \
+                      cred_source_kind, inline_username, inline_domain, inline_has_secret, \
+                      sort, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    rusqlite::params![
+                        connection.group_id.map(|group| group.get()),
+                        kind,
+                        connection.name,
+                        host,
+                        port,
+                        settings_json,
+                        credential_id,
+                        source_kind,
+                        inline_username,
+                        inline_domain,
+                        inline_has_secret,
+                        connection.sort,
+                        connection.created_at,
+                        connection.updated_at,
+                    ],
+                )
+                .map_err(|_| secret_mutation_transaction_error())?;
+            Ok(ConnectionId::new(self.conn.last_insert_rowid()))
+        } else {
+            let rows = self
+                .conn
+                .execute(
+                    "UPDATE connections SET \
+                     group_id=?1, kind=?2, name=?3, host=?4, port=?5, \
+                     settings_json=?6, credential_id=?7, cred_source_kind=?8, \
+                     inline_username=?9, inline_domain=?10, inline_has_secret=?11, \
+                     sort=?12, updated_at=?13 \
+                     WHERE id=?14",
+                    rusqlite::params![
+                        connection.group_id.map(|group| group.get()),
+                        kind,
+                        connection.name,
+                        host,
+                        port,
+                        settings_json,
+                        credential_id,
+                        source_kind,
+                        inline_username,
+                        inline_domain,
+                        inline_has_secret,
+                        connection.sort,
+                        connection.updated_at,
+                        connection.id.get(),
+                    ],
+                )
+                .map_err(|_| secret_mutation_transaction_error())?;
+            if rows == 0 {
+                return Err(RepositoryError::NotFound);
+            }
+            Ok(connection.id)
+        }
+    }
+
+    fn delete_connection(&mut self, id: ConnectionId) -> Result<(), RepositoryError> {
+        let rows = self
+            .conn
+            .execute("DELETE FROM connections WHERE id = ?1", [id.get()])
+            .map_err(|_| secret_mutation_transaction_error())?;
+        if rows == 0 {
+            return Err(RepositoryError::NotFound);
+        }
+        Ok(())
+    }
+
     fn get_credential(&self, id: CredentialId) -> Result<Option<Credential>, RepositoryError> {
         self.conn
             .query_row(
@@ -1226,6 +1327,10 @@ impl SecretMutationRepository for SqliteRepository {
 
 fn credential_transaction_error() -> RepositoryError {
     RepositoryError::Backend("credential metadata transaction failed".to_owned())
+}
+
+fn secret_mutation_transaction_error() -> RepositoryError {
+    RepositoryError::Backend("secret-coordinated metadata transaction failed".to_owned())
 }
 
 fn import_transaction_error() -> RepositoryError {
@@ -1587,6 +1692,27 @@ mod tests {
         }
     }
 
+    fn connection(id: ConnectionId, name: &str) -> Connection {
+        let now = 1_800_000_000;
+        Connection::new(
+            id,
+            None,
+            name.to_owned(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(cm_core::SshSettings {
+                host: "example.test".to_owned(),
+                port: 22,
+                username: "alice".to_owned(),
+                auth_method: cm_core::SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            now,
+            now,
+        )
+        .expect("build connection")
+    }
+
     #[test]
     fn import_transaction_explicit_rollback_confirms_autocommit_and_restores_state() {
         let repo = SqliteRepository::open_in_memory().expect("open repository");
@@ -1722,6 +1848,73 @@ mod tests {
         };
         assert_eq!(repo.get_credential(id).expect("read after rollback"), None);
         assert!(repo.lock().expect("lock after rollback").is_autocommit());
+    }
+
+    #[test]
+    fn secret_mutation_connection_upsert_delete_and_rollback_are_transactional() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let id = {
+            let mut transaction = repo.begin_secret_mutation().expect("begin transaction");
+            let id = transaction
+                .upsert_connection(&connection(ConnectionId::UNSAVED, "provisional"))
+                .expect("stage connection");
+            assert!(id.get() > 0);
+            assert_eq!(
+                transaction
+                    .get_connection(id)
+                    .expect("read staged connection"),
+                Some(connection(id, "provisional"))
+            );
+            let mut updated = connection(id, "updated");
+            updated.updated_at += 1;
+            assert_eq!(
+                transaction
+                    .upsert_connection(&updated)
+                    .expect("update staged connection"),
+                id
+            );
+            transaction.delete_connection(id).expect("stage delete");
+            assert_eq!(
+                transaction.get_connection(id).expect("read deleted row"),
+                None
+            );
+            transaction.rollback().expect("confirm rollback");
+            id
+        };
+
+        assert_eq!(repo.get_connection(id).expect("read after rollback"), None);
+        assert!(repo.lock().expect("lock after rollback").is_autocommit());
+    }
+
+    #[test]
+    fn secret_mutation_connection_unknown_commit_classification_reports_ambiguity() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.secret_commit_unknown_after_success
+            .store(true, Ordering::Relaxed);
+        let mut transaction = repo.begin_secret_mutation().expect("begin transaction");
+        let id = transaction
+            .upsert_connection(&connection(ConnectionId::UNSAVED, "committed"))
+            .expect("stage connection");
+
+        assert!(matches!(
+            transaction.commit(),
+            Err(SecretCommitError::Unknown)
+        ));
+        assert_eq!(
+            repo.get_connection(id)
+                .expect("read after ambiguous commit"),
+            Some(connection(id, "committed"))
+        );
+        let conn = repo.conn.lock().expect("inspect underlying connection");
+        let persisted: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM connections WHERE id = ?1",
+                [id.get()],
+                |row| row.get(0),
+            )
+            .expect("inspect committed row");
+        assert_eq!(persisted, 1);
+        assert!(conn.is_autocommit());
     }
 
     #[test]
