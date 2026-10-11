@@ -39,6 +39,7 @@ const MAX_RDP_FRAME_HEIGHT: u16 = 1080;
 const MAX_SEARCH_QUERY_BYTES: usize = 4 * 1024;
 const MAX_SEARCH_MATCHES: usize = 5_000;
 const SEARCH_DEADLINE: LocalDuration = LocalDuration::from_secs(2);
+const MAX_TERMINAL_COPY_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
 struct SharedVectorHeaderLayout {
@@ -71,6 +72,7 @@ struct SessionView {
     requested_viewport: u32,
     surface_valid: bool,
     surface_serial: u64,
+    selection: crate::selection::PaneSelectionState,
 }
 
 #[derive(Debug)]
@@ -850,6 +852,13 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 open_terminal_search(&ui, &shared);
                 return;
             }
+            if mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+                == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+                && matches!(text.as_str(), "c" | "C")
+            {
+                copy_terminal_text(&ui, &shared, TerminalCopyKind::Selection);
+                return;
+            }
             let key = shared
                 .borrow()
                 .sessions
@@ -942,27 +951,58 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |button, kind, x, y, mods| {
             let Some(ui) = weak.upgrade() else { return };
-            let mapped = {
-                let state = shared.borrow();
-                let Some(view) = state.sessions.current.as_ref().filter(|v| {
-                    v.kind != ConnectionKind::Rdp && v.status == "connected" && v.surface_valid
+            let now = LocalInstant::now();
+            let copy_on_select = ui.get_settings_copy_on_select();
+            let (key, mouse, selection_changed, copied_text) = {
+                let mut state = shared.borrow_mut();
+                let Some(view) = state.sessions.current.as_mut().filter(|view| {
+                    view.kind != ConnectionKind::Rdp
+                        && view.status == "connected"
+                        && view.surface_valid
                 }) else {
                     return;
                 };
+                let key = view.key;
                 let scale = ui.window().scale_factor();
                 let (row, col) = view.renderer.cell_at(x * scale, y * scale);
-                crate::input::map_mouse(button, kind, row, col, mods)
+                let snapshot = view.latest.as_deref();
+                let mouse_tracking = snapshot.is_some_and(|snapshot| snapshot.mouse_tracking);
+                let route = view.selection.route_pointer(
+                    mouse_tracking,
+                    mods & crate::input::MOD_SHIFT != 0,
+                    button,
+                    kind,
+                );
+                let mut selection_changed = false;
+                let mut copied_text = None;
+                let mouse = match route {
+                    crate::selection::PointerRoute::Terminal(routed_button, routed_kind) => {
+                        crate::input::map_mouse(routed_button, routed_kind, row, col, mods)
+                    }
+                    crate::selection::PointerRoute::Local => {
+                        selection_changed =
+                            view.selection
+                                .on_pointer(button, kind, (row, col), snapshot, now);
+                        if copy_on_select && kind == 2 && button == 1 {
+                            copied_text = snapshot.and_then(|snapshot| {
+                                view.selection
+                                    .copy_text_bounded(snapshot, MAX_TERMINAL_COPY_BYTES)
+                            });
+                        }
+                        None
+                    }
+                    crate::selection::PointerRoute::Ignore => None,
+                };
+                (key, mouse, selection_changed, copied_text)
             };
-            let Some(mouse) = mapped else { return };
-            let Some(key) = shared
-                .borrow()
-                .sessions
-                .current
-                .as_ref()
-                .map(|view| view.key)
-            else {
-                return;
-            };
+            if selection_changed {
+                repaint_terminal_frame(&ui, &shared, key);
+                refresh_session_actions(&ui, &shared);
+            }
+            if let Some(text) = copied_text {
+                write_terminal_clipboard_text(&ui, &shared, key, text);
+            }
+            let Some(mouse) = mouse else { return };
             if close_pending(&shared, key) {
                 return;
             }
@@ -1041,8 +1081,36 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
         move || {
             let Some(ui) = weak.upgrade() else { return };
             refresh_session_actions(&ui, &shared);
-            if ui.get_session_actions_rdp() {
+            if ui.get_session_actions_rdp() || ui.get_session_actions_terminal() {
                 ui.set_session_actions_open(true);
+            }
+        }
+    });
+
+    ui.on_session_copy_selection({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                copy_terminal_text(&ui, &shared, TerminalCopyKind::Selection);
+            }
+        }
+    });
+    ui.on_session_copy_visible({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                copy_terminal_text(&ui, &shared, TerminalCopyKind::Visible);
+            }
+        }
+    });
+    ui.on_session_copy_all({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                copy_terminal_text(&ui, &shared, TerminalCopyKind::AllScrollback);
             }
         }
     });
@@ -1093,6 +1161,157 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
         }
     });
     refresh_session_actions(ui, shared);
+}
+
+#[derive(Clone, Copy)]
+enum TerminalCopyKind {
+    Selection,
+    Visible,
+    AllScrollback,
+}
+
+fn copy_terminal_text(ui: &AppWindow, shared: &SharedUiState, kind: TerminalCopyKind) {
+    let Some(key) = terminal_actions_key(shared) else {
+        return;
+    };
+    let (text, has_scrollback) = {
+        let state = shared.borrow();
+        let Some(view) = state.sessions.view(key) else {
+            return;
+        };
+        let Some(snapshot) = view.latest.as_deref() else {
+            return;
+        };
+        let text = match kind {
+            TerminalCopyKind::Selection => view
+                .selection
+                .copy_text_bounded(snapshot, MAX_TERMINAL_COPY_BYTES),
+            TerminalCopyKind::Visible => visible_terminal_text(snapshot),
+            TerminalCopyKind::AllScrollback => None,
+        };
+        (text, snapshot.scrollback_len > 0)
+    };
+    let Some(text) = text else {
+        let message = match kind {
+            TerminalCopyKind::Selection => "Select terminal text before copying.",
+            TerminalCopyKind::Visible => {
+                "The visible terminal screen is empty or exceeds the 1 MiB copy limit."
+            }
+            TerminalCopyKind::AllScrollback if has_scrollback => {
+                "Copying scrollback requires a bounded buffer export, which is unavailable."
+            }
+            TerminalCopyKind::AllScrollback => "The terminal has no retained scrollback.",
+        };
+        super::push_toast(ui, shared, message);
+        return;
+    };
+    if text.is_empty() {
+        super::push_toast(ui, shared, "There is no terminal text to copy.");
+        return;
+    }
+    if text.len() > MAX_TERMINAL_COPY_BYTES {
+        super::push_toast(ui, shared, "Terminal copy is limited to 1 MiB.");
+        return;
+    }
+    write_terminal_clipboard_text(ui, shared, key, text);
+}
+
+fn write_terminal_clipboard_text(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    text: String,
+) {
+    if terminal_actions_key(shared) != Some(key) {
+        return;
+    }
+    if text.is_empty() || text.len() > MAX_TERMINAL_COPY_BYTES {
+        super::push_toast(
+            ui,
+            shared,
+            "Terminal copy is limited to non-empty text up to 1 MiB.",
+        );
+        return;
+    }
+    let key = super::BrowserClipboardSessionKey {
+        session_id: key.id,
+        generation: key.generation,
+    };
+    let port = shared.borrow().browser_clipboard.clone();
+    let Some(port) = port else {
+        super::push_toast(ui, shared, "Browser clipboard is unavailable.");
+        return;
+    };
+    // This call remains inside the Slint action callback so navigator.clipboard
+    // starts while the browser's explicit user activation is still live.
+    port.copy_text_from_user_activation(key, Secret::from_string(text));
+}
+
+fn repaint_terminal_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    let frame = {
+        let mut state = shared.borrow_mut();
+        let budget = state.stream_staging_budget.clone();
+        let search = state.sessions.terminal_search.clone();
+        let Some(view) = state
+            .sessions
+            .view_mut(key)
+            .filter(|view| view.kind != ConnectionKind::Rdp)
+        else {
+            return;
+        };
+        let Some(snapshot) = view.latest.clone().filter(|_| view.surface_valid) else {
+            return;
+        };
+        let (matches, current) = search_render_data(&search, key, &snapshot);
+        match render_grid_frame(
+            &mut view.renderer,
+            &snapshot,
+            (view.target_pixels.0 > 0 && view.target_pixels.1 > 0).then_some(view.target_pixels),
+            &budget,
+            &matches,
+            current,
+            view.selection.selection(),
+        ) {
+            Ok(frame) => frame,
+            Err(_) => return,
+        }
+    };
+    publish_frame(ui, shared, key, frame);
+}
+
+fn visible_terminal_text(snapshot: &GridSnapshot) -> Option<String> {
+    let cols = usize::from(snapshot.size.cols);
+    let rows = usize::from(snapshot.size.rows);
+    if cols == 0 || rows == 0 {
+        return Some(String::new());
+    }
+    let mut output = String::new();
+    for row in 0..rows {
+        let start = row.saturating_mul(cols);
+        let end = start.saturating_add(cols).min(snapshot.cells.len());
+        let mut line = String::new();
+        for cell in snapshot.cells.get(start..end).unwrap_or_default() {
+            if line.len().checked_add(cell.grapheme.len())? > MAX_TERMINAL_COPY_BYTES {
+                return None;
+            }
+            line.push_str(&cell.grapheme);
+        }
+        let line = line.trim_end().to_owned();
+        let separator = usize::from(row != 0);
+        if output
+            .len()
+            .checked_add(separator)?
+            .checked_add(line.len())?
+            > MAX_TERMINAL_COPY_BYTES
+        {
+            return None;
+        }
+        if separator != 0 {
+            output.push('\n');
+        }
+        output.push_str(&line);
+    }
+    Some(output)
 }
 
 fn wire_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
@@ -1654,6 +1873,7 @@ fn repaint_search_target(ui: &AppWindow, shared: &SharedUiState, key: SessionKey
             &budget,
             &matches,
             current,
+            view.selection.selection(),
         ) {
             Ok(frame) => frame,
             Err(_) => return,
@@ -2121,12 +2341,63 @@ fn session_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
     Some(view.key)
 }
 
+fn terminal_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
+    let state = shared.borrow();
+    if state.authority_latched_closed
+        || state.control
+            != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+    {
+        return None;
+    }
+    let view = state.sessions.current.as_ref().filter(|view| {
+        view.kind != ConnectionKind::Rdp
+            && view.status == "connected"
+            && view.surface_valid
+            && view.latest.is_some()
+    })?;
+    if close_pending(shared, view.key) {
+        return None;
+    }
+    Some(view.key)
+}
+
+pub(super) fn active_clipboard_key(
+    shared: &SharedUiState,
+) -> Option<super::BrowserClipboardSessionKey> {
+    let state = shared.borrow();
+    let view = state.sessions.current.as_ref().filter(|view| {
+        view.status == "connected"
+            && !state.authority_latched_closed
+            && state.control
+                == Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+    })?;
+    Some(super::BrowserClipboardSessionKey {
+        session_id: view.key.id,
+        generation: view.key.generation,
+    })
+}
+
 pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
-    let available = session_actions_key(shared).is_some();
-    ui.set_session_actions_terminal(false);
-    ui.set_session_actions_rdp(available);
-    ui.set_session_actions_has_selection(false);
-    if !available {
+    let rdp_available = session_actions_key(shared).is_some();
+    let terminal_key = terminal_actions_key(shared);
+    let has_selection = terminal_key.is_some_and(|key| {
+        shared
+            .borrow()
+            .sessions
+            .view(key)
+            .is_some_and(|view| view.selection.selection().is_some())
+    });
+    ui.set_session_actions_terminal(terminal_key.is_some());
+    ui.set_session_actions_rdp(rdp_available);
+    ui.set_session_actions_has_selection(has_selection);
+    // This browser clipboard port only supports the offered RDP read/write
+    // protocol and terminal writes. It has no terminal paste or complete
+    // scrollback export, so keep those actions off the browser menu until the
+    // application port can support them. Desktop controller actions retain
+    // their existing availability.
+    ui.set_session_copy_all_available(!cfg!(target_arch = "wasm32"));
+    ui.set_session_terminal_paste_available(!cfg!(target_arch = "wasm32"));
+    if !rdp_available && terminal_key.is_none() {
         ui.set_session_actions_open(false);
     }
     if cfg!(target_arch = "wasm32") {
@@ -2683,6 +2954,7 @@ fn render_grid_frame(
     budget: &StreamStagingBudget,
     matches: &[crate::terminal_renderer::SearchMatch],
     current_match: Option<usize>,
+    selection: Option<&crate::terminal_renderer::Selection>,
 ) -> Result<PresentedFrame, FrameRenderError> {
     if surface.size.cols == 0
         || surface.size.rows == 0
@@ -2697,7 +2969,14 @@ fn render_grid_frame(
             .ok_or(FrameRenderError::InvalidDimensions)?,
     };
     render_reserved_frame(budget, target, || {
-        renderer.render_to_full(surface, target.0, target.1, None, matches, current_match)
+        renderer.render_to_full(
+            surface,
+            target.0,
+            target.1,
+            selection,
+            matches,
+            current_match,
+        )
     })
 }
 
@@ -2866,6 +3145,7 @@ fn present_terminal_surface(
             );
             return;
         }
+        view.selection.invalidate_if_stale(surface);
         let (matches, current_match) = search_render_data(&search, key, surface);
         let frame = match render_grid_frame(
             &mut view.renderer,
@@ -2874,6 +3154,7 @@ fn present_terminal_surface(
             &budget,
             &matches,
             current_match,
+            view.selection.selection(),
         ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -2927,6 +3208,7 @@ fn present_terminal_surface(
         .terminal_presentation_observer
         .presented(key.id, key.generation, surface);
     handle_terminal_search_surface(ui, shared, key, surface);
+    refresh_session_actions(ui, shared);
 }
 
 fn present_rdp_frame(
@@ -3108,6 +3390,7 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
             &budget,
             &matches,
             current_match,
+            view.selection.selection(),
         ) {
             Ok(frame) => Some(frame),
             Err(error) => {
@@ -3338,6 +3621,7 @@ pub(super) fn handle_completion(
                 last_accepted_resize_request: None,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             };
             let used_ids: HashSet<_> = ui.get_tabs().iter().map(|row| row.id).collect();
             let (tab_index, tab_id) = {
@@ -4334,6 +4618,15 @@ mod tests {
 
         fn copy_from_user_activation(&self, key: super::super::BrowserClipboardSessionKey) {
             self.calls.borrow_mut().push(("copy", key));
+        }
+
+        fn copy_text_from_user_activation(
+            &self,
+            key: super::super::BrowserClipboardSessionKey,
+            text: cm_core::Secret,
+        ) {
+            assert!(!text.expose().is_empty());
+            self.calls.borrow_mut().push(("copy-text", key));
         }
 
         fn revoke(&self, key: super::super::BrowserClipboardSessionKey) {
@@ -6569,6 +6862,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
 
@@ -6640,6 +6934,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
         let mut oversized = (*snapshot("wide")).clone();
@@ -6711,6 +7006,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: true,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
         ui.set_frame(old_image);
@@ -6777,6 +7073,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: true,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
 
@@ -6974,6 +7271,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
 
@@ -7141,6 +7439,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
         ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
@@ -7557,6 +7856,7 @@ mod tests {
                 requested_viewport: 0,
                 surface_valid: false,
                 surface_serial: 0,
+                selection: crate::selection::PaneSelectionState::default(),
             },
         );
 

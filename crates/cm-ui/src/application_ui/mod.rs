@@ -9,7 +9,7 @@ use cm_core::application::{
     SessionId, SubmitError,
 };
 use cm_core::{FrameUpdate, StreamStagingBudget, terminal::GridSnapshot};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, BuildIdentity, ToastEntry};
 
@@ -116,6 +116,13 @@ pub trait BrowserClipboardUiObserver {
 pub trait BrowserClipboardGesturePort {
     fn paste_from_user_activation(&self, key: BrowserClipboardSessionKey);
     fn copy_from_user_activation(&self, key: BrowserClipboardSessionKey);
+    /// Write bounded, locally selected terminal text to the browser clipboard.
+    /// The payload is zeroized when the gesture adapter drops this value.
+    fn copy_text_from_user_activation(
+        &self,
+        key: BrowserClipboardSessionKey,
+        text: cm_core::Secret,
+    );
     /// Immediately retire browser-owned offers and prevent a pending read from
     /// being submitted for a session that has lost UI authority or lifecycle.
     fn revoke(&self, key: BrowserClipboardSessionKey);
@@ -313,6 +320,7 @@ pub fn attach_application_ui(
     state.borrow_mut().browser_clipboard = config.browser_clipboard.clone();
     state.borrow_mut().browser_import_export = config.browser_import_export.clone();
     window.set_toasts(ModelRc::from(toast_model.clone()));
+    wire_toast_dismissed(window, &toast_model);
     window.set_settings_build_version(config.build_identity.version.clone().into());
     window.set_settings_build_details(config.build_identity.details.clone().into());
     window.set_workspace_loading(true);
@@ -442,6 +450,20 @@ pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
         kind: 3,
     });
     ui.set_toasts(ModelRc::from(model));
+}
+
+fn wire_toast_dismissed(ui: &AppWindow, toast_model: &Rc<VecModel<ToastEntry>>) {
+    let toast_model = toast_model.clone();
+    ui.on_toast_dismissed(move |id| {
+        let index = (0..toast_model.row_count()).find(|&index| {
+            toast_model
+                .row_data(index)
+                .is_some_and(|toast| toast.id == id)
+        });
+        if let Some(index) = index {
+            toast_model.remove(index);
+        }
+    });
 }
 
 impl ApplicationUiController {
@@ -601,5 +623,20 @@ mod tests {
         assert!(!window.get_sidebar_collapsed());
         window.invoke_toggle_sidebar();
         assert!(window.get_sidebar_collapsed());
+    }
+
+    #[test]
+    fn toast_dismiss_callback_removes_only_the_matching_entry() {
+        let (_app, window, controller) = attach_for_test();
+        push_toast(&window, &controller.state, "first");
+        push_toast(&window, &controller.state, "second");
+
+        let model = controller.state.borrow().toast_model.clone();
+        let first_id = model.row_data(0).expect("first toast").id;
+        let second_id = model.row_data(1).expect("second toast").id;
+        window.invoke_toast_dismissed(first_id);
+
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0).expect("remaining toast").id, second_id);
     }
 }

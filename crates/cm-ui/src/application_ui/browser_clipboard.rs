@@ -18,7 +18,7 @@ impl BrowserClipboardUiObserver for UiObserver {
         let (Some(ui), Some(shared)) = (self.ui.upgrade(), self.state.upgrade()) else {
             return;
         };
-        if eligible_key(&shared) != Some(clipboard_state.key) {
+        if super::sessions::active_clipboard_key(&shared) != Some(clipboard_state.key) {
             return;
         }
         shared.borrow_mut().browser_clipboard_state = Some(clipboard_state);
@@ -128,7 +128,8 @@ pub(super) fn refresh(ui: &crate::AppWindow, shared: &SharedUiState) {
     let copy_available = target.is_some_and(|key| {
         current_state.is_some_and(|state| state.key == key && state.copy_available)
     });
-    let status = target
+    let status_key = super::sessions::active_clipboard_key(shared);
+    let status = status_key
         .and_then(|key| current_state.filter(|state| state.key == key))
         .and_then(|state| state.status)
         .map(status_message)
@@ -164,7 +165,7 @@ fn status_message(status: BrowserClipboardStatus) -> &'static str {
         BrowserClipboardStatus::Unavailable => "Browser clipboard is unavailable.",
         BrowserClipboardStatus::OperationFailed => "Clipboard operation failed.",
         BrowserClipboardStatus::PasteAccepted => "Text paste accepted.",
-        BrowserClipboardStatus::CopySucceeded => "Offered text copied.",
+        BrowserClipboardStatus::CopySucceeded => "Text copied.",
     }
 }
 

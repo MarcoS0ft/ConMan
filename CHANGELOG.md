@@ -25,6 +25,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   sessions; packaged live search qualification remains pending.
 - Saved SSH password authentication through the gateway credential store,
   with credential-kind validation before connection dispatch.
+- Browser terminal text selection and bounded selection/visible-screen copy
+  through explicit browser clipboard actions. Live qualification is pending.
 - Browser wire schema 2 with an explicit terminal content revision, separate
   from surface publication sequence, and strict typed history-search operations.
 
@@ -85,6 +87,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   for one session with origin clipboard permissions and paced fixture input.
 
 ### Fixed
+
+- Dismiss completed browser control-request notifications and wire toast timer
+  and dismiss-button callbacks.
+- Hide unsupported Inline credential entry in browser connection profiles;
+  saved passwords use reusable Password credentials selected by Reference.
 
 - Accept validated SSH and RDP Quick Connect password uploads at the protocol
   handoff instead of rejecting their consumer type as revoked authority.

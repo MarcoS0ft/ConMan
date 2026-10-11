@@ -540,6 +540,23 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             3 => ConnectionKind::LocalTerminal,
             _ => ConnectionKind::Ssh,
         };
+        if ui.get_shared_browser_credential_mode()
+            && matches!(kind, ConnectionKind::Ssh | ConnectionKind::Rdp)
+            && form.cred_mode == 1
+        {
+            let message = if existing.is_some_and(|connection| {
+                matches!(
+                    connection.credential_source.as_ref(),
+                    Some(CredentialSource::Inline { .. })
+                )
+            }) {
+                "Inline credentials are unavailable in the browser. Create a new connection using Reference."
+            } else {
+                "Inline passwords are unavailable for SSH and RDP profiles in the browser. Create a Password credential and use Reference."
+            };
+            ui.set_profile_save_error(message.into());
+            return;
+        }
         let settings = match profile_settings(&form, kind, existing) {
             Ok(value) => value,
             Err(error) => {

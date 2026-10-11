@@ -2,6 +2,7 @@ use cm_core::application::{
     AppCommand, AppError, AppEvent, AppNotification, AppResult, ApplicationControl,
     MutationOutcome, MutationResult, RequestId, WorkspaceDto,
 };
+use slint::Model;
 
 use super::PendingUiAction;
 
@@ -945,6 +946,7 @@ fn handle_notification(
             }
             if request_satisfied {
                 ui.set_workspace_control_request_pending(false);
+                dismiss_control_request_toast(ui, shared);
             }
             update_control_request_availability(ui, shared);
             if !writable {
@@ -979,6 +981,21 @@ fn handle_notification(
         }
         _ => {}
     }
+}
+
+fn dismiss_control_request_toast(ui: &crate::AppWindow, shared: &super::SharedUiState) {
+    const MESSAGE: &str = "Control request accepted. Waiting for an authority update.";
+
+    let model = shared.borrow().toast_model.clone();
+    for index in (0..model.row_count()).rev() {
+        if model
+            .row_data(index)
+            .is_some_and(|toast| toast.message.as_str() == MESSAGE)
+        {
+            model.remove(index);
+        }
+    }
+    ui.set_toasts(slint::ModelRc::from(model));
 }
 
 fn discard_order_plan(shared: &super::state::SharedUiState, ui: &crate::AppWindow) {
@@ -1763,6 +1780,13 @@ mod tests {
             shared.borrow().control,
             Some(ApplicationControl::ReadOnlyOtherApplication)
         );
+        let toast_model = shared.borrow().toast_model.clone();
+        assert!((0..toast_model.row_count()).any(|index| {
+            toast_model.row_data(index).is_some_and(|toast| {
+                toast.message.as_str()
+                    == "Control request accepted. Waiting for an authority update."
+            })
+        }));
         ui.invoke_request_workspace_control();
         request_button.mock_single_click(slint::platform::PointerEventButton::Left);
         assert_eq!(app.mailbox.borrow().accepted_count(), 0);
@@ -1780,6 +1804,13 @@ mod tests {
         assert!(ui.get_workspace_writable());
         assert!(!ui.get_workspace_control_request_pending());
         assert!(!ui.get_workspace_control_request_available());
+        let toast_model = shared.borrow().toast_model.clone();
+        assert!(!(0..toast_model.row_count()).any(|index| {
+            toast_model.row_data(index).is_some_and(|toast| {
+                toast.message.as_str()
+                    == "Control request accepted. Waiting for an authority update."
+            })
+        }));
     }
 
     #[test]

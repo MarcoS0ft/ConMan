@@ -45,6 +45,12 @@ and visibly executed a PowerShell command through the native gateway.
 Saved SSH password authentication uses the gateway credential store. Terminal
 history search is enabled for SSH and Telnet; packaged live search qualification
 remains pending.
+Terminal selection and visible-screen copy use explicit browser clipboard
+actions with a 1 MiB UTF-8 limit; packaged live copy qualification remains pending.
+Terminal Paste and Copy All Scrollback are currently unavailable in the browser.
+For saved passwords, create a Password credential in Credentials and select it
+by Reference in the connection profile. Inline credentials are unavailable in
+browser profiles.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI also supports bounded saved Password

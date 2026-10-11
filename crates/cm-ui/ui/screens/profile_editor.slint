@@ -80,6 +80,7 @@ export struct GroupForm {
 // pushed off the bottom on a short window.
 export component ProfileEditor inherits Rectangle {
     in-out property <ConnProfile> form;
+    in property <bool> browser-mode: false;
     // Flat list of credential names for the ComboBox.
     // cred-name-list[0] is always "Inherit from group"; the rest map 1-to-1
     // to persisted credentials (Rust maintains this list in sync with the DB).
@@ -338,10 +339,28 @@ export component ProfileEditor inherits Rectangle {
                         font-family: Theme.font-family;
                         font-weight: 600;
                     }
-                    SegmentedControl {
+                    if !root.browser-mode : SegmentedControl {
                         options: ["Reference", "Inline"];
                         selected <=> root.form.cred-mode;
                         changed(_) => { root.form-edited(); }
+                    }
+                    if root.browser-mode && root.form.cred-mode == 1 : VerticalLayout {
+                        spacing: Theme.space-2;
+                        Text {
+                            text: "Inline credentials are unavailable in the browser. Create a new connection using Reference.";
+                            color: Theme.color-text-secondary;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.browser-mode && root.form.cred-mode == 0 : Text {
+                        text: "Select a saved credential from Reference. Create Password credentials in Credentials.";
+                        color: Theme.color-text-disabled;
+                        font-size: Theme.font-xs;
+                        font-family: Theme.font-family;
+                        wrap: word-wrap;
                     }
 
                     if root.form.cred-mode == 0 : VerticalLayout {
@@ -384,7 +403,7 @@ export component ProfileEditor inherits Rectangle {
                         }
                     }
 
-                    if root.form.cred-mode == 1 : VerticalLayout {
+                    if !root.browser-mode && root.form.cred-mode == 1 : VerticalLayout {
                         spacing: Theme.space-2;
                         Text {
                             text: "Stored on this connection only -- not shared with other connections.";

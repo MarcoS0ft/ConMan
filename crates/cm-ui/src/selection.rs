@@ -8,7 +8,10 @@
 //! selection exists, how big it is, and when it goes stale. See
 //! `terminal_renderer::SelectionPoint`'s doc comment for the scrollback
 //! coordinate seam this module inherits.
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
+#[cfg(target_arch = "wasm32")]
+use web_time::{Duration, Instant};
 
 use cm_core::{Cell, GridSnapshot};
 
@@ -146,6 +149,7 @@ fn selected_cells(snap: &GridSnapshot, sel: &Selection) -> Vec<Cell> {
 /// still copies with the right line count — the common case is the whole
 /// selection being visible, since it clears once scrolled fully out of view
 /// (see [`PaneSelectionState::invalidate_if_stale`]).
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn extract_text(snap: &GridSnapshot, sel: &Selection) -> String {
     let cols = snap.size.cols;
     let (start, end) = sel.normalized();
@@ -249,6 +253,7 @@ impl PaneSelectionState {
     }
 
     /// Identity of the live selection, if any.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn selection_generation(&self) -> Option<u64> {
         self.selection.as_ref().map(|_| self.generation)
     }
@@ -329,6 +334,7 @@ impl PaneSelectionState {
 
     /// Clear only the selection represented by an asynchronous request.
     /// Returns whether a live selection was cleared.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn clear_if_generation(&mut self, generation: u64) -> bool {
         if self.selection.is_some() && self.generation == generation {
             self.clear();
@@ -487,10 +493,65 @@ impl PaneSelectionState {
 
     /// Copy the selected text out, if any (does not clear the selection —
     /// pinned in the lifecycle rule: "copying does not clear").
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn copy_text(&self, snap: &GridSnapshot) -> Option<String> {
         let sel = self.selection.as_ref()?;
         let text = extract_text(snap, sel);
         if text.is_empty() { None } else { Some(text) }
+    }
+
+    /// Copy selection text without allowing the temporary result to exceed
+    /// the caller's byte budget. This is used by browser clipboard gestures,
+    /// where a large snapshot must not turn a menu action into an unbounded
+    /// allocation.
+    pub(crate) fn copy_text_bounded(
+        &self,
+        snap: &GridSnapshot,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let selection = self.selection.as_ref()?;
+        extract_text_bounded(snap, selection, max_bytes)
+    }
+}
+
+fn extract_text_bounded(snap: &GridSnapshot, sel: &Selection, max_bytes: usize) -> Option<String> {
+    let cols = snap.size.cols;
+    let (start, end) = sel.normalized();
+    let mut output = String::new();
+    for abs_row in start.row..=end.row {
+        let mut line = String::new();
+        if let Some((from, to)) = sel.row_span(abs_row, cols)
+            && let Some(row) = viewport_row(snap, abs_row)
+        {
+            let row_start = usize::from(row) * usize::from(cols);
+            for col in from..=to {
+                if let Some(cell) = snap.cells.get(row_start + usize::from(col)) {
+                    if line.len().checked_add(cell.grapheme.len())? > max_bytes {
+                        return None;
+                    }
+                    line.push_str(&cell.grapheme);
+                }
+            }
+        }
+        let line = line.trim_end();
+        let separator = usize::from(abs_row != start.row);
+        if output
+            .len()
+            .checked_add(separator)?
+            .checked_add(line.len())?
+            > max_bytes
+        {
+            return None;
+        }
+        if separator != 0 {
+            output.push('\n');
+        }
+        output.push_str(line);
+    }
+    if output.is_empty() {
+        None
+    } else {
+        Some(output)
     }
 }
 
@@ -777,6 +838,22 @@ mod tests {
         s.on_pointer(BTN_LEFT, KIND_MOVE, (0, 2), Some(&snap), t0);
         assert_eq!(s.copy_text(&snap).as_deref(), Some("abc"));
         assert!(s.selection().is_some(), "copy must not clear the selection");
+    }
+
+    #[test]
+    fn bounded_copy_stops_before_exceeding_the_byte_budget() {
+        let snap = row_snap(&["hello"], 5);
+        let mut selection = PaneSelectionState::default();
+        let now = Instant::now();
+        selection.on_pointer(BTN_LEFT, KIND_PRESS, (0, 0), Some(&snap), now);
+        selection.on_pointer(BTN_LEFT, KIND_MOVE, (0, 4), Some(&snap), now);
+
+        assert_eq!(
+            selection.copy_text_bounded(&snap, 5).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(selection.copy_text_bounded(&snap, 4), None);
+        assert!(selection.selection().is_some());
     }
 
     #[test]

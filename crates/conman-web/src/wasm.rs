@@ -252,6 +252,23 @@ extern "C" {
 
 struct BrowserClipboardAdapter {
     application: Rc<BrowserApplication>,
+    observer: Rc<RefCell<Option<Rc<dyn cm_ui::BrowserClipboardUiObserver>>>>,
+}
+
+impl BrowserClipboardAdapter {
+    fn report_text_copy(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+        status: cm_ui::BrowserClipboardStatus,
+    ) {
+        if let Some(observer) = self.observer.borrow().clone() {
+            observer.changed(cm_ui::BrowserClipboardUiState {
+                key,
+                copy_available: false,
+                status: Some(status),
+            });
+        }
+    }
 }
 
 impl cm_ui::BrowserClipboardGesturePort for BrowserClipboardAdapter {
@@ -280,11 +297,42 @@ impl cm_ui::BrowserClipboardGesturePort for BrowserClipboardAdapter {
         clipboard_write_text(&text, &callback);
     }
 
+    fn copy_text_from_user_activation(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+        text: cm_core::Secret,
+    ) {
+        let Ok(text) = std::str::from_utf8(text.expose()) else {
+            self.report_text_copy(key, cm_ui::BrowserClipboardStatus::OperationFailed);
+            return;
+        };
+        let observer = self.observer.clone();
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move |status: u32| {
+            let Some(observer) = observer.borrow().clone() else {
+                return;
+            };
+            observer.changed(cm_ui::BrowserClipboardUiState {
+                key,
+                copy_available: false,
+                status: Some(match status {
+                    0 => cm_ui::BrowserClipboardStatus::CopySucceeded,
+                    1 => cm_ui::BrowserClipboardStatus::PermissionDenied,
+                    2 => cm_ui::BrowserClipboardStatus::Unavailable,
+                    _ => cm_ui::BrowserClipboardStatus::OperationFailed,
+                }),
+            });
+        });
+        // The browser write starts while the Slint user activation is live;
+        // `text` remains owned by the zeroizing Secret for this call only.
+        clipboard_write_text(text, &callback);
+    }
+
     fn revoke(&self, key: cm_ui::BrowserClipboardSessionKey) {
         self.application.revoke_clipboard(key);
     }
 
     fn set_observer(&self, observer: Rc<dyn cm_ui::BrowserClipboardUiObserver>) {
+        *self.observer.borrow_mut() = Some(observer.clone());
         self.application.set_clipboard_observer(observer);
     }
 }
@@ -1032,6 +1080,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 let clipboard_adapter: Rc<dyn cm_ui::BrowserClipboardGesturePort> =
                     Rc::new(BrowserClipboardAdapter {
                         application: app.clone(),
+                        observer: Rc::new(RefCell::new(None)),
                     });
                 let import_export_adapter: Rc<dyn cm_ui::BrowserImportExportPort> =
                     Rc::new(BrowserImportExportAdapter {
