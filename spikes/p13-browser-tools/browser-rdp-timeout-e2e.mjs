@@ -19,7 +19,54 @@ const ACK_DEADLINE_MS = 5000;
 const MAX_STDIN_BYTES = 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const U64_MAX = 18_446_744_073_709_551_615n;
+const MAX_BROWSER_DIAGNOSTIC_COUNT = 1_000_000;
+const LOG_ERROR_LABELS = [
+  'javascript', 'console_api', 'network_api', 'network_favicon', 'network_same_origin_other',
+  'network_external', 'network_missing_url', 'storage', 'appcache', 'rendering', 'security',
+  'deprecation', 'worker', 'violation', 'intervention', 'recommendation', 'other', 'unknown_source',
+];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function logErrorLabel(entry, expectedOrigin) {
+  const source = entry?.source;
+  if (source === 'network') {
+    if (typeof entry.url !== 'string' || entry.url.length > 4096) return 'network_missing_url';
+    let url;
+    try { url = new URL(entry.url); } catch { return 'network_missing_url'; }
+    if (url.origin !== expectedOrigin) return 'network_external';
+    if (url.pathname === '/api/v1/ws') return 'network_api';
+    if (url.pathname === '/favicon.ico') return 'network_favicon';
+    return 'network_same_origin_other';
+  }
+  const mapped = {
+    javascript: 'javascript', 'console-api': 'console_api', storage: 'storage', appcache: 'appcache',
+    rendering: 'rendering', security: 'security', deprecation: 'deprecation', worker: 'worker',
+    violation: 'violation', intervention: 'intervention', recommendation: 'recommendation', other: 'other',
+  }[source];
+  return mapped ?? 'unknown_source';
+}
+
+export function createBrowserDiagnostics(expectedOrigin) {
+  if (typeof expectedOrigin !== 'string') throw new Error('expected browser origin is required');
+  const logErrorCounts = Object.fromEntries(LOG_ERROR_LABELS.map((label) => [label, 0]));
+  const increment = (value) => Math.min(MAX_BROWSER_DIAGNOSTIC_COUNT, value + 1);
+  let runtimeExceptions = 0, logErrors = 0;
+  return {
+    onRuntimeException() { runtimeExceptions = increment(runtimeExceptions); },
+    onLogEntryAdded({ entry } = {}) {
+      if (entry?.level !== 'error') return;
+      logErrors = increment(logErrors);
+      const label = logErrorLabel(entry, expectedOrigin);
+      logErrorCounts[label] = increment(logErrorCounts[label]);
+    },
+    get runtimeExceptions() { return runtimeExceptions; },
+    get logErrors() { return logErrors; },
+    get hasErrors() { return runtimeExceptions > 0 || logErrors > 0; },
+    snapshot() {
+      return { runtimeExceptions, logErrors, logErrorCounts: { ...logErrorCounts } };
+    },
+  };
+}
 
 export function parseArgs(argv) {
   const allowed = new Set(['--base-url', '--tls-cert', '--out-dir', '--actions-file', '--rdp-connection-id',
@@ -383,13 +430,12 @@ async function main() {
   let wire = observeWire(); wire.profileName = config.sshProfileName;
   let target = null, tracker = null, inputGate = null, campaignStarted = false, faultError = null;
   const targets = new Map(), armTasks = new Set();
-  const diagnostics = { runtimeExceptions: 0, logErrors: 0 };
-  const inc = (name) => { diagnostics[name] = Math.min(1_000_000, diagnostics[name] + 1); };
-  const evidence = { result: 'RUNNING', evidenceClass: 'FAULT_INJECTION', faultInjection: { type: 'three-exact-rdp-ack-drops', deadlineMs: ACK_DEADLINE_MS, droppedAckCount: 0, attempts: [] }, checks: {}, browserDiagnostics: diagnostics, nativeRetirementEvidence: 'coordinator review required; this driver does not claim actor retirement', startedAt: new Date().toISOString() };
+  const diagnostics = createBrowserDiagnostics(config.base.origin);
+  const evidence = { result: 'RUNNING', evidenceClass: 'FAULT_INJECTION', faultInjection: { type: 'three-exact-rdp-ack-drops', deadlineMs: ACK_DEADLINE_MS, droppedAckCount: 0, attempts: [] }, checks: {}, browserDiagnostics: diagnostics.snapshot(), nativeRetirementEvidence: 'coordinator review required; this driver does not claim actor retirement', startedAt: new Date().toISOString() };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profileDir}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
   if (config.tlsCert) browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname.replace(/^\[|\]$/g, ''))}`);
   const health = () => {
-    if (transportError || faultError || inputGate?.error || diagnostics.runtimeExceptions || diagnostics.logErrors) throw new Error(transportError ?? faultError ?? inputGate?.error ?? 'browser runtime or console error occurred');
+    if (transportError || faultError || inputGate?.error || diagnostics.hasErrors) throw new Error(transportError ?? faultError ?? inputGate?.error ?? 'browser runtime or console error occurred');
     wire.assertHealthy(); rdp.assertHealthy();
     if (wire.targetSessionKey) {
       const live = wire.sessionLiveness(wire.targetSessionKey);
@@ -412,8 +458,8 @@ async function main() {
     ws = new WebSocket(targetInfo.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
     cdp = new Cdp(ws);
-    cdp.on('Runtime.exceptionThrown', () => inc('runtimeExceptions'));
-    cdp.on('Log.entryAdded', ({ entry }) => { if (entry?.level === 'error') inc('logErrors'); });
+    cdp.on('Runtime.exceptionThrown', diagnostics.onRuntimeException);
+    cdp.on('Log.entryAdded', diagnostics.onLogEntryAdded);
     const origin = webSocketOrigin(config.base);
     cdp.on('Network.webSocketCreated', (event) => {
       let url; try { url = new URL(event.url); } catch { return; }
@@ -568,7 +614,7 @@ async function main() {
     const finalState = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
     validateTimeoutProof({ drops: finalState.drops, frameIds: [...tracker.frames.keys()], failure: tracker.failure,
       elapsedMs: tracker.failure.at - finalState.drops[0]?.at });
-    evidence.browserDiagnostics = { ...diagnostics };
+    evidence.browserDiagnostics = diagnostics.snapshot();
     evidence.rdp = rdp.evidence();
     evidence.ssh = { counts: wire.counts, lifecycle: wire.lifecycleEvidence() };
     const sshLiveness = wire.sessionLiveness(wire.targetSessionKey);
@@ -581,7 +627,7 @@ async function main() {
     evidence.ssh.observedProfileHost = wire.profileHost;
     evidence.result = 'RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_REVIEW';
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240); evidence.browserDiagnostics = { ...diagnostics };
+    evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240); evidence.browserDiagnostics = diagnostics.snapshot();
     try { if (cdp) evidence.failureScreenshot = await captureBoundedScreenshot(cdp, outDir, 'failure.png'); } catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     evidence.rdp = rdp.evidence(); evidence.ssh = { counts: wire.counts, lifecycle: wire.lifecycleEvidence() };
     process.exitCode = 1;

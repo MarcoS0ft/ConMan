@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import {
-  ackDropBootstrapSource, actionsFrom, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
+  ackDropBootstrapSource, actionsFrom, createBrowserDiagnostics, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
   parseArgs, readPassword, splitMarkerCommand, validateTimeoutProof,
 } from './browser-rdp-timeout-e2e.mjs';
 
@@ -217,4 +217,28 @@ test('password stdin is bounded, single-line, and rejects EOF or trailing bytes'
   await assert.rejects(splitTrailingRead, /trailing bytes/);
   const eof = new PassThrough(); eof.end('secret');
   await assert.rejects(readPassword(eof), /ended before a newline/);
+});
+
+test('browser diagnostic callbacks label network and runtime errors without retaining raw log data', () => {
+  const diagnostics = createBrowserDiagnostics('https://localhost:8443');
+  diagnostics.onRuntimeException({ exceptionDetails: { text: 'private runtime text' } });
+  diagnostics.onLogEntryAdded({ entry: { level: 'warning', source: 'network', url: 'https://localhost:8443/favicon.ico' } });
+  diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'network', url: 'https://localhost:8443/favicon.ico?token=PRIVATE_QUERY', text: 'PRIVATE_TEXT' } });
+  diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'network', url: 'https://localhost:8443/api/v1/ws?token=PRIVATE_QUERY', text: 'PRIVATE_TEXT' } });
+  diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'javascript', url: 'https://localhost:8443/app.js', text: 'PRIVATE_TEXT' } });
+
+  const evidence = diagnostics.snapshot();
+  assert.equal(diagnostics.hasErrors, true, 'all browser errors remain fail-closed');
+  assert.equal(evidence.runtimeExceptions, 1);
+  assert.equal(evidence.logErrors, 3);
+  assert.equal(evidence.logErrorCounts.network_favicon, 1);
+  assert.equal(evidence.logErrorCounts.network_api, 1);
+  assert.equal(evidence.logErrorCounts.javascript, 1);
+  assert.equal(evidence.logErrorCounts.network_external, 0);
+  assert.equal(JSON.stringify(evidence).includes('PRIVATE'), false);
+  assert.deepEqual(Object.keys(evidence.logErrorCounts).sort(), [
+    'appcache', 'console_api', 'deprecation', 'intervention', 'javascript', 'network_api',
+    'network_external', 'network_favicon', 'network_missing_url', 'network_same_origin_other',
+    'other', 'recommendation', 'rendering', 'security', 'storage', 'unknown_source', 'violation', 'worker',
+  ].sort());
 });
