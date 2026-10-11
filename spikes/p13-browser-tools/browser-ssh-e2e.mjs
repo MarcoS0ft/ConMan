@@ -983,13 +983,14 @@ export function asciiKeyboardStroke(char) {
   return { key: char, code: keys[0], text: char, unmodifiedText: keys[2], modifiers: keys[3], windowsVirtualKeyCode: keys[1] };
 }
 
-export async function dispatchTrustedAscii(cdp, value) {
+export async function dispatchTrustedAscii(cdp, value, paceMs = 35) {
+  if (!Number.isInteger(paceMs) || paceMs < 0 || paceMs > 1000) throw new Error('Trusted ASCII pace must be an integer from 0 to 1000 ms');
   for (const char of value) {
     const key = asciiKeyboardStroke(char);
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, code: key.code, modifiers: key.modifiers, windowsVirtualKeyCode: key.windowsVirtualKeyCode });
     // Let the WASM-backed UI consume input before queueing the next character.
-    await delay(35);
+    if (paceMs > 0) await delay(paceMs);
   }
 }
 

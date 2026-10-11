@@ -643,8 +643,10 @@ while requiring trusted SSH marker input, rendered output and its presentation
 ACK on the same gateway socket. The bounded transport wrapper copies binary
 records and adjusts their global record sequence while the ACK is held; it
 preserves payloads and fails closed on invalid or discontinuous records.
-The SSH command prints two marker fragments through trusted ASCII key events,
-so the complete marker is absent from command input. Its exact output row must
+The SSH command prints two marker fragments through trusted ASCII key events
+paced at 70 ms per character, so the complete marker is absent from command
+input. The marker must contain 8–16 uppercase letters, digits, `_` or `-`, start
+with a letter, and fit the bounded input budget. Invalid markers fail before setup. Its exact output row must
 be acknowledged after Enter submission begins and while the RDP ACK remains held.
 A page capture listener correlates accepted input and the exact frame notification
 before application handlers can send its ACK; the driver independently validates
@@ -677,7 +679,8 @@ RDP profile and a separate saved SSH profile whose configured host is loopback.
 It drops three exact RDP frame ACKs across the existing five-second deadlines,
 requires the exact session's `SessionFailed(timeout)` notification, then proves
 fresh SSH output and its transfer ACK before closing both exact sessions. The
-marker command splits its output across arguments so echoed input cannot satisfy
+marker command uses trusted ASCII input paced at 70 ms per character and splits
+its output across arguments so echoed input cannot satisfy
 the output check. A page capture listener correlates the designated accepted key
 and arms each exact frame before application handlers can send its ACK; the
 driver independently validates completed frames and retry timing. Unrelated

@@ -6,7 +6,7 @@ import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, splitMarkerCommand, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, projectFaultSnapshot, splitMarkerCommand, stopProcess } from './browser-stream-fairness-e2e.mjs';
 import { dispatchTrustedAscii, observeWire } from './browser-ssh-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
@@ -47,6 +47,13 @@ test('browser cleanup escalates to SIGKILL and waits for the child to exit', asy
 test('CLI requires only fields consumed by the fairness driver', () => {
   assert.throws(() => parseArgs(['--credential-id', '17']), /Invalid argument --credential-id/);
   assert.throws(() => parseArgs(['--rdp-profile-name', 'RDP']), /Invalid argument --rdp-profile-name/);
+});
+
+test('CLI validates the exact bounded split-marker contract before setup', () => {
+  const argsFor = (marker) => ['--base-url', 'http://127.0.0.1:8080/', '--out-dir', '/tmp/fairness-out', '--actions-file', '/tmp/fairness-actions.json', '--rdp-connection-id', '10', '--ssh-connection-id', '20', '--ssh-profile-name', 'SSH Fixture', '--marker', marker];
+  assert.equal(parseArgs(argsFor('P13_FAIRNESS63')).marker, 'P13_FAIRNESS63');
+  assert.throws(() => parseArgs(argsFor('1P13FAIRNESS')), /--marker must be 8\.\.16 .*start with a letter/);
+  assert.throws(() => parseArgs(argsFor('P13_TOO_LONG_MARKER_VALUE')), /--marker must be 8\.\.16 .*bounded trusted-input budget/);
 });
 
 test('failure diagnostics retain only the current action index, last named condition, and RDP record count', () => {
@@ -573,6 +580,15 @@ test('fault timing is capped at three seconds and exact ACK recognition excludes
   assert.equal(exactRdpAck(Buffer.alloc(60), TRANSFER), false);
 });
 
+test('failure fault snapshot retains bounded counters and validated transfer identity only', () => {
+  const projected = projectFaultSnapshot({ holdCount: 1, releaseCount: 0, forwardedBinaryDuringHold: 31, sshAcksDuringHold: 31, startedAt: 1000, releasedAt: null, originalAckSequence: 20, releaseWireSequence: null, candidate: { transferId: TRANSFER, raw: 'must not be copied' }, error: 'no raw message' }, {
+    transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null,
+  });
+  assert.deepEqual(projected, { holdCount: 1, releaseCount: 0, forwardedBinaryDuringHold: 31, sshAcksDuringHold: 31, originalAckSequence: 20, releaseWireSequence: null, heldAt: new Date(1000).toISOString(), transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null });
+  assert.equal('candidate' in projected, false);
+  assert.equal('error' in projected, false);
+});
+
 test('frame fault binding requires the validated connected RDP session identity and observer acceptance', () => {
   const validatedFrame = { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null, faultEligible: true, validated: true };
   const session = { kind: 'rdp', sessionId: SESSION, generation: '7', connected: true };
@@ -628,19 +644,22 @@ test('split marker printf emits the exact marker through the shared trusted ASCI
   const { command, output } = splitMarkerCommand(marker);
   assert.equal(output, marker);
   assert.equal(command.includes(marker), false, 'typed command must not contain the contiguous marker');
-  assert.match(command, /^printf '%s%s\\n' '[A-Z0-9_-]+' '[A-Z0-9_-]+'$/);
+  assert.match(command, /^printf '%s\\n' [A-Z0-9_-]+''[A-Z0-9_-]+$/);
+  assert.ok(command.length * 70 < 2750, 'the slower trusted input pace fits inside the three-second hold');
   if (process.platform !== 'win32') {
     assert.equal(execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8' }), `${marker}\n`, 'printf must output precisely the marker followed by one newline');
   }
 
   const dispatched = [];
-  await dispatchTrustedAscii({ send: async (method, params) => dispatched.push({ method, params }) }, command);
+  await dispatchTrustedAscii({ send: async (method, params) => dispatched.push({ method, params }) }, command, 70);
   const typed = dispatched.filter((event) => event.method === 'Input.dispatchKeyEvent' && event.params.type === 'keyDown')
     .map((event) => event.params.text).join('');
   assert.equal(typed, command, 'the real trusted dispatcher must support every character in the split command');
   assert.ok(dispatched.some((event) => event.params.code === 'Minus' && event.params.text === '_'));
   assert.ok(dispatched.some((event) => event.params.code === 'Minus' && event.params.text === '-'));
   assert.throws(() => splitMarkerCommand('bad marker'), /trusted ASCII/);
+  assert.throws(() => splitMarkerCommand('_P13_MARKER'), /trusted ASCII/);
+  assert.throws(() => splitMarkerCommand('P13_TOO_LONG_MARKER_VALUE'), /trusted ASCII|input budget/);
 });
 
 test('SSH observer ignores an echoed command row and only ACKs a fresh exact marker output row', () => {

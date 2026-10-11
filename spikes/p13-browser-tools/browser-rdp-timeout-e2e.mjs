@@ -651,7 +651,7 @@ async function main() {
         const pageInput = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
         if (pageInput?.error || pageInput?.inputAccepted !== true || pageInput.pendingInputs !== 0) throw new Error('page capture did not observe the exact designated input acceptance');
       } else if (action.type === 'ssh-marker-command') {
-        await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command);
+        await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command, 70);
         await dispatchKey(cdp, 'ENTER');
       } else if (action.type === 'wait-for') {
         await waitFor(async () => { health(); return await waitConditions[action.condition](); }, action.timeoutMs, action.condition);

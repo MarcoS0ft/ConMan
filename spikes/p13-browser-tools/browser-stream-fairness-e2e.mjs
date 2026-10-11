@@ -16,6 +16,7 @@ import { click, evaluate, readGatewayPassword, waitFor } from './browser-rdp-e2e
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const HOLD_MS = 3000;
+const FAIRNESS_ASCII_PACE_MS = 70;
 const MAX_FAILURE_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_FAILURE_SCREENSHOT_DIMENSION = 4096;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -317,7 +318,8 @@ export function parseArgs(argv) {
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) throw new Error('--base-url must be a loopback HTTP(S) URL without credentials/query/fragment');
   if ((base.protocol === 'https:') !== values.has('--tls-cert')) throw new Error('HTTPS needs --tls-cert; HTTP must not use --tls-cert');
   const marker = values.get('--marker');
-  if (!/^[A-Z0-9_-]{8,48}$/.test(marker)) throw new Error('--marker must be 8..48 uppercase ASCII letters/digits/_/-');
+  try { splitMarkerCommand(marker); }
+  catch { throw new Error('--marker must be 8..16 uppercase ASCII letters/digits/_/-, start with a letter, and fit the bounded trusted-input budget'); }
   for (const name of ['--rdp-connection-id', '--ssh-connection-id']) {
     const id = values.get(name);
     if (!/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) throw new Error(`${name} must be a positive signed-64-bit decimal ID`);
@@ -379,10 +381,11 @@ export function actionsFrom(text) {
 }
 
 export function splitMarkerCommand(marker) {
-  if (typeof marker !== 'string' || !/^[A-Z0-9_-]{8,48}$/.test(marker)) throw new Error('marker is outside the fixed trusted ASCII contract');
+  if (typeof marker !== 'string' || !/^[A-Z][A-Z0-9_-]{7,15}$/.test(marker)) throw new Error('marker is outside the fixed trusted ASCII contract');
   const split = Math.floor(marker.length / 2);
   const first = marker.slice(0, split), second = marker.slice(split);
-  const command = `printf '%s%s\\n' '${first}' '${second}'`;
+  const command = `printf '%s\\n' ${first}''${second}`;
+  if (command.length * FAIRNESS_ASCII_PACE_MS > HOLD_MS - 750) throw new Error('split marker command exceeds the bounded ACK hold input budget');
   if (command.includes(marker)) throw new Error('split marker appeared literally in command input');
   return { command, output: marker };
 }
@@ -393,6 +396,27 @@ export function exactRdpAck(bytes, transferId) {
   if (!Buffer.isBuffer(bytes) || bytes.length !== 60 || bytes.toString('ascii', 0, 4) !== 'CMW2' || bytes[4] !== 9 || bytes[5] !== 4 || bytes.readUInt16LE(6) !== 60 || bytes.readUInt32LE(8) !== 0) return false;
   const expected = Buffer.from(transferId.replaceAll('-', ''), 'hex');
   return expected.length === 16 && bytes.subarray(32, 48).equals(expected);
+}
+
+export function projectFaultSnapshot(state, targetTransfer) {
+  if (!state || typeof state !== 'object') return {};
+  const snapshot = {};
+  for (const key of ['holdCount', 'releaseCount', 'forwardedBinaryDuringHold', 'sshAcksDuringHold']) {
+    if (Number.isSafeInteger(state[key]) && state[key] >= 0) snapshot[key] = state[key];
+  }
+  for (const key of ['originalAckSequence', 'releaseWireSequence']) {
+    if (state[key] === null || (Number.isSafeInteger(state[key]) && state[key] >= 0 && state[key] <= 0xffffffff)) snapshot[key] = state[key];
+  }
+  for (const [source, target] of [['startedAt', 'heldAt'], ['releasedAt', 'releasedAt']]) {
+    if (Number.isFinite(state[source]) && state[source] > 0) snapshot[target] = new Date(state[source]).toISOString();
+  }
+  if (targetTransfer && UUID_RE.test(targetTransfer.transferId ?? '') && UUID_RE.test(targetTransfer.sessionId ?? '')
+      && /^\d{1,20}$/.test(String(targetTransfer.generation)) && /^\d{1,20}$/.test(String(targetTransfer.frameEpoch))
+      && /^\d{1,20}$/.test(String(targetTransfer.frameSequence))
+      && (targetTransfer.baseSequence === null || /^\d{1,20}$/.test(String(targetTransfer.baseSequence)))) {
+    Object.assign(snapshot, { transferId: targetTransfer.transferId, sessionId: targetTransfer.sessionId, generation: targetTransfer.generation, frameEpoch: targetTransfer.frameEpoch, frameSequence: targetTransfer.frameSequence, baseSequence: targetTransfer.baseSequence });
+  }
+  return snapshot;
 }
 
 export function ackFaultBootstrapSource(delayMs = HOLD_MS) {
@@ -688,7 +712,7 @@ async function main() {
       else if (action.type === 'key') await key(cdp, action.key);
       else if (action.type === 'wait') await delay(action.ms);
       else if (action.type === 'ssh-marker-command') {
-        await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command);
+        await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command, FAIRNESS_ASCII_PACE_MS);
         markerCommandSubmittedAt = Date.now();
         evidence.faultInjection.sshMarkerCommandStartedAt = new Date(markerCommandSubmittedAt).toISOString();
         await key(cdp, 'ENTER');
@@ -717,6 +741,10 @@ async function main() {
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
     evidence.diagnostics = { ...progress.snapshot(rdp.counts.rdpRecords), pendingRdpInputReplies: rdp.pendingInputCount };
+    try {
+      const state = await evaluate(cdp, 'window.__conmanAckFault?.snapshot?.()');
+      evidence.faultInjection = { ...evidence.faultInjection, ...projectFaultSnapshot(state, targetTransfer) };
+    } catch {}
     try { evidence.failureScreenshot = await captureFailureScreenshot(cdp, config.outDir); }
     catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     try { if (cdp) { const state = await evaluate(cdp, 'window.__conmanAckFault?.flush?.()'); evidence.cleanupAckFlushed = state === true; } } catch { evidence.cleanupAckFlushed = false; }
