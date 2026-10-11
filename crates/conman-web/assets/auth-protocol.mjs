@@ -7,6 +7,7 @@ const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/;
 const CAPABILITIES = new Set([
   "ssh", "telnet", "rdp", "gateway_terminal", "saved_credentials", "import", "export",
   "text_clipboard", "search", "control_transfer", "secret_store", "rdp_resize",
+  "quick_connect_password",
 ]);
 const SESSION_KINDS = new Set(["rdp", "ssh", "telnet", "gateway_terminal"]);
 const FAILURE_KINDS = new Set([

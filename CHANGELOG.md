@@ -73,6 +73,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Accept the gateway's Quick Connect password capability during browser sign-in
+  so the authenticated workspace can load.
+
 - Keep RDP clipboard staging available when concurrent sessions remove the same
   inspected stale temporary directory during startup.
 

@@ -146,6 +146,20 @@ test("authenticated bootstrap accepts RDP resize capability and exact readiness 
   }, manifest));
 });
 
+test("authenticated bootstrap accepts the frozen quick-connect password capability and rejects unknown capabilities", () => {
+  const quickConnectBootstrap = {
+    ...bootstrap,
+    capabilities: ["quick_connect_password"],
+  };
+  assert.equal(
+    validateAuthenticated({ bootstrap: quickConnectBootstrap }, manifest),
+    quickConnectBootstrap,
+  );
+  assert.throws(() => validateAuthenticated({
+    bootstrap: { ...bootstrap, capabilities: ["quick_connect_password", "unknown_capability"] },
+  }, manifest));
+});
+
 test("secure socket URL stays same-origin and ticket is carried only in the first message", () => {
   const socket = secureSocketUrl("https://conman.example/path");
   assert.equal(socket.href, "wss://conman.example/api/v1/ws");
