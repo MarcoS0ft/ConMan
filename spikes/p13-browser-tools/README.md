@@ -928,5 +928,14 @@ refresh the workspace and replace, clear, or delete the affected credentials;
 unresolved references remain unavailable to sessions. On restart the gateway
 retains those guards rather than guessing whether the import committed.
 
-Component tests and native/WebAssembly compilation pass. Live Chromium
-import/export qualification remains pending; browser compatibility is deferred.
+Component tests and native/WebAssembly compilation pass. Chromium qualification
+passed secret-bearing preview/cancel, secret-free commit with an authoritative
+workspace refresh, and export/download on the package built from `d6e8ba9`.
+The downloaded compact ConMan JSON contained one connection and group, zero
+credentials, and no secrets. Two final browser staging reads returned zero use,
+with a 16,777,220-byte peak below the 128 MiB cap. Owned browser/gateway/TLS
+processes, temporary input/download files, and loopback listeners were cleaned
+up. The extra page-unload observation was unavailable; no native destination
+session was opened, so the native gateway retirement ledger was unavailable.
+Live secret-bearing commit, OS credential-store persistence/recovery, calibrated
+performance, and browser compatibility remain separate pending gates.

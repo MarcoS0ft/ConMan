@@ -47,7 +47,9 @@ preview and an explicit commit, followed by a refreshed workspace, plus
 secret-free JSON export through an explicit download action. Secret-bearing imports require durable gateway recovery state
 and an available credential store. Uncertain commits are queried rather than
 retried; unresolved secrets remain guarded until explicitly replaced, cleared,
-or deleted. Live Chromium import/export qualification is pending.
+or deleted. Chromium qualification passed secret-bearing preview/cancellation,
+secret-free commit with workspace refresh, and export/download. Secret-bearing
+commit, credential-store persistence, and recovery remain unverified live.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.
 

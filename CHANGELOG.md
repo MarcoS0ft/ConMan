@@ -22,8 +22,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Browser ConMan JSON import with a bounded preview and explicit commit, plus
   secret-free JSON export and download. Secret-bearing imports use durable
   gateway recovery records, with exact-reference guards and explicit recovery.
-  Lost commit replies can be queried without retrying the mutation. Live
-  Chromium import/export qualification remains pending.
+  Lost commit replies can be queried without retrying the mutation. Chromium
+  qualification passed preview/cancel, secret-free import with workspace
+  refresh, and export/download; live secret-bearing commit and recovery remain
+  pending.
 - Independent browser session tabs, with background frame updates, per-session
   authentication prompts, and exact session routing for input and closure.
 - Read-only browser staging usage and peak counters, plus gateway summaries
