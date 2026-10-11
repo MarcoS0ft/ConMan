@@ -14,9 +14,9 @@ use std::{
 };
 
 use cm_app_service::{
-    BackendInitError, NativeApplicationService, NativeBackendEvent, NativeCommandBackend,
-    NativeSessionAllocation, ShutdownProgress, WorkspaceBackendDependencies,
-    prepare_credential_access_guard, prepare_workspace_backend,
+    BackendCommandCompletion, BackendCommandExecution, BackendInitError, NativeApplicationService,
+    NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation, ShutdownProgress,
+    WorkspaceBackendDependencies, prepare_credential_access_guard, prepare_workspace_backend,
 };
 use cm_core::application::{
     AppCommand, AppError, AppResult, ApplicationDeliveryEvent, ApplicationDeliverySource,
@@ -60,6 +60,21 @@ impl NativeCommandBackend for BoxedBackend {
         context: cm_app_service::OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError> {
         self.0.execute(request_id, session, command, context)
+    }
+
+    fn execute_with_completion(
+        &mut self,
+        request_id: RequestId,
+        session: Option<NativeSessionAllocation>,
+        command: AppCommand,
+        context: cm_app_service::OpenSessionExecutionContext,
+    ) -> BackendCommandExecution {
+        self.0
+            .execute_with_completion(request_id, session, command, context)
+    }
+
+    fn try_recv_command_completion(&mut self) -> Option<BackendCommandCompletion> {
+        self.0.try_recv_command_completion()
     }
 
     fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
@@ -797,7 +812,7 @@ mod backend_adapter_tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use cm_app_service::NativeBackendEvent;
+    use cm_app_service::{BackendCommandCompletion, BackendCommandExecution, NativeBackendEvent};
     use cm_core::TerminalSize;
     use cm_core::application::{
         AppCommand, AppNotification, ApplicationFailureKind, ApplicationMailbox, CriticalOverflow,
@@ -805,6 +820,86 @@ mod backend_adapter_tests {
     };
 
     use super::{BoxedBackend, NativeCommandBackend, NativeSessionAllocation};
+
+    struct AsyncCompletionBackend {
+        completion: Option<BackendCommandCompletion>,
+    }
+
+    impl NativeCommandBackend for AsyncCompletionBackend {
+        fn execute(
+            &mut self,
+            _request_id: cm_core::application::RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+            _context: cm_app_service::OpenSessionExecutionContext,
+        ) -> Result<cm_core::application::AppResult, cm_core::application::AppError> {
+            panic!("asynchronous commands must use execute_with_completion")
+        }
+
+        fn execute_with_completion(
+            &mut self,
+            _request_id: cm_core::application::RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+            _context: cm_app_service::OpenSessionExecutionContext,
+        ) -> BackendCommandExecution {
+            BackendCommandExecution::Pending
+        }
+
+        fn try_recv_command_completion(&mut self) -> Option<BackendCommandCompletion> {
+            self.completion.take()
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
+        }
+
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+            None
+        }
+
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
+
+        fn fail_closed_notification_overflow(&mut self) {}
+    }
+
+    #[test]
+    fn boxed_backend_forwards_async_execution_and_completion() {
+        let mut mailbox = ApplicationMailbox::default();
+        let request_id = mailbox
+            .accept(AppCommand::Bootstrap)
+            .expect("valid bootstrap command");
+        let mut backend = BoxedBackend(Box::new(AsyncCompletionBackend {
+            completion: Some(BackendCommandCompletion {
+                request_id: request_id.clone(),
+                result: Ok(cm_core::application::AppResult::ViewportSet),
+            }),
+        }));
+
+        assert!(matches!(
+            backend.execute_with_completion(
+                request_id.clone(),
+                None,
+                AppCommand::Bootstrap,
+                cm_app_service::OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let completion = backend
+            .try_recv_command_completion()
+            .expect("boxed backend forwards async completion");
+        assert_eq!(completion.request_id, request_id);
+        assert!(matches!(
+            completion.result,
+            Ok(cm_core::application::AppResult::ViewportSet)
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+    }
 
     struct NotificationBackend {
         notification: Option<AppNotification>,
