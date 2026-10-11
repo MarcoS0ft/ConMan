@@ -11,12 +11,26 @@ use super::{
 };
 use crate::AppWindow;
 
-struct Observer {
-    ui: slint::Weak<AppWindow>,
+pub(super) struct Observer {
+    pub(super) ui: slint::Weak<AppWindow>,
+    pub(super) state: SharedUiState,
 }
 
 impl BrowserImportExportUiObserver for Observer {
     fn changed(&self, state: BrowserImportExportUiState) {
+        if let BrowserImportExportUiState::ImportCommitted {
+            filename,
+            new_revision,
+            ..
+        } = &state
+        {
+            let key = (filename.clone(), *new_revision);
+            let mut ui_state = self.state.borrow_mut();
+            if ui_state.browser_import_refresh_last.as_ref() != Some(&key) {
+                ui_state.browser_import_refresh_pending = Some(key.clone());
+                ui_state.browser_import_refresh_last = Some(key);
+            }
+        }
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -30,7 +44,10 @@ pub(super) fn initialize(
     port: Option<&Rc<dyn BrowserImportExportPort>>,
 ) {
     if let Some(port) = port {
-        port.set_observer(Rc::new(Observer { ui: ui.as_weak() }));
+        port.set_observer(Rc::new(Observer {
+            ui: ui.as_weak(),
+            state: state.clone(),
+        }));
         let import_port = port.clone();
         ui.on_browser_import_requested(move || {
             import_port.begin_import_from_user_activation();

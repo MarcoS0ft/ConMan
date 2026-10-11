@@ -118,6 +118,10 @@ pub(crate) struct UiState {
     // writes, so this request-keyed set remains bounded by that same cap.
     pub committed_editors: HashMap<RequestId, super::CommittedEditor>,
     pub refresh_required: bool,
+    /// A successful browser import requests one authoritative workspace refresh.
+    /// The last key suppresses duplicate presentation of the same commit.
+    pub browser_import_refresh_pending: Option<(String, u64)>,
+    pub browser_import_refresh_last: Option<(String, u64)>,
     pub next_editor_instance: u64,
     pub profile_editor: Option<EditorState>,
     pub group_editor: Option<EditorState>,
@@ -163,6 +167,8 @@ impl UiState {
             pending: HashMap::new(),
             committed_editors: HashMap::new(),
             refresh_required: false,
+            browser_import_refresh_pending: None,
+            browser_import_refresh_last: None,
             next_editor_instance: 0,
             profile_editor: None,
             group_editor: None,

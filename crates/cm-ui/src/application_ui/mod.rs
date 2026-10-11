@@ -450,6 +450,7 @@ impl ApplicationUiController {
             self.preferences_observer.as_deref(),
         );
         if let Some(ui) = self._ui.upgrade() {
+            events::consume_browser_import_refresh(&ui, &self.state);
             browser_clipboard::refresh(&ui, &self.state);
             import_export::refresh_support(&ui, &self.state);
         }

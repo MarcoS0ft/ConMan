@@ -57,6 +57,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Refresh the browser workspace after a confirmed import so newly imported
+  connections and groups appear without reloading the application.
 - Defer initial RDP resize requests until the first desktop bitmap, retaining
   the latest requested size while the remote desktop starts rendering.
 - Keep the browser connection alive when closing an RDP session with an

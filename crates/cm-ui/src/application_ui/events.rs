@@ -882,6 +882,19 @@ pub(super) fn submit_refresh(ui: &crate::AppWindow, shared: &super::state::Share
     }
 }
 
+/// Consume a browser-import completion after event draining, outside any
+/// BrowserApplication callback borrow, and reconcile through the normal path.
+pub(super) fn consume_browser_import_refresh(
+    ui: &crate::AppWindow,
+    shared: &super::state::SharedUiState,
+) {
+    let pending = shared.borrow_mut().browser_import_refresh_pending.take();
+    if pending.is_some() {
+        require_refresh(ui, shared);
+        submit_refresh(ui, shared);
+    }
+}
+
 fn handle_notification(
     ui: &crate::AppWindow,
     shared: &super::SharedUiState,
@@ -991,7 +1004,7 @@ mod tests {
     use crate::{
         ToastEntry,
         application_ui::{
-            PendingUiAction,
+            BrowserImportExportUiObserver, PendingUiAction,
             state::{EditorKind, UiState},
         },
     };
@@ -1054,6 +1067,94 @@ mod tests {
         shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
         ui.set_workspace_writable(true);
         (ui, app, shared)
+    }
+
+    #[test]
+    fn browser_import_commit_queues_one_deferred_authoritative_refresh() {
+        let (ui, app, shared) = setup();
+        let observer = super::super::import_export::Observer {
+            ui: ui.as_weak(),
+            state: shared.clone(),
+        };
+        let committed = super::super::BrowserImportExportUiState::ImportCommitted {
+            filename: "workspace.json".into(),
+            preview: cm_core::application::ImportPreviewDto {
+                preview_id: cm_core::application::PreviewId(1),
+                revision: 7,
+                format: cm_core::application::ImportFormat::ConManJson,
+                profile_counts: cm_core::application::ImportCounts {
+                    connections: 1,
+                    groups: 0,
+                    credentials: 0,
+                    credential_folders: 0,
+                },
+                warnings: vec![],
+                contains_secrets: false,
+            },
+            secrets_imported: 0,
+            new_revision: 8,
+        };
+
+        // The observer only queues UI state; it does not submit while the
+        // BrowserApplication may still be notifying under its shared borrow.
+        observer.changed(committed.clone());
+        observer.changed(committed);
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+        assert!(shared.borrow().browser_import_refresh_pending.is_some());
+
+        consume_browser_import_refresh(&ui, &shared);
+        assert!(shared.borrow().browser_import_refresh_pending.is_none());
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+        let (refresh, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+
+        // The authoritative response, not the import completion metadata,
+        // updates the UI's visible workspace revision and model.
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(WorkspaceDto {
+                revision: WorkspaceRevision(8),
+                connections: vec![crate::tree::new_local_connection("Imported", None, 0)],
+                groups: vec![],
+                credentials: vec![],
+                credential_folders: vec![],
+            })),
+        );
+        assert_eq!(shared.borrow().revision, Some(WorkspaceRevision(8)));
+        assert_eq!(
+            shared.borrow().workspace.as_ref().unwrap().revision,
+            WorkspaceRevision(8)
+        );
+        assert_eq!(
+            shared.borrow().workspace.as_ref().unwrap().connections[0].name,
+            "Imported"
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+
+        // Re-presenting the same commit cannot submit another refresh.
+        observer.changed(super::super::BrowserImportExportUiState::ImportCommitted {
+            filename: "workspace.json".into(),
+            preview: cm_core::application::ImportPreviewDto {
+                preview_id: cm_core::application::PreviewId(1),
+                revision: 7,
+                format: cm_core::application::ImportFormat::ConManJson,
+                profile_counts: cm_core::application::ImportCounts {
+                    connections: 1,
+                    groups: 0,
+                    credentials: 0,
+                    credential_folders: 0,
+                },
+                warnings: vec![],
+                contains_secrets: false,
+            },
+            secrets_imported: 0,
+            new_revision: 8,
+        });
+        consume_browser_import_refresh(&ui, &shared);
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
     }
 
     fn prefs() -> GatewayPreferences {

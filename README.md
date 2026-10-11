@@ -43,8 +43,8 @@ using origin clipboard permissions and paced fixture input. SSH-key credential e
 is not supported in the browser. Chromium qualification passed the saved
 password workflow, including an RDP connection using the created credential.
 The browser supports additive ConMan JSON imports up to 16 MiB, with a bounded
-preview and an explicit commit, plus secret-free JSON export through an explicit
-download action. Secret-bearing imports require durable gateway recovery state
+preview and an explicit commit, followed by a refreshed workspace, plus
+secret-free JSON export through an explicit download action. Secret-bearing imports require durable gateway recovery state
 and an available credential store. Uncertain commits are queried rather than
 retried; unresolved secrets remain guarded until explicitly replaced, cleared,
 or deleted. Live Chromium import/export qualification is pending.
