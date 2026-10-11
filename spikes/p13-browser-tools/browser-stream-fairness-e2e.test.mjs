@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, createRdpFairnessObserver, exactRdpAck, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, createRdpFairnessObserver, exactRdpAck, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const TRANSFER = '33333333-3333-4333-8333-333333333333';
@@ -40,6 +40,11 @@ test('browser cleanup escalates to SIGKILL and waits for the child to exit', asy
       await new Promise((resolve) => child.once('exit', resolve));
     }
   }
+});
+
+test('CLI requires only fields consumed by the fairness driver', () => {
+  assert.throws(() => parseArgs(['--credential-id', '17']), /Invalid argument --credential-id/);
+  assert.throws(() => parseArgs(['--rdp-profile-name', 'RDP']), /Invalid argument --rdp-profile-name/);
 });
 
 async function readFixture(name) {

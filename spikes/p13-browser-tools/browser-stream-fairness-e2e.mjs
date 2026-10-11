@@ -213,7 +213,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
 }
 
 export function parseArgs(argv) {
-  const allowed = new Set(['--base-url', '--tls-cert', '--out-dir', '--actions-file', '--rdp-connection-id', '--rdp-profile-name', '--ssh-connection-id', '--ssh-profile-name', '--credential-id', '--marker', '--browser']);
+  const allowed = new Set(['--base-url', '--tls-cert', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker', '--browser']);
   const values = new Map();
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i];
@@ -222,21 +222,20 @@ export function parseArgs(argv) {
     if (values.has(name)) throw new Error(`Duplicate argument ${name}`);
     values.set(name, argv[++i]);
   }
-  for (const name of ['--base-url', '--out-dir', '--actions-file', '--rdp-connection-id', '--rdp-profile-name', '--ssh-connection-id', '--ssh-profile-name', '--credential-id', '--marker']) if (!values.has(name)) throw new Error(`Missing ${name}`);
+  for (const name of ['--base-url', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker']) if (!values.has(name)) throw new Error(`Missing ${name}`);
   const base = new URL(values.get('--base-url'));
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) throw new Error('--base-url must be a loopback HTTP(S) URL without credentials/query/fragment');
   if ((base.protocol === 'https:') !== values.has('--tls-cert')) throw new Error('HTTPS needs --tls-cert; HTTP must not use --tls-cert');
   const marker = values.get('--marker');
   if (!/^[A-Z0-9_-]{8,48}$/.test(marker)) throw new Error('--marker must be 8..48 uppercase ASCII letters/digits/_/-');
-  for (const name of ['--rdp-connection-id', '--ssh-connection-id', '--credential-id']) {
+  for (const name of ['--rdp-connection-id', '--ssh-connection-id']) {
     const id = values.get(name);
     if (!/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) throw new Error(`${name} must be a positive signed-64-bit decimal ID`);
   }
   if (values.get('--rdp-connection-id') === values.get('--ssh-connection-id')) throw new Error('RDP and SSH must use distinct saved profiles');
-  for (const name of ['--rdp-profile-name', '--ssh-profile-name']) if (!/^[A-Za-z0-9 _.-]{1,64}$/.test(values.get(name))) throw new Error(`${name} must be a safe 1..64 character saved-profile name`);
-  if (values.get('--rdp-profile-name') === values.get('--ssh-profile-name')) throw new Error('RDP and SSH saved profile names must be distinct');
+  if (!/^[A-Za-z0-9 _.-]{1,64}$/.test(values.get('--ssh-profile-name'))) throw new Error('--ssh-profile-name must be a safe 1..64 character saved-profile name');
   base.pathname = '/';
-  return { base, outDir: path.resolve(values.get('--out-dir')), actionsFile: path.resolve(values.get('--actions-file')), rdpConnectionId: values.get('--rdp-connection-id'), rdpProfileName: values.get('--rdp-profile-name'), sshConnectionId: values.get('--ssh-connection-id'), sshProfileName: values.get('--ssh-profile-name'), credentialId: values.get('--credential-id'), marker, browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser', tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null };
+  return { base, outDir: path.resolve(values.get('--out-dir')), actionsFile: path.resolve(values.get('--actions-file')), rdpConnectionId: values.get('--rdp-connection-id'), sshConnectionId: values.get('--ssh-connection-id'), sshProfileName: values.get('--ssh-profile-name'), marker, browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser', tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null };
 }
 
 export function actionsFrom(text) {
@@ -351,7 +350,7 @@ export function prepareRdpFrameFault({ notification, session, observerError, acc
 }
 
 function help() {
-  return `Usage: node browser-stream-fairness-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --rdp-connection-id ID --rdp-profile-name NAME --ssh-connection-id ID --ssh-profile-name NAME --credential-id ID --marker MARKER [--browser PATH]\n\nReads only the gateway password from stdin. The private fixture must preseed both exact saved profiles plus the native-keyring credential. Actions use trusted browser input. The only fault is an opt-in, exact-transfer WIRE2 RDP ACK hold capped at 3000 ms; evidence is labeled FAULT_INJECTION and is not normal GUI acceptance.`;
+  return `Usage: node browser-stream-fairness-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --rdp-connection-id ID --ssh-connection-id ID --ssh-profile-name NAME --marker MARKER [--browser PATH]\n\nReads only the gateway password from stdin. The private fixture must preseed both exact saved profiles plus the native-keyring credential. Actions use trusted browser input. The only fault is an opt-in, exact-transfer WIRE2 RDP ACK hold capped at 3000 ms; evidence is labeled FAULT_INJECTION and is not normal GUI acceptance.`;
 }
 
 function certPin(cert, host) {
