@@ -2479,7 +2479,7 @@ impl BrowserApplication {
         local_session_id: SessionId,
         generation: u64,
         presented: &Arc<GridSnapshot>,
-    ) -> Result<(), WireAdapterError> {
+    ) -> Result<(), TerminalPresentationAckFailure> {
         let (transfer_id, wire_session_id, decoded_credit) = {
             let shared = self.shared.borrow();
             let Some((transfer_id, pending)) =
@@ -2501,16 +2501,21 @@ impl BrowserApplication {
                 || shared.last_surface_sequence.get(&pending.wire_session_id)
                     != Some(&(generation, pending.surface_sequence))
             {
-                return Err(WireAdapterError::StaleConnection);
+                return Err(TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::AuthorityCheck,
+                    WireAdapterError::StaleConnection,
+                ));
             }
+            let decoded_credit = pending.decoded_credit.as_ref().ok_or_else(|| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::DecodedCredit,
+                    WireAdapterError::InvalidTransfer,
+                )
+            })?;
             (
                 transfer_id.clone(),
                 pending.wire_session_id.clone(),
-                pending
-                    .decoded_credit
-                    .as_ref()
-                    .ok_or(WireAdapterError::InvalidTransfer)?
-                    .clone(),
+                decoded_credit.clone(),
             )
         };
         {
@@ -2546,42 +2551,78 @@ impl BrowserApplication {
                     now_ms,
                     |_, _| (),
                 )
-                .map_err(|_| WireAdapterError::InvalidTransfer)?;
+                .map_err(|_| {
+                    TerminalPresentationAckFailure::new(
+                        TerminalPresentationAckStage::InspectPermit,
+                        WireAdapterError::InvalidTransfer,
+                    )
+                })?;
         }
         let mut transfers = self.transfers.borrow_mut();
         let prepare_now_ms = self.transport.now_ms();
         let ack = transfers
             .prepare_ack(self.socket, transfer_id.clone(), prepare_now_ms)
-            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            .map_err(|_| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::PrepareAck,
+                    WireAdapterError::InvalidTransfer,
+                )
+            })?;
         if !self
             .transport
             .send_binary(transfers.outbound_record_bytes(&ack))
         {
-            return Err(WireAdapterError::InvalidTransfer);
+            return Err(TerminalPresentationAckFailure::new(
+                TerminalPresentationAckStage::SendAck,
+                WireAdapterError::InvalidTransfer,
+            ));
         }
         let sent_now_ms = self.transport.now_ms();
         transfers
             .outbound_record_sent(ack, sent_now_ms)
-            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            .map_err(|_| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::CommitAck,
+                    WireAdapterError::InvalidTransfer,
+                )
+            })?;
         let completed = transfers
             .acknowledge_received(self.socket, transfer_id.clone(), sent_now_ms)
-            .map_err(|_| WireAdapterError::InvalidTransfer)?;
+            .map_err(|_| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::ConsumerComplete,
+                    WireAdapterError::InvalidTransfer,
+                )
+            })?;
         let validated = transfers
             .validate_completed(completed, Some(&binding))
-            .map_err(|_| WireAdapterError::StaleConnection)?;
+            .map_err(|_| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::ValidateCompleted,
+                    WireAdapterError::StaleConnection,
+                )
+            })?;
         if validated.transfer_id() != &transfer_id
             || validated.kind() != TransferKindDto::TerminalSnapshot
             || validated.consumer() != TransferConsumer::TerminalSurface
             || validated.request_id().is_some()
         {
-            return Err(WireAdapterError::InvalidTransfer);
+            return Err(TerminalPresentationAckFailure::new(
+                TerminalPresentationAckStage::BindingCheck,
+                WireAdapterError::InvalidTransfer,
+            ));
         }
         drop(validated);
         let mut shared = self.shared.borrow_mut();
         let _pending = shared
             .terminal_surfaces
             .remove(&transfer_id)
-            .ok_or(WireAdapterError::UnknownTransfer)?;
+            .ok_or_else(|| {
+                TerminalPresentationAckFailure::new(
+                    TerminalPresentationAckStage::RemovePending,
+                    WireAdapterError::UnknownTransfer,
+                )
+            })?;
         Ok(())
     }
 
@@ -4215,10 +4256,16 @@ impl Application for BrowserApplication {
 
 impl cm_ui::TerminalPresentationObserver for BrowserApplication {
     fn presented(&self, session_id: SessionId, generation: u64, snapshot: &Arc<GridSnapshot>) {
-        if self
-            .acknowledge_presented_terminal_surface(session_id, generation, snapshot)
-            .is_err()
+        if let Err(failure) =
+            self.acknowledge_presented_terminal_surface(session_id, generation, snapshot)
         {
+            #[cfg(target_arch = "wasm32")]
+            {
+                browser_console_error(failure.stage.failure_message());
+                let _adapter_error = failure.adapter_error;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = failure;
             self.transport.close();
             self.close_terminal_transfers();
         }
@@ -4256,6 +4303,72 @@ pub(crate) enum WireAdapterError {
     UnsupportedNotification,
     UnsupportedWireError,
     MailboxFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TerminalPresentationAckStage {
+    AuthorityCheck = 1,
+    DecodedCredit = 2,
+    InspectPermit = 3,
+    PrepareAck = 4,
+    SendAck = 5,
+    CommitAck = 6,
+    ConsumerComplete = 7,
+    ValidateCompleted = 8,
+    BindingCheck = 9,
+    RemovePending = 10,
+}
+
+impl TerminalPresentationAckStage {
+    fn failure_message(self) -> &'static str {
+        match self {
+            Self::AuthorityCheck => {
+                "ConMan terminal presentation ACK failed at stage: authority-check"
+            }
+            Self::DecodedCredit => {
+                "ConMan terminal presentation ACK failed at stage: decoded-credit"
+            }
+            Self::InspectPermit => {
+                "ConMan terminal presentation ACK failed at stage: inspect-permit"
+            }
+            Self::PrepareAck => "ConMan terminal presentation ACK failed at stage: prepare-ack",
+            Self::SendAck => "ConMan terminal presentation ACK failed at stage: send-ack",
+            Self::CommitAck => "ConMan terminal presentation ACK failed at stage: commit-ack",
+            Self::ConsumerComplete => {
+                "ConMan terminal presentation ACK failed at stage: consumer-complete"
+            }
+            Self::ValidateCompleted => {
+                "ConMan terminal presentation ACK failed at stage: validate-completed"
+            }
+            Self::BindingCheck => "ConMan terminal presentation ACK failed at stage: binding-check",
+            Self::RemovePending => {
+                "ConMan terminal presentation ACK failed at stage: remove-pending"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalPresentationAckFailure {
+    stage: TerminalPresentationAckStage,
+    adapter_error: Option<WireAdapterError>,
+}
+
+impl TerminalPresentationAckFailure {
+    fn new(stage: TerminalPresentationAckStage, adapter_error: WireAdapterError) -> Self {
+        Self {
+            stage,
+            adapter_error: Some(adapter_error),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_namespace = console, js_name = error)]
+    fn browser_console_error(message: &str);
 }
 
 fn wire_command(
@@ -5155,7 +5268,7 @@ fn workspace_transfer_matches(
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::{HashMap, HashSet},
         rc::Rc,
         sync::Arc,
@@ -5183,8 +5296,9 @@ mod tests {
         CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, ClipboardAuthorityKey,
         ClipboardTextError, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
         PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
-        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState, TransferSocketId,
-        WireAdapterError, calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
+        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState,
+        TerminalPresentationAckStage, TransferSocketId, WireAdapterError,
+        calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
         clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
         secret_ref_id, validate_browser_clipboard_text, validate_rdp_frame_header, wire_command,
         workspace_transfer_matches,
@@ -6067,6 +6181,8 @@ mod tests {
     struct TestTransport {
         sent_binary: RefCell<Vec<Vec<u8>>>,
         sent_text: RefCell<Vec<Vec<u8>>>,
+        fail_binary: Cell<bool>,
+        close_calls: Cell<u32>,
     }
 
     impl BrowserTransport for TestTransport {
@@ -6078,8 +6194,14 @@ mod tests {
             true
         }
         fn send_binary(&self, bytes: &[u8]) -> bool {
+            if self.fail_binary.get() {
+                return false;
+            }
             self.sent_binary.borrow_mut().push(bytes.to_vec());
             true
+        }
+        fn close(&self) {
+            self.close_calls.set(self.close_calls.get() + 1);
         }
         fn random_uuid(&self) -> Option<CanonicalUuid> {
             Some(idempotency_id())
@@ -7164,23 +7286,29 @@ mod tests {
         TransferProgress::AckRequired
     }
 
-    #[test]
-    fn terminal_snapshot_holds_raw_and_decoded_credits_until_presented_ack() {
+    fn presentable_terminal_transfer() -> (
+        TestApplication,
+        CanonicalUuid,
+        CanonicalUuid,
+        Arc<cm_core::GridSnapshot>,
+        usize,
+        usize,
+        cm_core::GridSnapshot,
+    ) {
         let session = idempotency_id();
-        let epoch: CanonicalUuid =
-            serde_json::from_str("\"00000000-0000-4000-8000-000000000009\"").unwrap();
+        let epoch = idempotency_id();
         let transfer = idempotency_id();
         let fixture = test_application(session.clone(), epoch.clone());
-        assert_eq!(
-            fixture.app.receive_notification(terminal_surface_envelope(
+        fixture
+            .app
+            .receive_notification(terminal_surface_envelope(
                 session.clone(),
                 epoch.clone(),
                 transfer.clone(),
                 1,
                 4,
-            )),
-            Ok(())
-        );
+            ))
+            .unwrap();
         let source = cm_core::GridSnapshot {
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell {
@@ -7198,12 +7326,9 @@ mod tests {
             mouse_tracking: false,
         };
         let payload = crate::terminal_mapping::encode_grid_snapshot(&source).unwrap();
-        assert_eq!(
-            receive_terminal_bytes(&fixture, &epoch, &transfer, &payload, 0),
-            TransferProgress::AckRequired
-        );
-        let session_binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
-        let mut decode_reservation = fixture.app.reserve_terminal_decode().unwrap();
+        receive_terminal_bytes(&fixture, &epoch, &transfer, &payload, 0);
+        let binding = fixture.app.terminal_surface_binding(&transfer).unwrap();
+        let decode_reservation = fixture.app.reserve_terminal_decode().unwrap();
         let (snapshot, raw_capacity, decoded_capacity) = fixture
             .transfers
             .borrow()
@@ -7212,7 +7337,7 @@ mod tests {
                 &transfer,
                 &epoch,
                 3,
-                &session_binding,
+                &binding,
                 2,
                 |bytes, raw_capacity| {
                     let (snapshot, decoded_capacity) =
@@ -7221,6 +7346,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let mut decode_reservation = decode_reservation;
         decode_reservation
             .reconcile(decoded_capacity + PRESENTED_TERMINAL_OWNER_BYTES)
             .unwrap();
@@ -7230,6 +7356,75 @@ mod tests {
             .app
             .complete_terminal_surface(&transfer, snapshot.clone(), raw_capacity, decoded_credit)
             .unwrap();
+        (
+            fixture,
+            session,
+            transfer,
+            snapshot,
+            raw_capacity,
+            decoded_capacity,
+            source,
+        )
+    }
+
+    #[test]
+    fn terminal_presentation_ack_failure_reports_authority_stage_and_closes_without_ack() {
+        let (fixture, _, _, snapshot, ..) = presentable_terminal_transfer();
+        fixture
+            .app
+            .shared
+            .borrow_mut()
+            .session_ids
+            .values_mut()
+            .next()
+            .unwrap()
+            .1 += 1;
+        let failure = fixture
+            .app
+            .acknowledge_presented_terminal_surface(cm_core::SessionId(7), 4, &snapshot)
+            .unwrap_err();
+        assert_eq!(failure.stage, TerminalPresentationAckStage::AuthorityCheck);
+        assert_eq!(
+            failure.adapter_error,
+            Some(WireAdapterError::StaleConnection)
+        );
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &snapshot,
+        );
+        assert_eq!(fixture.transport.close_calls.get(), 1);
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_presentation_ack_failure_reports_send_stage_and_closes_without_ack() {
+        let (fixture, _, _, snapshot, ..) = presentable_terminal_transfer();
+        fixture.transport.fail_binary.set(true);
+        let failure = fixture
+            .app
+            .acknowledge_presented_terminal_surface(cm_core::SessionId(7), 4, &snapshot)
+            .unwrap_err();
+        assert_eq!(failure.stage, TerminalPresentationAckStage::SendAck);
+        assert_eq!(
+            failure.adapter_error,
+            Some(WireAdapterError::InvalidTransfer)
+        );
+        TerminalPresentationObserver::presented(
+            fixture.app.as_ref(),
+            cm_core::SessionId(7),
+            4,
+            &snapshot,
+        );
+        assert_eq!(fixture.transport.close_calls.get(), 1);
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_snapshot_holds_raw_and_decoded_credits_until_presented_ack() {
+        let (fixture, session, _, snapshot, raw_capacity, decoded_capacity, source) =
+            presentable_terminal_transfer();
         assert!(
             fixture.budget.used_bytes()
                 >= raw_capacity
