@@ -116,6 +116,17 @@ export struct CredRow {
     can-move-down: bool,
 }
 
+export struct RecoveryRow {
+    owner-kind: string,
+    owner-id: string,
+    owner-name: string,
+    purpose: string,
+    action: string,
+    can-edit: bool,
+    can-delete: bool,
+    orphan: bool,
+}
+
 component TerminalScrollbar inherits Rectangle {
     in property <bool> always-visible: true;
     in property <int> scrollback-len: 0;
@@ -2241,6 +2252,16 @@ export component AppWindow inherits Window {
     in property <string> workspace-load-error: "";
     in property <bool> workspace-refresh-required: false;
     in property <bool> workspace-refresh-pending: false;
+    in property <[RecoveryRow]> recovery-rows: [];
+    in property <int> recovery-count: 0;
+    in-out property <bool> recovery-summary-open: false;
+    in-out property <bool> recovery-confirm-open: false;
+    in property <string> recovery-confirm-text: "";
+    callback recovery-edit-owner(int);
+    callback recovery-delete-present-owner(int);
+    callback recovery-confirm-orphan-delete(int);
+    callback recovery-delete-confirmed();
+    callback recovery-cancel-delete();
     in property <bool> profile-save-pending: false;
     in property <string> profile-save-error: "";
     in property <bool> group-save-pending: false;
@@ -2588,6 +2609,11 @@ export component AppWindow inherits Window {
                             clicked => { root.retry-workspace-refresh(); }
                         }
                     }
+                    if root.recovery-count > 0 : HorizontalLayout {
+                        padding-left: Theme.space-3; padding-right: Theme.space-3;
+                        Text { text: "Secret recovery required (" + root.recovery-count + ")"; color: Theme.color-error; font-size: Theme.font-xs; font-family: Theme.font-family; horizontal-stretch: 1; }
+                        SecondaryButton { text: "Review"; clicked => { root.recovery-summary-open = true; } }
+                    }
                     // Search/filter box.
                     HorizontalLayout {
                         padding-left: Theme.space-3; padding-right: Theme.space-3;
@@ -2827,6 +2853,11 @@ export component AppWindow inherits Window {
                             enabled: !root.workspace-refresh-pending;
                             clicked => { root.retry-workspace-refresh(); }
                         }
+                    }
+                    if root.recovery-count > 0 : HorizontalLayout {
+                        padding-left: Theme.space-3; padding-right: Theme.space-3;
+                        Text { text: "Secret recovery required (" + root.recovery-count + ")"; color: Theme.color-error; font-size: Theme.font-xs; font-family: Theme.font-family; horizontal-stretch: 1; }
+                        SecondaryButton { text: "Review"; clicked => { root.recovery-summary-open = true; } }
                     }
                     // Search/filter box.
                     HorizontalLayout {
@@ -3996,6 +4027,94 @@ export component AppWindow inherits Window {
             activated(idx) => {
                 root.close-palette();
                 root.palette-activated(idx);
+            }
+        }
+    }
+
+    Modal {
+        width: 100%;
+        height: 100%;
+        open: root.recovery-summary-open;
+        dismissed => { root.recovery-summary-open = false; }
+        Rectangle {
+            width: 620px;
+            height: 560px;
+            background: Theme.color-overlay;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.color-stroke;
+            clip: true;
+            VerticalLayout {
+                padding: Theme.space-4;
+                spacing: Theme.space-3;
+                Text { text: "Secret recovery"; color: Theme.color-text; font-size: Theme.font-lg; font-family: Theme.font-family; font-weight: 700; }
+                Text { text: "These authoritative references identify secrets that need recovery. No secret values or keychain accounts are shown."; color: Theme.color-text-secondary; font-size: Theme.font-sm; font-family: Theme.font-family; wrap: word-wrap; }
+                ListView {
+                    width: 100%; vertical-stretch: 1;
+                    for recovery[idx] in root.recovery-rows : Rectangle {
+                        height: 64px;
+                        background: Theme.color-elevated;
+                        border-radius: Theme.radius-sm;
+                        HorizontalLayout {
+                            padding: Theme.space-2;
+                            spacing: Theme.space-2;
+                            VerticalLayout {
+                                vertical-stretch: 1;
+                                Text { text: recovery.owner-kind + " · " + recovery.owner-name + " (#" + recovery.owner-id + ")"; color: Theme.color-text; font-size: Theme.font-sm; font-family: Theme.font-family; }
+                                Text { text: "Purpose: " + recovery.purpose; color: Theme.color-text-secondary; font-size: Theme.font-xs; font-family: Theme.font-family; }
+                            }
+                            if recovery.can-delete && recovery.orphan : SecondaryButton {
+                                text: "Delete owner…";
+                                clicked => { root.recovery-confirm-orphan-delete(idx); }
+                            }
+                            if recovery.can-edit : SecondaryButton {
+                                text: recovery.action;
+                                clicked => { root.recovery-edit-owner(idx); }
+                            }
+                            if recovery.can-delete && !recovery.orphan : SecondaryButton {
+                                text: "Delete owner";
+                                clicked => { root.recovery-delete-present-owner(idx); }
+                            }
+                            if !recovery.can-edit && !recovery.can-delete : Text {
+                                text: "Guarded";
+                                color: Theme.color-error;
+                                font-size: Theme.font-xs;
+                                font-family: Theme.font-family;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    SecondaryButton { text: "Close"; clicked => { root.recovery-summary-open = false; } }
+                }
+            }
+        }
+    }
+    Modal {
+        width: 100%;
+        height: 100%;
+        open: root.recovery-confirm-open;
+        dismissed => { root.recovery-cancel-delete(); }
+        Rectangle {
+            width: 460px;
+            height: 200px;
+            background: Theme.color-overlay;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.color-stroke;
+            VerticalLayout {
+                padding: Theme.space-5;
+                spacing: Theme.space-4;
+                Text { text: "Delete missing owner?"; color: Theme.color-text; font-size: Theme.font-lg; font-family: Theme.font-family; font-weight: 700; }
+                Text { text: root.recovery-confirm-text; color: Theme.color-text-secondary; font-size: Theme.font-sm; font-family: Theme.font-family; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: Theme.space-2;
+                    SecondaryButton { text: "Cancel"; clicked => { root.recovery-cancel-delete(); } }
+                    PrimaryButton { text: "Delete owner"; destructive: true; clicked => { root.recovery-delete-confirmed(); } }
+                }
             }
         }
     }

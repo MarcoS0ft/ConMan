@@ -2,12 +2,13 @@
 use std::mem::size_of;
 
 use super::{
-    AppEvent, Capability, Credential, CredentialFolder, Group, ResultClass, SessionDto,
-    SubmitError, WorkspaceDto, WorkspaceRevision, add_cap, add_connection, add_credential,
-    add_folder, add_group, add_vec,
+    AppEvent, Capability, Credential, CredentialFolder, Group, ResultClass, SecretRefId,
+    SessionDto, SubmitError, WorkspaceDto, WorkspaceRevision, add_cap, add_connection,
+    add_credential, add_folder, add_group, add_vec,
 };
 
 pub const MAX_WORKSPACE_RECORDS: usize = 4_096;
+pub const MAX_WORKSPACE_RECOVERY_REFS: usize = 8_192;
 /// Maximum transient allocation allowance for one typed settings decode.
 pub const MAX_WORKSPACE_ROW_DECODE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -21,10 +22,13 @@ pub struct WorkspaceRecordCounts {
 
 #[derive(Debug, Clone, Copy)]
 pub enum WorkspaceResultOverhead<'a> {
-    Workspace,
+    Workspace {
+        recovery_required: &'a [SecretRefId],
+    },
     Bootstrap {
         capabilities: &'a Vec<Capability>,
         sessions: &'a Vec<SessionDto>,
+        recovery_required: &'a [SecretRefId],
     },
 }
 
@@ -65,8 +69,31 @@ impl<'a> WorkspaceSnapshotBuilder<'a> {
             return Err(SubmitError::ResourceLimit);
         }
 
+        let recovery_refs = match overhead {
+            WorkspaceResultOverhead::Workspace { recovery_required }
+            | WorkspaceResultOverhead::Bootstrap {
+                recovery_required, ..
+            } => recovery_required,
+        };
+        if recovery_refs.len() > MAX_WORKSPACE_RECOVERY_REFS {
+            return Err(SubmitError::ResourceLimit);
+        }
+        if recovery_refs.iter().any(|reference| match reference {
+            SecretRefId::Connection { id, .. } => id.get() <= 0,
+            SecretRefId::Credential { id, .. } => id.get() <= 0,
+        }) {
+            return Err(SubmitError::ResourceLimit);
+        }
+        let mut recovery_required = Vec::new();
+        recovery_required
+            .try_reserve_exact(recovery_refs.len())
+            .map_err(|_| SubmitError::ResourceLimit)?;
+        recovery_required.extend_from_slice(recovery_refs);
+        let recovery_required = recovery_required.into_boxed_slice();
+
         let mut workspace = WorkspaceDto {
             revision,
+            recovery_required,
             connections: Vec::new(),
             groups: Vec::new(),
             credentials: Vec::new(),
@@ -94,9 +121,18 @@ impl<'a> WorkspaceSnapshotBuilder<'a> {
         add_vec(&mut bytes_used, &workspace.groups)?;
         add_vec(&mut bytes_used, &workspace.credentials)?;
         add_vec(&mut bytes_used, &workspace.credential_folders)?;
+        add_cap(
+            &mut bytes_used,
+            workspace
+                .recovery_required
+                .len()
+                .checked_mul(size_of::<SecretRefId>())
+                .ok_or(SubmitError::ResourceLimit)?,
+        )?;
         if let WorkspaceResultOverhead::Bootstrap {
             capabilities,
             sessions,
+            ..
         } = overhead
         {
             add_vec(&mut bytes_used, capabilities)?;
@@ -352,6 +388,7 @@ mod tests {
             WorkspaceResultOverhead::Bootstrap {
                 capabilities: &capabilities,
                 sessions: &sessions,
+                recovery_required: &[],
             },
         )
         .unwrap();
@@ -365,12 +402,89 @@ mod tests {
     }
 
     #[test]
+    fn copies_and_accounts_the_full_recovery_reference_allowance_before_rows() {
+        let refs = (0..MAX_WORKSPACE_RECOVERY_REFS)
+            .map(|id| SecretRefId::Credential {
+                id: crate::CredentialId::new(id as i64 + 1),
+                purpose: CredentialPurpose::Password,
+            })
+            .collect::<Vec<_>>();
+        let builder = WorkspaceSnapshotBuilder::new(
+            WorkspaceRevision(4),
+            counts(0, 0, 0, 0),
+            WorkspaceResultOverhead::Workspace {
+                recovery_required: &refs,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            builder.workspace.recovery_required.as_ref(),
+            refs.as_slice()
+        );
+        assert_eq!(
+            builder.bytes_used,
+            size_of::<AppEvent>() + refs.len() * size_of::<SecretRefId>()
+        );
+        assert_eq!(
+            builder.finish().unwrap().recovery_required.len(),
+            MAX_WORKSPACE_RECOVERY_REFS
+        );
+
+        let too_many = vec![
+            SecretRefId::Credential {
+                id: crate::CredentialId::new(1),
+                purpose: CredentialPurpose::Password,
+            };
+            MAX_WORKSPACE_RECOVERY_REFS + 1
+        ];
+        assert_eq!(
+            WorkspaceSnapshotBuilder::new(
+                WorkspaceRevision(4),
+                counts(0, 0, 0, 0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &too_many,
+                },
+            )
+            .unwrap_err(),
+            SubmitError::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn rejects_recovery_references_without_persisted_owner_ids() {
+        for reference in [
+            SecretRefId::Connection {
+                id: crate::ConnectionId::UNSAVED,
+                purpose: CredentialPurpose::Password,
+            },
+            SecretRefId::Credential {
+                id: crate::CredentialId::new(-1),
+                purpose: CredentialPurpose::Password,
+            },
+        ] {
+            assert_eq!(
+                WorkspaceSnapshotBuilder::new(
+                    WorkspaceRevision(0),
+                    counts(0, 0, 0, 0),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[reference],
+                    },
+                )
+                .unwrap_err(),
+                SubmitError::ResourceLimit
+            );
+        }
+    }
+
+    #[test]
     fn rejects_excess_counts_and_oversized_reservation_before_row_build() {
         assert_eq!(
             WorkspaceSnapshotBuilder::new(
                 WorkspaceRevision(0),
                 counts(MAX_WORKSPACE_RECORDS + 1, 0, 0, 0),
-                WorkspaceResultOverhead::Workspace,
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
             )
             .unwrap_err(),
             SubmitError::ResourceLimit
@@ -378,7 +492,9 @@ mod tests {
         let mut builder = WorkspaceSnapshotBuilder::new(
             WorkspaceRevision(0),
             counts(1, 0, 0, 0),
-            WorkspaceResultOverhead::Workspace,
+            WorkspaceResultOverhead::Workspace {
+                recovery_required: &[],
+            },
         )
         .unwrap();
         assert!(matches!(
@@ -397,7 +513,9 @@ mod tests {
         let mut builder = WorkspaceSnapshotBuilder::new(
             WorkspaceRevision(7),
             counts(1, 0, 0, 0),
-            WorkspaceResultOverhead::Workspace,
+            WorkspaceResultOverhead::Workspace {
+                recovery_required: &[],
+            },
         )
         .unwrap();
         let value = ssh_connection(4096);
@@ -448,7 +566,9 @@ mod tests {
         let builder = WorkspaceSnapshotBuilder::new(
             WorkspaceRevision(0),
             counts(1, 0, 0, 0),
-            WorkspaceResultOverhead::Workspace,
+            WorkspaceResultOverhead::Workspace {
+                recovery_required: &[],
+            },
         )
         .unwrap();
         assert_eq!(builder.finish().unwrap_err(), SubmitError::ResourceLimit);

@@ -106,6 +106,7 @@ pub struct WorkspaceDto {
     pub groups: Vec<GroupDto>,
     pub credentials: Vec<CredentialDto>,
     pub credential_folders: Vec<CredentialFolderDto>,
+    pub recovery_required: Vec<crate::command::CredentialRefDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,9 +8,10 @@ use cm_core::{
     AccentColor, ApplicationSessionStatus, BootstrapDto, Capability, Connection, ConnectionId,
     ConnectionKind, ConnectionSettings, Credential, CredentialFolder, CredentialFolderId,
     CredentialId, CredentialKind, CredentialPurpose, CredentialRef, CredentialSource, Density,
-    EffectiveLimits, ExitStatus, GatewayPreferences, Group, GroupId, LocalSettings, RdpSettings,
-    SessionDto, SessionFailureKind, SessionId, SshAuthMethod, SshSettings, TelnetSettings,
-    TerminalTheme, ThemeMode, WorkspaceDto, WorkspaceRevision,
+    EffectiveLimits, ExitStatus, GatewayPreferences, Group, GroupId, LocalSettings,
+    MAX_WORKSPACE_RECOVERY_REFS, RdpSettings, SecretRefId, SessionDto, SessionFailureKind,
+    SessionId, SshAuthMethod, SshSettings, TelnetSettings, TerminalTheme, ThemeMode, WorkspaceDto,
+    WorkspaceRevision,
 };
 use cm_web_protocol::{
     AccentColorDto, BootstrapResultDto, BundledFontDto, CapabilityDto, ConnectionDto,
@@ -59,6 +60,14 @@ pub(crate) fn bootstrap(
 }
 
 pub(crate) fn workspace(source: WireWorkspace) -> Result<WorkspaceDto, MappingError> {
+    if source.recovery_required.len() > MAX_WORKSPACE_RECOVERY_REFS
+        || source
+            .recovery_required
+            .iter()
+            .any(|reference| reference.entity_id.0 <= 0)
+    {
+        return Err(MappingError::InvalidConnection);
+    }
     Ok(WorkspaceDto {
         revision: WorkspaceRevision(source.revision.0),
         connections: source
@@ -69,6 +78,12 @@ pub(crate) fn workspace(source: WireWorkspace) -> Result<WorkspaceDto, MappingEr
         groups: source.groups.into_iter().map(group).collect(),
         credentials: source.credentials.into_iter().map(credential).collect(),
         credential_folders: source.credential_folders.into_iter().map(folder).collect(),
+        recovery_required: source
+            .recovery_required
+            .into_iter()
+            .map(crate::browser_application::secret_ref_id)
+            .collect::<Vec<SecretRefId>>()
+            .into_boxed_slice(),
     })
 }
 
@@ -464,4 +479,134 @@ pub(crate) fn to_connection_dto(source: Connection) -> Result<ConnectionDto, Map
 
 pub(crate) fn wire_workspace_to_c1(source: WireWorkspace) -> Result<WorkspaceDto, MappingError> {
     workspace(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MappingError, workspace};
+    use cm_web_protocol::{
+        CredentialRefDto, DecimalI64, DecimalU64, SecretOwnerDto, SecretPurposeDto,
+        WorkspaceDto as WireWorkspace,
+    };
+
+    fn recovery_ref(id: i64) -> CredentialRefDto {
+        CredentialRefDto {
+            owner: SecretOwnerDto::Connection,
+            entity_id: DecimalI64(id),
+            purpose: SecretPurposeDto::Password,
+        }
+    }
+
+    fn empty_workspace(recovery_required: Vec<CredentialRefDto>) -> WireWorkspace {
+        WireWorkspace {
+            revision: DecimalU64(1),
+            connections: Vec::new(),
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+            recovery_required,
+        }
+    }
+
+    #[test]
+    fn workspace_mapping_keeps_every_recovery_reference_at_the_full_cap() {
+        let mapped = workspace(empty_workspace(
+            (1..=cm_core::MAX_WORKSPACE_RECOVERY_REFS)
+                .map(|id| recovery_ref(id as i64))
+                .collect(),
+        ))
+        .unwrap();
+        assert_eq!(
+            mapped.recovery_required.len(),
+            cm_core::MAX_WORKSPACE_RECOVERY_REFS
+        );
+        assert_eq!(
+            mapped.recovery_required[0],
+            cm_core::SecretRefId::Connection {
+                id: cm_core::ConnectionId::new(1),
+                purpose: cm_core::CredentialPurpose::Password,
+            }
+        );
+        assert_eq!(
+            mapped.recovery_required[cm_core::MAX_WORKSPACE_RECOVERY_REFS - 1],
+            cm_core::SecretRefId::Connection {
+                id: cm_core::ConnectionId::new(cm_core::MAX_WORKSPACE_RECOVERY_REFS as i64),
+                purpose: cm_core::CredentialPurpose::Password,
+            }
+        );
+        assert!(
+            mapped
+                .recovery_required
+                .iter()
+                .enumerate()
+                .all(|(index, reference)| {
+                    *reference
+                        == cm_core::SecretRefId::Connection {
+                            id: cm_core::ConnectionId::new(index as i64 + 1),
+                            purpose: cm_core::CredentialPurpose::Password,
+                        }
+                })
+        );
+    }
+
+    #[test]
+    fn workspace_mapping_rejects_oversized_or_malformed_recovery_references() {
+        assert_eq!(
+            workspace(empty_workspace(
+                (1..=cm_core::MAX_WORKSPACE_RECOVERY_REFS + 1)
+                    .map(|id| recovery_ref(id as i64))
+                    .collect(),
+            )),
+            Err(MappingError::InvalidConnection)
+        );
+        for malformed in [0, -1] {
+            assert_eq!(
+                workspace(empty_workspace(vec![recovery_ref(malformed)])),
+                Err(MappingError::InvalidConnection)
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_mapping_preserves_supported_owner_and_purpose_pairs() {
+        let references = [
+            (SecretOwnerDto::Credential, SecretPurposeDto::Password),
+            (SecretOwnerDto::Credential, SecretPurposeDto::SshKey),
+            (SecretOwnerDto::Credential, SecretPurposeDto::SshPassphrase),
+            (SecretOwnerDto::Connection, SecretPurposeDto::Password),
+        ];
+        let mapped = workspace(empty_workspace(
+            references
+                .iter()
+                .enumerate()
+                .map(|(index, (owner, purpose))| CredentialRefDto {
+                    owner: *owner,
+                    entity_id: DecimalI64(index as i64 + 1),
+                    purpose: *purpose,
+                })
+                .collect(),
+        ))
+        .unwrap();
+        assert_eq!(
+            mapped.recovery_required.as_ref(),
+            [
+                cm_core::SecretRefId::Credential {
+                    id: cm_core::CredentialId::new(1),
+                    purpose: cm_core::CredentialPurpose::Password,
+                },
+                cm_core::SecretRefId::Credential {
+                    id: cm_core::CredentialId::new(2),
+                    purpose: cm_core::CredentialPurpose::SshKey,
+                },
+                cm_core::SecretRefId::Credential {
+                    id: cm_core::CredentialId::new(3),
+                    purpose: cm_core::CredentialPurpose::SshPassphrase,
+                },
+                cm_core::SecretRefId::Connection {
+                    id: cm_core::ConnectionId::new(4),
+                    purpose: cm_core::CredentialPurpose::Password,
+                },
+            ]
+        );
+    }
 }

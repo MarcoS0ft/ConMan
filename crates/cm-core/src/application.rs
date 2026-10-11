@@ -3,8 +3,8 @@
 //! This module contains no runtime, wire protocol, storage, or platform code.
 mod snapshot;
 pub use snapshot::{
-    MAX_WORKSPACE_RECORDS, MAX_WORKSPACE_ROW_DECODE_BYTES, RowDecodePermit, WorkspaceRecordCounts,
-    WorkspaceResultOverhead, WorkspaceSnapshotBuilder,
+    MAX_WORKSPACE_RECORDS, MAX_WORKSPACE_RECOVERY_REFS, MAX_WORKSPACE_ROW_DECODE_BYTES,
+    RowDecodePermit, WorkspaceRecordCounts, WorkspaceResultOverhead, WorkspaceSnapshotBuilder,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -394,6 +394,7 @@ pub struct SessionDto {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDto {
     pub revision: WorkspaceRevision,
+    pub recovery_required: Box<[SecretRefId]>,
     pub connections: Vec<Connection>,
     pub groups: Vec<Group>,
     pub credentials: Vec<Credential>,
@@ -2099,6 +2100,25 @@ fn add_mutation_outcome(total: &mut usize, value: &MutationOutcome) -> Result<()
     Ok(())
 }
 fn add_workspace(total: &mut usize, value: &WorkspaceDto) -> Result<(), SubmitError> {
+    if value.recovery_required.len() > MAX_WORKSPACE_RECOVERY_REFS
+        || value
+            .recovery_required
+            .iter()
+            .any(|reference| match reference {
+                SecretRefId::Connection { id, .. } => id.get() <= 0,
+                SecretRefId::Credential { id, .. } => id.get() <= 0,
+            })
+    {
+        return Err(SubmitError::ResourceLimit);
+    }
+    add_cap(
+        total,
+        value
+            .recovery_required
+            .len()
+            .checked_mul(size_of::<SecretRefId>())
+            .ok_or(SubmitError::ResourceLimit)?,
+    )?;
     add_vec(total, &value.connections)?;
     for v in &value.connections {
         add_connection(total, v)?
@@ -3878,6 +3898,26 @@ mod tests {
         assert_eq!(
             result_capacity(&result).unwrap(),
             size_of::<AppEvent>() + bytes_cap + name_cap + content_type_cap
+        );
+    }
+
+    #[test]
+    fn result_capacity_accounts_the_boxed_recovery_reference_allocation() {
+        let result = AppResult::Workspace(WorkspaceDto {
+            revision: WorkspaceRevision(2),
+            recovery_required: vec![SecretRefId::Credential {
+                id: CredentialId::new(7),
+                purpose: CredentialPurpose::Password,
+            }]
+            .into_boxed_slice(),
+            connections: Vec::new(),
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        });
+        assert_eq!(
+            result_capacity(&result).unwrap(),
+            size_of::<AppEvent>() + size_of::<SecretRefId>()
         );
     }
 

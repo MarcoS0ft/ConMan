@@ -7056,7 +7056,8 @@ mod authority_tests {
                 "connections": [],
                 "groups": [],
                 "credentials": [],
-                "credential_folders": []
+                "credential_folders": [],
+                "recovery_required": []
             }
         });
         let workspace_bytes = serde_json::to_vec(&workspace_payload).unwrap();

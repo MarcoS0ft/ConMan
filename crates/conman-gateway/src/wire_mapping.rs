@@ -18,10 +18,10 @@ use cm_core::{
     CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
     CredentialRef, CredentialSource, Density, Group, GroupId, Key as CoreKey,
     KeyEvent as CoreKeyEvent, KeyModifiers as CoreKeyModifiers, LocalSettings,
-    MouseAction as CoreMouseAction, MouseButton as CoreMouseButton, MouseEvent as CoreMouseEvent,
-    RdpInputEvent as CoreRdpInputEvent, RdpMouseButton as CoreRdpMouseButton, RdpSettings,
-    SessionInput as CoreSessionInput, SshAuthMethod, SshSettings, TelnetSettings, TerminalSize,
-    TerminalTheme, ThemeMode,
+    MAX_WORKSPACE_RECOVERY_REFS, MouseAction as CoreMouseAction, MouseButton as CoreMouseButton,
+    MouseEvent as CoreMouseEvent, RdpInputEvent as CoreRdpInputEvent,
+    RdpMouseButton as CoreRdpMouseButton, RdpSettings, SessionInput as CoreSessionInput,
+    SshAuthMethod, SshSettings, TelnetSettings, TerminalSize, TerminalTheme, ThemeMode,
 };
 use cm_web_protocol::{
     AccentColorDto, AppFieldDto, AuthenticatedDto, BootstrapResultDto, BuildId, BundledFontDto,
@@ -1121,6 +1121,9 @@ fn session_status_to_wire(value: ApplicationSessionStatus) -> cm_web_protocol::S
 }
 
 fn serialize_workspace(value: WorkspaceDto) -> Result<Vec<u8>, MappingError> {
+    if value.recovery_required.len() > MAX_WORKSPACE_RECOVERY_REFS {
+        return Err(MappingError::Application(AppError::ResourceLimit));
+    }
     let wire = WireWorkspaceDto {
         revision: DecimalU64(value.revision.0),
         connections: value
@@ -1138,6 +1141,12 @@ fn serialize_workspace(value: WorkspaceDto) -> Result<Vec<u8>, MappingError> {
             .credential_folders
             .into_iter()
             .map(map_credential_folder_to_wire)
+            .collect(),
+        recovery_required: value
+            .recovery_required
+            .into_vec()
+            .into_iter()
+            .map(secret_ref_to_wire)
             .collect(),
     };
     let mut writer = BoundedVecWriter::new(MAX_WORKSPACE_TRANSFER_BYTES);
@@ -2501,6 +2510,7 @@ mod tests {
                 }],
                 credentials: Vec::new(),
                 credential_folders: Vec::new(),
+                recovery_required: Vec::new().into_boxed_slice(),
             }),
             ResultContext {
                 build_id: serde_json::from_str(&format!("\"{}\"", "a".repeat(64))).unwrap(),
@@ -2533,6 +2543,122 @@ mod tests {
         let snapshot: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
         assert_eq!(snapshot.workspace.revision, DecimalU64(12));
         assert_eq!(snapshot.workspace.groups[0].name, "actual");
+    }
+
+    #[test]
+    fn workspace_recovery_references_preserve_full_cap_and_reject_overflow() {
+        let refs = (1..=MAX_WORKSPACE_RECOVERY_REFS)
+            .map(|id| SecretRefId::Credential {
+                id: CredentialId::new(id as i64),
+                purpose: CredentialPurpose::Password,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let payload = serialize_workspace(WorkspaceDto {
+            revision: WorkspaceRevision(4),
+            connections: Vec::new(),
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+            recovery_required: refs,
+        })
+        .unwrap();
+        let snapshot: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            snapshot.workspace.recovery_required.len(),
+            MAX_WORKSPACE_RECOVERY_REFS
+        );
+        assert_eq!(
+            snapshot.workspace.recovery_required[0].entity_id,
+            DecimalI64(1)
+        );
+        assert_eq!(
+            snapshot.workspace.recovery_required[MAX_WORKSPACE_RECOVERY_REFS - 1].entity_id,
+            DecimalI64(MAX_WORKSPACE_RECOVERY_REFS as i64)
+        );
+        assert!(snapshot.workspace.recovery_required.iter().enumerate().all(
+            |(index, reference)| {
+                reference.owner == SecretOwnerDto::Credential
+                    && reference.entity_id == DecimalI64(index as i64 + 1)
+                    && reference.purpose == SecretPurposeDto::Password
+            }
+        ));
+
+        let too_many = (1..=MAX_WORKSPACE_RECOVERY_REFS + 1)
+            .map(|id| SecretRefId::Credential {
+                id: CredentialId::new(id as i64),
+                purpose: CredentialPurpose::Password,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        assert!(matches!(
+            serialize_workspace(WorkspaceDto {
+                revision: WorkspaceRevision(4),
+                connections: Vec::new(),
+                groups: Vec::new(),
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+                recovery_required: too_many,
+            }),
+            Err(MappingError::Application(AppError::ResourceLimit))
+        ));
+    }
+
+    #[test]
+    fn workspace_recovery_wire_mapping_preserves_supported_owner_and_purpose_pairs() {
+        let references = [
+            SecretRefId::Credential {
+                id: CredentialId::new(1),
+                purpose: CredentialPurpose::Password,
+            },
+            SecretRefId::Credential {
+                id: CredentialId::new(2),
+                purpose: CredentialPurpose::SshKey,
+            },
+            SecretRefId::Credential {
+                id: CredentialId::new(3),
+                purpose: CredentialPurpose::SshPassphrase,
+            },
+            SecretRefId::Connection {
+                id: ConnectionId::new(4),
+                purpose: CredentialPurpose::Password,
+            },
+        ];
+        let payload = serialize_workspace(WorkspaceDto {
+            revision: WorkspaceRevision(5),
+            connections: Vec::new(),
+            groups: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+            recovery_required: references.into(),
+        })
+        .unwrap();
+        let snapshot: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            snapshot.workspace.recovery_required,
+            [
+                CredentialRefDto {
+                    owner: SecretOwnerDto::Credential,
+                    entity_id: DecimalI64(1),
+                    purpose: SecretPurposeDto::Password,
+                },
+                CredentialRefDto {
+                    owner: SecretOwnerDto::Credential,
+                    entity_id: DecimalI64(2),
+                    purpose: SecretPurposeDto::SshKey,
+                },
+                CredentialRefDto {
+                    owner: SecretOwnerDto::Credential,
+                    entity_id: DecimalI64(3),
+                    purpose: SecretPurposeDto::SshPassphrase,
+                },
+                CredentialRefDto {
+                    owner: SecretOwnerDto::Connection,
+                    entity_id: DecimalI64(4),
+                    purpose: SecretPurposeDto::Password,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -2647,6 +2773,7 @@ mod tests {
                 groups: Vec::new(),
                 credentials: Vec::new(),
                 credential_folders: Vec::new(),
+                recovery_required: Vec::new().into_boxed_slice(),
             },
             preferences: preferences.clone(),
             sessions: Vec::new(),
@@ -2768,6 +2895,7 @@ mod tests {
                 groups: Vec::new(),
                 credentials: Vec::new(),
                 credential_folders: Vec::new(),
+                recovery_required: Vec::new().into_boxed_slice(),
             }),
             ResultContext {
                 build_id: serde_json::from_str(&format!("\"{}\"", "d".repeat(64))).unwrap(),

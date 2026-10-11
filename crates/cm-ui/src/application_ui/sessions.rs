@@ -2877,6 +2877,7 @@ mod tests {
             control: ApplicationControl::ControlledByThisApplication,
             capabilities: vec![Capability::Rdp],
             workspace: cm_core::application::WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: cm_core::application::WorkspaceRevision(1),
                 connections: vec![],
                 groups: vec![],
@@ -3001,6 +3002,7 @@ mod tests {
         )
         .expect("valid RDP connection");
         shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            recovery_required: Box::new([]),
             revision: cm_core::application::WorkspaceRevision(1),
             connections: vec![connection],
             groups: Vec::new(),
@@ -3069,6 +3071,7 @@ mod tests {
         )
         .unwrap();
         shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            recovery_required: Box::new([]),
             revision: cm_core::application::WorkspaceRevision(1),
             connections: vec![connection],
             groups: vec![],
@@ -3370,6 +3373,7 @@ mod tests {
                 control: ApplicationControl::ControlledByThisApplication,
                 capabilities: vec![Capability::Rdp, Capability::TextClipboard],
                 workspace: cm_core::application::WorkspaceDto {
+                    recovery_required: Box::new([]),
                     revision: cm_core::application::WorkspaceRevision(1),
                     connections: vec![],
                     groups: vec![],
@@ -5371,6 +5375,7 @@ mod tests {
         )
         .unwrap();
         shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            recovery_required: Box::new([]),
             revision: cm_core::application::WorkspaceRevision(1),
             connections: vec![connection],
             groups: Vec::new(),

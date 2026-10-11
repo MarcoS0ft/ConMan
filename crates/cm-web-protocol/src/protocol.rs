@@ -26,6 +26,7 @@ pub const MAX_KEYBOARD_PROMPTS: usize = 32;
 pub const MAX_CHALLENGE_TTL_MS: u32 = 120_000;
 pub const MAX_RDP_INPUT_EVENTS: usize = 512;
 pub const MAX_PARTIAL_SECRET_REFS: usize = 32;
+pub const MAX_WORKSPACE_RECOVERY_REFS: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -279,6 +280,14 @@ pub fn validate_workspace(value: &WorkspaceDto) -> Result<(), ProtocolError> {
     check_array(&value.groups, MAX_ARRAY_ITEMS)?;
     check_array(&value.credentials, MAX_ARRAY_ITEMS)?;
     check_array(&value.credential_folders, MAX_ARRAY_ITEMS)?;
+    check_array(&value.recovery_required, MAX_WORKSPACE_RECOVERY_REFS)?;
+    if value
+        .recovery_required
+        .iter()
+        .any(|reference| reference.entity_id.0 <= 0)
+    {
+        return Err(ProtocolError::InvalidRequest);
+    }
     for connection in &value.connections {
         validate_connection(connection)?;
     }

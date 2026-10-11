@@ -218,6 +218,32 @@ impl super::WorkspaceCommandBackend {
         )?;
         let preview = self.import_previews.active(preview_id)?;
         let contains_secrets = preview.prepared.summary().contains_secrets;
+        if contains_secrets {
+            let recovery_required = self
+                .secret_access
+                .unresolved_recovery_refs()
+                .map_err(|_| AppError::PersistenceFailed)?;
+            if let Some((id, metadata_committed)) = self
+                .secret_coordinator
+                .as_ref()
+                .and_then(|coordinator| coordinator.degraded())
+            {
+                let expected = [cm_core::application::SecretRefId::Credential {
+                    id,
+                    purpose: cm_core::CredentialPurpose::Password,
+                }];
+                if recovery_required.as_ref() != expected {
+                    return Err(AppError::PersistenceFailed);
+                }
+                return Err(AppError::PartialRequiresReconcile {
+                    metadata_committed,
+                    current_revision: self.revision,
+                    affected: recovery_required,
+                    affected_total: 1,
+                    affected_truncated: false,
+                });
+            }
+        }
         let mut secret_coordinator = if contains_secrets {
             Some(
                 self.secret_access
@@ -281,7 +307,13 @@ impl super::WorkspaceCommandBackend {
         prepared
             .validate_workspace_snapshot_compatibility()
             .map_err(|_| AppError::ResourceLimit)?;
-        let workspace = self.load_workspace(cm_core::WorkspaceResultOverhead::Workspace)?;
+        let recovery_required = self
+            .secret_access
+            .unresolved_recovery_refs()
+            .map_err(|_| AppError::PersistenceFailed)?;
+        let workspace = self.load_workspace(cm_core::WorkspaceResultOverhead::Workspace {
+            recovery_required: &recovery_required,
+        })?;
         let counts = prepared.summary().counts;
         for (current, added) in [
             (workspace.connections.len(), counts.connections),
@@ -312,7 +344,13 @@ impl super::WorkspaceCommandBackend {
     /// Exports through the existing envelope writer with secrets explicitly
     /// disabled and an output writer that never retains more than 16 MiB.
     pub(super) fn export_secret_free(&self) -> Result<AppResult, AppError> {
-        let workspace = self.load_workspace(cm_core::WorkspaceResultOverhead::Workspace)?;
+        let recovery_required = self
+            .secret_access
+            .unresolved_recovery_refs()
+            .map_err(|_| AppError::PersistenceFailed)?;
+        let workspace = self.load_workspace(cm_core::WorkspaceResultOverhead::Workspace {
+            recovery_required: &recovery_required,
+        })?;
         let _ = workspace_capacity_estimate(&workspace)?;
         drop(workspace);
 

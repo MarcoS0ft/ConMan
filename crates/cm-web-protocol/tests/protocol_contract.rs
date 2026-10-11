@@ -168,6 +168,60 @@ fn frozen_reply_and_notification_goldens_parse_and_serialize_canonically() {
 }
 
 #[test]
+fn workspace_recovery_references_are_required_wire_data() {
+    let valid = br#"{"workspace":{"revision":"1","connections":[],"groups":[],"credentials":[],"credential_folders":[],"recovery_required":[]}}"#;
+    let snapshot: cm_web_protocol::WorkspaceSnapshotPayload =
+        serde_json::from_slice(valid).expect("required empty recovery list parses");
+    assert!(snapshot.workspace.recovery_required.is_empty());
+    let encoded = serde_json::to_vec(&snapshot).unwrap();
+    assert_eq!(encoded.as_slice(), valid.as_slice());
+
+    let missing = br#"{"workspace":{"revision":"1","connections":[],"groups":[],"credentials":[],"credential_folders":[]}}"#;
+    assert!(serde_json::from_slice::<cm_web_protocol::WorkspaceSnapshotPayload>(missing).is_err());
+}
+
+#[test]
+fn workspace_validator_bounds_recovery_references_and_requires_persisted_ids() {
+    let workspace = |recovery_required| cm_web_protocol::WorkspaceDto {
+        revision: cm_web_protocol::DecimalU64(1),
+        connections: Vec::new(),
+        groups: Vec::new(),
+        credentials: Vec::new(),
+        credential_folders: Vec::new(),
+        recovery_required,
+    };
+    let reference = |id| cm_web_protocol::CredentialRefDto {
+        owner: cm_web_protocol::SecretOwnerDto::Connection,
+        entity_id: cm_web_protocol::DecimalI64(id),
+        purpose: cm_web_protocol::SecretPurposeDto::Password,
+    };
+
+    let at_cap = workspace(
+        (1..=cm_web_protocol::MAX_WORKSPACE_RECOVERY_REFS)
+            .map(|id| reference(id as i64))
+            .collect(),
+    );
+    assert_eq!(cm_web_protocol::validate_workspace(&at_cap), Ok(()));
+
+    let over_cap = workspace(
+        (1..=cm_web_protocol::MAX_WORKSPACE_RECOVERY_REFS + 1)
+            .map(|id| reference(id as i64))
+            .collect(),
+    );
+    assert_eq!(
+        cm_web_protocol::validate_workspace(&over_cap),
+        Err(cm_web_protocol::ProtocolError::ResourceLimit)
+    );
+
+    for id in [0, -1] {
+        assert_eq!(
+            cm_web_protocol::validate_workspace(&workspace(vec![reference(id)])),
+            Err(cm_web_protocol::ProtocolError::InvalidRequest)
+        );
+    }
+}
+
+#[test]
 fn challenge_remaining_ttl_is_bounded_and_rejects_absolute_deadlines() {
     let notification = |ttl| {
         format!(

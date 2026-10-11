@@ -51,8 +51,11 @@ or deleted. Chromium qualification passed secret-bearing preview/cancellation,
 secret-free commit with workspace refresh, and export/download. A separate
 Chromium campaign passed a password-bearing import, exact credential-store
 persistence across gateway restart, secret-free export, and deletion through
-the browser UI with native-store absence verified. Crash recovery remains
-unverified live.
+the browser UI with native-store absence verified. The workspace recovery
+summary includes guarded import and credential references, including references
+whose metadata is absent. Removing an orphaned entry requires confirmation.
+Linux service tests verify recovery after SIGKILL at durable import boundaries;
+packaged browser crash recovery remains unverified live.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.
 

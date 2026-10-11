@@ -110,6 +110,9 @@ pub(crate) struct UiState {
     pub authority_latched_closed: bool,
     pub control_request: Option<RequestId>,
     pub workspace: Option<WorkspaceDto>,
+    /// Exact orphan reference and authoritative revision currently awaiting
+    /// explicit deletion confirmation.
+    pub recovery_confirmation: Option<(cm_core::application::SecretRefId, WorkspaceRevision)>,
     pub revision: Option<WorkspaceRevision>,
     pub preferences: Option<GatewayPreferences>,
     pub pending: HashMap<RequestId, PendingUiAction>,
@@ -162,6 +165,7 @@ impl UiState {
             authority_latched_closed: false,
             control_request: None,
             workspace: None,
+            recovery_confirmation: None,
             revision: None,
             preferences: None,
             pending: HashMap::new(),

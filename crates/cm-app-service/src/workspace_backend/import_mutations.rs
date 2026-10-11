@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use cm_core::{
     ConnectionId, ConnectionRepository, CredentialError, CredentialId, CredentialPurpose,
-    CredentialRef, CredentialStore, Secret, SecretRefId,
+    CredentialRef, CredentialStore, MAX_WORKSPACE_RECOVERY_REFS, Secret, SecretRefId,
 };
 use cm_storage::{
     ImportDatabaseOutcome, ImportDegraded, ImportSecretCoordinator, ImportSecretResolution,
@@ -27,7 +27,7 @@ const TEMP_NAME: &str = "pending-import-secrets.json.tmp";
 const RECOVERY_NAME: &str = "pending-import-secrets.recovery.json";
 const RECOVERY_TEMP_NAME: &str = "pending-import-secrets.recovery.json.tmp";
 const MAX_JOURNAL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TARGETS: usize = 8192;
+const MAX_TARGETS: usize = MAX_WORKSPACE_RECOVERY_REFS;
 const MAX_REPORT_TARGETS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,11 +176,16 @@ impl ImportJournal {
     }
 
     fn read_named(&self, name: &str) -> Result<Option<BatchDocument>, ()> {
-        self.journal
-            .read_bytes_optional(name)
-            .map_err(|_| ())?
-            .map(|bytes| parse_document(&bytes))
-            .transpose()
+        match &self.journal.state {
+            #[cfg(target_os = "linux")]
+            JournalState::Linux(state) => state
+                .read_file(name, MAX_JOURNAL_BYTES)
+                .map_err(|_| ())?
+                .map(|bytes| parse_document(&bytes))
+                .transpose(),
+            #[cfg(not(target_os = "linux"))]
+            JournalState::Unsupported => Err(()),
+        }
     }
 
     fn read(&self) -> Result<BatchDocument, ()> {
@@ -188,6 +193,38 @@ impl ImportJournal {
             self.read_named(JOURNAL_NAME)?,
             self.read_named(RECOVERY_NAME)?,
         )
+    }
+
+    /// Returns the complete validated import guard set. The registry is an
+    /// independent in-memory guard, so either disagreement with the durable
+    /// journal makes the workspace summary unavailable.
+    pub(crate) fn unresolved_references(
+        &self,
+        registry: &super::secret_mutations::DegradedRegistry,
+    ) -> Result<Vec<SecretRefId>, ()> {
+        let document = self.read()?;
+        let Some(entry) = document.entry.as_ref() else {
+            return if registry.has_exact_import_references(&[])? {
+                Ok(Vec::new())
+            } else {
+                Err(())
+            };
+        };
+        let targets = validate_entry(entry)?;
+        if targets.len() > MAX_TARGETS || !registry.has_exact_import_references(&targets)? {
+            return Err(());
+        }
+        let mut references = Vec::new();
+        references
+            .try_reserve_exact(targets.len())
+            .map_err(|_| ())?;
+        for target in &targets {
+            references.push(to_ref_id(target).ok_or(())?);
+        }
+        if references.len() != targets.len() {
+            return Err(());
+        }
+        Ok(references)
     }
 
     fn write(&self, document: &BatchDocument) -> Result<(), ()> {
@@ -816,6 +853,13 @@ impl ImportSecretCoordinator for ImportCoordinator {
             .lock()
             .map_err(|_| ImportSecretStageError::JournalUnavailable)?;
         let _admission = self.registry.lock_admission();
+        if self
+            .registry
+            .has_main_recovery_reference()
+            .map_err(|_| ImportSecretStageError::JournalUnavailable)?
+        {
+            return Err(ImportSecretStageError::JournalUnavailable);
+        }
         if targets.is_empty() || targets.len() > MAX_TARGETS {
             return Err(ImportSecretStageError::JournalUnavailable);
         }
@@ -878,6 +922,8 @@ impl ImportSecretCoordinator for ImportCoordinator {
             }
             return Err(ImportSecretStageError::JournalUnavailable);
         }
+        #[cfg(all(test, target_os = "linux"))]
+        linux_process_death_checkpoint("prepared");
         Ok(())
     }
 
@@ -931,6 +977,8 @@ impl ImportSecretCoordinator for ImportCoordinator {
         {
             return Err(ImportSecretStageError::StoreFailed);
         }
+        #[cfg(all(test, target_os = "linux"))]
+        linux_process_death_checkpoint("stored");
         Ok(())
     }
 
@@ -938,6 +986,16 @@ impl ImportSecretCoordinator for ImportCoordinator {
         &mut self,
         outcome: ImportDatabaseOutcome,
     ) -> ImportSecretResolution {
+        #[cfg(all(test, target_os = "linux"))]
+        match outcome {
+            ImportDatabaseOutcome::Committed => {
+                linux_process_death_checkpoint("committed_before_retirement")
+            }
+            ImportDatabaseOutcome::Unknown => {
+                linux_process_death_checkpoint("unknown_after_actual_commit")
+            }
+            ImportDatabaseOutcome::NotCommitted => {}
+        }
         let _lock = match self.journal.operation_lock.lock() {
             Ok(lock) => lock,
             Err(_) => {
@@ -1224,8 +1282,11 @@ fn validate_entry(entry: &BatchEntry) -> Result<Vec<CredentialRef>, ()> {
     if entry.targets.is_empty() || entry.targets.len() > MAX_TARGETS {
         return Err(());
     }
-    let mut refs = Vec::with_capacity(entry.targets.len());
-    let mut unique = HashSet::with_capacity(entry.targets.len());
+    let mut refs = Vec::new();
+    refs.try_reserve_exact(entry.targets.len())
+        .map_err(|_| ())?;
+    let mut unique = HashSet::new();
+    unique.try_reserve(entry.targets.len()).map_err(|_| ())?;
     for account in &entry.targets {
         let reference = parsed_ref_to_ref(parse_ref_account(account)?);
         if !unique.insert(reference.clone()) {
@@ -1256,8 +1317,11 @@ fn validate_reconciliation(
     if id.to_string() != intent.operation_id {
         return Err(());
     }
-    let mut refs = Vec::with_capacity(intent.targets.len());
-    let mut unique = HashSet::with_capacity(intent.targets.len());
+    let mut refs = Vec::new();
+    refs.try_reserve_exact(intent.targets.len())
+        .map_err(|_| ())?;
+    let mut unique = HashSet::new();
+    unique.try_reserve(intent.targets.len()).map_err(|_| ())?;
     for account in &intent.targets {
         let reference = parsed_ref_to_ref(parse_ref_account(account)?);
         if !unique.insert(reference.clone())
@@ -1368,13 +1432,73 @@ fn delete_and_verify_absent(store: &dyn CredentialStore, target: &CredentialRef)
     delete_if_present(store, target) && matches!(store.get(target), Ok(None))
 }
 
+/// Test-only rendezvous used by a parent Linux test to SIGKILL the exact child
+/// after a durable import checkpoint. The selector and marker path are read
+/// only from the isolated test subprocess; production builds contain no hook.
+#[cfg(all(test, target_os = "linux"))]
+fn linux_process_death_checkpoint(name: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if !matches!(
+        name,
+        "prepared" | "stored" | "committed_before_retirement" | "unknown_after_actual_commit"
+    ) || name.len() > 64
+    {
+        return;
+    }
+    if std::env::var_os("CONMAN_TEST_IMPORT_CRASH_CHECKPOINT").as_deref()
+        != Some(std::ffi::OsStr::new(name))
+    {
+        return;
+    }
+    let Some(marker) = std::env::var_os("CONMAN_TEST_IMPORT_CRASH_MARKER") else {
+        return;
+    };
+    let marker = std::path::PathBuf::from(marker);
+    if marker.file_name() != Some(std::ffi::OsStr::new("child-checkpoint-ready")) {
+        return;
+    }
+    let Some(parent) = marker.parent() else {
+        return;
+    };
+    let temporary = marker.with_extension("tmp");
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+    else {
+        return;
+    };
+    if file.write_all(name.as_bytes()).is_err() || file.sync_all().is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return;
+    }
+    drop(file);
+    if std::fs::rename(&temporary, &marker).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return;
+    }
+    if std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use cm_core::{Credential, CredentialKind};
-    use cm_storage::SqliteRepository;
+    use cm_storage::{AtomicImportRepository, SqliteRepository};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -1458,6 +1582,10 @@ mod tests {
             self.0.join(".conman").join("gateway-private")
         }
 
+        fn at(path: PathBuf) -> Self {
+            Self(path)
+        }
+
         fn prepare(
             &self,
             raw: Arc<TestStore>,
@@ -1473,6 +1601,461 @@ mod tests {
     impl Drop for TempWorkspace {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Persisted test-only substitute for a credential store. Its private
+    /// directory is created under the isolated workspace and it is reopened
+    /// by the parent after the child process is killed.
+    struct PersistedTestStore {
+        path: PathBuf,
+        account: String,
+    }
+
+    impl CredentialStore for PersistedTestStore {
+        fn store(&self, key: &CredentialRef, secret: &Secret) -> Result<(), CredentialError> {
+            if key.account() != self.account {
+                return Err(CredentialError::Backend("unexpected test reference".into()));
+            }
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&self.path)
+                .map_err(|_| CredentialError::Backend("test store write failed".into()))?;
+            file.write_all(secret.expose())
+                .and_then(|()| file.sync_all())
+                .map_err(|_| CredentialError::Backend("test store write failed".into()))?;
+            fs::File::open(self.path.parent().expect("test store has a parent"))
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| CredentialError::Backend("test store write failed".into()))?;
+            Ok(())
+        }
+
+        fn get(&self, key: &CredentialRef) -> Result<Option<Secret>, CredentialError> {
+            if key.account() != self.account {
+                return Ok(None);
+            }
+            match fs::read(&self.path) {
+                Ok(bytes) => Ok(Some(Secret::new(bytes))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(CredentialError::Backend("test store read failed".into())),
+            }
+        }
+
+        fn delete(&self, key: &CredentialRef) -> Result<(), CredentialError> {
+            if key.account() != self.account {
+                return Err(CredentialError::NotFound);
+            }
+            match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(CredentialError::NotFound)
+                }
+                Err(_) => Err(CredentialError::Backend("test store delete failed".into())),
+            }
+        }
+    }
+
+    struct KillChildOnDrop(Child);
+
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn persisted_store(
+        workspace: &TempWorkspace,
+        target: &CredentialRef,
+    ) -> Arc<PersistedTestStore> {
+        let directory = workspace.0.join("private-test-store");
+        fs::create_dir_all(&directory).unwrap();
+        set_private_mode(&directory);
+        Arc::new(PersistedTestStore {
+            path: directory.join("one-test-secret"),
+            account: target.account().to_owned(),
+        })
+    }
+
+    fn kill_at_checkpoint(workspace: &TempWorkspace, checkpoint: &str) {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let marker = workspace.0.join("child-checkpoint-ready");
+        let test_module = module_path!();
+        let crate_prefix = format!("{}::", env!("CARGO_CRATE_NAME"));
+        let test_module = test_module
+            .strip_prefix(&crate_prefix)
+            .unwrap_or(test_module);
+        let test_name = format!("{test_module}::linux_process_death_child");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env("CONMAN_TEST_IMPORT_CRASH_CHECKPOINT", checkpoint)
+            .env("CONMAN_TEST_IMPORT_CRASH_MARKER", &marker)
+            .env("CONMAN_TEST_IMPORT_CRASH_WORKSPACE", &workspace.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = KillChildOnDrop(child);
+        let process_start_time = child_start_time(child.0.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if marker.exists() {
+                assert_eq!(fs::read(&marker).unwrap(), checkpoint.as_bytes());
+                assert_eq!(child_start_time(child.0.id()), process_start_time);
+                assert!(child.0.try_wait().unwrap().is_none());
+                child.0.kill().unwrap();
+                let status = child.0.wait().unwrap();
+                assert_eq!(status.signal(), Some(9), "child must die from SIGKILL");
+                return;
+            }
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("checkpoint child exited before rendezvous: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "checkpoint child timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn child_start_time(pid: u32) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let close = stat.rfind(')').unwrap();
+        stat[close + 1..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn begin_test_import_transaction(
+        repository: &SqliteRepository,
+        id: CredentialId,
+    ) -> Box<dyn cm_storage::ImportTransaction + '_> {
+        let mut transaction = repository.begin_import().unwrap();
+        let inserted = transaction
+            .insert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "isolated process-death fixture".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+        assert_eq!(inserted, id);
+        transaction
+    }
+
+    fn commit_test_credential_report_unknown(
+        transaction: Box<dyn cm_storage::ImportTransaction + '_>,
+    ) -> ImportDatabaseOutcome {
+        // The SQLite transaction really commits; only the result observed by
+        // the import coordinator is uncertain, as when the caller loses the
+        // commit acknowledgement.
+        transaction.commit().unwrap();
+        ImportDatabaseOutcome::Unknown
+    }
+
+    fn install_test_entry(coordinator: &ImportCoordinator, targets: &[CredentialRef]) {
+        let mut accounts = targets
+            .iter()
+            .map(|target| target.account().to_owned())
+            .collect::<Vec<_>>();
+        accounts.sort();
+        let document = BatchDocument {
+            version: 1,
+            revision: 0,
+            entry: Some(BatchEntry {
+                operation_id: Uuid::new_v4().to_string(),
+                phase: Phase::Prepared,
+                database_outcome: None,
+                targets: accounts,
+                reconciliation: None,
+            }),
+        };
+        coordinator.journal.write(&document).unwrap();
+        coordinator
+            .registry
+            .replace_import_references(targets.iter().cloned().collect());
+    }
+
+    #[test]
+    fn unresolved_references_carries_the_full_frozen_limit_and_rejects_overflow() {
+        assert_eq!(MAX_TARGETS, MAX_WORKSPACE_RECOVERY_REFS);
+        let workspace = TempWorkspace::new();
+        let raw = Arc::new(TestStore::default());
+        let access = workspace.prepare(Arc::clone(&raw));
+        let coordinator = access.import_coordinator().unwrap();
+        let targets = (1..=MAX_TARGETS / 4)
+            .flat_map(|id| {
+                let id = id as i64;
+                [
+                    CredentialRef::new(CredentialId::new(id), CredentialPurpose::Password),
+                    CredentialRef::new(CredentialId::new(id), CredentialPurpose::SshKey),
+                    CredentialRef::new(CredentialId::new(id), CredentialPurpose::SshPassphrase),
+                    CredentialRef::for_connection(
+                        ConnectionId::new(id),
+                        CredentialPurpose::Password,
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        install_test_entry(&coordinator, &targets);
+
+        let references = coordinator
+            .journal
+            .unresolved_references(&coordinator.registry)
+            .unwrap();
+        assert_eq!(references.len(), MAX_WORKSPACE_RECOVERY_REFS);
+        let expected = targets
+            .iter()
+            .map(|target| to_ref_id(target).expect("canonical target converts"))
+            .collect::<HashSet<_>>();
+        assert_eq!(references.iter().copied().collect::<HashSet<_>>(), expected);
+
+        let overflow = (1..=MAX_TARGETS + 1)
+            .map(|id| CredentialRef::new(CredentialId::new(id as i64), CredentialPurpose::Password))
+            .collect::<Vec<_>>();
+        install_test_entry(&coordinator, &overflow);
+        assert!(
+            coordinator
+                .journal
+                .unresolved_references(&coordinator.registry)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unresolved_references_rejects_malformed_journal_and_registry_mismatch() {
+        let workspace = TempWorkspace::new();
+        let raw = Arc::new(TestStore::default());
+        let access = workspace.prepare(Arc::clone(&raw));
+        let coordinator = access.import_coordinator().unwrap();
+        assert!(
+            coordinator
+                .journal
+                .unresolved_references(&coordinator.registry)
+                .unwrap()
+                .is_empty()
+        );
+
+        let target = CredentialRef::new(CredentialId::new(91), CredentialPurpose::Password);
+        install_test_entry(&coordinator, std::slice::from_ref(&target));
+        coordinator
+            .registry
+            .replace_import_references(HashSet::new());
+        assert!(
+            coordinator
+                .journal
+                .unresolved_references(&coordinator.registry)
+                .is_err()
+        );
+
+        coordinator
+            .registry
+            .replace_import_references([target.clone()].into_iter().collect());
+        let mut malformed = coordinator.journal.read().unwrap();
+        malformed.entry.as_mut().unwrap().targets[0] = "cred:091:password".to_owned();
+        coordinator.journal.write(&malformed).unwrap();
+        assert!(
+            coordinator
+                .journal
+                .unresolved_references(&coordinator.registry)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_journal_producer_and_reader_enforce_the_two_mibibyte_cap() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let workspace = TempWorkspace::new();
+        let raw = Arc::new(TestStore::default());
+        let access = workspace.prepare(Arc::clone(&raw));
+        let coordinator = access.import_coordinator().unwrap();
+        let oversized_document = BatchDocument {
+            version: 1,
+            revision: 0,
+            entry: Some(BatchEntry {
+                operation_id: Uuid::new_v4().to_string(),
+                phase: Phase::Prepared,
+                database_outcome: None,
+                targets: vec!["x".repeat(MAX_JOURNAL_BYTES)],
+                reconciliation: None,
+            }),
+        };
+        assert!(coordinator.journal.write(&oversized_document).is_err());
+        assert!(!workspace.private_dir().join(JOURNAL_NAME).exists());
+        assert!(!workspace.private_dir().join(RECOVERY_NAME).exists());
+
+        let path = workspace.private_dir().join(JOURNAL_NAME);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.set_len((MAX_JOURNAL_BYTES + 1) as u64).unwrap();
+        file.sync_all().unwrap();
+        assert!(
+            coordinator
+                .journal
+                .unresolved_references(&coordinator.registry)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn import_begin_rejects_existing_single_secret_recovery_before_batch_io() {
+        let workspace = TempWorkspace::new();
+        let raw = Arc::new(TestStore::default());
+        let access = workspace.prepare(Arc::clone(&raw));
+        let single_id = CredentialId::new(92);
+        let main = access.coordinator().unwrap();
+        main.begin_entry(
+            single_id,
+            super::super::secret_mutations::Operation::Create,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        main.mark_degraded(single_id, false);
+
+        let main_path = workspace.private_dir().join("pending-secrets.json");
+        let main_recovery_path = workspace
+            .private_dir()
+            .join("pending-secrets.recovery.json");
+        let main_before = fs::read(&main_path).unwrap();
+        assert!(!main_recovery_path.exists());
+        let target = CredentialRef::new(CredentialId::new(93), CredentialPurpose::Password);
+        let mut import = access.import_coordinator().unwrap();
+
+        assert_eq!(
+            import.begin(std::slice::from_ref(&target)),
+            Err(ImportSecretStageError::JournalUnavailable)
+        );
+        assert_eq!(fs::read(&main_path).unwrap(), main_before);
+        assert!(!main_recovery_path.exists());
+        for name in [TEMP_NAME, RECOVERY_TEMP_NAME] {
+            assert!(
+                !workspace.private_dir().join(name).exists(),
+                "batch journal artifact {name} must not be created"
+            );
+        }
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(raw.get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(raw.delete_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            access
+                .guarded_store()
+                .get(&CredentialRef::new(single_id, CredentialPurpose::Password))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn linux_process_death_child() {
+        let Some(checkpoint) = std::env::var_os("CONMAN_TEST_IMPORT_CRASH_CHECKPOINT") else {
+            return;
+        };
+        let checkpoint = checkpoint.to_string_lossy();
+        let workspace_path = std::env::var_os("CONMAN_TEST_IMPORT_CRASH_WORKSPACE")
+            .expect("parent supplies an isolated workspace path");
+        let workspace = TempWorkspace::at(PathBuf::from(workspace_path));
+        let target_id = CredentialId::new(1);
+        let target = CredentialRef::new(target_id, CredentialPurpose::Password);
+        let raw = persisted_store(&workspace, &target);
+        let raw_store: Arc<dyn CredentialStore> = raw;
+        let access = super::super::secret_mutations::prepare_credential_access_guard(
+            raw_store,
+            &workspace.0,
+        )
+        .unwrap();
+        let repository = SqliteRepository::open(workspace.0.join("workspace.sqlite")).unwrap();
+        let transaction = begin_test_import_transaction(&repository, target_id);
+        let mut coordinator = begin_batch(&access, std::slice::from_ref(&target));
+
+        match checkpoint.as_ref() {
+            "prepared" => linux_process_death_checkpoint("prepared"),
+            "stored" => {
+                coordinator
+                    .store(
+                        target.clone(),
+                        Secret::new(b"synthetic test-only secret".to_vec()),
+                    )
+                    .unwrap();
+            }
+            "committed_before_retirement" | "unknown_after_actual_commit" => {
+                coordinator
+                    .store(
+                        target.clone(),
+                        Secret::new(b"synthetic test-only secret".to_vec()),
+                    )
+                    .unwrap();
+                let outcome = if checkpoint == "unknown_after_actual_commit" {
+                    commit_test_credential_report_unknown(transaction)
+                } else {
+                    transaction.commit().unwrap();
+                    ImportDatabaseOutcome::Committed
+                };
+                let _ = coordinator.resolve_database_outcome(outcome);
+            }
+            _ => panic!("unexpected test checkpoint selector"),
+        }
+        panic!("selected process-death checkpoint did not rendezvous");
+    }
+
+    #[test]
+    fn linux_sigkill_reopen_preserves_exact_import_guard_and_sqlite_state() {
+        for (checkpoint, has_secret, has_database_row) in [
+            ("prepared", false, false),
+            ("stored", true, false),
+            ("committed_before_retirement", true, true),
+            ("unknown_after_actual_commit", true, true),
+        ] {
+            let workspace = TempWorkspace::new();
+            let target_id = CredentialId::new(1);
+            let target = CredentialRef::new(target_id, CredentialPurpose::Password);
+            kill_at_checkpoint(&workspace, checkpoint);
+
+            let raw = persisted_store(&workspace, &target);
+            let raw_store: Arc<dyn CredentialStore> = raw.clone();
+            let access = super::super::secret_mutations::prepare_credential_access_guard(
+                raw_store,
+                &workspace.0,
+            )
+            .unwrap();
+            let repository = SqliteRepository::open(workspace.0.join("workspace.sqlite")).unwrap();
+            access.recover_import_batch(&repository).unwrap();
+
+            assert!(
+                access.guarded_store().get(&target).is_err(),
+                "the exact reference remains guarded after {checkpoint}"
+            );
+            let sibling = CredentialRef::new(CredentialId::new(2), CredentialPurpose::Password);
+            assert!(
+                access.guarded_store().get(&sibling).unwrap().is_none(),
+                "an unrelated reference remains available after {checkpoint}"
+            );
+            assert_eq!(
+                raw.get(&target).unwrap().is_some(),
+                has_secret,
+                "persisted test-store state after {checkpoint}"
+            );
+            assert_eq!(
+                repository.get_credential(target_id).unwrap().is_some(),
+                has_database_row,
+                "reopened SQLite state after {checkpoint}"
+            );
         }
     }
 
@@ -1712,9 +2295,11 @@ mod tests {
         drop(coordinator);
 
         let recovered = workspace.prepare(Arc::clone(&raw));
-        assert!(recovered
-            .recover_import_batch(&SqliteRepository::open_in_memory().unwrap())
-            .is_ok());
+        assert!(
+            recovered
+                .recover_import_batch(&SqliteRepository::open_in_memory().unwrap())
+                .is_ok()
+        );
         let mut coordinator = recovered.import_coordinator().unwrap();
         coordinator
             .begin_reconciliation(
@@ -1728,14 +2313,16 @@ mod tests {
         ));
         assert!(recovered.guarded_store().get(&target).is_err());
         assert!(recovered.guarded_store().get(&sibling).is_err());
-        assert!(coordinator
-            .journal
-            .read()
-            .unwrap()
-            .entry
-            .unwrap()
-            .reconciliation
-            .is_some());
+        assert!(
+            coordinator
+                .journal
+                .read()
+                .unwrap()
+                .entry
+                .unwrap()
+                .reconciliation
+                .is_some()
+        );
     }
 
     #[test]
@@ -1808,14 +2395,16 @@ mod tests {
         ));
         assert!(raw.values.lock().unwrap().is_empty());
         assert_eq!(raw.delete_calls.load(Ordering::SeqCst), 2);
-        assert!(access
-            .import_journal
-            .as_ref()
-            .unwrap()
-            .read()
-            .unwrap()
-            .entry
-            .is_none());
+        assert!(
+            access
+                .import_journal
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .entry
+                .is_none()
+        );
     }
 
     #[test]
@@ -1840,14 +2429,16 @@ mod tests {
             b"retained secret"
         );
         assert!(access.guarded_store().get(&target).is_err());
-        assert!(access
-            .import_journal
-            .as_ref()
-            .unwrap()
-            .read()
-            .unwrap()
-            .entry
-            .is_some());
+        assert!(
+            access
+                .import_journal
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .entry
+                .is_some()
+        );
     }
 
     #[test]
@@ -1943,14 +2534,16 @@ mod tests {
             recovered.guarded_store().get(&key),
             Err(CredentialError::Degraded)
         ));
-        assert!(recovered
-            .import_journal
-            .as_ref()
-            .unwrap()
-            .read()
-            .unwrap()
-            .entry
-            .is_some());
+        assert!(
+            recovered
+                .import_journal
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .entry
+                .is_some()
+        );
     }
 
     #[test]
@@ -1981,14 +2574,16 @@ mod tests {
             recovered.guarded_store().get(&key),
             Err(CredentialError::Degraded)
         ));
-        assert!(recovered
-            .import_journal
-            .as_ref()
-            .unwrap()
-            .read()
-            .unwrap()
-            .entry
-            .is_some());
+        assert!(
+            recovered
+                .import_journal
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .entry
+                .is_some()
+        );
     }
 
     #[test]
@@ -2054,13 +2649,15 @@ mod tests {
         let mut second = access.import_coordinator().unwrap();
         assert!(second.begin(std::slice::from_ref(&key)).is_err());
         let single = access.coordinator().unwrap();
-        assert!(single
-            .begin_entry(
-                CredentialId::new(731),
-                super::super::secret_mutations::Operation::Create,
-                Uuid::new_v4()
-            )
-            .is_err());
+        assert!(
+            single
+                .begin_entry(
+                    CredentialId::new(731),
+                    super::super::secret_mutations::Operation::Create,
+                    Uuid::new_v4()
+                )
+                .is_err()
+        );
         assert!(matches!(
             coordinator.resolve_database_outcome(ImportDatabaseOutcome::NotCommitted),
             ImportSecretResolution::Clean
@@ -2215,14 +2812,16 @@ mod tests {
                 let empty_repository = SqliteRepository::open_in_memory().unwrap();
                 recovered.recover_import_batch(&empty_repository).unwrap();
                 assert!(raw.values.lock().unwrap().is_empty());
-                assert!(recovered
-                    .import_journal
-                    .as_ref()
-                    .unwrap()
-                    .read()
-                    .unwrap()
-                    .entry
-                    .is_some());
+                assert!(
+                    recovered
+                        .import_journal
+                        .as_ref()
+                        .unwrap()
+                        .read()
+                        .unwrap()
+                        .entry
+                        .is_some()
+                );
                 assert!(matches!(
                     recovered.guarded_store().get(&key),
                     Err(CredentialError::Degraded)

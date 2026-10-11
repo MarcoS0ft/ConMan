@@ -634,7 +634,12 @@ mod tests {
 
     fn workspace() -> Result<WorkspaceDto, WorkspaceSnapshotError> {
         let repository = SqliteRepository::open_in_memory().unwrap();
-        repository.load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+        repository.load_workspace_snapshot(
+            WorkspaceRevision(1),
+            WorkspaceResultOverhead::Workspace {
+                recovery_required: &[],
+            },
+        )
     }
 
     fn settings_json(settings: &ConnectionSettings) -> String {
@@ -681,7 +686,12 @@ mod tests {
         .unwrap();
         repository.upsert_connection(&value).unwrap();
         let snapshot = repository
-            .load_workspace_snapshot(WorkspaceRevision(2), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(2),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(snapshot.connections[0].settings, value.settings);
     }
@@ -707,7 +717,12 @@ mod tests {
             .unwrap();
         }
         let snapshot = repository
-            .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(
             snapshot
@@ -754,8 +769,12 @@ mod tests {
         insert_base_connection(&conn, "local", &huge);
         drop(conn);
         assert!(matches!(
-            repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace),
+            repository.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
             Err(WorkspaceSnapshotError::ResourceLimit)
         ));
     }
@@ -770,8 +789,12 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace),
+            repository.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
             Err(WorkspaceSnapshotError::ResourceLimit)
         ));
     }
@@ -784,8 +807,12 @@ mod tests {
             insert_base_connection(&conn, "ssh", "{broken");
         }
         assert!(matches!(
-            repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace),
+            repository.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
             Err(WorkspaceSnapshotError::Persistence(_))
         ));
 
@@ -799,8 +826,12 @@ mod tests {
             );
         }
         assert!(matches!(
-            repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace),
+            repository.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
             Err(WorkspaceSnapshotError::Persistence(_))
         ));
     }
@@ -839,7 +870,12 @@ mod tests {
                 .unwrap();
             }
             let error = repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    WorkspaceRevision(0),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[],
+                    },
+                )
                 .unwrap_err();
             assert!(matches!(&error, WorkspaceSnapshotError::Persistence(_)));
             let diagnostic = error.to_string();
@@ -868,7 +904,12 @@ mod tests {
             .unwrap();
         }
         let snapshot = repository
-            .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(
             snapshot.connections[0].credential_source,
@@ -924,7 +965,12 @@ mod tests {
                 fill_one_table(&conn, table, MAX_WORKSPACE_RECORDS);
             }
             let snapshot = repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    WorkspaceRevision(0),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[],
+                    },
+                )
                 .unwrap();
             match table {
                 "connections" => assert_eq!(snapshot.connections.len(), MAX_WORKSPACE_RECORDS),
@@ -944,7 +990,9 @@ mod tests {
             assert!(matches!(
                 repository.load_workspace_snapshot(
                     WorkspaceRevision(0),
-                    WorkspaceResultOverhead::Workspace
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[]
+                    }
                 ),
                 Err(WorkspaceSnapshotError::ResourceLimit)
             ));
@@ -965,8 +1013,12 @@ mod tests {
             }
         }
         assert!(matches!(
-            repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace),
+            repository.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
             Err(WorkspaceSnapshotError::ResourceLimit)
         ));
     }
@@ -996,7 +1048,7 @@ mod tests {
         let snapshot = repository
             .load_workspace_snapshot_with(
                 WorkspaceRevision(0),
-                WorkspaceResultOverhead::Workspace,
+                WorkspaceResultOverhead::Workspace { recovery_required: &[] },
                 || {
                     writer.execute(
                         "INSERT INTO connections(kind,name,settings_json) VALUES('local','after','{\"local\":{\"program\":null,\"args\":[],\"working_dir\":null,\"env\":[]}}')",
@@ -1009,7 +1061,12 @@ mod tests {
         assert_eq!(snapshot.connections[0].name, "before");
         assert_eq!(
             repository
-                .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    WorkspaceRevision(1),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[]
+                    }
+                )
                 .unwrap()
                 .connections
                 .len(),

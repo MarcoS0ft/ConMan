@@ -5469,7 +5469,7 @@ fn map_error(
     })
 }
 
-fn secret_ref_id(reference: CredentialRefDto) -> cm_core::SecretRefId {
+pub(super) fn secret_ref_id(reference: CredentialRefDto) -> cm_core::SecretRefId {
     use cm_core::{ConnectionId, CredentialId, CredentialPurpose, SecretRefId};
     let purpose = match reference.purpose {
         cm_web_protocol::SecretPurposeDto::Password => CredentialPurpose::Password,
@@ -5519,7 +5519,8 @@ mod tests {
         ReplyEnvelope, RequiredNullable, ResultDto, RetryHint, SecretChangeDto, SecretOwnerDto,
         SecretPurposeDto, TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto,
         TransferPermit, TransferProgress, TransferRegistry, TransferSocketContext, WireErrorCode,
-        WorkspaceMutationDto, encode_binary_record_header, parse_binary_record,
+        WorkspaceMutationDto, WorkspaceSnapshotPayload, encode_binary_record_header,
+        parse_binary_record,
     };
 
     use super::{
@@ -6517,6 +6518,7 @@ mod tests {
                     groups: Vec::new(),
                     credentials: Vec::new(),
                     credential_folders: Vec::new(),
+                    recovery_required: Vec::new().into_boxed_slice(),
                 },
                 preferences: cm_core::application::GatewayPreferences {
                     theme: cm_core::ThemeMode::System,
@@ -8041,7 +8043,11 @@ mod tests {
                 0,
             )
             .unwrap();
-        let workspace_payload = br#"{"workspace":{"revision":"0","connections":[],"groups":[],"credentials":[],"credential_folders":[]}}"#;
+        let workspace_payload = br#"{"workspace":{"revision":"0","connections":[],"groups":[],"credentials":[],"credential_folders":[],"recovery_required":[]}}"#;
+        let missing_recovery_field = br#"{"workspace":{"revision":"0","connections":[],"groups":[],"credentials":[],"credential_folders":[]}}"#;
+        assert!(
+            serde_json::from_slice::<WorkspaceSnapshotPayload>(missing_recovery_field).is_err()
+        );
         let workspace_header = BinaryRecordHeader {
             kind: TransferKindDto::WorkspaceSnapshot,
             record_type: BinaryRecordType::Data { final_chunk: true },

@@ -1005,8 +1005,8 @@ mod tests {
         SubmitError, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
     };
     use cm_core::{AccentColor, Density, TerminalTheme, ThemeMode};
-    use slint::ComponentHandle;
     use slint::VecModel;
+    use slint::{ComponentHandle, Model};
 
     use super::*;
     use crate::{
@@ -1124,6 +1124,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(8),
                 connections: vec![crate::tree::new_local_connection("Imported", None, 0)],
                 groups: vec![],
@@ -1163,6 +1164,363 @@ mod tests {
         });
         consume_browser_import_refresh(&ui, &shared);
         assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+    }
+
+    fn recovery_workspace(
+        revision: WorkspaceRevision,
+        recovery_required: Box<[cm_core::application::SecretRefId]>,
+    ) -> WorkspaceDto {
+        WorkspaceDto {
+            revision,
+            connections: vec![],
+            groups: vec![],
+            credentials: vec![],
+            credential_folders: vec![],
+            recovery_required,
+        }
+    }
+
+    #[test]
+    fn orphan_recovery_cancel_is_inert_and_confirmation_submits_typed_delete_once() {
+        let (ui, app, shared) = setup();
+        let reference = cm_core::application::SecretRefId::Credential {
+            id: cm_core::CredentialId::new(31),
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        shared.borrow_mut().workspace = Some(recovery_workspace(
+            WorkspaceRevision(7),
+            Box::new([reference]),
+        ));
+        shared.borrow_mut().revision = Some(WorkspaceRevision(7));
+        super::super::recovery::install(&ui, shared.borrow().workspace.as_ref().unwrap());
+        super::super::recovery::wire_recovery(&ui, &shared);
+
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        assert!(ui.get_recovery_confirm_open());
+        assert_eq!(
+            shared.borrow().recovery_confirmation,
+            Some((reference, WorkspaceRevision(7)))
+        );
+        ui.invoke_recovery_cancel_delete();
+        assert!(!ui.get_recovery_confirm_open());
+        assert_eq!(shared.borrow().recovery_confirmation, None);
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
+
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        ui.invoke_recovery_delete_confirmed();
+        let (request, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            command,
+            AppCommand::Mutate {
+                meta: MutationMeta { expected_revision: WorkspaceRevision(7) },
+                operation: WorkspaceMutation::DeleteCredential { id }
+            } if id == cm_core::CredentialId::new(31)
+        ));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(8),
+                result: MutationResult::Deleted,
+            }),
+        );
+        // A commit acknowledgement does not retire the card. Only the
+        // authoritative workspace response does.
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
+        let (refresh, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(recovery_workspace(
+                WorkspaceRevision(8),
+                Box::new([]),
+            ))),
+        );
+        assert_eq!(ui.get_recovery_rows().row_count(), 0);
+    }
+
+    #[test]
+    fn stale_or_removed_orphan_confirmation_submits_no_mutation() {
+        let (ui, app, shared) = setup();
+        let reference = cm_core::application::SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(41),
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        shared.borrow_mut().workspace = Some(recovery_workspace(
+            WorkspaceRevision(3),
+            Box::new([reference]),
+        ));
+        shared.borrow_mut().revision = Some(WorkspaceRevision(3));
+        super::super::recovery::wire_recovery(&ui, &shared);
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        shared.borrow_mut().revision = Some(WorkspaceRevision(4));
+        ui.invoke_recovery_delete_confirmed();
+        let (refresh, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(recovery_workspace(
+                WorkspaceRevision(4),
+                Box::new([reference]),
+            ))),
+        );
+
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        shared
+            .borrow_mut()
+            .workspace
+            .as_mut()
+            .unwrap()
+            .recovery_required = Box::new([]);
+        ui.invoke_recovery_delete_confirmed();
+        let (refresh, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(recovery_workspace(
+                WorkspaceRevision(4),
+                Box::new([]),
+            ))),
+        );
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+        assert_eq!(ui.get_recovery_rows().row_count(), 0);
+    }
+
+    #[test]
+    fn orphan_connection_confirmation_uses_existing_connection_delete_command() {
+        let (ui, app, shared) = setup();
+        let reference = cm_core::application::SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(42),
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        shared.borrow_mut().workspace = Some(recovery_workspace(
+            WorkspaceRevision(9),
+            Box::new([reference]),
+        ));
+        shared.borrow_mut().revision = Some(WorkspaceRevision(9));
+        super::super::recovery::install(&ui, shared.borrow().workspace.as_ref().unwrap());
+        super::super::recovery::wire_recovery(&ui, &shared);
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        ui.invoke_recovery_delete_confirmed();
+        let (_, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            command,
+            AppCommand::Mutate {
+                meta: MutationMeta { expected_revision: WorkspaceRevision(9) },
+                operation: WorkspaceMutation::DeleteConnection { id }
+            } if id == cm_core::ConnectionId::new(42)
+        ));
+    }
+
+    #[test]
+    fn present_recovery_owner_opens_existing_credential_editor() {
+        let (ui, _app, shared) = setup();
+        let id = cm_core::CredentialId::new(43);
+        let reference = cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        let mut workspace = recovery_workspace(WorkspaceRevision(10), Box::new([reference]));
+        workspace.credentials.push(cm_core::Credential {
+            id,
+            name: "Present account".into(),
+            kind: cm_core::CredentialKind::Password,
+            folder_id: None,
+            username: Some("operator".into()),
+        });
+        shared.borrow_mut().workspace = Some(workspace);
+        shared.borrow_mut().revision = Some(WorkspaceRevision(10));
+        super::super::workspace::wire_workspace(&ui, &shared);
+        super::super::recovery::install(&ui, shared.borrow().workspace.as_ref().unwrap());
+        super::super::recovery::wire_recovery(&ui, &shared);
+        ui.invoke_recovery_edit_owner(0);
+        assert!(ui.get_cred_editor_open());
+        assert_eq!(ui.get_cred_form().id.to_string(), "43");
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
+    }
+
+    #[test]
+    fn present_ssh_recovery_deletes_submit_from_browser_recovery_action() {
+        let (ui, app, shared) = setup();
+        ui.set_shared_browser_credential_mode(true);
+        ui.set_workspace_saved_credentials_supported(false);
+        ui.set_workspace_secret_store_supported(false);
+        let key_id = cm_core::CredentialId::new(61);
+        let passphrase_id = cm_core::CredentialId::new(62);
+        let references = Box::new([
+            cm_core::application::SecretRefId::Credential {
+                id: key_id,
+                purpose: cm_core::CredentialPurpose::SshKey,
+            },
+            cm_core::application::SecretRefId::Credential {
+                id: passphrase_id,
+                purpose: cm_core::CredentialPurpose::SshPassphrase,
+            },
+        ]);
+        let mut workspace = recovery_workspace(WorkspaceRevision(11), references);
+        workspace.credentials = vec![
+            cm_core::Credential {
+                id: key_id,
+                name: "SSH key".into(),
+                kind: cm_core::CredentialKind::SshKey,
+                folder_id: None,
+                username: Some("operator".into()),
+            },
+            cm_core::Credential {
+                id: passphrase_id,
+                name: "SSH key with passphrase".into(),
+                kind: cm_core::CredentialKind::SshKeyWithPassphrase,
+                folder_id: None,
+                username: Some("operator".into()),
+            },
+        ];
+        shared.borrow_mut().workspace = Some(workspace);
+        shared.borrow_mut().revision = Some(WorkspaceRevision(11));
+        super::super::recovery::install(&ui, shared.borrow().workspace.as_ref().unwrap());
+        super::super::recovery::wire_recovery(&ui, &shared);
+
+        for (index, expected) in [(0, key_id), (1, passphrase_id)] {
+            ui.invoke_recovery_delete_present_owner(index);
+            let (_, command) = app.mailbox.borrow_mut().take_command().unwrap();
+            assert!(matches!(
+                command,
+                AppCommand::Mutate {
+                    meta: MutationMeta { expected_revision: WorkspaceRevision(11) },
+                    operation: WorkspaceMutation::DeleteCredential { id }
+                } if id == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn present_recovery_edit_rejects_password_reference_with_wrong_owner_kind() {
+        let (ui, app, shared) = setup();
+        let id = cm_core::CredentialId::new(64);
+        let reference = cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        let mut workspace = recovery_workspace(WorkspaceRevision(13), Box::new([reference]));
+        workspace.credentials.push(cm_core::Credential {
+            id,
+            name: "SSH key".into(),
+            kind: cm_core::CredentialKind::SshKey,
+            folder_id: None,
+            username: Some("operator".into()),
+        });
+        shared.borrow_mut().workspace = Some(workspace);
+        shared.borrow_mut().revision = Some(WorkspaceRevision(13));
+        super::super::recovery::wire_recovery(&ui, &shared);
+
+        ui.invoke_recovery_edit_owner(0);
+        assert!(!ui.get_cred_editor_open());
+        let (_, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+    }
+
+    #[test]
+    fn present_recovery_delete_rejects_reference_with_wrong_owner_kind() {
+        let (ui, app, shared) = setup();
+        let id = cm_core::CredentialId::new(63);
+        let reference = cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: cm_core::CredentialPurpose::SshPassphrase,
+        };
+        let mut workspace = recovery_workspace(WorkspaceRevision(12), Box::new([reference]));
+        workspace.credentials.push(cm_core::Credential {
+            id,
+            name: "SSH key".into(),
+            kind: cm_core::CredentialKind::SshKey,
+            folder_id: None,
+            username: Some("operator".into()),
+        });
+        shared.borrow_mut().workspace = Some(workspace);
+        shared.borrow_mut().revision = Some(WorkspaceRevision(12));
+        super::super::recovery::wire_recovery(&ui, &shared);
+
+        ui.invoke_recovery_delete_present_owner(0);
+        let (_, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        assert_eq!(app.mailbox.borrow().accepted_count(), 1);
+    }
+
+    #[test]
+    fn failed_and_uncertain_orphan_deletes_retain_card_and_query_only_original_request() {
+        let (ui, app, shared) = setup();
+        let reference = cm_core::application::SecretRefId::Credential {
+            id: cm_core::CredentialId::new(51),
+            purpose: cm_core::CredentialPurpose::Password,
+        };
+        shared.borrow_mut().workspace = Some(recovery_workspace(
+            WorkspaceRevision(5),
+            Box::new([reference]),
+        ));
+        shared.borrow_mut().revision = Some(WorkspaceRevision(5));
+        super::super::recovery::install(&ui, shared.borrow().workspace.as_ref().unwrap());
+        super::super::recovery::wire_recovery(&ui, &shared);
+        super::super::workspace::wire_refresh(&ui, &shared);
+
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        ui.invoke_recovery_delete_confirmed();
+        let (failed, _) = app.mailbox.borrow_mut().take_command().unwrap();
+        deliver(&app, &ui, &shared, failed, Err(AppError::PersistenceFailed));
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
+
+        ui.invoke_recovery_confirm_orphan_delete(0);
+        ui.invoke_recovery_delete_confirmed();
+        let (original, _) = app.mailbox.borrow_mut().take_command().unwrap();
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            original,
+            Err(AppError::TransportUncertain {
+                request_id: original,
+            }),
+        );
+        let (query, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(
+            matches!(command, AppCommand::QueryOutcome { original_request_id } if original_request_id == original)
+        );
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            query,
+            Ok(AppResult::MutationOutcome(MutationOutcome::Unknown {
+                current_revision: WorkspaceRevision(5),
+                reason: cm_core::application::UnknownOutcomeReason::NotRetained,
+            })),
+        );
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
+        assert_eq!(app.mailbox.borrow().accepted_count(), 0);
+        ui.invoke_retry_workspace_refresh();
+        let (refresh, command) = app.mailbox.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::ListWorkspace));
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            refresh,
+            Ok(AppResult::Workspace(recovery_workspace(
+                WorkspaceRevision(5),
+                Box::new([reference]),
+            ))),
+        );
+        assert_eq!(ui.get_recovery_rows().row_count(), 1);
     }
 
     fn prefs() -> GatewayPreferences {
@@ -1617,6 +1975,7 @@ mod tests {
             control,
             capabilities,
             workspace: WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(3),
                 connections: vec![],
                 groups: vec![],
@@ -1650,6 +2009,7 @@ mod tests {
 
         let (ui, app, shared) = setup();
         let workspace = WorkspaceDto {
+            recovery_required: Box::new([]),
             revision: WorkspaceRevision(1),
             connections: vec![],
             groups: vec![],
@@ -2005,6 +2365,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(2),
                 connections: vec![],
                 groups: vec![],
@@ -2080,6 +2441,7 @@ mod tests {
             &shared,
             retry,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(2),
                 connections: vec![],
                 groups: vec![],
@@ -2155,6 +2517,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(3),
                 connections: vec![],
                 groups: vec![],
@@ -2210,6 +2573,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(2),
                 connections: vec![],
                 groups: vec![],
@@ -2312,6 +2676,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(7),
                 connections: vec![],
                 groups: vec![],
@@ -2410,6 +2775,7 @@ mod tests {
             &shared,
             refresh,
             Ok(AppResult::Workspace(WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: WorkspaceRevision(2),
                 connections: vec![],
                 groups: vec![],

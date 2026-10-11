@@ -939,6 +939,20 @@ refresh the workspace and replace, clear, or delete the affected credentials;
 unresolved references remain unavailable to sessions. On restart the gateway
 retains those guards rather than guessing whether the import committed.
 
+The Connections and Credentials panels show a recovery notice when guarded
+references remain. Choose Review to inspect their owners and purposes. Existing
+password rows retain their edit and delete actions; SSH key and passphrase rows
+can be deleted through recovery. References without metadata offer only a
+confirmed removal of the matching secure-store entry. Cancel leaves the entry
+guarded. A successful action remains visible until an authoritative workspace
+refresh confirms that its guard is gone.
+
+Linux service tests kill an isolated child at durable Prepared, Stored, and
+post-commit checkpoints, including an uncertain result after a real SQLite
+commit. They verify rollback or committed metadata, persisted test-store state,
+and exact-reference guards on reopen. The test store is isolated from the
+operating-system credential store; this is not packaged Chromium crash proof.
+
 Component tests and native/WebAssembly compilation pass. Chromium qualification
 passed secret-bearing preview/cancel, secret-free commit with an authoritative
 workspace refresh, and export/download on the package built from `d6e8ba9`.

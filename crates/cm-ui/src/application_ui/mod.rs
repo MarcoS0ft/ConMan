@@ -17,6 +17,7 @@ mod browser_clipboard;
 mod events;
 mod import_export;
 mod preferences;
+mod recovery;
 mod sessions;
 mod state;
 mod workspace;
@@ -324,6 +325,7 @@ pub fn attach_application_ui(
     sessions::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
+    recovery::wire_recovery(window, &state);
     preferences::wire_preferences(window, &state);
 
     let bootstrap_id = config

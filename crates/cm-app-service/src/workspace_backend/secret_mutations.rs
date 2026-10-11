@@ -8,7 +8,7 @@ use std::fs;
 #[cfg(all(test, target_os = "linux"))]
 use std::path::PathBuf;
 #[cfg(all(test, target_os = "linux"))]
-use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::{
     collections::HashSet,
     path::Path,
@@ -17,7 +17,7 @@ use std::{
 
 use cm_core::{
     ConnectionRepository, CredentialError, CredentialId, CredentialPurpose, CredentialRef,
-    CredentialStore, Secret,
+    CredentialStore, Secret, SecretRefId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -145,6 +145,17 @@ impl DegradedRegistry {
             .clone()
     }
 
+    pub(super) fn has_exact_import_references(
+        &self,
+        references: &[CredentialRef],
+    ) -> Result<bool, ()> {
+        let registered = self.import_references.lock().map_err(|_| ())?;
+        Ok(registered.len() == references.len()
+            && references
+                .iter()
+                .all(|reference| registered.contains(reference)))
+    }
+
     pub(super) fn lock_admission(&self) -> std::sync::MutexGuard<'_, ()> {
         self.admission
             .lock()
@@ -163,6 +174,17 @@ impl DegradedRegistry {
             .reference
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_get(&self) -> Result<Option<DegradedReference>, ()> {
+        self.reference.lock().map(|value| *value).map_err(|_| ())
+    }
+
+    pub(super) fn has_main_recovery_reference(&self) -> Result<bool, ()> {
+        self.reference
+            .lock()
+            .map(|value| value.is_some())
+            .map_err(|_| ())
     }
 }
 
@@ -240,11 +262,71 @@ impl PreparedCredentialAccess {
         Ok(())
     }
 
+    /// Returns the complete, typed set of references whose secret state still
+    /// requires explicit owner reconciliation. This is called on the
+    /// serialized workspace owner before each authoritative snapshot.
+    pub(crate) fn unresolved_recovery_refs(
+        &self,
+    ) -> Result<Box<[SecretRefId]>, CredentialAccessInitError> {
+        let main = if let Some(journal) = &self.journal {
+            journal.recovery_reference(&self.registry)?
+        } else if self
+            .registry
+            .try_get()
+            .map_err(|_| CredentialAccessInitError::invalid_journal())?
+            .is_none()
+        {
+            None
+        } else {
+            return Err(CredentialAccessInitError::invalid_journal());
+        };
+        let batch = if let Some(journal) = &self.import_journal {
+            journal
+                .unresolved_references(&self.registry)
+                .map_err(|_| CredentialAccessInitError::invalid_journal())?
+        } else if self
+            .registry
+            .has_exact_import_references(&[])
+            .map_err(|_| CredentialAccessInitError::invalid_journal())?
+        {
+            Vec::new()
+        } else {
+            return Err(CredentialAccessInitError::invalid_journal());
+        };
+        if main.is_some() && !batch.is_empty() {
+            return Err(CredentialAccessInitError::invalid_journal());
+        }
+        let main_count = if main.is_some() { 1usize } else { 0usize };
+        let total = main_count
+            .checked_add(batch.len())
+            .ok_or_else(CredentialAccessInitError::invalid_journal)?;
+        if total > cm_core::MAX_WORKSPACE_RECOVERY_REFS {
+            return Err(CredentialAccessInitError::invalid_journal());
+        }
+        let mut refs = Vec::new();
+        refs.try_reserve_exact(total)
+            .map_err(|_| CredentialAccessInitError::invalid_journal())?;
+        if let Some(reference) = main {
+            refs.push(reference);
+        }
+        refs.extend(batch);
+        Ok(refs.into_boxed_slice())
+    }
+
     #[cfg(test)]
     pub(crate) fn degraded_id(&self) -> Option<(CredentialId, bool)> {
         self.registry
             .get()
             .map(|record| (record.id, record.metadata_committed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_import_references_for_test(
+        &self,
+        references: impl IntoIterator<Item = CredentialRef>,
+    ) {
+        self.registry
+            .replace_import_references(references.into_iter().collect());
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -493,6 +575,38 @@ impl Journal {
             effective.entry = Some(recovery_entry);
         }
         Ok(effective)
+    }
+
+    fn recovery_reference(
+        &self,
+        registry: &DegradedRegistry,
+    ) -> Result<Option<SecretRefId>, CredentialAccessInitError> {
+        let document = self.read()?;
+        let Some(entry) = document.entry else {
+            if registry
+                .try_get()
+                .map_err(|_| CredentialAccessInitError::invalid_journal())?
+                .is_some()
+            {
+                return Err(CredentialAccessInitError::invalid_journal());
+            }
+            return Ok(None);
+        };
+        let id =
+            parse_target(&entry.target).ok_or_else(CredentialAccessInitError::invalid_journal)?;
+        if registry
+            .try_get()
+            .map_err(|_| CredentialAccessInitError::invalid_journal())?
+            .is_none_or(|registered| {
+                registered.id != id || registered.metadata_committed != entry.metadata_committed
+            })
+        {
+            return Err(CredentialAccessInitError::invalid_journal());
+        }
+        Ok(Some(SecretRefId::Credential {
+            id,
+            purpose: CredentialPurpose::Password,
+        }))
     }
 
     fn write(&self, document: &JournalDocument) -> Result<(), ()> {
@@ -952,6 +1066,13 @@ mod tests {
             SecretMutationCapability::Available
         );
         assert_eq!(prepared.degraded_id(), Some((id, false)));
+        assert_eq!(
+            prepared.unresolved_recovery_refs().unwrap().as_ref(),
+            &[SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            }]
+        );
         let store = prepared.guarded_store();
         let key = CredentialRef::new(id, CredentialPurpose::Password);
         assert!(matches!(store.get(&key), Err(CredentialError::Degraded)));
@@ -961,13 +1082,58 @@ mod tests {
         ));
         assert!(matches!(store.delete(&key), Err(CredentialError::Degraded)));
         assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-        assert!(store
-            .get(&CredentialRef::new(
-                CredentialId::new(42),
-                CredentialPurpose::Password
-            ))
-            .is_ok());
+        assert!(
+            store
+                .get(&CredentialRef::new(
+                    CredentialId::new(42),
+                    CredentialPurpose::Password
+                ))
+                .is_ok()
+        );
         assert_eq!(raw.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recovery_summary_is_empty_for_healthy_state_and_fails_on_guard_mismatch() {
+        let workspace = TempPath::new();
+        ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+        let prepared =
+            prepare_credential_access_guard(Arc::new(Store::default()), &workspace.0).unwrap();
+        assert!(prepared.unresolved_recovery_refs().unwrap().is_empty());
+
+        let id = CredentialId::new(42);
+        prepared.registry.set(Some(DegradedReference {
+            id,
+            metadata_committed: false,
+        }));
+        assert!(prepared.unresolved_recovery_refs().is_err());
+    }
+
+    #[test]
+    fn recovery_summary_rejects_coexisting_single_and_batch_guards() {
+        let workspace = TempPath::new();
+        ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+        let id = CredentialId::new(43);
+        let journal = make_journal(&workspace, None, Some(Arc::new(AtomicU8::new(0))));
+        journal
+            .write(&JournalDocument {
+                version: 1,
+                entry: Some(JournalEntry {
+                    operation_id: Uuid::new_v4().to_string(),
+                    target: target_for(id),
+                    operation: Operation::Replace,
+                    phase: Phase::KeychainChanged,
+                    metadata_committed: false,
+                }),
+            })
+            .unwrap();
+        let prepared =
+            prepare_credential_access_guard(Arc::new(Store::default()), &workspace.0).unwrap();
+        let batch_ref = CredentialRef::new(CredentialId::new(44), CredentialPurpose::Password);
+        prepared
+            .registry
+            .replace_import_references([batch_ref].into_iter().collect());
+        assert!(prepared.unresolved_recovery_refs().is_err());
     }
 
     #[test]

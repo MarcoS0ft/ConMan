@@ -653,9 +653,16 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         }
         match command {
             AppCommand::Bootstrap => self.bootstrap().map(AppResult::Bootstrap),
-            AppCommand::ListWorkspace => self
-                .load_workspace(WorkspaceResultOverhead::Workspace)
-                .map(AppResult::Workspace),
+            AppCommand::ListWorkspace => {
+                let recovery_required = self
+                    .secret_access
+                    .unresolved_recovery_refs()
+                    .map_err(|_| AppError::PersistenceFailed)?;
+                self.load_workspace(WorkspaceResultOverhead::Workspace {
+                    recovery_required: &recovery_required,
+                })
+                .map(AppResult::Workspace)
+            }
             AppCommand::QueryOutcome {
                 original_request_id,
             } => Ok(AppResult::MutationOutcome(
@@ -926,7 +933,13 @@ impl WorkspaceCommandBackend {
                 return Err(unavailable(Capability::GatewayTerminal));
             }
         };
-        let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace)?;
+        let recovery_required = self
+            .secret_access
+            .unresolved_recovery_refs()
+            .map_err(|_| AppError::PersistenceFailed)?;
+        let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace {
+            recovery_required: &recovery_required,
+        })?;
         let connection = snapshot
             .connections
             .iter()
@@ -1543,9 +1556,14 @@ impl WorkspaceCommandBackend {
             capabilities.push(Capability::SavedCredentials);
         }
         let sessions = Vec::new();
+        let recovery_required = self
+            .secret_access
+            .unresolved_recovery_refs()
+            .map_err(|_| AppError::PersistenceFailed)?;
         let workspace = self.load_workspace(WorkspaceResultOverhead::Bootstrap {
             capabilities: &capabilities,
             sessions: &sessions,
+            recovery_required: &recovery_required,
         })?;
         Ok(cm_core::application::BootstrapDto {
             workspace_revision: self.revision,
@@ -1635,7 +1653,13 @@ impl WorkspaceCommandBackend {
             }
         }
 
-        let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace)?;
+        let recovery_required = self
+            .secret_access
+            .unresolved_recovery_refs()
+            .map_err(|_| AppError::PersistenceFailed)?;
+        let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace {
+            recovery_required: &recovery_required,
+        })?;
         match operation {
             WorkspaceMutation::UpsertConnection {
                 value,
@@ -3911,6 +3935,26 @@ mod tests {
                 (passphrase.clone(), b"imported-pass"),
             ],
         );
+        let AppResult::Workspace(before_delete) = fixture
+            .backend
+            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(
+            before_delete.recovery_required.as_ref(),
+            &[
+                cm_core::application::SecretRefId::Credential {
+                    id,
+                    purpose: CredentialPurpose::SshKey,
+                },
+                cm_core::application::SecretRefId::Credential {
+                    id,
+                    purpose: CredentialPurpose::SshPassphrase,
+                },
+            ]
+        );
         let request_id = request_ids(1)[0];
 
         assert!(matches!(
@@ -3949,6 +3993,15 @@ mod tests {
         ));
         assert_eq!(fixture.backend.revision, WorkspaceRevision(1));
         assert_eq!(fixture.raw.store_calls.load(Ordering::SeqCst), 2);
+        let AppResult::Workspace(after_delete) = fixture
+            .backend
+            .execute(request_ids(3)[2], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(after_delete.revision, WorkspaceRevision(1));
+        assert!(after_delete.recovery_required.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -3959,6 +4012,20 @@ mod tests {
         let target = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
         let mut fixture =
             import_command_fixture(repository, &[(target.clone(), b"orphaned-secret")]);
+        let AppResult::Workspace(orphan_snapshot) = fixture
+            .backend
+            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(
+            orphan_snapshot.recovery_required.as_ref(),
+            &[cm_core::application::SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            }]
+        );
         let request_id = request_ids(1)[0];
 
         assert!(matches!(
@@ -3998,6 +4065,15 @@ mod tests {
                 result: MutationResult::Deleted,
             }
         ));
+        let AppResult::Workspace(after_delete) = fixture
+            .backend
+            .execute(request_ids(3)[2], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(after_delete.revision, WorkspaceRevision(1));
+        assert!(after_delete.recovery_required.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -5329,7 +5405,12 @@ mod tests {
         );
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(1),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         let persisted = snapshot
             .connections
@@ -5358,7 +5439,12 @@ mod tests {
         .unwrap();
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(2), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(2),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(
             snapshot.connections[0].settings,
@@ -5406,7 +5492,12 @@ mod tests {
         .unwrap();
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(2), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(2),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         for id in [new_id, changed_id] {
             let local = snapshot
@@ -5470,7 +5561,12 @@ mod tests {
         );
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(1),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(snapshot.connections.len(), 1);
         assert_eq!(snapshot.connections[0].name, "stable");
@@ -5513,7 +5609,9 @@ mod tests {
             .repository
             .load_workspace_snapshot(
                 WorkspaceRevision(u64::MAX),
-                WorkspaceResultOverhead::Workspace,
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
             )
             .unwrap();
         assert!(snapshot.groups.is_empty());
@@ -5572,7 +5670,12 @@ mod tests {
         assert!(
             backend
                 .repository
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    WorkspaceRevision(0),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[]
+                    }
+                )
                 .unwrap()
                 .connections
                 .is_empty()
@@ -5736,7 +5839,12 @@ mod tests {
         );
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(1),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert_eq!(snapshot.connections.len(), 1);
         assert_eq!(snapshot.groups.len(), 2);
@@ -5787,7 +5895,12 @@ mod tests {
         );
         let snapshot = backend
             .repository
-            .load_workspace_snapshot(WorkspaceRevision(1), WorkspaceResultOverhead::Workspace)
+            .load_workspace_snapshot(
+                WorkspaceRevision(1),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
             .unwrap();
         assert!(snapshot.groups.is_empty());
         assert_eq!(backend.revision, WorkspaceRevision(1));
@@ -6157,7 +6270,12 @@ mod tests {
             );
             let snapshot = backend
                 .repository
-                .load_workspace_snapshot(backend.revision, WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    backend.revision,
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[],
+                    },
+                )
                 .unwrap();
             assert_eq!(snapshot.credentials[0].name, "before");
             assert_eq!(
@@ -6178,8 +6296,35 @@ mod tests {
                     backend.dependencies.credentials.get(&key),
                     Err(cm_core::CredentialError::Degraded)
                 ));
+                let expected = &[cm_core::application::SecretRefId::Credential {
+                    id,
+                    purpose: CredentialPurpose::Password,
+                }];
+                assert_eq!(
+                    backend
+                        .bootstrap()
+                        .unwrap()
+                        .workspace
+                        .recovery_required
+                        .as_ref(),
+                    expected
+                );
+                let AppResult::Workspace(listed) = backend
+                    .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+                    .unwrap()
+                else {
+                    panic!("expected workspace snapshot");
+                };
+                assert_eq!(listed.recovery_required.as_ref(), expected);
                 let recovered = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
                 assert_eq!(recovered.degraded_id(), Some((id, false)));
+                assert_eq!(
+                    recovered.unresolved_recovery_refs().unwrap().as_ref(),
+                    &[cm_core::application::SecretRefId::Credential {
+                        id,
+                        purpose: CredentialPurpose::Password,
+                    }]
+                );
             } else {
                 assert_eq!(result, Err(AppError::SecretMutationFailed));
                 assert_eq!(backend.revision, WorkspaceRevision(0));
@@ -6242,7 +6387,12 @@ mod tests {
         assert!(
             backend
                 .repository
-                .load_workspace_snapshot(backend.revision, WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    backend.revision,
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[]
+                    }
+                )
                 .unwrap()
                 .credentials
                 .iter()
@@ -6253,6 +6403,13 @@ mod tests {
 
         let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
         assert_eq!(prepared.degraded_id(), Some((id, true)));
+        assert_eq!(
+            prepared.unresolved_recovery_refs().unwrap().as_ref(),
+            &[cm_core::application::SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            }]
+        );
         assert!(
             !workspace
                 .join(".conman")
@@ -6269,6 +6426,26 @@ mod tests {
             prepared,
         )
         .unwrap();
+        let expected = &[cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: CredentialPurpose::Password,
+        }];
+        assert_eq!(
+            recovered
+                .bootstrap()
+                .unwrap()
+                .workspace
+                .recovery_required
+                .as_ref(),
+            expected
+        );
+        let AppResult::Workspace(listed) = recovered
+            .execute(request_ids(2)[1], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(listed.recovery_required.as_ref(), expected);
         let journal_path = workspace
             .join(".conman")
             .join("gateway-private")
@@ -6300,7 +6477,7 @@ mod tests {
         raw.fail_delete.store(false, Ordering::SeqCst);
         let result = mutate(
             &mut recovered,
-            request_ids(1)[0],
+            request_ids(3)[2],
             0,
             WorkspaceMutation::DeleteCredential { id },
         );
@@ -6316,6 +6493,110 @@ mod tests {
             None
         );
         let _ = fs::remove_file(config_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_recovery_summary_flows_through_bootstrap_and_list_and_fails_closed() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let workspace = path.with_extension("main-summary-recovery");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let id = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "recoverable".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+        let raw = Arc::new(FaultCredentialStore::default());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared).unwrap();
+
+        let coordinator = backend.secret_coordinator.as_ref().unwrap().clone();
+        coordinator
+            .begin_entry(
+                id,
+                secret_mutations::Operation::Replace,
+                secret_mutations::SecretCoordinator::operation_id(),
+            )
+            .unwrap();
+        coordinator.mark_degraded(id, false);
+        let expected = &[cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: CredentialPurpose::Password,
+        }];
+        assert_eq!(
+            backend
+                .bootstrap()
+                .unwrap()
+                .workspace
+                .recovery_required
+                .as_ref(),
+            expected
+        );
+        let AppResult::Workspace(listed) = backend
+            .execute(request_ids(1)[0], None, AppCommand::ListWorkspace)
+            .unwrap()
+        else {
+            panic!("expected workspace snapshot");
+        };
+        assert_eq!(listed.recovery_required.as_ref(), expected);
+        assert_eq!(listed.credentials.len(), 1);
+
+        // A durable marker without its matching in-memory guard is invalid.
+        coordinator.clear_degraded();
+        assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
+        assert_eq!(
+            backend.execute(request_ids(2)[1], None, AppCommand::ListWorkspace),
+            Err(AppError::PersistenceFailed)
+        );
+
+        // A guard without a durable marker is equally invalid.
+        fs::write(
+            workspace.join(".conman/gateway-private/pending-secrets.json"),
+            br#"{"version":1,"entry":null}"#,
+        )
+        .expect("clear durable main marker for fail-closed check");
+        coordinator.mark_degraded(id, false);
+        assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
+        assert_eq!(
+            backend.execute(request_ids(3)[2], None, AppCommand::ListWorkspace),
+            Err(AppError::PersistenceFailed)
+        );
+
+        // Malformed durable state and a second, conflicting batch guard must
+        // prevent both authoritative workspace result paths.
+        fs::write(
+            workspace.join(".conman/gateway-private/pending-secrets.json"),
+            b"not-json",
+        )
+        .unwrap();
+        assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
+        assert_eq!(
+            backend.execute(request_ids(4)[3], None, AppCommand::ListWorkspace),
+            Err(AppError::PersistenceFailed)
+        );
+        let other = cm_core::CredentialRef::new(
+            CredentialId::new(id.get() + 1),
+            CredentialPurpose::Password,
+        );
+        backend
+            .secret_access
+            .set_import_references_for_test([other]);
+        assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
+        assert_eq!(
+            backend.execute(request_ids(5)[4], None, AppCommand::ListWorkspace),
+            Err(AppError::PersistenceFailed)
+        );
+        let _ = fs::remove_file(path);
         let _ = fs::remove_dir_all(workspace);
     }
 
@@ -6427,11 +6708,12 @@ mod tests {
         dependencies.credentials = prepared.guarded_store();
         let mut backend =
             WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared).unwrap();
+        let requests = request_ids(4);
 
         let boundary = vec![b'x'; secret_mutations::MAX_SECRET_BYTES];
         let accepted = mutate(
             &mut backend,
-            request_ids(1)[0],
+            requests[0],
             0,
             WorkspaceMutation::UpsertCredential {
                 value: Credential {
@@ -6455,7 +6737,7 @@ mod tests {
         let too_large = vec![b'y'; secret_mutations::MAX_SECRET_BYTES + 1];
         let rejected = mutate(
             &mut backend,
-            request_ids(1)[0],
+            requests[1],
             1,
             WorkspaceMutation::UpsertCredential {
                 value: Credential {
@@ -6482,7 +6764,7 @@ mod tests {
         );
         let keep_legacy_value = mutate(
             &mut backend,
-            request_ids(1)[0],
+            requests[2],
             1,
             WorkspaceMutation::UpsertCredential {
                 value: Credential {
@@ -6505,7 +6787,7 @@ mod tests {
 
         let rejected_legacy_mutation = mutate(
             &mut backend,
-            request_ids(1)[0],
+            requests[3],
             2,
             WorkspaceMutation::UpsertCredential {
                 value: Credential {
@@ -7060,6 +7342,93 @@ mod tests {
         assert!(!outcome_debug.contains(std::str::from_utf8(secret).unwrap()));
         assert!(!outcome_debug.contains(&secret_hex));
         assert_eq!(fixture.backend.revision, WorkspaceRevision(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_import_commit_is_rejected_while_main_secret_recovery_is_pending() {
+        let raw = Arc::new(FaultCredentialStore::default());
+        let mut fixture = ready_import_fixture(SqliteRepository::open_in_memory().unwrap(), raw);
+        let recovery_id = CredentialId::new(880_099);
+        let coordinator = fixture.backend.secret_coordinator.as_ref().unwrap().clone();
+        coordinator
+            .begin_entry(
+                recovery_id,
+                secret_mutations::Operation::Delete,
+                secret_mutations::SecretCoordinator::operation_id(),
+            )
+            .unwrap();
+        coordinator.keychain_changed(recovery_id, true).unwrap();
+        coordinator.mark_degraded(recovery_id, true);
+
+        let ids = request_ids(2);
+        let preview_result = fixture
+            .backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "secret-import.json".to_owned(),
+                    bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
+                },
+            )
+            .unwrap();
+        let AppResult::ImportPreview(preview) = preview_result else {
+            panic!("expected secret import preview");
+        };
+        let expected_error = AppError::PartialRequiresReconcile {
+            metadata_committed: true,
+            current_revision: WorkspaceRevision(0),
+            affected: vec![cm_core::application::SecretRefId::Credential {
+                id: recovery_id,
+                purpose: CredentialPurpose::Password,
+            }]
+            .into_boxed_slice(),
+            affected_total: 1,
+            affected_truncated: false,
+        };
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                ids[1],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(expected_error.clone())
+        );
+        assert_eq!(
+            query(&mut fixture.backend, ids[1]),
+            MutationOutcome::Failed {
+                current_revision: WorkspaceRevision(0),
+                error: expected_error,
+            }
+        );
+        assert!(
+            fixture
+                .backend
+                .import_previews
+                .has_active(preview.preview_id)
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .list_credentials()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fixture.raw.store_calls.load(Ordering::SeqCst), 0);
+        let private = fixture.workspace.join(".conman/gateway-private");
+        assert!(!private.join("pending-import-secrets.json").exists());
+        assert!(
+            !private
+                .join("pending-import-secrets.recovery.json")
+                .exists()
+        );
     }
 
     #[test]
@@ -7765,7 +8134,12 @@ mod tests {
         let reopened = SqliteRepository::open(&db_path).unwrap();
         assert_eq!(
             reopened
-                .load_workspace_snapshot(WorkspaceRevision(0), WorkspaceResultOverhead::Workspace)
+                .load_workspace_snapshot(
+                    WorkspaceRevision(0),
+                    WorkspaceResultOverhead::Workspace {
+                        recovery_required: &[]
+                    }
+                )
                 .unwrap()
                 .groups
                 .iter()

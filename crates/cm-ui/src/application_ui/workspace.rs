@@ -52,6 +52,7 @@ pub(super) fn install_workspace_models(ui: &crate::AppWindow, workspace: &Worksp
     ui.set_cred_folder_parent_name_list(ModelRc::from(Rc::new(VecModel::from(
         crate::keys::KeysPanel::build_folder_name_list(&workspace.credential_folders),
     ))));
+    super::recovery::install(ui, workspace);
 }
 
 pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
@@ -1821,6 +1822,7 @@ mod tests {
         let _bootstrap = application.0.borrow_mut().take_command();
         let credential_id = CredentialId::new(55);
         controller.state.borrow_mut().workspace = Some(WorkspaceDto {
+            recovery_required: Box::new([]),
             revision: cm_core::application::WorkspaceRevision(7),
             connections: vec![],
             groups: vec![],
@@ -2172,6 +2174,7 @@ mod tests {
             state.control =
                 Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
             state.workspace = Some(cm_core::application::WorkspaceDto {
+                recovery_required: Box::new([]),
                 revision: cm_core::application::WorkspaceRevision(1),
                 connections: vec![],
                 groups: vec![],
