@@ -37,9 +37,26 @@ const RDP_CLIPBOARD_MARKERS = {
 const ID_RE = /^[1-9]\d{0,18}$/;
 const LABEL_RE = /^[a-f]$/;
 const MARKER_RE = /^[A-Z0-9_-]{1,20}$/;
+const SESSION_UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const SESSION_GENERATION = '(0|[1-9]\\d{0,19})';
+const MAX_SESSION_GENERATION = 18_446_744_073_709_551_615n;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+
+export function canonicalRdpSessionIdentity(key) {
+  if (typeof key !== 'string') throw new Error('RDP observer session identity was invalid');
+  const match = new RegExp(`^(${SESSION_UUID})/${SESSION_GENERATION}$`, 'i').exec(key);
+  if (!match || BigInt(match[2]) > MAX_SESSION_GENERATION) throw new Error('RDP observer session identity was invalid');
+  return `${match[1].toLowerCase()}/${BigInt(match[2])}`;
+}
+
+export function canonicalSshSessionIdentity(key) {
+  if (typeof key !== 'string') throw new Error('SSH observer session identity was invalid');
+  const match = new RegExp(`^(${SESSION_UUID}):${SESSION_GENERATION}$`, 'i').exec(key);
+  if (!match || BigInt(match[2]) > MAX_SESSION_GENERATION) throw new Error('SSH observer session identity was invalid');
+  return `${match[1].toLowerCase()}/${BigInt(match[2])}`;
+}
 
 export function assertSoakHealth({ observer, clipboard, keys, fixture, wires, runtimeDiagnostics }) {
   for (const wire of wires) wire.assertHealthy();
@@ -239,7 +256,7 @@ async function waitForDevTools(browser, profileDir) {
 }
 
 async function openSshProfiles({ cdp, fixture, wires, evidence, rdpKeys }) {
-  const sessionKeys = new Set([rdpKeys.keyA, rdpKeys.keyB]);
+  const sessionKeys = new Set([canonicalRdpSessionIdentity(rdpKeys.keyA), canonicalRdpSessionIdentity(rdpKeys.keyB)]);
   for (let index = 0; index < fixture.profiles.length; index++) {
     const profile = fixture.profiles[index];
     const wire = wires[index];
@@ -248,8 +265,9 @@ async function openSshProfiles({ cdp, fixture, wires, evidence, rdpKeys }) {
     await pointClick(cdp, profile.open, 2);
     const key = await waitFor(() => wire.targetSessionKey, 45000, `SSH ${profile.label} open identity`);
     if (wire.profileConnectionId !== profile.connectionId || wire.observerError) throw new Error(`SSH ${profile.label} profile/session identity mismatch`);
-    if (sessionKeys.has(key)) throw new Error(`SSH ${profile.label} reused an existing exact session key`);
-    sessionKeys.add(key);
+    const canonicalKey = canonicalSshSessionIdentity(key);
+    if (sessionKeys.has(canonicalKey)) throw new Error(`SSH ${profile.label} reused an existing exact session identity`);
+    sessionKeys.add(canonicalKey);
     await waitFor(() => wire.hasTargetChallenge() || wire.hasTargetConnected(), 60000, `SSH ${profile.label} trust decision or connection`);
     if (wire.hasTargetChallenge() && !wire.hasTargetChallengeAccepted()) {
       await pointClick(cdp, profile.challengeAccept);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { assertNoBrowserDiagnostics, assertSoakHealth, commandFor, createLineReader, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
+import { assertNoBrowserDiagnostics, assertSoakHealth, canonicalRdpSessionIdentity, canonicalSshSessionIdentity, commandFor, createLineReader, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
 import { asciiKeyboardStroke, dispatchTrustedAscii } from './browser-ssh-e2e.mjs';
 
 function fixture() {
@@ -27,6 +27,26 @@ test('SSH fixture fixes six distinct exact-session targets and rejects identity 
   assert.equal(fixtureFrom(JSON.stringify(sameHost)).profiles.length, 6);
   const missing = fixture(); missing.profiles.pop();
   assert.throws(() => fixtureFrom(JSON.stringify(missing)), /exactly six/);
+});
+
+test('cross-protocol uniqueness compares validated RDP slash and SSH colon session tuples', () => {
+  const uuidA = '550e8400-e29b-41d4-a716-446655440000';
+  const uuidB = '550e8400-e29b-41d4-a716-446655440001';
+  const known = new Set([canonicalRdpSessionIdentity(`${uuidA}/7`), canonicalRdpSessionIdentity(`${uuidB}/2`)]);
+  const duplicate = canonicalSshSessionIdentity(`${uuidA.toUpperCase()}:7`);
+  assert.equal(known.has(duplicate), true);
+  assert.equal(known.has(canonicalSshSessionIdentity(`${uuidA}:8`)), false);
+  assert.equal(known.has(canonicalSshSessionIdentity(`${uuidB}:3`)), false);
+  assert.throws(() => canonicalRdpSessionIdentity(`${uuidA}:7`), /RDP observer session identity/);
+  assert.throws(() => canonicalSshSessionIdentity(`${uuidA}/7`), /SSH observer session identity/);
+  assert.equal(canonicalRdpSessionIdentity('00000000-0000-0000-0000-000000000000/18446744073709551615'),
+    '00000000-0000-0000-0000-000000000000/18446744073709551615');
+  assert.equal(canonicalSshSessionIdentity('00000000-0000-0000-0000-000000000000:0'),
+    '00000000-0000-0000-0000-000000000000/0');
+  assert.throws(() => canonicalRdpSessionIdentity(`${uuidA}/01`), /RDP observer session identity/);
+  assert.throws(() => canonicalSshSessionIdentity(`${uuidA}:01`), /SSH observer session identity/);
+  assert.throws(() => canonicalRdpSessionIdentity('00000000-0000-0000-0000-000000000000/18446744073709551616'), /RDP observer session identity/);
+  assert.throws(() => canonicalSshSessionIdentity('00000000-0000-0000-0000-000000000000:18446744073709551616'), /SSH observer session identity/);
 });
 
 test('cycle commands keep the expected output marker out of the echoed command', () => {
