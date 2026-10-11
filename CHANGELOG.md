@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Defer browser terminal, RDP, and clipboard DATA while another transfer is
+  active on the same socket, preserving queued updates instead of closing
+  the gateway connection.
 - Report repeated browser RDP frame-acknowledgement timeouts as a visible
   session failure before cancelling the affected session.
 - Preserve the exact session binding when completing a browser RDP clipboard

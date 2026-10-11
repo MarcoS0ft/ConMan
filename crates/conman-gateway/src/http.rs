@@ -27,10 +27,10 @@ use cm_web_protocol::{
     CommandEnvelope, ControlStateDto, DecimalU64, ErrorDto, LoginResponseDto, LogoutResponseDto,
     MAX_BINARY_PAYLOAD_BYTES, NotificationDto, NotificationEnvelope, ReplyEnvelope,
     RequiredNullable, ResultDto, SCHEMA_VERSION, SensitiveHexToken, TransferConsumer,
-    TransferDirection, TransferEndpoint, TransferKindDto, TransferPayload, TransferPermit,
-    TransferProgress, TransferRegistry, TransferSessionBinding, TransferSocketContext,
-    WireErrorCode, WsTicketResponseDto, parse_binary_record, parse_login, parse_ws_authenticate,
-    parse_ws_ticket_request,
+    TransferDirection, TransferEndpoint, TransferError, TransferKindDto, TransferPayload,
+    TransferPermit, TransferProgress, TransferRegistry, TransferSessionBinding,
+    TransferSocketContext, WireErrorCode, WsTicketResponseDto, parse_binary_record, parse_login,
+    parse_ws_authenticate, parse_ws_ticket_request,
 };
 use http_body_util::BodyExt;
 use hyper::server::conn::http1;
@@ -3505,6 +3505,7 @@ async fn service_clipboard_tick(
             monotonic_ms(),
         ) {
             Ok(record) => record,
+            Err(TransferError::OutboundBusy) => return true,
             Err(_) => return false,
         };
         let source = transfers.outbound_record_bytes(&record);
@@ -3994,17 +3995,28 @@ async fn send_one_rdp_record(
     pending: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
 ) -> bool {
-    let transfer_id = loop {
-        let Some(id) = send_order.pop_front() else {
-            return true;
-        };
-        if pending
-            .get(&id)
-            .is_some_and(|transfer| transfer.remaining_chunks > 0)
-        {
-            break id;
+    let prepared = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match prepare_next_queued_record(
+            &mut transfers,
+            transfer_socket,
+            send_order,
+            monotonic_ms(),
+            |id| {
+                pending
+                    .get(id)
+                    .is_some_and(|transfer| transfer.remaining_chunks > 0)
+            },
+        ) {
+            Ok(Some(value)) => value,
+            Ok(None) => return true,
+            Err(_) => return false,
         }
     };
+    let (transfer_id, record) = prepared;
     let Some(deadline) = pending
         .get(&transfer_id)
         .map(|transfer| transfer.expires_at.min(transfer.assembly_deadline))
@@ -4016,14 +4028,6 @@ async fn send_one_rdp_record(
             .transfers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let record = match transfers.prepare_outbound_record(
-            transfer_socket,
-            transfer_id.clone(),
-            monotonic_ms(),
-        ) {
-            Ok(record) => record,
-            Err(_) => return false,
-        };
         let rdp_stream = state
             .rdp_stream
             .lock()
@@ -4459,6 +4463,35 @@ fn settle_sent_terminal_cancel(
     true
 }
 
+/// Pick the next queued DATA transfer the registry will allow to send. WIRE2
+/// permits one active DATA transfer per socket direction, so a different
+/// transfer can legitimately return `OutboundBusy` until the active transfer's
+/// final chunk is written. Rotate past such entries, bounded by the queue
+/// length, and let another transfer class advance its active permit.
+fn prepare_next_queued_record(
+    transfers: &mut TransferRegistry,
+    socket: cm_web_protocol::TransferSocketId,
+    send_order: &mut VecDeque<CanonicalUuid>,
+    now_ms: u64,
+    mut has_remaining_chunks: impl FnMut(&CanonicalUuid) -> bool,
+) -> Result<Option<(CanonicalUuid, cm_web_protocol::PreparedTransferRecord)>, TransferError> {
+    let candidates = send_order.len();
+    for _ in 0..candidates {
+        let Some(transfer_id) = send_order.pop_front() else {
+            break;
+        };
+        if !has_remaining_chunks(&transfer_id) {
+            continue;
+        }
+        match transfers.prepare_outbound_record(socket, transfer_id.clone(), now_ms) {
+            Ok(record) => return Ok(Some((transfer_id, record))),
+            Err(TransferError::OutboundBusy) => send_order.push_back(transfer_id),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 async fn send_one_terminal_record(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -4466,41 +4499,41 @@ async fn send_one_terminal_record(
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
 ) -> bool {
-    let transfer_id = loop {
-        let Some(id) = send_order.pop_front() else {
-            return true;
-        };
-        if pending
-            .get(&id)
-            .is_some_and(|transfer| transfer.remaining_chunks > 0)
-        {
-            break id;
+    let prepared = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match prepare_next_queued_record(
+            &mut transfers,
+            transfer_socket,
+            send_order,
+            monotonic_ms(),
+            |id| {
+                pending
+                    .get(id)
+                    .is_some_and(|transfer| transfer.remaining_chunks > 0)
+            },
+        ) {
+            Ok(Some(value)) => value,
+            Ok(None) => return true,
+            Err(_) => return false,
         }
     };
+    let (transfer_id, record) = prepared;
     let Some(expires_at) = pending
         .get(&transfer_id)
         .map(|transfer| transfer.expires_at)
     else {
         return false;
     };
-    let record = {
-        let mut transfers = state
+    let bytes = {
+        let transfers = state
             .transfers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match transfers.prepare_outbound_record(
-            transfer_socket,
-            transfer_id.clone(),
-            monotonic_ms(),
-        ) {
-            Ok(record) => {
-                let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
-                (record, bytes)
-            }
-            Err(_) => return false,
-        }
+        Bytes::copy_from_slice(transfers.outbound_record_bytes(&record))
     };
-    let (record, bytes) = record;
     if send_ws_message_before(socket, Message::Binary(bytes), expires_at)
         .await
         .is_err()
@@ -4878,6 +4911,221 @@ mod authority_tests {
             messages_since_media += 1;
         }
         assert!(!control_message_allowed(messages_since_media));
+    }
+
+    #[test]
+    fn outbound_selection_defers_other_lanes_until_active_transfer_finishes() {
+        use cm_web_protocol::{TransferPermit, TransferSessionBinding};
+
+        let uuid = |value| CanonicalUuid(Uuid::from_u128(value));
+        let epoch = uuid(90_000);
+        let mut transfers = TransferRegistry::new();
+        let socket = transfers
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch,
+                lease_generation: 1,
+            })
+            .unwrap();
+        let session = uuid(90_001);
+        let mut queue = |id: CanonicalUuid, kind, consumer| {
+            let permit = TransferPermit {
+                transfer_id: id.clone(),
+                kind,
+                direction: TransferDirection::GatewayToBrowser,
+                consumer,
+                request_id: None,
+                lease_generation: 1,
+                session: Some(TransferSessionBinding {
+                    session_id: session.clone(),
+                    generation: 1,
+                }),
+            };
+            transfers
+                .queue_outbound_owned(
+                    socket,
+                    permit,
+                    TransferPayload::new(vec![0; kind.max_chunk_bytes() + 1]),
+                    1,
+                )
+                .unwrap();
+            id
+        };
+        let rdp = queue(
+            uuid(90_010),
+            TransferKindDto::RdpFrame,
+            TransferConsumer::RdpSurface,
+        );
+        let terminal_a = queue(
+            uuid(90_011),
+            TransferKindDto::TerminalSnapshot,
+            TransferConsumer::TerminalSurface,
+        );
+        let terminal_b = queue(
+            uuid(90_012),
+            TransferKindDto::TerminalSnapshot,
+            TransferConsumer::TerminalSurface,
+        );
+        let clipboard = queue(
+            uuid(90_013),
+            TransferKindDto::ClipboardText,
+            TransferConsumer::RemoteClipboardOffer,
+        );
+        // Start a multi-chunk RDP transfer. Its active-send reservation must
+        // not turn the next class's valid transfer into a socket failure.
+        let record = transfers
+            .prepare_outbound_record(socket, rdp.clone(), 2)
+            .unwrap();
+        transfers.outbound_record_sent(record, 2).unwrap();
+
+        let mut terminal_order = VecDeque::from([terminal_b.clone(), terminal_a.clone()]);
+        let no_terminal_record =
+            prepare_next_queued_record(&mut transfers, socket, &mut terminal_order, 3, |id| {
+                id == &terminal_a || id == &terminal_b
+            })
+            .unwrap();
+        assert!(no_terminal_record.is_none());
+        assert_eq!(
+            terminal_order,
+            VecDeque::from([terminal_b.clone(), terminal_a.clone()])
+        );
+        assert!(matches!(
+            transfers.prepare_outbound_record(socket, clipboard.clone(), 3),
+            Err(TransferError::OutboundBusy)
+        ));
+
+        // The RDP lane can finish its own active permit, after which terminal
+        // selection resumes. A second terminal remains behind its own active
+        // multi-chunk permit until that permit completes.
+        let mut rdp_order = VecDeque::from([rdp.clone()]);
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut rdp_order, 4, |id| id == &rdp)
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected, rdp);
+        transfers.outbound_record_sent(record, 4).unwrap();
+
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut terminal_order, 5, |id| {
+                id == &terminal_a || id == &terminal_b
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, terminal_b);
+        transfers.outbound_record_sent(record, 5).unwrap();
+        terminal_order.push_back(selected.clone());
+
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut terminal_order, 6, |id| {
+                id == &terminal_a || id == &terminal_b
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, terminal_b);
+        transfers.outbound_record_sent(record, 6).unwrap();
+
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut terminal_order, 7, |id| {
+                id == &terminal_a || id == &terminal_b
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, terminal_a);
+        transfers.outbound_record_sent(record, 7).unwrap();
+        terminal_order.push_back(selected.clone());
+        let waiting_rdp = uuid(90_015);
+        transfers
+            .queue_outbound_owned(
+                socket,
+                TransferPermit {
+                    transfer_id: waiting_rdp.clone(),
+                    kind: TransferKindDto::RdpFrame,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::RdpSurface,
+                    request_id: None,
+                    lease_generation: 1,
+                    session: Some(TransferSessionBinding {
+                        session_id: session.clone(),
+                        generation: 1,
+                    }),
+                },
+                TransferPayload::new(vec![0; TransferKindDto::RdpFrame.max_chunk_bytes() + 1]),
+                7,
+            )
+            .unwrap();
+        let mut waiting_rdp_order = VecDeque::from([waiting_rdp.clone()]);
+        assert!(
+            prepare_next_queued_record(&mut transfers, socket, &mut waiting_rdp_order, 7, |id| id
+                == &waiting_rdp,)
+            .unwrap()
+            .is_none()
+        );
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut terminal_order, 8, |id| {
+                id == &terminal_a || id == &terminal_b
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, terminal_a);
+        transfers.outbound_record_sent(record, 8).unwrap();
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut waiting_rdp_order, 9, |id| {
+                id == &waiting_rdp
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, waiting_rdp);
+        transfers.outbound_record_sent(record, 9).unwrap();
+        waiting_rdp_order.push_back(selected.clone());
+        let (selected, record) =
+            prepare_next_queued_record(&mut transfers, socket, &mut waiting_rdp_order, 10, |id| {
+                id == &waiting_rdp
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, waiting_rdp);
+        transfers.outbound_record_sent(record, 10).unwrap();
+
+        // Clipboard preparation was deferred without consuming its queued
+        // permit; it is eligible once the other DATA lane is idle.
+        for now_ms in 11..=12 {
+            let record = transfers
+                .prepare_outbound_record(socket, clipboard.clone(), now_ms)
+                .unwrap();
+            transfers.outbound_record_sent(record, now_ms).unwrap();
+        }
+        let mut exhausted_order = VecDeque::from([clipboard.clone()]);
+        assert!(matches!(
+            prepare_next_queued_record(&mut transfers, socket, &mut exhausted_order, 13, |id| id
+                == &clipboard,),
+            Err(TransferError::NotReady)
+        ));
+
+        let unqueued = uuid(90_014);
+        transfers
+            .register_permit(
+                socket,
+                TransferPermit {
+                    transfer_id: unqueued.clone(),
+                    kind: TransferKindDto::TerminalSnapshot,
+                    direction: TransferDirection::GatewayToBrowser,
+                    consumer: TransferConsumer::TerminalSurface,
+                    request_id: None,
+                    lease_generation: 1,
+                    session: Some(TransferSessionBinding {
+                        session_id: session,
+                        generation: 1,
+                    }),
+                },
+                13,
+            )
+            .unwrap();
+        let mut unqueued_order = VecDeque::from([unqueued.clone()]);
+        assert!(matches!(
+            prepare_next_queued_record(&mut transfers, socket, &mut unqueued_order, 14, |id| id
+                == &unqueued,),
+            Err(TransferError::NotReady)
+        ));
     }
 
     #[test]

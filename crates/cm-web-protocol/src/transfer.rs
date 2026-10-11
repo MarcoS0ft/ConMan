@@ -524,6 +524,7 @@ pub enum TransferError {
     AllocationFailed,
     Expired,
     NotReady,
+    OutboundBusy,
     AuthorityChanged,
 }
 
@@ -1791,10 +1792,10 @@ impl TransferRegistry {
             return Err(TransferError::InvalidPermit);
         }
         let send_direction = direction_index(entry.permit.direction);
-        if socket_state.send_pending[send_direction].load(Ordering::Relaxed) {
-            return Err(TransferError::NotReady);
-        }
         if socket_state.active[send_direction].is_some_and(|active| active != index) {
+            return Err(TransferError::OutboundBusy);
+        }
+        if socket_state.send_pending[send_direction].load(Ordering::Relaxed) {
             return Err(TransferError::NotReady);
         }
         if socket_state.send_seq[send_direction] == u32::MAX {

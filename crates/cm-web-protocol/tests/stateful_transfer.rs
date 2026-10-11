@@ -83,6 +83,49 @@ fn registry_for(
     (registry, socket)
 }
 
+#[test]
+fn outbound_data_reports_another_active_transfer_as_busy() {
+    let (mut registry, socket) = registry();
+    let active_id = uuid(801_001);
+    let waiting_id = uuid(801_002);
+    registry
+        .queue_outbound_owned(
+            socket,
+            permit(801_001, TransferDirection::GatewayToBrowser),
+            TransferPayload::new(vec![b'a'; MAX_BINARY_PAYLOAD_BYTES + 1]),
+            1,
+        )
+        .unwrap();
+    registry
+        .queue_outbound_owned(
+            socket,
+            permit(801_002, TransferDirection::GatewayToBrowser),
+            TransferPayload::new(b"waiting".to_vec()),
+            1,
+        )
+        .unwrap();
+
+    let first = registry
+        .prepare_outbound_record(socket, active_id.clone(), 2)
+        .unwrap();
+    registry.outbound_record_sent(first, 2).unwrap();
+    assert_eq!(
+        registry
+            .prepare_outbound_record(socket, waiting_id.clone(), 3)
+            .unwrap_err(),
+        cm_web_protocol::TransferError::OutboundBusy
+    );
+
+    let final_chunk = registry
+        .prepare_outbound_record(socket, active_id, 4)
+        .unwrap();
+    registry.outbound_record_sent(final_chunk, 4).unwrap();
+    let waiting = registry
+        .prepare_outbound_record(socket, waiting_id, 5)
+        .unwrap();
+    registry.outbound_record_sent(waiting, 5).unwrap();
+}
+
 fn complete_empty_clipboard(
     registry: &mut TransferRegistry,
     socket: cm_web_protocol::TransferSocketId,
