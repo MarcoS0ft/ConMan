@@ -95,9 +95,19 @@ export class SafeSessionInputDiagnostics {
 
   sent({ requestId, sessionId, generation, events }) {
     if (!UUID_RE.test(requestId ?? '') || !UUID_RE.test(sessionId ?? '') || !/^\d{1,20}$/.test(generation ?? '') || !Array.isArray(events)) return false;
-    if (this.#records.length >= MAX_INPUT_DIAGNOSTICS || this.#pending.size >= MAX_PENDING_INPUT_DIAGNOSTICS || this.#seen.has(requestId)) {
+    if (this.#pending.size >= MAX_PENDING_INPUT_DIAGNOSTICS || this.#seen.has(requestId)) {
       this.#truncated = true;
       return false;
+    }
+    if (this.#records.length >= MAX_INPUT_DIAGNOSTICS) {
+      const oldestCompleted = this.#records.findIndex((record) => !this.#pending.has(record.requestId));
+      if (oldestCompleted < 0) {
+        this.#truncated = true;
+        return false;
+      }
+      const [evicted] = this.#records.splice(oldestCompleted, 1);
+      this.#seen.delete(evicted.requestId);
+      this.#truncated = true;
     }
     const eventCounts = {};
     for (const event of events) {

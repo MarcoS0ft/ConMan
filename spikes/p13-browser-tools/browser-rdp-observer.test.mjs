@@ -783,19 +783,47 @@ test('safe command diagnostics are bounded and unknown error text stays discarde
   assert.equal(JSON.stringify(evidence).includes('invented_reason'), false);
 });
 
-test('safe session input diagnostics enforce pending and record bounds', () => {
+test('safe session input diagnostics evict completed history while preserving recent duplicate detection', () => {
   const diagnostics = new SafeSessionInputDiagnostics();
-  const requestIds = Array.from({ length: 34 }, (_, index) => `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`);
-  for (let index = 0; index < 16; index++) assert.equal(diagnostics.sent({ requestId: requestIds[index], sessionId, generation: '1', events: [{ type: 'key_down', scancode: 42 }] }), true);
-  assert.equal(diagnostics.sent({ requestId: requestIds[16], sessionId, generation: '1', events: [] }), false);
-  assert.equal(diagnostics.snapshot().records.length, 16);
-  for (let index = 0; index < 16; index++) {
-    diagnostics.replied(requestIds[index], { result: { type: 'session_input_accepted', sequence: String(index + 1) } });
-    assert.equal(diagnostics.sent({ requestId: requestIds[index + 17], sessionId, generation: '1', events: [] }), true);
+  const requestIds = Array.from({ length: 48 }, (_, index) => `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`);
+  for (let index = 0; index < requestIds.length; index++) {
+    assert.equal(diagnostics.sent({ requestId: requestIds[index], sessionId, generation: '1', events: [{ type: 'key_down', scancode: 42 }] }), true);
+    assert.notEqual(diagnostics.replied(requestIds[index], { result: { type: 'session_input_accepted', sequence: String(index + 1) } }), null);
   }
   const snapshot = diagnostics.snapshot();
+  assert.equal(snapshot.sendCount, 48);
   assert.equal(snapshot.records.length, 32);
   assert.equal(snapshot.truncated, true);
-  assert.equal(diagnostics.sent({ requestId: requestIds[33], sessionId, generation: '1', events: [] }), false);
+  assert.equal(snapshot.records[0].requestId, requestIds[16]);
+  assert.equal(snapshot.records.at(-1).requestId, requestIds[47]);
+  assert.equal(diagnostics.sent({ requestId: requestIds[47], sessionId, generation: '1', events: [] }), false);
+  assert.equal(diagnostics.sent({ requestId: requestIds[0], sessionId, generation: '1', events: [] }), true, 'evicted IDs leave the bounded duplicate-detection window');
+  assert.equal(diagnostics.sent({ requestId: 'invalid', sessionId, generation: '1', events: [] }), false);
+  assert.equal(JSON.stringify(snapshot).includes('scancode'), false);
+});
+
+test('safe session input diagnostics still enforce the exact in-flight bound', () => {
+  const diagnostics = new SafeSessionInputDiagnostics();
+  const requestIds = Array.from({ length: 17 }, (_, index) => `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`);
+  for (let index = 0; index < 16; index++) assert.equal(diagnostics.sent({ requestId: requestIds[index], sessionId, generation: '1', events: [] }), true);
+  assert.equal(diagnostics.sent({ requestId: requestIds[16], sessionId, generation: '1', events: [] }), false);
+  assert.equal(diagnostics.snapshot().records.length, 16);
+  assert.equal(diagnostics.snapshot().sendCount, 16);
+});
+
+test('more than 32 sequential accepted WIRE inputs do not fail when diagnostic history rolls over', () => {
+  const observer = prepareObserver();
+  for (let index = 0; index < 48; index++) {
+    const requestId = `bbbbbbbb-cccc-4bbb-8bbb-${String(index).padStart(12, '0')}`;
+    observer.pushText('out', textRecord(commandEnvelope({ requestId, session: sessionId, generation: '1', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: index }] } } })));
+    observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_input_accepted', sequence: String(index + 1) } })));
+    assert.equal(observer.error, null);
+  }
+  assert.deepEqual(observer.inputSummary(`${sessionId}/1`), { accepted: 48, pointer: 0, keyboard: 48 });
+  const snapshot = observer.evidence.sessionInputDiagnostics;
+  assert.equal(snapshot.sendCount, 48);
+  assert.equal(snapshot.records.length, 32);
+  assert.equal(snapshot.truncated, true);
+  assert.equal(snapshot.records[0].requestId, 'bbbbbbbb-cccc-4bbb-8bbb-000000000016');
   assert.equal(JSON.stringify(snapshot).includes('scancode'), false);
 });
