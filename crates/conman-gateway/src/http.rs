@@ -1237,6 +1237,7 @@ async fn websocket_session(
                                 }
                                 let _ = terminal.unregister(&pending.key);
                             }
+                            Ok(TransferProgress::LateCancelIgnored) => continue,
                             Ok(TransferProgress::Cancelled) => {
                                 let Some((transfer_id, BinaryRecordType::Cancel, _)) = parsed else { break; };
                                 if pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {

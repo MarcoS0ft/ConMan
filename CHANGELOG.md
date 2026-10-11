@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Preserve the browser connection when an exact, recently acknowledged transfer
+  receives its one late sender cancellation, allowing RDP frame retries after
+  an acknowledgement timeout while other sessions remain active.
 - Preserve admissible native session input during brief queue-bookkeeping
   contention instead of reporting a spurious resource-limit failure.
 - Restore browser keyboard focus after a session-tab switch once the selected

@@ -530,9 +530,16 @@ pub enum TransferError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferProgress {
-    AcceptedChunk { next_chunk: u32, chunk_count: u32 },
+    AcceptedChunk {
+        next_chunk: u32,
+        chunk_count: u32,
+    },
     AckRequired,
     Cancelled,
+    /// A peer CANCEL arrived after this endpoint had already committed the
+    /// ACK for that exact transfer. The record was consumed as a no-op; no
+    /// application or transfer ownership state was changed.
+    LateCancelIgnored,
     Acknowledged,
 }
 
@@ -1056,7 +1063,20 @@ impl Drop for FrameReservation {
 struct Tombstone {
     id: CanonicalUuid,
     expires_ms: u64,
+    late_cancel: Option<LateCancelBinding>,
 }
+
+#[derive(Clone)]
+struct LateCancelBinding {
+    socket: TransferSocketId,
+    gateway_epoch: CanonicalUuid,
+    kind: TransferKindDto,
+    direction: TransferDirection,
+}
+
+// WIRE2 keeps tombstones in a fixed process-wide array. Keep the new binding
+// bounded to the reviewed 64-byte per-entry ceiling (256 KiB for 4,096 slots).
+const _: () = assert!(std::mem::size_of::<Option<Tombstone>>() <= 64);
 
 /// Process-wide WIRE2 owner. Keep one instance in the gateway/browser actor;
 /// dropping it releases every live reservation and zeroizes retained payloads.
@@ -1457,9 +1477,34 @@ impl TransferRegistry {
         {
             return Err(TransferError::ProtocolViolation);
         }
-        let permit_index = self
-            .find_permit(socket, &record.header.transfer_id)
-            .ok_or(TransferError::ProtocolViolation)?;
+        let Some(permit_index) = self.find_permit(socket, &record.header.transfer_id) else {
+            if record.header.record_type == BinaryRecordType::Cancel
+                && direction == endpoint.inbound_direction()
+                && let Some(tombstone_index) = self.find_late_cancel_tombstone(
+                    socket,
+                    &record.header.transfer_id,
+                    &gateway_epoch,
+                    record.header.kind,
+                    direction,
+                    now_ms,
+                )
+            {
+                let next_sequence = recv_seq
+                    .checked_add(1)
+                    .ok_or(TransferError::ProtocolViolation)?;
+                let tombstone = self.tombstones[tombstone_index]
+                    .as_mut()
+                    .ok_or(TransferError::ProtocolViolation)?;
+                // One peer-side CANCEL is tolerated only for the exact
+                // transfer whose ACK was already committed locally.
+                tombstone.late_cancel = None;
+                self.socket_mut(socket)
+                    .ok_or(TransferError::UnknownConnection)?
+                    .recv_seq[direction_index] = next_sequence;
+                return Ok(TransferProgress::LateCancelIgnored);
+            }
+            return Err(TransferError::ProtocolViolation);
+        };
         let entry = self.permits[permit_index]
             .as_ref()
             .ok_or(TransferError::ProtocolViolation)?;
@@ -1617,16 +1662,26 @@ impl TransferRegistry {
         if entry.state != PermitState::AckSentAwaitingConsumer {
             return Err(TransferError::NotReady);
         }
-        let entry = self.permits[index].take().expect("permit exists");
-        self.finish_assembly(&entry, index)?;
-        self.add_tombstone(transfer_id.clone(), now_ms)?;
-        let payload = entry.payload.ok_or(TransferError::ProtocolViolation)?;
-        let reservation = entry.reservation.ok_or(TransferError::ProtocolViolation)?;
         let socket_context = self
             .socket(socket)
             .ok_or(TransferError::UnknownConnection)?
             .context
             .clone();
+        let entry = self.permits[index].as_ref().expect("permit exists");
+        if entry.permit.direction != socket_context.endpoint.inbound_direction() {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let late_cancel = LateCancelBinding {
+            socket,
+            gateway_epoch: socket_context.gateway_epoch.clone(),
+            kind: entry.permit.kind,
+            direction: entry.permit.direction,
+        };
+        let entry = self.permits[index].take().expect("permit exists");
+        self.finish_assembly(&entry, index)?;
+        self.add_tombstone(transfer_id.clone(), now_ms, Some(late_cancel))?;
+        let payload = entry.payload.ok_or(TransferError::ProtocolViolation)?;
+        let reservation = entry.reservation.ok_or(TransferError::ProtocolViolation)?;
         self.pending_handoffs.fetch_add(1, Ordering::Relaxed);
         let connection_handoffs = self
             .socket(socket)
@@ -2263,6 +2318,29 @@ impl TransferRegistry {
         })
     }
 
+    fn find_late_cancel_tombstone(
+        &self,
+        socket: TransferSocketId,
+        transfer_id: &CanonicalUuid,
+        gateway_epoch: &CanonicalUuid,
+        kind: TransferKindDto,
+        direction: TransferDirection,
+        now_ms: u64,
+    ) -> Option<usize> {
+        self.tombstones.iter().position(|slot| {
+            slot.as_ref().is_some_and(|tombstone| {
+                &tombstone.id == transfer_id
+                    && tombstone.expires_ms > now_ms
+                    && tombstone.late_cancel.as_ref().is_some_and(|binding| {
+                        binding.socket == socket
+                            && &binding.gateway_epoch == gateway_epoch
+                            && binding.kind == kind
+                            && binding.direction == direction
+                    })
+            })
+        })
+    }
+
     fn preflight_transfer(
         &self,
         socket: TransferSocketId,
@@ -2364,10 +2442,15 @@ impl TransferRegistry {
             .take()
             .ok_or(TransferError::ProtocolViolation)?;
         self.finish_assembly(&entry, index)?;
-        self.add_tombstone(entry.permit.transfer_id, now_ms)
+        self.add_tombstone(entry.permit.transfer_id, now_ms, None)
     }
 
-    fn add_tombstone(&mut self, id: CanonicalUuid, now_ms: u64) -> Result<(), TransferError> {
+    fn add_tombstone(
+        &mut self,
+        id: CanonicalUuid,
+        now_ms: u64,
+        late_cancel: Option<LateCancelBinding>,
+    ) -> Result<(), TransferError> {
         if self
             .tombstones
             .iter()
@@ -2382,6 +2465,7 @@ impl TransferRegistry {
         *slot = Some(Tombstone {
             id,
             expires_ms: now_ms.saturating_add(TOMBSTONE_TTL_MS),
+            late_cancel,
         });
         Ok(())
     }
@@ -2547,6 +2631,511 @@ mod tests {
             .to_vec();
         bytes.extend_from_slice(payload);
         bytes
+    }
+
+    fn acknowledge_test_inbound_transfer(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        permit: TransferPermit,
+        direction: TransferDirection,
+    ) {
+        let transfer_id = permit.transfer_id.clone();
+        let transfer_kind = permit.kind;
+        let session = permit.session.clone();
+        registry.register_permit(socket, permit, 0).unwrap();
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: transfer_kind,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: 1,
+            },
+            direction,
+            b"x",
+        );
+        assert_eq!(
+            registry.receive_binary(socket, direction, &mut data, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let ack = registry
+            .prepare_ack(socket, transfer_id.clone(), 2)
+            .unwrap();
+        registry.outbound_record_sent(ack, 3).unwrap();
+        let completed = registry
+            .acknowledge_received(socket, transfer_id, 3)
+            .unwrap();
+        drop(
+            registry
+                .validate_completed(completed, session.as_ref())
+                .unwrap(),
+        );
+    }
+
+    fn acknowledge_test_inbound_clipboard(
+        registry: &mut TransferRegistry,
+        socket: TransferSocketId,
+        transfer_id: u128,
+        direction: TransferDirection,
+    ) {
+        let permit = match direction {
+            TransferDirection::BrowserToGateway => test_clipboard_permit(transfer_id, direction),
+            TransferDirection::GatewayToBrowser => test_clipboard_offer_permit(transfer_id),
+        };
+        acknowledge_test_inbound_transfer(registry, socket, permit, direction);
+    }
+
+    fn test_rdp_surface_permit(transfer_id: u128) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::RdpFrame,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::RdpSurface,
+            request_id: None,
+            lease_generation: 1,
+            session: Some(TransferSessionBinding {
+                session_id: test_id(2),
+                generation: 1,
+            }),
+        }
+    }
+
+    fn test_cancel_record(
+        kind: TransferKindDto,
+        transfer_id: u128,
+        direction: TransferDirection,
+        record_seq: u32,
+        gateway_epoch: u128,
+    ) -> Vec<u8> {
+        test_record(
+            BinaryRecordHeader {
+                kind,
+                record_type: BinaryRecordType::Cancel,
+                record_seq,
+                gateway_epoch: test_id(gateway_epoch),
+                transfer_id: test_id(transfer_id),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            direction,
+            &[],
+        )
+    }
+
+    #[test]
+    fn tombstones_remain_within_the_fixed_memory_budget() {
+        let slot_bytes = std::mem::size_of::<Option<Tombstone>>();
+        assert!(slot_bytes <= 64);
+        assert!(MAX_PROCESS_TOMBSTONES * slot_bytes <= 256 * 1024);
+    }
+
+    #[test]
+    fn late_cancel_is_one_shot_inert_and_preserves_another_active_assembly() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let acknowledged_id = 0xabc1;
+        acknowledge_test_inbound_transfer(
+            &mut registry,
+            socket,
+            test_rdp_surface_permit(acknowledged_id),
+            TransferDirection::GatewayToBrowser,
+        );
+
+        let active_id = 0xabc2;
+        registry
+            .register_permit(socket, test_clipboard_offer_permit(active_id), 4)
+            .unwrap();
+        let mut first_chunk = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: false },
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(active_id),
+                chunk_index: 0,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            &vec![b'b'; MAX_BINARY_PAYLOAD_BYTES],
+        );
+        assert!(matches!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut first_chunk,
+                5
+            ),
+            Ok(TransferProgress::AcceptedChunk { .. })
+        ));
+        let before_late_cancel = registry.usage();
+
+        let mut late_cancel = test_cancel_record(
+            TransferKindDto::RdpFrame,
+            acknowledged_id,
+            TransferDirection::GatewayToBrowser,
+            2,
+            1,
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_cancel,
+                6
+            ),
+            Ok(TransferProgress::LateCancelIgnored)
+        );
+        assert_eq!(registry.usage(), before_late_cancel);
+
+        // The accepted late CANCEL consumed inbound sequence 2 without
+        // disturbing the active transfer; its final record remains sequence 3.
+        let mut final_chunk = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 3,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(active_id),
+                chunk_index: 1,
+                chunk_count: 2,
+                total_bytes: (MAX_BINARY_PAYLOAD_BYTES + 1) as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            b"c",
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut final_chunk,
+                7
+            ),
+            Ok(TransferProgress::AckRequired)
+        );
+
+        let mut duplicate_cancel = test_cancel_record(
+            TransferKindDto::RdpFrame,
+            acknowledged_id,
+            TransferDirection::GatewayToBrowser,
+            4,
+            1,
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut duplicate_cancel,
+                8
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+    }
+
+    #[test]
+    fn gateway_receiver_ignores_one_matching_late_cancel_after_its_ack() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let acknowledged_id = 0xabc3;
+        acknowledge_test_inbound_clipboard(
+            &mut registry,
+            socket,
+            acknowledged_id,
+            TransferDirection::BrowserToGateway,
+        );
+        let mut late_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            acknowledged_id,
+            TransferDirection::BrowserToGateway,
+            1,
+            1,
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::BrowserToGateway,
+                &mut late_cancel,
+                4
+            ),
+            Ok(TransferProgress::LateCancelIgnored)
+        );
+    }
+
+    #[test]
+    fn late_cancel_requires_exact_tombstone_tuple_and_unexpired_sequence() {
+        let cases = [
+            (
+                "kind",
+                TransferKindDto::RdpFrame,
+                TransferDirection::GatewayToBrowser,
+                1,
+                1,
+                4,
+            ),
+            (
+                "direction",
+                TransferKindDto::ClipboardText,
+                TransferDirection::BrowserToGateway,
+                1,
+                0,
+                4,
+            ),
+            (
+                "epoch",
+                TransferKindDto::ClipboardText,
+                TransferDirection::GatewayToBrowser,
+                2,
+                1,
+                4,
+            ),
+            (
+                "sequence",
+                TransferKindDto::ClipboardText,
+                TransferDirection::GatewayToBrowser,
+                1,
+                2,
+                4,
+            ),
+            (
+                "expired",
+                TransferKindDto::ClipboardText,
+                TransferDirection::GatewayToBrowser,
+                1,
+                1,
+                TOMBSTONE_TTL_MS + 4,
+            ),
+        ];
+        for (label, kind, direction, epoch, sequence, now_ms) in cases {
+            let mut registry = TransferRegistry::new();
+            let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+            let transfer_id = 0xabc4;
+            acknowledge_test_inbound_clipboard(
+                &mut registry,
+                socket,
+                transfer_id,
+                TransferDirection::GatewayToBrowser,
+            );
+            let mut invalid = test_cancel_record(kind, transfer_id, direction, sequence, epoch);
+            assert_eq!(
+                registry.receive_binary(socket, direction, &mut invalid, now_ms),
+                Err(TransferError::ProtocolViolation),
+                "{label} mismatch must stay fatal"
+            );
+        }
+
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let other_socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let transfer_id = 0xabc5;
+        acknowledge_test_inbound_clipboard(
+            &mut registry,
+            socket,
+            transfer_id,
+            TransferDirection::GatewayToBrowser,
+        );
+        let mut wrong_socket = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            transfer_id,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            registry.receive_binary(
+                other_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut wrong_socket,
+                4
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        let mut duplicate_ack = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 1,
+                gateway_epoch: test_id(1),
+                transfer_id: test_id(transfer_id),
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            TransferDirection::GatewayToBrowser,
+            &[],
+        );
+        assert_eq!(
+            registry.receive_binary(
+                socket,
+                TransferDirection::GatewayToBrowser,
+                &mut duplicate_ack,
+                5
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        let mut unknown_registry = TransferRegistry::new();
+        let unknown_socket = test_socket(&mut unknown_registry, TransferEndpoint::Browser);
+        let mut unknown_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            0xabc6,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            unknown_registry.receive_binary(
+                unknown_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut unknown_cancel,
+                4
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+    }
+
+    #[test]
+    fn non_ack_retirements_never_enable_a_late_cancel() {
+        // A peer CANCEL retires an active permit without an ACK provenance.
+        let mut peer_cancel_registry = TransferRegistry::new();
+        let peer_cancel_socket = test_socket(&mut peer_cancel_registry, TransferEndpoint::Browser);
+        let peer_cancel_id = 0xabc7;
+        peer_cancel_registry
+            .register_permit(
+                peer_cancel_socket,
+                test_clipboard_offer_permit(peer_cancel_id),
+                0,
+            )
+            .unwrap();
+        let mut initial_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            peer_cancel_id,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            peer_cancel_registry.receive_binary(
+                peer_cancel_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut initial_cancel,
+                1
+            ),
+            Ok(TransferProgress::Cancelled)
+        );
+        let mut late_peer_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            peer_cancel_id,
+            TransferDirection::GatewayToBrowser,
+            1,
+            1,
+        );
+        assert_eq!(
+            peer_cancel_registry.receive_binary(
+                peer_cancel_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_peer_cancel,
+                2
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        // A locally sent CANCEL also creates only an ordinary replay tombstone.
+        let mut local_cancel_registry = TransferRegistry::new();
+        let local_cancel_socket =
+            test_socket(&mut local_cancel_registry, TransferEndpoint::Browser);
+        let local_cancel_id = 0xabc8;
+        local_cancel_registry
+            .register_permit(
+                local_cancel_socket,
+                test_clipboard_permit(local_cancel_id, TransferDirection::BrowserToGateway),
+                0,
+            )
+            .unwrap();
+        let cancel = local_cancel_registry
+            .prepare_cancel(
+                local_cancel_socket,
+                test_id(local_cancel_id),
+                TransferDirection::BrowserToGateway,
+            )
+            .unwrap();
+        local_cancel_registry
+            .outbound_record_sent(cancel, 1)
+            .unwrap();
+        let mut late_local_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            local_cancel_id,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            local_cancel_registry.receive_binary(
+                local_cancel_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_local_cancel,
+                2
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        // Expiration cannot be mistaken for an ACKed inbound transfer.
+        let mut expired_registry = TransferRegistry::new();
+        let expired_socket = test_socket(&mut expired_registry, TransferEndpoint::Browser);
+        let expired_id = 0xabc9;
+        expired_registry
+            .register_permit(expired_socket, test_clipboard_offer_permit(expired_id), 0)
+            .unwrap();
+        expired_registry
+            .expire_socket(expired_socket, PERMIT_TTL_MS)
+            .unwrap();
+        let mut late_expired_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            expired_id,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            expired_registry.receive_binary(
+                expired_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_expired_cancel,
+                PERMIT_TTL_MS + 1
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+
+        // A closed socket's tombstones cannot authorize a cancel on a new
+        // socket instance, even when the process epoch is unchanged.
+        let mut closed_registry = TransferRegistry::new();
+        let closed_socket = test_socket(&mut closed_registry, TransferEndpoint::Browser);
+        let closed_id = 0xabca;
+        closed_registry
+            .register_permit(closed_socket, test_clipboard_offer_permit(closed_id), 0)
+            .unwrap();
+        closed_registry.close_connection(closed_socket, 1).unwrap();
+        let new_socket = test_socket(&mut closed_registry, TransferEndpoint::Browser);
+        let mut late_closed_cancel = test_cancel_record(
+            TransferKindDto::ClipboardText,
+            closed_id,
+            TransferDirection::GatewayToBrowser,
+            0,
+            1,
+        );
+        assert_eq!(
+            closed_registry.receive_binary(
+                new_socket,
+                TransferDirection::GatewayToBrowser,
+                &mut late_closed_cancel,
+                2
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
     }
 
     #[test]
