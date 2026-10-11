@@ -149,7 +149,7 @@ impl CredentialRef {
     }
 
     /// Backing capacity used by the reference when held in an application command.
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.service
             .capacity()
             .saturating_add(self.account.capacity())
@@ -206,8 +206,8 @@ impl Secret {
         self.bytes.as_slice()
     }
 
-    /// Allocated backing capacity for exhaustive in-crate queue accounting.
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    /// Allocated backing capacity for queue and prepared-import accounting.
+    pub fn allocated_bytes(&self) -> usize {
         self.bytes.capacity()
     }
 

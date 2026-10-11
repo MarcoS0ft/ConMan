@@ -36,11 +36,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionRepository, Credential, CredentialFolder,
     CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
-    CredentialSource, CredentialStore, Group, GroupId, Secret,
+    CredentialSource, CredentialStore, Group, GroupId, RepositoryError, Secret,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::repository::{AtomicImportRepository, ImportTransaction};
+use crate::repository::{AtomicImportRepository, ImportDatabaseCommitError, ImportTransaction};
 
 // Constants
 
@@ -390,7 +390,17 @@ pub fn import(
     // Commit all database records before adopting any secret into the
     // keychain. A write or commit failure therefore rolls the whole batch back
     // and cannot leave secrets referring to records that were never imported.
-    transaction.commit()?;
+    match transaction.commit() {
+        Ok(()) => {}
+        Err(ImportDatabaseCommitError::NotCommitted(error)) => {
+            return Err(ImportExportError::Repository(error));
+        }
+        Err(ImportDatabaseCommitError::Unknown) => {
+            return Err(ImportExportError::Repository(RepositoryError::Backend(
+                "import metadata commit outcome is unknown".to_owned(),
+            )));
+        }
+    }
 
     // 5. Secrets — non-fatal per-entry, guarded by store availability.
     if let Some(s) = store {

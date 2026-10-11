@@ -1,0 +1,1266 @@
+//! Strict, bounded preparation for the browser ConMan JSON import path.
+//!
+//! This parser is deliberately separate from `json_io::import`: the browser
+//! path rejects ambiguous topology and owns secret input only in zeroizing
+//! buffers. It performs no repository or keychain I/O. Secret hex values must
+//! be canonical, unescaped lowercase ASCII so serde_json can lend their bytes
+//! directly to the zeroizing visitor instead of materializing parser scratch.
+
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
+
+use cm_core::{
+    Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
+    CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
+    CredentialSource, Group, GroupId, ImportCounts, ImportFormat, ImportWarningDto, LocalSettings,
+    RdpSettings, Secret, SshAuthMethod, SshSettings, TelnetSettings,
+};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ITEMS: usize = 4096;
+const MAX_STRING_BYTES: usize = 64 * 1024;
+const MAX_DEPTH: usize = 32;
+const PREFLIGHT_FIXED_OVERHEAD: usize = 64 * 1024;
+
+// Import rows can contain sensitive metadata and owned secrets; intentionally
+// do not provide a Debug representation for this one-shot value.
+#[allow(missing_debug_implementations)]
+#[allow(dead_code)] // Private rows are consumed by the follow-up transaction owner.
+pub struct PreparedImport {
+    folders: Vec<CredentialFolder>,
+    credentials: Vec<Credential>,
+    groups: Vec<Group>,
+    connections: Vec<Connection>,
+    credential_secrets: Vec<PreparedCredentialSecret>,
+    connection_secrets: Vec<PreparedConnectionSecret>,
+    summary: PreparedImportSummary,
+    allocated_bytes: usize,
+}
+
+#[allow(dead_code)]
+struct PreparedCredentialSecret {
+    credential_id: CredentialId,
+    purpose: CredentialPurpose,
+    value: Secret,
+}
+
+#[allow(dead_code)]
+struct PreparedConnectionSecret {
+    connection_id: ConnectionId,
+    value: Secret,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedImportSummary {
+    pub counts: ImportCounts,
+    pub warnings: [Option<ImportWarningDto>; 3],
+    pub contains_secrets: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPrepareError {
+    TooLarge,
+    Invalid,
+    UnsupportedFormat,
+}
+
+impl PreparedImport {
+    pub fn summary(&self) -> PreparedImportSummary {
+        self.summary
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+}
+
+pub fn prepare_import(
+    format: ImportFormat,
+    mut input: Zeroizing<Vec<u8>>,
+) -> Result<PreparedImport, ImportPrepareError> {
+    if format != ImportFormat::ConManJson {
+        return Err(ImportPrepareError::UnsupportedFormat);
+    }
+    if input.is_empty() {
+        return Err(ImportPrepareError::Invalid);
+    }
+    // Bound the owned input allocation as well as its logical contents: the
+    // input remains live while serde builds the normalized model.
+    if input.len() > MAX_INPUT_BYTES || input.capacity() > MAX_INPUT_BYTES {
+        return Err(ImportPrepareError::TooLarge);
+    }
+    preflight_shape(&input)?;
+    reject_noncanonical_secret_hex(&input)?;
+    let envelope: StrictEnvelope =
+        serde_json::from_slice(&input).map_err(|_| ImportPrepareError::Invalid)?;
+    if envelope.conman_export_version != 1 {
+        return Err(ImportPrepareError::Invalid);
+    }
+    if envelope.credential_folders.0.len() > MAX_ITEMS
+        || envelope.credentials.0.len() > MAX_ITEMS
+        || envelope.groups.0.len() > MAX_ITEMS
+        || envelope.connections.0.len() > MAX_ITEMS
+        || envelope.credential_secrets.0.len() > MAX_ITEMS
+        || envelope.connection_secrets.0.len() > MAX_ITEMS
+    {
+        return Err(ImportPrepareError::Invalid);
+    }
+
+    let folders = envelope.credential_folders.0;
+    let credentials = envelope.credentials.0;
+    let groups = envelope.groups.0;
+    let connections = envelope.connections.0;
+    let mut folder_ids = HashSet::with_capacity(folders.len());
+    let mut credential_ids = HashSet::with_capacity(credentials.len());
+    let mut group_ids = HashSet::with_capacity(groups.len());
+    let mut connection_ids = HashSet::with_capacity(connections.len());
+
+    for row in &folders {
+        if row.id.get() <= 0 || !folder_ids.insert(row.id.get()) {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for row in &credentials {
+        if row.id.get() <= 0 || !credential_ids.insert(row.id.get()) {
+            return Err(ImportPrepareError::Invalid);
+        }
+        if row.folder_id.is_some_and(|id| id.get() <= 0) {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for row in &groups {
+        if row.id.get() <= 0 || !group_ids.insert(row.id.get()) {
+            return Err(ImportPrepareError::Invalid);
+        }
+        if row.parent_id.is_some_and(|id| id.get() <= 0)
+            || row.default_credential.is_some_and(|id| id.get() <= 0)
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for row in &connections {
+        if row.id.get() <= 0 || !connection_ids.insert(row.id.get()) {
+            return Err(ImportPrepareError::Invalid);
+        }
+        if row.group_id.is_some_and(|id| id.get() <= 0) {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+
+    validate_references_and_cycles(
+        &folders,
+        &credentials,
+        &groups,
+        &connections,
+        &credential_ids,
+        &folder_ids,
+        &group_ids,
+    )?;
+    let credential_secrets = envelope.credential_secrets.0;
+    let connection_secrets = envelope.connection_secrets.0;
+    let mut secret_targets = HashSet::new();
+    for row in &credential_secrets {
+        let Some(credential) = credentials.iter().find(|c| c.id == row.credential_id) else {
+            return Err(ImportPrepareError::Invalid);
+        };
+        if !purpose_matches_kind(credential.kind, row.purpose)
+            || !secret_targets.insert((0u8, row.credential_id.get(), row.purpose as u8))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for row in &connection_secrets {
+        let Some(connection) = connections.iter().find(|c| c.id == row.connection_id) else {
+            return Err(ImportPrepareError::Invalid);
+        };
+        if !matches!(
+            &connection.credential_source,
+            Some(CredentialSource::Inline {
+                has_secret: true,
+                ..
+            })
+        ) || !secret_targets.insert((1u8, row.connection_id.get(), 0u8))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+
+    let counts = ImportCounts {
+        connections: connections.len() as u32,
+        groups: groups.len() as u32,
+        credentials: credentials.len() as u32,
+        credential_folders: folders.len() as u32,
+    };
+    let contains_secrets = !credential_secrets.is_empty() || !connection_secrets.is_empty();
+    let allocated_bytes = allocated_bytes(
+        &folders,
+        &credentials,
+        &groups,
+        &connections,
+        &credential_secrets,
+        &connection_secrets,
+    );
+    if allocated_bytes > MAX_MODEL_BYTES {
+        return Err(ImportPrepareError::Invalid);
+    }
+    input.zeroize();
+    drop(input);
+    Ok(PreparedImport {
+        folders,
+        credentials,
+        groups,
+        connections,
+        credential_secrets,
+        connection_secrets,
+        summary: PreparedImportSummary {
+            counts,
+            warnings: [None; 3],
+            contains_secrets,
+        },
+        allocated_bytes,
+    })
+}
+
+fn parse_purpose(p: &str) -> Option<CredentialPurpose> {
+    match p {
+        "password" => Some(CredentialPurpose::Password),
+        "ssh-key" => Some(CredentialPurpose::SshKey),
+        "ssh-passphrase" => Some(CredentialPurpose::SshPassphrase),
+        _ => None,
+    }
+}
+fn purpose_matches_kind(kind: CredentialKind, purpose: CredentialPurpose) -> bool {
+    match kind {
+        CredentialKind::Password => purpose == CredentialPurpose::Password,
+        CredentialKind::SshKey => purpose == CredentialPurpose::SshKey,
+        CredentialKind::SshKeyWithPassphrase => matches!(
+            purpose,
+            CredentialPurpose::SshKey | CredentialPurpose::SshPassphrase
+        ),
+    }
+}
+
+fn decode_secret(mut hex: Zeroizing<String>) -> Result<Secret, ImportPrepareError> {
+    if hex.is_empty()
+        || !hex.len().is_multiple_of(2)
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(ImportPrepareError::Invalid);
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or(ImportPrepareError::Invalid)? as u8;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or(ImportPrepareError::Invalid)? as u8;
+        bytes.push((hi << 4) | lo);
+    }
+    hex.zeroize();
+    Ok(Secret::new_with_retention(bytes, None))
+}
+
+fn validate_references_and_cycles(
+    folders: &[CredentialFolder],
+    credentials: &[Credential],
+    groups: &[Group],
+    connections: &[Connection],
+    credential_ids: &HashSet<i64>,
+    folder_ids: &HashSet<i64>,
+    group_ids: &HashSet<i64>,
+) -> Result<(), ImportPrepareError> {
+    for f in folders {
+        if f.parent_id
+            .is_some_and(|id| !folder_ids.contains(&id.get()))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for c in credentials {
+        if c.folder_id
+            .is_some_and(|id| !folder_ids.contains(&id.get()))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for g in groups {
+        if g.parent_id.is_some_and(|id| !group_ids.contains(&id.get()))
+            || g.default_credential
+                .is_some_and(|id| !credential_ids.contains(&id.get()))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+    }
+    for c in connections {
+        if c.group_id.is_some_and(|id| !group_ids.contains(&id.get()))
+            || matches!(&c.credential_source, Some(CredentialSource::Object(id)) if !credential_ids.contains(&id.get()))
+        {
+            return Err(ImportPrepareError::Invalid);
+        }
+        if let ConnectionSettings::Ssh(SshSettings {
+            auth_method: SshAuthMethod::PublicKey { key_ref },
+            ..
+        }) = &c.settings
+        {
+            let id = parse_credential_ref(key_ref.account(), key_ref.service())?;
+            if !credential_ids.contains(&id.get()) {
+                return Err(ImportPrepareError::Invalid);
+            }
+        }
+    }
+    fn cycle<T: Copy + Eq + std::hash::Hash>(nodes: impl Iterator<Item = (T, Option<T>)>) -> bool {
+        let map: HashMap<T, Option<T>> = nodes.collect();
+        let mut state: HashMap<T, u8> = HashMap::with_capacity(map.len());
+        let mut path = Vec::with_capacity(map.len());
+        for start in map.keys().copied() {
+            path.clear();
+            let mut at = Some(start);
+            while let Some(id) = at {
+                match state.get(&id).copied() {
+                    Some(1) => return true,
+                    Some(2) => break,
+                    _ => {}
+                }
+                state.insert(id, 1);
+                path.push(id);
+                at = map.get(&id).copied().flatten();
+            }
+            for id in path.drain(..) {
+                state.insert(id, 2);
+            }
+        }
+        false
+    }
+    if cycle(folders.iter().map(|f| (f.id, f.parent_id)))
+        || cycle(groups.iter().map(|g| (g.id, g.parent_id)))
+    {
+        return Err(ImportPrepareError::Invalid);
+    }
+    Ok(())
+}
+
+fn allocated_bytes(
+    folders: &Vec<CredentialFolder>,
+    credentials: &Vec<Credential>,
+    groups: &Vec<Group>,
+    connections: &Vec<Connection>,
+    cs: &Vec<PreparedCredentialSecret>,
+    xs: &Vec<PreparedConnectionSecret>,
+) -> usize {
+    let base = folders.capacity() * std::mem::size_of::<CredentialFolder>()
+        + credentials.capacity() * std::mem::size_of::<Credential>()
+        + groups.capacity() * std::mem::size_of::<Group>()
+        + connections.capacity() * std::mem::size_of::<Connection>()
+        + cs.capacity() * std::mem::size_of::<PreparedCredentialSecret>()
+        + xs.capacity() * std::mem::size_of::<PreparedConnectionSecret>();
+    base.saturating_add(folders.iter().map(|x| x.name.capacity()).sum::<usize>())
+        .saturating_add(
+            credentials
+                .iter()
+                .map(|x| x.name.capacity() + x.username.as_ref().map_or(0, String::capacity))
+                .sum::<usize>(),
+        )
+        .saturating_add(groups.iter().map(|x| x.name.capacity()).sum::<usize>())
+        .saturating_add(
+            connections
+                .iter()
+                .map(connection_string_capacity)
+                .sum::<usize>(),
+        )
+        .saturating_add(cs.iter().map(|x| x.value.allocated_bytes()).sum::<usize>())
+        .saturating_add(xs.iter().map(|x| x.value.allocated_bytes()).sum::<usize>())
+}
+
+fn connection_string_capacity(c: &Connection) -> usize {
+    let mut total = c.name.capacity();
+    match &c.settings {
+        ConnectionSettings::Rdp(s) => {
+            total += s.host.capacity()
+                + s.domain.as_ref().map_or(0, String::capacity)
+                + s.username.as_ref().map_or(0, String::capacity)
+        }
+        ConnectionSettings::Ssh(s) => {
+            total += s.host.capacity() + s.username.capacity();
+            if let SshAuthMethod::PublicKey { key_ref } = &s.auth_method {
+                total += key_ref.allocated_bytes();
+            }
+        }
+        ConnectionSettings::Telnet(s) => total += s.host.capacity(),
+        ConnectionSettings::Local(s) => {
+            total += s.program.as_ref().map_or(0, String::capacity)
+                + s.working_dir.as_ref().map_or(0, String::capacity);
+            total += s.args.capacity() * std::mem::size_of::<String>()
+                + s.args.iter().map(String::capacity).sum::<usize>();
+            total += s.env.capacity() * std::mem::size_of::<(String, String)>()
+                + s.env
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.capacity())
+                    .sum::<usize>();
+        }
+    }
+    if let Some(CredentialSource::Inline {
+        username, domain, ..
+    }) = &c.credential_source
+    {
+        total += username.capacity() + domain.as_ref().map_or(0, String::capacity);
+    }
+    total
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictEnvelope {
+    conman_export_version: u32,
+    #[serde(rename = "exported_at")]
+    _exported_at: i64,
+    credential_folders: StreamVec<CredentialFolder, StrictFolder>,
+    credentials: StreamVec<Credential, StrictCredential>,
+    groups: StreamVec<Group, StrictGroup>,
+    connections: StreamVec<Connection, StrictConnection>,
+    #[serde(default)]
+    credential_secrets: StreamVec<PreparedCredentialSecret, StrictCredentialSecret>,
+    #[serde(default)]
+    connection_secrets: StreamVec<PreparedConnectionSecret, StrictConnectionSecret>,
+}
+
+/// Converts strict rows as each sequence element is deserialized, avoiding a
+/// full DTO Vec beside the normalized PreparedImport Vec.
+struct StreamVec<T, D>(Vec<T>, PhantomData<D>);
+impl<T, D> Default for StreamVec<T, D> {
+    fn default() -> Self {
+        Self(Vec::new(), PhantomData)
+    }
+}
+impl<'de, T, D> Deserialize<'de> for StreamVec<T, D>
+where
+    D: Deserialize<'de>,
+    T: TryFrom<D>,
+    T::Error: std::fmt::Display,
+{
+    fn deserialize<S: Deserializer<'de>>(deserializer: S) -> Result<Self, S::Error> {
+        struct RowsVisitor<T, D>(PhantomData<(T, D)>);
+        impl<'de, T, D> Visitor<'de> for RowsVisitor<T, D>
+        where
+            D: Deserialize<'de>,
+            T: TryFrom<D>,
+            T::Error: std::fmt::Display,
+        {
+            type Value = StreamVec<T, D>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a bounded array of import records")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut rows = Vec::new();
+                while let Some(dto) = seq.next_element::<D>()? {
+                    let row = T::try_from(dto).map_err(de::Error::custom)?;
+                    rows.push(row);
+                }
+                Ok(StreamVec(rows, PhantomData))
+            }
+        }
+        deserializer.deserialize_seq(RowsVisitor::<T, D>(PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictFolder {
+    id: i64,
+    parent_id: Option<i64>,
+    name: String,
+    sort: i64,
+}
+impl TryFrom<StrictFolder> for CredentialFolder {
+    type Error = &'static str;
+    fn try_from(row: StrictFolder) -> Result<Self, Self::Error> {
+        if row.id <= 0 || row.parent_id.is_some_and(|id| id <= 0) {
+            return Err("invalid folder row");
+        }
+        Ok(Self {
+            id: CredentialFolderId::new(row.id),
+            parent_id: row.parent_id.map(CredentialFolderId::new),
+            name: row.name,
+            sort: row.sort,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCredential {
+    id: i64,
+    name: String,
+    kind: CredentialKind,
+    folder_id: Option<i64>,
+    username: Option<String>,
+}
+impl TryFrom<StrictCredential> for Credential {
+    type Error = &'static str;
+    fn try_from(row: StrictCredential) -> Result<Self, Self::Error> {
+        if row.id <= 0 || row.folder_id.is_some_and(|id| id <= 0) {
+            return Err("invalid credential row");
+        }
+        Ok(Self {
+            id: CredentialId::new(row.id),
+            name: row.name,
+            kind: row.kind,
+            folder_id: row.folder_id.map(CredentialFolderId::new),
+            username: row.username,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictGroup {
+    id: i64,
+    parent_id: Option<i64>,
+    name: String,
+    sort: i64,
+    default_credential: Option<i64>,
+}
+impl TryFrom<StrictGroup> for Group {
+    type Error = &'static str;
+    fn try_from(row: StrictGroup) -> Result<Self, Self::Error> {
+        if row.id <= 0
+            || row.parent_id.is_some_and(|id| id <= 0)
+            || row.default_credential.is_some_and(|id| id <= 0)
+        {
+            return Err("invalid group row");
+        }
+        Ok(Self {
+            id: GroupId::new(row.id),
+            parent_id: row.parent_id.map(GroupId::new),
+            name: row.name,
+            sort: row.sort,
+            default_credential: row.default_credential.map(CredentialId::new),
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictConnection {
+    id: i64,
+    group_id: Option<i64>,
+    name: String,
+    kind: ConnectionKind,
+    settings: StrictSettings,
+    credential_source: Option<StrictCredentialSource>,
+    sort: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StrictSettings {
+    Rdp(StrictRdp),
+    Ssh(StrictSsh),
+    Telnet(StrictTelnet),
+    Local(StrictLocal),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictRdp {
+    host: String,
+    port: u16,
+    domain: Option<String>,
+    username: Option<String>,
+    #[serde(default = "default_width")]
+    width: u16,
+    #[serde(default = "default_height")]
+    height: u16,
+    #[serde(default = "default_depth")]
+    color_depth: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictSsh {
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: StrictSshAuth,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictTelnet {
+    host: String,
+    port: u16,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictLocal {
+    program: Option<String>,
+    args: Vec<String>,
+    working_dir: Option<String>,
+    env: Vec<(String, String)>,
+}
+fn default_width() -> u16 {
+    1280
+}
+fn default_height() -> u16 {
+    720
+}
+fn default_depth() -> u32 {
+    32
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+enum StrictSshAuth {
+    Password,
+    Agent,
+    PublicKey { key_ref: StrictCredentialRef },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCredentialRef {
+    service: String,
+    account: String,
+}
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum StrictCredentialSource {
+    Object(i64),
+    Inline {
+        username: String,
+        domain: Option<String>,
+        has_secret: bool,
+    },
+    Prompt,
+}
+
+impl TryFrom<StrictConnection> for Connection {
+    type Error = &'static str;
+    fn try_from(row: StrictConnection) -> Result<Self, Self::Error> {
+        let id = row.id;
+        let group_id = row.group_id;
+        let name = row.name;
+        let kind = row.kind;
+        let sort = row.sort;
+        let created_at = row.created_at;
+        let updated_at = row.updated_at;
+        let settings = match row.settings {
+            StrictSettings::Rdp(s) => ConnectionSettings::Rdp(RdpSettings {
+                host: s.host,
+                port: s.port,
+                domain: s.domain,
+                username: s.username,
+                width: s.width,
+                height: s.height,
+                color_depth: s.color_depth,
+            }),
+            StrictSettings::Ssh(s) => ConnectionSettings::Ssh(SshSettings {
+                host: s.host,
+                port: s.port,
+                username: s.username,
+                auth_method: match s.auth_method {
+                    StrictSshAuth::Password => SshAuthMethod::Password,
+                    StrictSshAuth::Agent => SshAuthMethod::Agent,
+                    StrictSshAuth::PublicKey { key_ref } => {
+                        let id = parse_credential_ref(key_ref.account.as_str(), &key_ref.service)
+                            .map_err(|_| "invalid credential reference")?;
+                        SshAuthMethod::PublicKey {
+                            key_ref: CredentialRef::new(id, CredentialPurpose::SshKey),
+                        }
+                    }
+                },
+            }),
+            StrictSettings::Telnet(s) => ConnectionSettings::Telnet(TelnetSettings {
+                host: s.host,
+                port: s.port,
+            }),
+            StrictSettings::Local(s) => ConnectionSettings::Local(LocalSettings {
+                program: s.program,
+                args: s.args,
+                working_dir: s.working_dir,
+                env: s.env,
+            }),
+        };
+        let source = row
+            .credential_source
+            .map(|s| match s {
+                StrictCredentialSource::Object(id) => {
+                    if id > 0 {
+                        Ok(CredentialSource::Object(CredentialId::new(id)))
+                    } else {
+                        Err("invalid object reference")
+                    }
+                }
+                StrictCredentialSource::Inline {
+                    username,
+                    domain,
+                    has_secret,
+                } => Ok(CredentialSource::Inline {
+                    username,
+                    domain,
+                    has_secret,
+                }),
+                StrictCredentialSource::Prompt => Ok(CredentialSource::Prompt),
+            })
+            .transpose()?;
+        Connection::new(
+            ConnectionId::new(id),
+            group_id.map(GroupId::new),
+            name,
+            kind,
+            settings,
+            source,
+            sort,
+            created_at,
+            updated_at,
+        )
+        .map_err(|_| "invalid connection")
+    }
+}
+fn parse_credential_ref(account: &str, service: &str) -> Result<CredentialId, ImportPrepareError> {
+    if service != "conman" {
+        return Err(ImportPrepareError::Invalid);
+    }
+    let mut p = account.split(':');
+    if p.next() != Some("cred") {
+        return Err(ImportPrepareError::Invalid);
+    }
+    let id_token = p.next().ok_or(ImportPrepareError::Invalid)?;
+    let id = id_token
+        .parse::<i64>()
+        .ok()
+        .filter(|x| *x > 0)
+        .ok_or(ImportPrepareError::Invalid)?;
+    if id.to_string() != id_token {
+        return Err(ImportPrepareError::Invalid);
+    }
+    if p.next() != Some("ssh-key") || p.next().is_some() {
+        return Err(ImportPrepareError::Invalid);
+    }
+    Ok(CredentialId::new(id))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCredentialSecret {
+    credential_id: i64,
+    purpose: String,
+    secret_hex: SecretHex,
+}
+impl TryFrom<StrictCredentialSecret> for PreparedCredentialSecret {
+    type Error = &'static str;
+    fn try_from(row: StrictCredentialSecret) -> Result<Self, Self::Error> {
+        let credential_id = CredentialId::new(row.credential_id);
+        if row.credential_id <= 0 {
+            return Err("invalid credential secret target");
+        }
+        let purpose = parse_purpose(&row.purpose).ok_or("invalid secret purpose")?;
+        let value = decode_secret(row.secret_hex.0).map_err(|_| "invalid secret encoding")?;
+        Ok(Self {
+            credential_id,
+            purpose,
+            value,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictConnectionSecret {
+    connection_id: i64,
+    purpose: String,
+    secret_hex: SecretHex,
+}
+impl TryFrom<StrictConnectionSecret> for PreparedConnectionSecret {
+    type Error = &'static str;
+    fn try_from(row: StrictConnectionSecret) -> Result<Self, Self::Error> {
+        if row.connection_id <= 0 || row.purpose != "password" {
+            return Err("invalid connection secret target");
+        }
+        let value = decode_secret(row.secret_hex.0).map_err(|_| "invalid secret encoding")?;
+        Ok(Self {
+            connection_id: ConnectionId::new(row.connection_id),
+            value,
+        })
+    }
+}
+struct SecretHex(Zeroizing<String>);
+impl<'de> Deserialize<'de> for SecretHex {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SecretHex;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("canonical borrowed lowercase hexadecimal")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(SecretHex(Zeroizing::new(v.to_owned())))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Err(E::custom("secret hex must be unescaped"))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+fn preflight_shape(input: &[u8]) -> Result<(), ImportPrepareError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut array_counts: Vec<usize> = Vec::new();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    let mut string_bytes = 0usize;
+    let mut string_count = 0usize;
+    let mut object_count = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let len =
+                    decoded_json_string_len(&input[start..i]).ok_or(ImportPrepareError::Invalid)?;
+                if len > MAX_STRING_BYTES {
+                    return Err(ImportPrepareError::Invalid);
+                }
+                string_bytes = string_bytes
+                    .checked_add(len)
+                    .ok_or(ImportPrepareError::Invalid)?;
+                string_count = string_count.saturating_add(1);
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                start = i + 1;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(ImportPrepareError::Invalid);
+                }
+                stack.push(b);
+                if b == b'[' {
+                    array_counts.push(0)
+                } else {
+                    object_count += 1
+                }
+            }
+            b']' | b'}' => {
+                if let Some(open) = stack.pop() {
+                    if (open == b'[' && b != b']') || (open == b'{' && b != b'}') {
+                        return Err(ImportPrepareError::Invalid);
+                    }
+                    if open == b'[' {
+                        array_counts.pop();
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            b',' if stack.last() == Some(&b'[')
+                && let Some(last) = array_counts.last_mut() =>
+            {
+                *last += 1;
+                if *last >= MAX_ITEMS {
+                    return Err(ImportPrepareError::Invalid);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_string {
+        return Err(ImportPrepareError::Invalid);
+    }
+    // Preflight the model-side working set before serde allocates row vectors.
+    // The two string-byte copies cover retained strings plus the largest
+    // simultaneous conversion overlap (including a secret-hex String and its
+    // decoded Secret bytes); the two String-slot copies cover nested vectors
+    // and their growth slack. StreamVec converts one strict DTO row at a time,
+    // so no strict-row Vec coexists with the normalized-row Vec. Every valid
+    // array row is an object, so each row contributes one object-count slot;
+    // assigning two largest-row slots per object covers geometric row-Vec
+    // growth without assuming which model row type is largest. The extra 256
+    // bytes per object cover ID, topology, and secret-target validation
+    // tables. The fixed 64 KiB covers serde's
+    // bounded escaped-string scratch (individual strings are capped at 64
+    // KiB) and parser bookkeeping. The byte multiplier also covers the
+    // simultaneous single-row strict-to-normalized conversion and secret-hex
+    // decode; there is no second full DTO collection.
+    // Separately, input.capacity() is capped at 16 MiB and remains live during
+    // parsing, so peak owned input+model working memory is bounded by 32 MiB
+    // plus allocator metadata. This estimate excludes whitespace from the
+    // model side because whitespace remains only in the separately bounded
+    // input buffer.
+    let largest_row = [
+        std::mem::size_of::<CredentialFolder>(),
+        std::mem::size_of::<Credential>(),
+        std::mem::size_of::<Group>(),
+        std::mem::size_of::<Connection>(),
+        std::mem::size_of::<PreparedCredentialSecret>(),
+        std::mem::size_of::<PreparedConnectionSecret>(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let object_allowance = largest_row.saturating_mul(2).saturating_add(256);
+    let estimate = string_bytes
+        .saturating_mul(2)
+        .saturating_add(string_count.saturating_mul(2 * std::mem::size_of::<String>()))
+        .saturating_add(object_count.saturating_mul(object_allowance))
+        .saturating_add(PREFLIGHT_FIXED_OVERHEAD);
+    if estimate > MAX_MODEL_BYTES {
+        return Err(ImportPrepareError::Invalid);
+    }
+    Ok(())
+}
+
+fn decoded_json_string_len(raw: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut out = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out = out.checked_add(1)?;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let e = *raw.get(i)?;
+        i += 1;
+        match e {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => out = out.checked_add(1)?,
+            b'u' => {
+                let first = parse_u16_hex(raw.get(i..i + 4)?)?;
+                i += 4;
+                let scalar = if (0xD800..=0xDBFF).contains(&first) {
+                    if raw.get(i..i + 2)? != b"\\u" {
+                        return None;
+                    }
+                    i += 2;
+                    let second = parse_u16_hex(raw.get(i..i + 4)?)?;
+                    i += 4;
+                    if !(0xDC00..=0xDFFF).contains(&second) {
+                        return None;
+                    }
+                    0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00))
+                } else if (0xDC00..=0xDFFF).contains(&first) {
+                    return None;
+                } else {
+                    first as u32
+                };
+                out = out.checked_add(if scalar <= 0x7f {
+                    1
+                } else if scalar <= 0x7ff {
+                    2
+                } else if scalar <= 0xffff {
+                    3
+                } else {
+                    4
+                })?;
+            }
+            _ => return None,
+        }
+        if out > MAX_STRING_BYTES {
+            return Some(out);
+        }
+    }
+    Some(out)
+}
+
+/// Reject escaped secret member names or values before serde_json can place
+/// decoded secret text in its non-zeroizing scratch buffer.
+fn reject_noncanonical_secret_hex(input: &[u8]) -> Result<(), ImportPrepareError> {
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let end = string_end(input, start).ok_or(ImportPrepareError::Invalid)?;
+        let raw = &input[start..end];
+        i = end + 1;
+        // Only object member names are relevant. Advancing over the complete
+        // JSON string above is essential: quotes escaped inside ordinary
+        // metadata values must not be reinterpreted as tokens.
+        let mut colon = i;
+        skip_ws(input, &mut colon);
+        if input.get(colon) == Some(&b':') && key_decodes_to_secret_hex(raw) {
+            if raw != b"secret_hex" {
+                return Err(ImportPrepareError::Invalid);
+            }
+            let mut value = colon + 1;
+            skip_ws(input, &mut value);
+            if input.get(value) == Some(&b'"') {
+                let value_start = value + 1;
+                let value_end =
+                    string_end(input, value_start).ok_or(ImportPrepareError::Invalid)?;
+                let token = &input[value_start..value_end];
+                if token.contains(&b'\\')
+                    || !token
+                        .iter()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    return Err(ImportPrepareError::Invalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn string_end(input: &[u8], mut i: usize) -> Option<usize> {
+    let mut escaped = false;
+    while i < input.len() {
+        let b = input[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+fn skip_ws(input: &[u8], i: &mut usize) {
+    while input.get(*i).is_some_and(u8::is_ascii_whitespace) {
+        *i += 1;
+    }
+}
+fn key_decodes_to_secret_hex(raw: &[u8]) -> bool {
+    const EXPECTED: &[u8] = b"secret_hex";
+    let mut decoded = [0u8; 10];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            i += 1;
+            let Some(&escape) = raw.get(i) else {
+                return false;
+            };
+            i += 1;
+            let byte = match escape {
+                b'"' => b'"',
+                b'\\' => b'\\',
+                b'/' => b'/',
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => 10,
+                b'r' => 13,
+                b't' => 9,
+                b'u' => {
+                    let Some(hex) = raw.get(i..i + 4) else {
+                        return false;
+                    };
+                    i += 4;
+                    let Some(code) = parse_u16_hex(hex) else {
+                        return false;
+                    };
+                    if code > 0x7f {
+                        return false;
+                    }
+                    code as u8
+                }
+                _ => return false,
+            };
+            if n >= decoded.len() {
+                return false;
+            }
+            decoded[n] = byte;
+            n += 1;
+        } else {
+            if n >= decoded.len() {
+                return false;
+            }
+            decoded[n] = raw[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    &decoded[..n] == EXPECTED
+}
+fn parse_u16_hex(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut n = 0u16;
+    for b in bytes {
+        n = n
+            .checked_mul(16)?
+            .checked_add((*b as char).to_digit(16)? as u16)?;
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> String {
+        r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_owned()
+    }
+    fn parse(s: String) -> Result<PreparedImport, ImportPrepareError> {
+        prepare_import(ImportFormat::ConManJson, Zeroizing::new(s.into_bytes()))
+    }
+    fn invalid(result: Result<PreparedImport, ImportPrepareError>) {
+        assert!(matches!(result, Err(ImportPrepareError::Invalid)));
+    }
+    fn with_credentials_and_secrets() -> String {
+        r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[{"id":1,"name":"object","kind":"password","folder_id":null,"username":"u"}],"groups":[],"connections":[{"id":2,"group_id":null,"name":"inline","kind":"rdp","settings":{"rdp":{"host":"localhost","port":3389,"domain":null,"username":null,"width":1280,"height":720,"color_depth":32}},"credential_source":{"kind":"inline","value":{"username":"u","domain":null,"has_secret":true}},"sort":0,"created_at":0,"updated_at":0}],"credential_secrets":[{"credential_id":1,"purpose":"password","secret_hex":"70617373"}],"connection_secrets":[{"connection_id":2,"purpose":"password","secret_hex":"6869"}]}"#.to_owned()
+    }
+
+    #[test]
+    fn accepts_secret_free_v1_and_safe_summary() {
+        let p = parse(empty()).unwrap();
+        let s = p.summary();
+        assert_eq!(s.counts.connections, 0);
+        assert!(!s.contains_secrets);
+        assert_eq!(s.warnings, [None; 3]);
+        assert!(p.allocated_bytes() <= MAX_MODEL_BYTES);
+    }
+
+    #[test]
+    fn accepts_credential_and_inline_secrets_without_exposing_them_in_summary() {
+        let p = parse(with_credentials_and_secrets()).unwrap();
+        let s = p.summary();
+        assert!(s.contains_secrets);
+        assert_eq!(s.counts.credentials, 1);
+        assert_eq!(s.counts.connections, 1);
+        assert!(p.allocated_bytes() <= MAX_MODEL_BYTES);
+    }
+
+    #[test]
+    fn requires_local_settings_sequences_and_canonical_credential_ids() {
+        let local = empty().replace(
+            "\"connections\":[]",
+            "\"connections\":[{\"id\":2,\"group_id\":null,\"name\":\"local\",\"kind\":\"local\",\"settings\":{\"local\":{\"program\":null,\"args\":[],\"working_dir\":null,\"env\":[]}},\"credential_source\":null,\"sort\":0,\"created_at\":0,\"updated_at\":0}]",
+        );
+        assert!(parse(local.clone()).is_ok());
+        invalid(parse(local.replace("\"args\":[],", "")));
+        invalid(parse(local.replace("\"env\":[]", "")));
+
+        assert!(parse_credential_ref("cred:1:ssh-key", "conman").is_ok());
+        assert!(parse_credential_ref("cred:+1:ssh-key", "conman").is_err());
+        assert!(parse_credential_ref("cred:01:ssh-key", "conman").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields_bad_version_and_malformed_json() {
+        let unknown = empty().replace("\"groups\":[]", "\"groups\":[],\"extra\":1");
+        invalid(parse(unknown));
+        let version = empty().replace("version\":1", "version\":2");
+        invalid(parse(version));
+        invalid(parse("{".into()));
+        let nested = empty().replace(
+            "\"connections\":[]",
+            "\"connections\":[{\"id\":2,\"group_id\":null,\"name\":\"x\",\"kind\":\"rdp\",\"settings\":{\"rdp\":{\"host\":\"h\",\"port\":3389,\"domain\":null,\"username\":null,\"width\":1280,\"height\":720,\"color_depth\":32,\"extra\":true}},\"credential_source\":null,\"sort\":0,\"created_at\":0,\"updated_at\":0}]",
+        );
+        invalid(parse(nested));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_missing_references_cycles_and_domain_mismatch() {
+        let duplicate = empty().replace("\"groups\":[]", "\"groups\":[{\"id\":1,\"parent_id\":null,\"name\":\"a\",\"sort\":0},{\"id\":1,\"parent_id\":null,\"name\":\"b\",\"sort\":0}]");
+        invalid(parse(duplicate));
+        let missing = empty().replace("\"groups\":[]", "\"groups\":[{\"id\":1,\"parent_id\":null,\"name\":\"a\",\"sort\":0,\"default_credential\":4}]");
+        invalid(parse(missing));
+        let cycle = empty().replace("\"groups\":[]", "\"groups\":[{\"id\":1,\"parent_id\":2,\"name\":\"a\",\"sort\":0},{\"id\":2,\"parent_id\":1,\"name\":\"b\",\"sort\":0}]");
+        invalid(parse(cycle));
+        let bad_domain = empty().replace("\"connections\":[]", "\"connections\":[{\"id\":2,\"group_id\":null,\"name\":\"x\",\"kind\":\"ssh\",\"settings\":{\"rdp\":{\"host\":\"h\",\"port\":3389,\"domain\":null,\"username\":null,\"width\":1280,\"height\":720,\"color_depth\":32}},\"credential_source\":null,\"sort\":0,\"created_at\":0,\"updated_at\":0}]");
+        invalid(parse(bad_domain));
+    }
+
+    #[test]
+    fn rejects_bad_secret_hex_purpose_and_duplicate_target() {
+        let bad_hex = with_credentials_and_secrets().replace("70617373", "7061537A");
+        invalid(parse(bad_hex));
+        let bad_purpose = with_credentials_and_secrets()
+            .replace("\"purpose\":\"password\"", "\"purpose\":\"ssh-key\"");
+        invalid(parse(bad_purpose));
+        let duplicate = with_credentials_and_secrets().replace("\"connection_secrets\":[", "\"connection_secrets\":[{\"connection_id\":2,\"purpose\":\"password\",\"secret_hex\":\"61\"},");
+        invalid(parse(duplicate));
+        let escaped = with_credentials_and_secrets()
+            .replace("70617373", "70\\u0036\\u0031\\u0037\\u0033\\u0037\\u0033");
+        invalid(parse(escaped));
+    }
+
+    #[test]
+    fn escaped_secret_hex_text_inside_metadata_is_not_a_member_name() {
+        let metadata = br#"{"metadata":"text containing \"secret_hex\":\"not-hex\""}"#;
+        assert!(reject_noncanonical_secret_hex(metadata).is_ok());
+        assert!(key_decodes_to_secret_hex(br#"secret\u005fhex"#));
+    }
+
+    #[test]
+    fn enforces_input_string_depth_and_array_bounds() {
+        let over = vec![b' '; MAX_INPUT_BYTES + 1];
+        assert!(matches!(
+            prepare_import(ImportFormat::ConManJson, Zeroizing::new(over)),
+            Err(ImportPrepareError::TooLarge)
+        ));
+        let mut oversized_capacity = Vec::with_capacity(MAX_INPUT_BYTES + 1);
+        oversized_capacity.extend_from_slice(empty().as_bytes());
+        assert!(matches!(
+            prepare_import(ImportFormat::ConManJson, Zeroizing::new(oversized_capacity)),
+            Err(ImportPrepareError::TooLarge)
+        ));
+        let mut padded = empty().into_bytes();
+        padded.resize(MAX_INPUT_BYTES, b' ');
+        assert!(prepare_import(ImportFormat::ConManJson, Zeroizing::new(padded)).is_ok());
+        let long = empty().replace(
+            "\"groups\":[]",
+            &format!(
+                "\"groups\":[],\"x\":\"{}\"",
+                "a".repeat(MAX_STRING_BYTES + 1)
+            ),
+        );
+        invalid(parse(long));
+        let max_string = empty().replace(
+            "\"groups\":[]",
+            &format!("\"groups\":[],\"x\":\"{}\"", "a".repeat(MAX_STRING_BYTES)),
+        );
+        assert!(preflight_shape(max_string.as_bytes()).is_ok());
+        let array = empty().replace(
+            "\"groups\":[]",
+            &format!(
+                "\"groups\":[{}],\"connections\":[]",
+                (0..MAX_ITEMS + 1)
+                    .map(|_| "null")
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+        invalid(parse(array));
+        let groups = (1..=MAX_ITEMS)
+            .map(|id| format!("{{\"id\":{id},\"parent_id\":null,\"name\":\"g\",\"sort\":0}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let max_array = empty().replace("\"groups\":[]", &format!("\"groups\":[{groups}]"));
+        assert_eq!(
+            parse(max_array).unwrap().summary().counts.groups,
+            MAX_ITEMS as u32
+        );
+        let deep = format!(
+            "{{\"conman_export_version\":1,\"exported_at\":0,\"credential_folders\":[],\"credentials\":[],\"groups\":[],\"connections\":[],\"x\":{}}}",
+            "[".repeat(MAX_DEPTH) + "0" + &"]".repeat(MAX_DEPTH)
+        );
+        invalid(parse(deep));
+    }
+}

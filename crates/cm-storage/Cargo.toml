@@ -36,6 +36,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # json_io can use the derive macros on its own public types.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zeroize = "=1.9.0"
 sha1 = "0.11.0"
 thiserror = "2"
 # Structured logging: DB open/migration/import diagnostics. The

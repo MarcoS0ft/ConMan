@@ -39,7 +39,21 @@ pub trait ImportTransaction {
         &mut self,
         connection: &Connection,
     ) -> Result<ConnectionId, RepositoryError>;
-    fn commit(self: Box<Self>) -> Result<(), RepositoryError>;
+    /// Confirms that the transaction was rolled back before returning `Ok`.
+    fn rollback(self: Box<Self>) -> Result<(), RepositoryError>;
+    /// Commits metadata, distinguishing a proven rollback from an unknown result.
+    fn commit(self: Box<Self>) -> Result<(), ImportDatabaseCommitError>;
+}
+
+/// Outcome of an atomic import metadata commit.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportDatabaseCommitError {
+    /// The adapter confirmed that the transaction did not commit.
+    #[error("import metadata transaction was not committed")]
+    NotCommitted(#[source] RepositoryError),
+    /// The adapter cannot determine whether the transaction committed.
+    #[error("import metadata commit outcome is unknown")]
+    Unknown,
 }
 
 /// Repository capability required by native and foreign connection imports.
@@ -63,12 +77,17 @@ pub struct SqliteRepository {
     /// its connection-scoped inline-secret keychain entry.
     credential_store: Option<Arc<dyn CredentialStore>>,
     secret_mutation_poisoned: AtomicBool,
+    import_transaction_poisoned: AtomicBool,
     #[cfg(test)]
     secret_commit_unknown_after_success: AtomicBool,
     #[cfg(test)]
     fail_secret_rollback: AtomicBool,
     #[cfg(test)]
     fail_secret_begin_cleanup: AtomicBool,
+    #[cfg(test)]
+    import_commit_unknown_after_success: AtomicBool,
+    #[cfg(test)]
+    fail_import_rollback: AtomicBool,
 }
 
 impl std::fmt::Debug for SqliteRepository {
@@ -119,12 +138,17 @@ impl SqliteRepository {
             conn: Mutex::new(conn),
             credential_store: None,
             secret_mutation_poisoned: AtomicBool::new(false),
+            import_transaction_poisoned: AtomicBool::new(false),
             #[cfg(test)]
             secret_commit_unknown_after_success: AtomicBool::new(false),
             #[cfg(test)]
             fail_secret_rollback: AtomicBool::new(false),
             #[cfg(test)]
             fail_secret_begin_cleanup: AtomicBool::new(false),
+            #[cfg(test)]
+            import_commit_unknown_after_success: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_import_rollback: AtomicBool::new(false),
         })
     }
 
@@ -151,6 +175,9 @@ impl SqliteRepository {
             .map_err(|e| RepositoryError::Backend(format!("mutex poisoned: {e}")))?;
         if self.secret_mutation_poisoned.load(Ordering::Acquire) {
             return Err(credential_transaction_error());
+        }
+        if self.import_transaction_poisoned.load(Ordering::Acquire) {
+            return Err(import_transaction_error());
         }
         Ok(conn)
     }
@@ -846,15 +873,33 @@ impl AppStateRepository for SqliteRepository {
 
 struct SqliteImportTransaction<'a> {
     conn: std::sync::MutexGuard<'a, rusqlite::Connection>,
+    poisoned: &'a AtomicBool,
     completed: bool,
+    #[cfg(test)]
+    report_unknown_after_success: bool,
+    #[cfg(test)]
+    fail_rollback: &'a AtomicBool,
+}
+
+impl SqliteImportTransaction<'_> {
+    fn rollback_and_confirm(&mut self) -> bool {
+        #[cfg(test)]
+        if self.fail_rollback.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        self.conn.execute_batch("ROLLBACK").is_ok() && self.conn.is_autocommit()
+    }
+
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+        tracing::error!("import metadata transaction outcome could not be confirmed");
+    }
 }
 
 impl Drop for SqliteImportTransaction<'_> {
     fn drop(&mut self) {
-        if !self.completed
-            && let Err(error) = self.conn.execute_batch("ROLLBACK")
-        {
-            tracing::error!(%error, "failed to roll back connection import transaction");
+        if !self.completed && !self.conn.is_autocommit() && !self.rollback_and_confirm() {
+            self.poison();
         }
     }
 }
@@ -948,9 +993,37 @@ impl ImportTransaction for SqliteImportTransaction<'_> {
         Ok(ConnectionId::new(self.conn.last_insert_rowid()))
     }
 
-    fn commit(mut self: Box<Self>) -> Result<(), RepositoryError> {
-        self.conn.execute_batch("COMMIT").map_err(map_err)?;
+    fn rollback(mut self: Box<Self>) -> Result<(), RepositoryError> {
+        if self.conn.is_autocommit() || self.rollback_and_confirm() {
+            self.completed = true;
+            return Ok(());
+        }
         self.completed = true;
+        self.poison();
+        Err(import_transaction_error())
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), ImportDatabaseCommitError> {
+        if let Err(error) = self.conn.execute_batch("COMMIT") {
+            let error = map_err(error);
+            if !self.conn.is_autocommit() && self.rollback_and_confirm() {
+                self.completed = true;
+                return Err(ImportDatabaseCommitError::NotCommitted(error));
+            }
+            self.completed = true;
+            self.poison();
+            return Err(ImportDatabaseCommitError::Unknown);
+        }
+        self.completed = true;
+        if !self.conn.is_autocommit() {
+            self.poison();
+            return Err(ImportDatabaseCommitError::Unknown);
+        }
+        #[cfg(test)]
+        if self.report_unknown_after_success {
+            self.poison();
+            return Err(ImportDatabaseCommitError::Unknown);
+        }
         Ok(())
     }
 }
@@ -961,7 +1034,14 @@ impl AtomicImportRepository for SqliteRepository {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
         Ok(Box::new(SqliteImportTransaction {
             conn,
+            poisoned: &self.import_transaction_poisoned,
             completed: false,
+            #[cfg(test)]
+            report_unknown_after_success: self
+                .import_commit_unknown_after_success
+                .swap(false, Ordering::Relaxed),
+            #[cfg(test)]
+            fail_rollback: &self.fail_import_rollback,
         }))
     }
 }
@@ -1146,6 +1226,10 @@ impl SecretMutationRepository for SqliteRepository {
 
 fn credential_transaction_error() -> RepositoryError {
     RepositoryError::Backend("credential metadata transaction failed".to_owned())
+}
+
+fn import_transaction_error() -> RepositoryError {
+    RepositoryError::Backend("import metadata transaction failed".to_owned())
 }
 
 // Row mappers
@@ -1501,6 +1585,103 @@ mod tests {
             folder_id: None,
             username: username.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn import_transaction_explicit_rollback_confirms_autocommit_and_restores_state() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        let provisional = {
+            let mut transaction = repo.begin_import().expect("begin import");
+            let id = transaction
+                .insert_credential(&credential(CredentialId::UNSAVED, "staged", None))
+                .expect("stage credential");
+            transaction.rollback().expect("confirm rollback");
+            id
+        };
+
+        assert_eq!(
+            repo.get_credential(provisional)
+                .expect("read after rollback"),
+            None
+        );
+        assert!(repo.lock().expect("lock after rollback").is_autocommit());
+    }
+
+    #[test]
+    fn import_transaction_commit_failure_reports_confirmed_not_committed() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.lock()
+            .expect("repository lock")
+            .execute_batch("PRAGMA defer_foreign_keys = ON")
+            .expect("defer foreign keys for commit failure");
+        let mut invalid = credential(CredentialId::UNSAVED, "invalid", None);
+        invalid.folder_id = Some(CredentialFolderId::new(9999));
+        let mut transaction = repo.begin_import().expect("begin import");
+        transaction
+            .insert_credential(&invalid)
+            .expect("deferred foreign key permits provisional row");
+
+        assert!(matches!(
+            transaction.commit(),
+            Err(ImportDatabaseCommitError::NotCommitted(_))
+        ));
+        assert!(
+            repo.list_credentials()
+                .expect("list after rollback")
+                .is_empty()
+        );
+        assert!(repo.lock().expect("lock after rollback").is_autocommit());
+    }
+
+    #[test]
+    fn import_transaction_unknown_after_commit_poisons_repository_access() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.import_commit_unknown_after_success
+            .store(true, Ordering::Relaxed);
+        let mut transaction = repo.begin_import().expect("begin import");
+        let id = transaction
+            .insert_credential(&credential(CredentialId::UNSAVED, "committed", None))
+            .expect("stage credential");
+
+        assert!(matches!(
+            transaction.commit(),
+            Err(ImportDatabaseCommitError::Unknown)
+        ));
+        assert!(
+            repo.list_credentials().is_err(),
+            "unknown outcome fails closed"
+        );
+        let conn = repo.conn.lock().expect("inspect underlying connection");
+        let persisted: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM credentials WHERE id = ?1",
+                [id.get()],
+                |row| row.get(0),
+            )
+            .expect("inspect committed row");
+        assert_eq!(persisted, 1);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn import_transaction_unconfirmed_rollback_poisons_repository_access() {
+        let repo = SqliteRepository::open_in_memory().expect("open repository");
+        repo.fail_import_rollback.store(true, Ordering::Relaxed);
+        let mut transaction = repo.begin_import().expect("begin import");
+        transaction
+            .insert_credential(&credential(CredentialId::UNSAVED, "staged", None))
+            .expect("stage credential");
+
+        assert!(transaction.rollback().is_err());
+        assert!(
+            repo.list_credentials().is_err(),
+            "unconfirmed rollback fails closed"
+        );
+        let conn = repo.conn.lock().expect("inspect underlying connection");
+        assert!(
+            !conn.is_autocommit(),
+            "injected rollback failure leaves transaction open"
+        );
     }
 
     #[test]
