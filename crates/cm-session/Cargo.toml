@@ -24,6 +24,9 @@ engine-libghostty = [
 # Future pure-Rust fallback engine (alacritty_terminal) — not implemented yet.
 # Exists so a zig-free build is possible once the fallback lands.
 engine-alacritty = []
+# Isolated loopback peer for the explicit RDP redirect rejection qualification.
+# This only enables tokio's stdin driver for the opt-in example.
+rdp-redirect-test-peer = ["tokio/io-std"]
 
 [dependencies]
 cm-core = { path = "../cm-core" }
@@ -109,6 +112,10 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "
 # (transitive via other workspace crates' dev/build graph); confirm no new
 # packages before committing.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[example]]
+name = "rdp-redirect-peer"
+required-features = ["rdp-redirect-test-peer"]
 
 [lints]
 workspace = true
