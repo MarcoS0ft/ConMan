@@ -559,7 +559,9 @@ The action file is a bounded JSON sequence. It uses named coordinate targets
 opened with a trusted double-click. The fresh fixture's exact RDP session must
 issue one certificate challenge; the driver waits for it, performs one trusted
 Slint acceptance click, and requires the correlated `ChallengeResponded` before
-waiting for Connected. The `remote-focus` click returns focus to Notepad after
+waiting for Connected and an ACKed keyframe for that exact session generation.
+The keyframe wait must complete before the first Windows+R input. The
+`remote-focus` click returns focus to Notepad after
 the Paste menu action and before trusted Ctrl+V. The
 remaining allowed steps are `gateway-password`, fixed `text` tokens (`notepad`
 or `remote-marker`), trusted `key` actions (`WIN+R`, `WIN+UP`, `ENTER`,

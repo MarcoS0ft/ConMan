@@ -21,7 +21,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 const ALLOWED_PURPOSES = new Set(['password-field', 'login', 'profile', 'certificate-accept', 'paste-menu', 'paste-text', 'remote-focus', 'copy-menu', 'copy-offered']);
 const ALLOWED_KEYS = new Set(['WIN+R', 'WIN+UP', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C']);
 const ALLOWED_TEXT = new Set(['notepad', 'remote-marker']);
-const ALLOWED_WAITS = new Set(['gateway-ready', 'profile-verified', 'certificate-pending', 'challenge-accepted', 'session-connected', 'paste-admitted', 'remote-offer-acked']);
+const ALLOWED_WAITS = new Set(['gateway-ready', 'profile-verified', 'certificate-pending', 'challenge-accepted', 'session-connected', 'session-frame-acked', 'paste-admitted', 'remote-offer-acked']);
 const SCREENSHOTS = new Set(['notepad-open', 'browser-to-remote', 'remote-to-browser']);
 const KEYBOARD_FOCUS_KEYS = new Set(['WIN+R', 'WIN+UP', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C', 'TEXT']);
 const MAX_DIAGNOSTIC_COUNT = 4096;
@@ -39,7 +39,7 @@ const AUTH_ACTIONS = [
   { type: 'wait-for', condition: 'gateway-ready' }, { type: 'wait-for', condition: 'profile-verified' },
   { type: 'click', purpose: 'profile' }, { type: 'wait-for', condition: 'certificate-pending' },
   { type: 'click', purpose: 'certificate-accept' }, { type: 'wait-for', condition: 'challenge-accepted' },
-  { type: 'wait-for', condition: 'session-connected' },
+  { type: 'wait-for', condition: 'session-connected' }, { type: 'wait-for', condition: 'session-frame-acked' },
 ];
 const MAX_ROUNDTRIP_ACTIONS = [
   ...AUTH_ACTIONS, { type: 'key', key: 'WIN+R' }, { type: 'text', value: 'notepad' }, { type: 'key', key: 'ENTER' },
@@ -331,7 +331,7 @@ export async function typeTrustedAscii(cdp, text, { waitForInputDrain, sleep = d
 }
 
 async function runActions(cdp, actions, observer, rdpObserver, secrets, config, evidence, progress) {
-  const sessionKey = () => observer.sessionKeyForConnection(config.connectionId);
+  const sessionKey = () => observer.sessionKeyForOpenedConnection(config.connectionId);
   const sessionEvidence = () => { const key = sessionKey(); return key ? observer.sessionEvidence(key) : null; };
   const waitForInputDrain = () => waitFor(() => sessionEvidence()?.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
   const waitCondition = async (condition) => {
@@ -357,6 +357,7 @@ async function runActions(cdp, actions, observer, rdpObserver, secrets, config, 
       case 'certificate-pending': return current?.certificatePending === true;
       case 'challenge-accepted': return current?.certificateAccepted === true;
       case 'session-connected': return current?.connected === true && current?.certificateAccepted === true;
+      case 'session-frame-acked': return current?.connected === true && !!sessionKey() && rdpObserver.hasAckedKeyframe(sessionKey());
       case 'paste-admitted': return !!sessionKey() && observer.hasPasteAccepted(sessionKey());
       case 'remote-offer-acked': return !!sessionKey() && observer.hasRemoteTransferAcked(sessionKey());
       default: return false;
@@ -582,7 +583,7 @@ async function main() {
     const failureProgress = progress.snapshot();
     evidence.result = 'FAIL'; evidence.failure = safeClipboardFailureCode(error, failureProgress);
     Object.assign(evidence, { failureProgress });
-    const sessionKey = observer.sessionKeyForConnection(config.connectionId);
+    const sessionKey = observer.sessionKeyForOpenedConnection(config.connectionId);
     evidence.wire = (sessionKey && observer.sessionEvidence(sessionKey)) ?? observer.evidence.profiles[0] ?? observer.evidence;
     const failureProfile = rdpObserver.profileEvidence(config.connectionId);
     if (failureProfile) evidence.profileBinding = { connectionId: failureProfile.connectionId, credentialId: failureProfile.credentialId, host: failureProfile.expectedHost, port: failureProfile.expectedPort, snapshotObserved: failureProfile.snapshotObserved, hostMatched: failureProfile.hostMatched, credentialMatched: failureProfile.usesCredential };

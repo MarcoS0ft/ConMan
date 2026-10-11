@@ -19,24 +19,24 @@ const ORIGIN = 'https://127.0.0.1:8787';
 const PASTE_MARKER = 'CONMAN_BROWSER_CLIPBOARD_PASTE_20261010';
 const REMOTE_MARKER = 'CONMAN_WIN11_CLIPBOARD_COPY_20261010';
 
-function sessionOpened(value) {
-  openProfile(value, { connectionId: CONNECTION, sessionId: SESSION, generation: '7', requestId: OPEN_REQUEST });
+function sessionOpened(value, status = 'connected') {
+  openProfile(value, { connectionId: CONNECTION, sessionId: SESSION, generation: '7', requestId: OPEN_REQUEST, status });
 }
-function openProfile(value, { connectionId, sessionId, generation = '7', requestId }) {
+function openProfile(value, { connectionId, sessionId, generation = '7', requestId, status = 'connected' }) {
   value.pushText('out', JSON.stringify({ request_id: requestId, gateway_epoch: EPOCH, lease_generation: '9', session_id: null, session_generation: null, command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { cols: 80, rows: 24 } } }));
-  value.pushText('in', JSON.stringify({ request_id: requestId, gateway_epoch: EPOCH, lease_generation: '9', result: { type: 'session_opened', value: { id: sessionId, generation, kind: 'rdp', status: { type: 'connected' }, rdp_resize_ready: false } } }));
-  value.pushText('in', notify({ type: 'session_changed', session_id: sessionId, session_generation: generation, status: { type: 'connected' } }));
+  value.pushText('in', JSON.stringify({ request_id: requestId, gateway_epoch: EPOCH, lease_generation: '9', result: { type: 'session_opened', value: { id: sessionId, generation, kind: 'rdp', status: { type: status }, rdp_resize_ready: false } } }));
+  value.pushText('in', notify({ type: 'session_changed', session_id: sessionId, session_generation: generation, status: { type: status } }));
 }
 
-function observer() {
+function observer({ sessionStatus = 'connected' } = {}) {
   const value = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: PASTE_MARKER, remoteMarker: REMOTE_MARKER }] });
   assert.equal(value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN), true);
   assert.equal(value.socketHandshake('ws1', 101), true);
   value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
   value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   assert.equal(value.activeWs, 'ws1');
-  sessionOpened(value);
-  assert.equal(sessionEvidence(value).connected, true);
+  sessionOpened(value, sessionStatus);
+  assert.equal(sessionEvidence(value).connected, sessionStatus === 'connected');
   return value;
 }
 function maxRoundtripObserver(clipboardLimit = 1024 * 1024) {
@@ -154,6 +154,7 @@ test('A/B profile clipboard proofs stay session-bound and A pastes again after B
 
   closeProfile(value, '88888888-8888-4888-8888-888888888883', SESSION_B, '11');
   assert.equal(value.sessionKeyForConnection(connectionB), null);
+  assert.equal(value.sessionKeyForOpenedConnection(connectionB), null);
   assert.equal(sessionEvidence(value, keyB).closed, true);
   const pasteA2 = '99999999-9999-4999-8999-999999999992', transferA2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
   value.armPaste(keyA); command(value, pasteA2, transferA2, SESSION, '7');
@@ -483,8 +484,11 @@ test('clipboard record validation rejects duplicate ACK, early ACK, malformed UT
 });
 
 
-test('certificate acceptance requires the pending RDP challenge, exact session generation, and correlated reply', () => {
-  const value = observer();
+test('certificate acceptance follows an opened connecting session before connected state', () => {
+  const value = observer({ sessionStatus: 'connecting' });
+  assert.equal(value.sessionKeyForOpenedConnection(CONNECTION), SESSION_KEY);
+  assert.equal(value.sessionKeyForConnection(CONNECTION), null);
+  assert.throws(() => value.armPaste(SESSION_KEY), /live controlled session/);
   value.pushText('in', notify({ type: 'challenge_issued', challenge: { challenge_id: CHALLENGE, session_id: SESSION, session_generation: '7', remaining_ms: 120000, kind: { type: 'rdp_certificate' } } }));
   assert.equal(sessionEvidence(value)?.certificatePending, true);
   value.pushText('out', JSON.stringify({ request_id: CHALLENGE_REQUEST, gateway_epoch: EPOCH, lease_generation: '9', session_id: SESSION, session_generation: '7', command: { type: 'respond_challenge', challenge_id: CHALLENGE, response: { type: 'accept_rdp_certificate' } } }));
@@ -493,6 +497,24 @@ test('certificate acceptance requires the pending RDP challenge, exact session g
   assert.equal(sessionEvidence(value)?.certificatePending, false);
   assert.equal(sessionEvidence(value)?.certificateAccepted, true);
   assert.equal(sessionEvidence(value).counts.certificateAccepted, 1);
+  assert.equal(sessionEvidence(value).connected, false);
+  assert.equal(value.sessionKeyForConnection(CONNECTION), null);
+  value.pushText('in', notify({ type: 'session_changed', session_id: SESSION, session_generation: '7', status: { type: 'connected' } }));
+  assert.equal(value.error, null);
+  assert.equal(sessionEvidence(value).connected, true);
+  assert.equal(value.sessionKeyForConnection(CONNECTION), SESSION_KEY);
+  assert.doesNotThrow(() => value.armPaste(SESSION_KEY));
+});
+
+test('challenge reply arriving after exact session close is rejected and never counted as accepted', () => {
+  const value = observer({ sessionStatus: 'connecting' });
+  value.pushText('in', notify({ type: 'challenge_issued', challenge: { challenge_id: CHALLENGE, session_id: SESSION, session_generation: '7', remaining_ms: 120000, kind: { type: 'rdp_certificate' } } }));
+  value.pushText('out', JSON.stringify({ request_id: CHALLENGE_REQUEST, gateway_epoch: EPOCH, lease_generation: '9', session_id: SESSION, session_generation: '7', command: { type: 'respond_challenge', challenge_id: CHALLENGE, response: { type: 'accept_rdp_certificate' } } }));
+  closeProfile(value, '88888888-8888-4888-8888-888888888883', SESSION);
+  value.pushText('in', JSON.stringify({ request_id: CHALLENGE_REQUEST, gateway_epoch: EPOCH, lease_generation: '9', result: { type: 'challenge_responded' } }));
+  assert.match(value.error, /live-session ChallengeResponded/);
+  assert.equal(sessionEvidence(value)?.certificateAccepted, false);
+  assert.equal(sessionEvidence(value).counts.certificateAccepted, 0);
 });
 
 test('challenge issued for a stale session and accept commands for the wrong generation cannot qualify', () => {

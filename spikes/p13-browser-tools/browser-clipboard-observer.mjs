@@ -168,6 +168,10 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
     get activeWs() { return authenticated ? activeRequestId : null; },
     get maxClipboardBytes() { return negotiatedMaxBytes; },
     sessionKeyForConnection(connectionId) { const state = configured.get(connectionId); return state?.connected && !state.closed ? state.sessionKey : null; },
+    sessionKeyForOpenedConnection(connectionId) {
+      const state = configured.get(connectionId);
+      return state?.sessionKey && !state.closed && !state.closeAcknowledged && sessions.get(state.sessionKey) === state ? state.sessionKey : null;
+    },
     sessionEvidence(sessionKey) { const state = sessions.get(sessionKey); return state ? basicSessionEvidence(state) : null; },
     get evidence() { return { epoch, leaseGeneration: lease, controlState, profiles: [...configured.values()].map((state) => basicSessionEvidence(state)), observerError: error }; },
     armPaste(sessionKey) {
@@ -262,7 +266,7 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
         if (direction === 'in' && envelope?.notification?.type === 'challenge_issued') {
           const challenge = envelope.notification.challenge, state = sessionForTuple(challenge?.session_id, challenge?.session_generation);
           if (challenge?.kind?.type === 'rdp_certificate') {
-            if (!validEnvelope(envelope) || !state || !UUID_RE.test(challenge.challenge_id ?? '') || !Number.isInteger(challenge.remaining_ms) || challenge.remaining_ms < 1 || challenge.remaining_ms > 120000 || state.certificateChallenges.size >= 8 || state.certificateChallenges.has(challenge.challenge_id)) return fail('clipboard fixture certificate challenge identity or bound invalid');
+            if (!validEnvelope(envelope) || !state || state.closed || state.closeAcknowledged || !UUID_RE.test(challenge.challenge_id ?? '') || !Number.isInteger(challenge.remaining_ms) || challenge.remaining_ms < 1 || challenge.remaining_ms > 120000 || state.certificateChallenges.size >= 8 || state.certificateChallenges.has(challenge.challenge_id)) return fail('clipboard fixture certificate challenge identity or bound invalid');
             state.certificateChallenges.set(challenge.challenge_id, { resolved: false, accepted: false }); incrementCount(state, 'certificateChallenges');
           }
         }
@@ -271,13 +275,13 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
           const known = [...configured.values()].find((profile) => profile.certificateChallenges.has(id))?.certificateChallenges.get(id);
           if (known && envelope.command.response?.type === 'accept_rdp_certificate' && !challenge) return fail('clipboard fixture certificate accept did not target its exact session generation');
           if (challenge && !challenge.resolved && envelope.command.response?.type === 'accept_rdp_certificate') {
-            if (!validEnvelope(envelope) || !state.connected || controlState !== 'controlled_by_this_browser' || !UUID_RE.test(envelope.request_id ?? '') || challengeRequests.size >= 8 || challengeRequests.has(envelope.request_id)) return fail('clipboard fixture certificate accept did not target its exact session generation');
+            if (!validEnvelope(envelope) || !state || state.closed || state.closeAcknowledged || controlState !== 'controlled_by_this_browser' || !UUID_RE.test(envelope.request_id ?? '') || challengeRequests.size >= 8 || challengeRequests.has(envelope.request_id)) return fail('clipboard fixture certificate accept did not target its exact session generation');
             challengeRequests.set(envelope.request_id, { state, id });
           }
         }
         if (direction === 'in' && typeof envelope.request_id === 'string' && challengeRequests.has(envelope.request_id)) {
           const { state, id } = challengeRequests.get(envelope.request_id), challenge = state.certificateChallenges.get(id); challengeRequests.delete(envelope.request_id);
-          if (!validEnvelope(envelope) || envelope.result?.type !== 'challenge_responded' || !challenge || challenge.resolved) return fail('clipboard fixture certificate acceptance lacks exact ChallengeResponded result');
+          if (!validEnvelope(envelope) || !state || state.closed || state.closeAcknowledged || sessions.get(state.sessionKey) !== state || envelope.result?.type !== 'challenge_responded' || !challenge || challenge.resolved) return fail('clipboard fixture certificate acceptance lacks exact live-session ChallengeResponded result');
           challenge.resolved = true; challenge.accepted = true; incrementCount(state, 'certificateAccepted');
         }
         if (direction === 'in' && envelope?.notification?.type === 'session_changed') {
