@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Acknowledge closure of the exact failed browser session after native
+  cancellation or retirement, while rejecting stale or unrelated session
+  identities and keeping close acknowledgments separate from native teardown.
 - Preserve the browser connection when an exact, recently acknowledged transfer
   receives its one late sender cancellation, allowing RDP frame retries after
   an acknowledgement timeout while other sessions remain active.

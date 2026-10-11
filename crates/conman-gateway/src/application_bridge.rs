@@ -210,6 +210,8 @@ impl MutationReservation {
             dispatch_guard: self.dispatch_guard.take(),
             control_claim: None,
             rdp_resync: None,
+            local_completion: None,
+            closing_wire_session_id: None,
             reply,
         };
         match self.bridge.ingress.try_send(request) {
@@ -538,10 +540,25 @@ struct BridgeRequest {
     dispatch_guard: Option<DispatchGuard>,
     control_claim: Option<OwnerControlClaim>,
     rdp_resync: Option<OwnerRdpResync>,
+    local_completion: Option<OwnerLocalCompletion>,
+    closing_wire_session_id: Option<cm_web_protocol::CanonicalUuid>,
     reply: mpsc::Sender<BridgeResponse>,
 }
 
+#[derive(Default)]
+struct AdmissionOptions {
+    dispatch_guard: Option<DispatchGuard>,
+    control_claim: Option<OwnerControlClaim>,
+    rdp_resync: Option<OwnerRdpResync>,
+    local_completion: Option<OwnerLocalCompletion>,
+    closing_wire_session_id: Option<cm_web_protocol::CanonicalUuid>,
+}
+
 pub(crate) struct OwnerControlClaim(Box<dyn FnOnce() -> Result<(), DispatchFailure> + Send>);
+
+pub(crate) struct OwnerLocalCompletion(
+    Box<dyn FnOnce() -> Result<AppResult, DispatchFailure> + Send>,
+);
 
 pub(crate) type OwnerRdpResyncResult = Result<
     (
@@ -558,6 +575,14 @@ impl OwnerControlClaim {
         claim: impl FnOnce() -> Result<(), DispatchFailure> + Send + 'static,
     ) -> Self {
         Self(Box::new(claim))
+    }
+}
+
+impl OwnerLocalCompletion {
+    pub(crate) fn new(
+        complete: impl FnOnce() -> Result<AppResult, DispatchFailure> + Send + 'static,
+    ) -> Self {
+        Self(Box::new(complete))
     }
 }
 
@@ -856,15 +881,25 @@ impl BridgeSender {
         session_id: SessionId,
         generation: u64,
     ) -> Result<(), SessionCancelRequestError> {
-        if lock(&self.sessions).active_owner_for_core(session_id, generation) != Some(owner) {
+        let mut sessions = lock(&self.sessions);
+        if sessions.active_owner_for_core(session_id, generation) != Some(owner) {
             return Err(SessionCancelRequestError::StaleBinding);
         }
-        self.request_session_recovery(
+        if !self.native_session_cancellations.request(
             owner,
             session_id,
             generation,
             NativeSessionRecoveryAction::Cancel,
-        )
+        ) {
+            return Err(SessionCancelRequestError::Capacity);
+        }
+        // The bounded cancel has been accepted. Revoke command authority now,
+        // before the native worker can report completion or a close arrives.
+        sessions.invalidate(session_id, generation);
+        sessions.mark_close_acknowledgeable(session_id, generation);
+        drop(sessions);
+        self.wake.notify_one();
+        Ok(())
     }
 
     pub(crate) fn request_session_refresh(
@@ -906,7 +941,7 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, None, None, None)
+        self.try_admit_inner(key, command, None, AdmissionOptions::default())
     }
 
     pub(crate) fn try_admit_guarded(
@@ -915,7 +950,56 @@ impl BridgeSender {
         command: AppCommand,
         dispatch_guard: DispatchGuard,
     ) -> Result<BridgeSubmission, AdmissionError> {
-        self.try_admit_inner(key, command, None, Some(dispatch_guard), None, None)
+        self.try_admit_inner(
+            key,
+            command,
+            None,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                ..AdmissionOptions::default()
+            },
+        )
+    }
+
+    pub(crate) fn try_admit_local_completion(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        dispatch_guard: DispatchGuard,
+        completion: OwnerLocalCompletion,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        self.try_admit_inner(
+            key,
+            command,
+            None,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                local_completion: Some(completion),
+                ..AdmissionOptions::default()
+            },
+        )
+    }
+
+    pub(crate) fn try_admit_session_close(
+        &self,
+        key: RequestOwnerKey,
+        command: AppCommand,
+        dispatch_guard: DispatchGuard,
+        wire_session_id: cm_web_protocol::CanonicalUuid,
+    ) -> Result<BridgeSubmission, AdmissionError> {
+        if !matches!(&command, AppCommand::CloseSession { .. }) {
+            return Err(AdmissionError::WrongRequestKind);
+        }
+        self.try_admit_inner(
+            key,
+            command,
+            None,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                closing_wire_session_id: Some(wire_session_id),
+                ..AdmissionOptions::default()
+            },
+        )
     }
 
     pub(crate) fn try_admit_control_claim(
@@ -928,9 +1012,11 @@ impl BridgeSender {
             key,
             AppCommand::RequestControl,
             None,
-            Some(dispatch_guard),
-            Some(claim),
-            None,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                control_claim: Some(claim),
+                ..AdmissionOptions::default()
+            },
         )
     }
 
@@ -944,9 +1030,11 @@ impl BridgeSender {
             key,
             AppCommand::RequestControl,
             None,
-            Some(dispatch_guard),
-            None,
-            Some(resync),
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                rdp_resync: Some(resync),
+                ..AdmissionOptions::default()
+            },
         )
     }
 
@@ -998,7 +1086,15 @@ impl BridgeSender {
                 IdempotencyLookup::Capacity => return Err(AdmissionError::Capacity),
             }
         };
-        match self.try_admit_inner(key, command, reservation, Some(dispatch_guard), None, None) {
+        match self.try_admit_inner(
+            key,
+            command,
+            reservation,
+            AdmissionOptions {
+                dispatch_guard: Some(dispatch_guard),
+                ..AdmissionOptions::default()
+            },
+        ) {
             Ok(submission) => Ok(IdempotentSubmission::Submitted(submission)),
             Err(error) => {
                 self.idempotency
@@ -1111,10 +1207,15 @@ impl BridgeSender {
         key: RequestOwnerKey,
         command: AppCommand,
         idempotency: Option<IdempotencyReservation>,
-        dispatch_guard: Option<DispatchGuard>,
-        control_claim: Option<OwnerControlClaim>,
-        rdp_resync: Option<OwnerRdpResync>,
+        options: AdmissionOptions,
     ) -> Result<BridgeSubmission, AdmissionError> {
+        let AdmissionOptions {
+            dispatch_guard,
+            control_claim,
+            rdp_resync,
+            local_completion,
+            closing_wire_session_id,
+        } = options;
         if self.closed.load(Ordering::Acquire) {
             return Err(AdmissionError::Closed);
         }
@@ -1161,6 +1262,8 @@ impl BridgeSender {
             dispatch_guard,
             control_claim,
             rdp_resync,
+            local_completion,
+            closing_wire_session_id,
             reply,
         };
 
@@ -1515,7 +1618,7 @@ struct PendingRequest {
     open_session: bool,
     state: PendingState,
     session: Option<(SessionId, u64)>,
-    closing_session: Option<(SessionId, u64)>,
+    closing_session: Option<(SessionId, u64, cm_web_protocol::CanonicalUuid)>,
     _credit: RequestCredit,
     _result_reservation: ByteReservation,
     _frame_reservation: SlotReservation,
@@ -2252,18 +2355,39 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         while processed < WAKE_TURN_BUDGET {
             if let Some(cancellation) = self.native_session_cancellations.take() {
                 processed += 1;
-                if lock(&self.sessions)
-                    .active_owner_for_core(cancellation.session_id, cancellation.generation)
-                    == Some(cancellation.owner)
+                let owner_matches = {
+                    let sessions = lock(&self.sessions);
+                    match cancellation.action {
+                        NativeSessionRecoveryAction::Cancel => {
+                            sessions
+                                .owner_for_core(cancellation.session_id, cancellation.generation)
+                                == Some(cancellation.owner)
+                        }
+                        NativeSessionRecoveryAction::RefreshSurface => {
+                            sessions.active_owner_for_core(
+                                cancellation.session_id,
+                                cancellation.generation,
+                            ) == Some(cancellation.owner)
+                        }
+                    }
+                };
+                if owner_matches
                     && lock(&self.notification_writers)
                         .sender(cancellation.owner)
                         .is_some()
                 {
                     match cancellation.action {
                         NativeSessionRecoveryAction::Cancel => {
-                            let _ = self
+                            if self
                                 .delivery_source
-                                .cancel_session(cancellation.session_id, cancellation.generation);
+                                .cancel_session(cancellation.session_id, cancellation.generation)
+                                .is_ok()
+                            {
+                                lock(&self.sessions).mark_close_acknowledgeable(
+                                    cancellation.session_id,
+                                    cancellation.generation,
+                                );
+                            }
                         }
                         NativeSessionRecoveryAction::RefreshSurface => {
                             let _ = self.delivery_source.request_surface_resync(
@@ -2325,18 +2449,39 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             if let Some(cancellation) = self.native_session_cancellations.take() {
                 remaining -= 1;
                 report.bridge_operations += 1;
-                if lock(&self.sessions)
-                    .active_owner_for_core(cancellation.session_id, cancellation.generation)
-                    == Some(cancellation.owner)
+                let owner_matches = {
+                    let sessions = lock(&self.sessions);
+                    match cancellation.action {
+                        NativeSessionRecoveryAction::Cancel => {
+                            sessions
+                                .owner_for_core(cancellation.session_id, cancellation.generation)
+                                == Some(cancellation.owner)
+                        }
+                        NativeSessionRecoveryAction::RefreshSurface => {
+                            sessions.active_owner_for_core(
+                                cancellation.session_id,
+                                cancellation.generation,
+                            ) == Some(cancellation.owner)
+                        }
+                    }
+                };
+                if owner_matches
                     && lock(&self.notification_writers)
                         .sender(cancellation.owner)
                         .is_some()
                 {
                     match cancellation.action {
                         NativeSessionRecoveryAction::Cancel => {
-                            let _ = self
+                            if self
                                 .delivery_source
-                                .cancel_session(cancellation.session_id, cancellation.generation);
+                                .cancel_session(cancellation.session_id, cancellation.generation)
+                                .is_ok()
+                            {
+                                lock(&self.sessions).mark_close_acknowledgeable(
+                                    cancellation.session_id,
+                                    cancellation.generation,
+                                );
+                            }
                         }
                         NativeSessionRecoveryAction::RefreshSurface => {
                             let _ = self.delivery_source.request_surface_resync(
@@ -2448,6 +2593,8 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             dispatch_guard,
             control_claim,
             rdp_resync,
+            local_completion,
+            closing_wire_session_id,
             reply,
         } = request;
         debug_assert_eq!(credit.pool.issuer, self.issuer);
@@ -2554,6 +2701,54 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             }
             return;
         }
+        if let Some(completion) = local_completion {
+            debug_assert!(idempotency.is_none());
+            let result = match (completion.0)() {
+                Ok(result) => result,
+                Err(failure) => {
+                    delivery_live.store(false, Ordering::Release);
+                    let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(failure)));
+                    drop((
+                        credit,
+                        command_reservation,
+                        result_reservation,
+                        frame_reservation,
+                    ));
+                    return;
+                }
+            };
+            let response = BridgeResponse::Completed {
+                result: Box::new(Ok(result)),
+                session_wire_id: None,
+                writer_receipt: WriterReceipt {
+                    issuer: self.issuer,
+                    key,
+                    binding,
+                    delivery_live: Arc::clone(&delivery_live),
+                    receipt_sender: self.receipt_sender.clone(),
+                    wake: Arc::clone(&self.wake),
+                },
+            };
+            let previous = self.local_control_pending.insert(
+                key,
+                LocalControlPending {
+                    binding,
+                    delivery_live: Arc::clone(&delivery_live),
+                    _credit: credit,
+                    _result_reservation: result_reservation,
+                    _frame_reservation: frame_reservation,
+                },
+            );
+            debug_assert!(previous.is_none());
+            drop(command_reservation);
+            if let Err(error) = reply.try_send(response) {
+                drop(error.into_inner());
+                if let Some(pending) = self.local_control_pending.remove(&key) {
+                    pending.delivery_live.store(false, Ordering::Release);
+                }
+            }
+            return;
+        }
         if let Some(claim) = control_claim {
             let result = (claim.0)().map(|()| AppResult::ControlTransferRequested);
             if let Some(reservation) = idempotency {
@@ -2608,13 +2803,42 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             }
             return;
         }
-        let closing_session = match &command {
-            AppCommand::CloseSession {
-                session_id,
-                session_generation,
-            } => Some((*session_id, *session_generation)),
+        let closing_session = match (&command, closing_wire_session_id.as_ref()) {
+            (
+                AppCommand::CloseSession {
+                    session_id,
+                    session_generation,
+                },
+                Some(wire_id),
+            ) => Some((*session_id, *session_generation, wire_id.clone())),
             _ => None,
         };
+        let close_ack_previous =
+            closing_session
+                .as_ref()
+                .and_then(|(session_id, generation, wire_id)| {
+                    key.session_owner().and_then(|owner| {
+                        lock(&self.sessions).mark_close_dispatched(
+                            wire_id,
+                            *session_id,
+                            *generation,
+                            owner,
+                        )
+                    })
+                });
+        if closing_wire_session_id.is_some() && close_ack_previous.is_none() {
+            delivery_live.store(false, Ordering::Release);
+            let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                DispatchFailure::StaleSession,
+            )));
+            drop((
+                credit,
+                command_reservation,
+                result_reservation,
+                frame_reservation,
+            ));
+            return;
+        }
         let submitted = self.delivery_source.submit(command);
         drop(command_reservation);
         match submitted {
@@ -2648,6 +2872,15 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 report.requests_submitted += 1;
             }
             Err(error) => {
+                if let Some(previous) = close_ack_previous
+                    && let Some((session_id, generation, wire_id)) = closing_session.as_ref()
+                {
+                    let mut sessions = lock(&self.sessions);
+                    sessions.restore_close_acknowledgeable(*session_id, *generation, previous);
+                    if !previous && let Some(owner) = key.session_owner() {
+                        sessions.discard_close_receipt(wire_id, *generation, owner);
+                    }
+                }
                 if let Some(reservation) = idempotency {
                     self.idempotency
                         .lock()
@@ -2689,6 +2922,44 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 }
 
                 let mut result = result;
+                let closing_session = self
+                    .pending
+                    .get(&key)
+                    .and_then(|pending| pending.closing_session.clone());
+                if matches!(&result, Err(AppError::StaleSession))
+                    && let Some((session_id, generation, wire_id)) = closing_session.clone()
+                {
+                    let mut sessions = lock(&self.sessions);
+                    if sessions.close_acknowledgeable(session_id, generation)
+                        && sessions.consume_live_close_ack(session_id, generation)
+                    {
+                        result = Ok(AppResult::SessionClosed);
+                    } else if let Some(owner) = key.session_owner()
+                        && let Ok(receipt) = sessions.lookup_retired_close(
+                            &wire_id,
+                            generation,
+                            crate::session_registry::SessionOwner {
+                                auth_session_id: owner.auth_session_id,
+                                socket_instance: owner.socket_instance,
+                                lease_generation: owner.lease_generation,
+                            },
+                        )
+                        && receipt.core_id == session_id
+                        && sessions
+                            .consume_retired_close(
+                                &wire_id,
+                                generation,
+                                crate::session_registry::SessionOwner {
+                                    auth_session_id: owner.auth_session_id,
+                                    socket_instance: owner.socket_instance,
+                                    lease_generation: owner.lease_generation,
+                                },
+                            )
+                            .is_ok()
+                    {
+                        result = Ok(AppResult::SessionClosed);
+                    }
+                }
                 let mut session_wire_id = None;
                 if let Ok(AppResult::SessionOpened(session)) = &result {
                     if self.preopen_session_was_cancelled(session.id, session.generation) {
@@ -2751,11 +3022,14 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     }
                 }
                 if matches!(&result, Ok(AppResult::SessionClosed))
-                    && let Some((session_id, generation)) = self
-                        .pending
-                        .get(&key)
-                        .and_then(|pending| pending.closing_session)
+                    && let Some((session_id, generation, _)) = closing_session
                 {
+                    {
+                        let mut sessions = lock(&self.sessions);
+                        sessions.invalidate(session_id, generation);
+                        sessions.mark_close_acknowledgeable(session_id, generation);
+                        sessions.consume_live_close_ack(session_id, generation);
+                    }
                     self.close_session_stream(session_id, generation);
                 }
 
@@ -2933,7 +3207,13 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
 
     fn cancel_session(&mut self, session_id: SessionId, generation: u64) {
         self.close_session_stream(session_id, generation);
-        let _ = self.delivery_source.cancel_session(session_id, generation);
+        if self
+            .delivery_source
+            .cancel_session(session_id, generation)
+            .is_ok()
+        {
+            lock(&self.sessions).mark_close_acknowledgeable(session_id, generation);
+        }
     }
 
     fn close_session_stream(&mut self, session_id: SessionId, generation: u64) {
@@ -2958,6 +3238,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             for (session_id, generation) in sessions.into_iter().flatten() {
                 self.cancel_session(session_id, generation);
             }
+            lock(&self.sessions).purge_close_receipts_for_owner(owner);
         }
     }
 
@@ -3219,6 +3500,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 let owner = sessions.owner_for_core(session_id, generation);
                 let wire_id = sessions.wire_for_core(session_id, generation);
                 sessions.invalidate(session_id, generation);
+                sessions.mark_close_acknowledgeable(session_id, generation);
                 owner.zip(wire_id)
             };
             if let Some((owner, wire_id)) = binding {
@@ -3719,7 +4001,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_thread_drops_recovery_after_binding_is_invalidated() {
+    fn owner_thread_drops_recovery_after_binding_is_retired() {
         let application = LocalApplication::new();
         let observed_cancellations = Rc::clone(&application.cancelled_sessions);
         let (sender, mut owner) = bridge_channel(45, application).unwrap();
@@ -3743,7 +4025,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate(SessionId(26), 27);
+            .retire(SessionId(26), 27);
         assert_eq!(
             sender.request_session_cancel(owner_id, SessionId(26), 27),
             Err(SessionCancelRequestError::StaleBinding)
@@ -3754,7 +4036,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_pump_drops_recovery_after_binding_is_invalidated() {
+    fn owner_pump_drops_recovery_after_binding_is_retired() {
         let application = LocalApplication::new();
         let observed_cancellations = Rc::clone(&application.cancelled_sessions);
         let (sender, mut owner) = bridge_channel(48, application).unwrap();
@@ -3778,7 +4060,7 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate(SessionId(56), 57);
+            .retire(SessionId(56), 57);
 
         let report = owner.pump_after(PumpReport::default());
         assert_eq!(report.bridge_operations, 1);
@@ -3806,6 +4088,21 @@ mod tests {
         sender
             .request_session_cancel(owner_id, SessionId(36), 37)
             .unwrap();
+        assert_eq!(
+            sender
+                .session_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resolve(&wire_id, 37, owner_id, true),
+            Err(crate::session_registry::RegistryError::Inactive)
+        );
+        assert!(
+            sender
+                .session_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_acknowledgeable(SessionId(36), 37)
+        );
 
         assert_eq!(owner.process_wake_turn(), 1);
         assert_eq!(
@@ -3842,6 +4139,117 @@ mod tests {
         receipt.written();
         owner.pump_after(PumpReport::default());
         assert!(owner.local_control_pending.is_empty());
+    }
+
+    #[test]
+    fn stale_close_completion_consumes_only_exact_retired_or_inactive_evidence() {
+        let app = LocalApplication::new();
+        let (sender, mut owner) = bridge_channel(471, app).unwrap();
+        let session_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(472),
+            socket_instance: 473,
+            lease_generation: 474,
+        };
+        let first_wire = cm_web_protocol::CanonicalUuid(Uuid::from_u128(475));
+        let second_wire = cm_web_protocol::CanonicalUuid(Uuid::from_u128(476));
+        {
+            let mut sessions = lock(&owner.sessions);
+            sessions
+                .register_with_rdp_resize_ready(
+                    &first_wire,
+                    SessionId(477),
+                    1,
+                    session_owner,
+                    false,
+                )
+                .unwrap();
+            sessions
+                .register_with_rdp_resize_ready(
+                    &second_wire,
+                    SessionId(478),
+                    2,
+                    session_owner,
+                    false,
+                )
+                .unwrap();
+        }
+
+        let first_key = RequestOwnerKey::wire(
+            471,
+            session_owner.socket_instance,
+            AuthSessionId::from_uuid(session_owner.auth_session_id),
+            session_owner.lease_generation,
+            Uuid::from_u128(479),
+        );
+        let mut first = sender
+            .try_admit_session_close(
+                first_key,
+                AppCommand::CloseSession {
+                    session_id: SessionId(477),
+                    session_generation: 1,
+                },
+                DispatchGuard::new(|| Ok(())),
+                first_wire.clone(),
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        let first_request_id = owner.pending[&first_key].request_id;
+        assert!(lock(&owner.sessions).retire(SessionId(477), 1));
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id: first_request_id,
+                result: Err(AppError::StaleSession),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        let (result, _, receipt) = first
+            .response
+            .try_recv()
+            .unwrap()
+            .into_completion()
+            .unwrap();
+        assert_eq!(*result, Ok(AppResult::SessionClosed));
+        receipt.written();
+        owner.process_wake_turn();
+        drop(first.delivery);
+
+        let second_key = RequestOwnerKey::wire(
+            471,
+            session_owner.socket_instance,
+            AuthSessionId::from_uuid(session_owner.auth_session_id),
+            session_owner.lease_generation,
+            Uuid::from_u128(480),
+        );
+        let mut second = sender
+            .try_admit_session_close(
+                second_key,
+                AppCommand::CloseSession {
+                    session_id: SessionId(478),
+                    session_generation: 2,
+                },
+                DispatchGuard::new(|| Ok(())),
+                second_wire,
+            )
+            .unwrap();
+        owner.pump_after(PumpReport::default());
+        let second_request_id = owner.pending[&second_key].request_id;
+        owner.consume_event(
+            ApplicationDeliveryEvent::Completed {
+                request_id: second_request_id,
+                result: Err(AppError::StaleSession),
+            },
+            &mut BridgePumpReport::default(),
+        );
+        let (result, _, receipt) = second
+            .response
+            .try_recv()
+            .unwrap()
+            .into_completion()
+            .unwrap();
+        assert_eq!(*result, Err(AppError::StaleSession));
+        receipt.written();
+        owner.process_wake_turn();
+        drop(second.delivery);
     }
 
     #[test]

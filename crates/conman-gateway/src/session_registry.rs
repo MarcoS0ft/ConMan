@@ -7,6 +7,7 @@ use cm_web_protocol::CanonicalUuid;
 use uuid::Uuid;
 
 pub(crate) const MAX_LIVE_SESSION_BINDINGS: usize = 8;
+const MAX_RETIRED_CLOSE_RECEIPTS: usize = MAX_LIVE_SESSION_BINDINGS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionOwner {
@@ -49,13 +50,26 @@ struct SessionBinding {
     accepts_input: bool,
     rdp_resize_ready: bool,
     challenge: Option<ChallengeBinding>,
+    close_acknowledgeable: bool,
+    close_ack_consumed: bool,
+    retain_close_receipt: bool,
 }
 
-/// Fixed-size table. No session history or tombstones are retained after the
-/// actual post-reaper retirement event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetiredCloseBinding {
+    pub(crate) wire_id: Uuid,
+    pub(crate) core_id: SessionId,
+    pub(crate) generation: u64,
+    pub(crate) owner: SessionOwner,
+}
+
+/// Fixed-size live table plus a small ring of exact close evidence created
+/// only after native post-reaper retirement.
 #[derive(Debug)]
 pub(crate) struct SessionRegistry {
     entries: [Option<SessionBinding>; MAX_LIVE_SESSION_BINDINGS],
+    retired_close: [Option<RetiredCloseBinding>; MAX_RETIRED_CLOSE_RECEIPTS],
+    next_retired_close: usize,
 }
 
 impl Default for SessionRegistry {
@@ -68,6 +82,8 @@ impl SessionRegistry {
     pub(crate) const fn new() -> Self {
         Self {
             entries: [None; MAX_LIVE_SESSION_BINDINGS],
+            retired_close: [None; MAX_RETIRED_CLOSE_RECEIPTS],
+            next_retired_close: 0,
         }
     }
 
@@ -99,6 +115,9 @@ impl SessionRegistry {
             accepts_input: true,
             rdp_resize_ready,
             challenge: None,
+            close_acknowledgeable: false,
+            close_ack_consumed: false,
+            retain_close_receipt: true,
         });
         Ok(())
     }
@@ -316,12 +335,178 @@ impl SessionRegistry {
         true
     }
 
+    pub(crate) fn mark_close_acknowledgeable(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+        else {
+            return false;
+        };
+        entry.close_acknowledgeable = true;
+        true
+    }
+
+    pub(crate) fn mark_close_dispatched(
+        &mut self,
+        wire_id: &CanonicalUuid,
+        session_id: SessionId,
+        generation: u64,
+        owner: SessionOwner,
+    ) -> Option<bool> {
+        let entry = self.entries.iter_mut().flatten().find(|entry| {
+            entry.wire_id == wire_id.0
+                && entry.core_id == session_id
+                && entry.generation == generation
+                && entry.owner == owner
+        })?;
+        let previous = entry.close_acknowledgeable;
+        entry.close_acknowledgeable = true;
+        Some(previous)
+    }
+
+    pub(crate) fn restore_close_acknowledgeable(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        previous: bool,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+        {
+            entry.close_acknowledgeable = previous;
+        }
+    }
+
+    pub(crate) fn discard_close_receipt(
+        &mut self,
+        wire_id: &CanonicalUuid,
+        generation: u64,
+        owner: SessionOwner,
+    ) {
+        for receipt in &mut self.retired_close {
+            if receipt.is_some_and(|receipt| {
+                receipt.wire_id == wire_id.0
+                    && receipt.generation == generation
+                    && receipt.owner == owner
+            }) {
+                *receipt = None;
+            }
+        }
+    }
+
+    pub(crate) fn close_acknowledgeable(&self, session_id: SessionId, generation: u64) -> bool {
+        self.entries.iter().flatten().any(|entry| {
+            entry.core_id == session_id
+                && entry.generation == generation
+                && entry.close_acknowledgeable
+                && !entry.close_ack_consumed
+                && !entry.accepts_input
+        })
+    }
+
+    pub(crate) fn consume_live_close_ack(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+        else {
+            return false;
+        };
+        if !entry.close_acknowledgeable || entry.accepts_input || entry.close_ack_consumed {
+            return false;
+        }
+        entry.close_ack_consumed = true;
+        true
+    }
+
+    pub(crate) fn lookup_retired_close(
+        &self,
+        wire_id: &CanonicalUuid,
+        generation: u64,
+        owner: SessionOwner,
+    ) -> Result<RetiredCloseBinding, RegistryError> {
+        let Some(receipt) = self
+            .retired_close
+            .iter()
+            .flatten()
+            .find(|receipt| receipt.wire_id == wire_id.0 && receipt.generation == generation)
+        else {
+            return Err(RegistryError::NotFound);
+        };
+        if receipt.owner != owner {
+            return Err(RegistryError::WrongOwner);
+        }
+        Ok(*receipt)
+    }
+
+    pub(crate) fn consume_retired_close(
+        &mut self,
+        wire_id: &CanonicalUuid,
+        generation: u64,
+        owner: SessionOwner,
+    ) -> Result<RetiredCloseBinding, RegistryError> {
+        let receipt = self.lookup_retired_close(wire_id, generation, owner)?;
+        let Some(slot) = self.retired_close.iter_mut().find(|slot| {
+            slot.is_some_and(|candidate| {
+                candidate.wire_id == receipt.wire_id
+                    && candidate.generation == receipt.generation
+                    && candidate.owner == receipt.owner
+            })
+        }) else {
+            return Err(RegistryError::NotFound);
+        };
+        *slot = None;
+        Ok(receipt)
+    }
+
+    /// Remove close evidence for a disconnected owner and prevent a queued
+    /// native retirement from recreating it afterward.
+    pub(crate) fn purge_close_receipts_for_owner(&mut self, owner: SessionOwner) {
+        for receipt in &mut self.retired_close {
+            if receipt.is_some_and(|receipt| receipt.owner == owner) {
+                *receipt = None;
+            }
+        }
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.owner == owner {
+                entry.retain_close_receipt = false;
+            }
+        }
+    }
+
     pub(crate) fn retire(&mut self, session_id: SessionId, generation: u64) -> bool {
         let Some(slot) = self.entries.iter_mut().find(|slot| {
             slot.is_some_and(|entry| entry.core_id == session_id && entry.generation == generation)
         }) else {
             return false;
         };
+        if let Some(entry) = *slot
+            && entry.retain_close_receipt
+            && entry.close_acknowledgeable
+            && !entry.close_ack_consumed
+        {
+            self.retired_close[self.next_retired_close] = Some(RetiredCloseBinding {
+                wire_id: entry.wire_id,
+                core_id: entry.core_id,
+                generation: entry.generation,
+                owner: entry.owner,
+            });
+            self.next_retired_close = (self.next_retired_close + 1) % MAX_RETIRED_CLOSE_RECEIPTS;
+        }
         *slot = None;
         true
     }
@@ -381,6 +566,88 @@ mod tests {
                 true
             ),
             Err(RegistryError::WrongOwner)
+        );
+    }
+
+    #[test]
+    fn retired_close_receipt_is_exact_one_shot_and_bounded() {
+        let mut registry = SessionRegistry::new();
+        let wire = uuid(41);
+        registry
+            .register_with_rdp_resize_ready(&wire, SessionId(41), 9, owner(), false)
+            .unwrap();
+        registry.mark_close_acknowledgeable(SessionId(41), 9);
+        registry.invalidate(SessionId(41), 9);
+        assert!(registry.retire(SessionId(41), 9));
+
+        assert_eq!(
+            registry.lookup_retired_close(&wire, 9, owner()),
+            Ok(RetiredCloseBinding {
+                wire_id: wire.0,
+                core_id: SessionId(41),
+                generation: 9,
+                owner: owner(),
+            })
+        );
+        assert_eq!(
+            registry.lookup_retired_close(
+                &wire,
+                9,
+                SessionOwner {
+                    socket_instance: 13,
+                    ..owner()
+                }
+            ),
+            Err(RegistryError::WrongOwner)
+        );
+        assert_eq!(
+            registry.lookup_retired_close(&wire, 10, owner()),
+            Err(RegistryError::NotFound)
+        );
+        assert_eq!(
+            registry.lookup_retired_close(&uuid(42), 9, owner()),
+            Err(RegistryError::NotFound)
+        );
+        assert!(registry.consume_retired_close(&wire, 9, owner()).is_ok());
+        assert_eq!(
+            registry.consume_retired_close(&wire, 9, owner()),
+            Err(RegistryError::NotFound)
+        );
+
+        for index in 0..=MAX_RETIRED_CLOSE_RECEIPTS {
+            let wire_id = uuid(100 + index as u128);
+            let core_id = SessionId(100 + index as u64);
+            registry
+                .register_with_rdp_resize_ready(&wire_id, core_id, 1, owner(), false)
+                .unwrap();
+            registry.mark_close_acknowledgeable(core_id, 1);
+            registry.retire(core_id, 1);
+        }
+        assert_eq!(
+            registry.lookup_retired_close(&uuid(100), 1, owner()),
+            Err(RegistryError::NotFound),
+            "the fixed ring evicts its oldest receipt"
+        );
+        assert!(
+            registry
+                .lookup_retired_close(&uuid(100 + MAX_RETIRED_CLOSE_RECEIPTS as u128), 1, owner())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn retirement_receipts_are_purged_for_disconnected_owner() {
+        let mut registry = SessionRegistry::new();
+        let wire = uuid(61);
+        registry
+            .register_with_rdp_resize_ready(&wire, SessionId(61), 4, owner(), false)
+            .unwrap();
+        registry.mark_close_acknowledgeable(SessionId(61), 4);
+        registry.purge_close_receipts_for_owner(owner());
+        registry.retire(SessionId(61), 4);
+        assert_eq!(
+            registry.lookup_retired_close(&wire, 4, owner()),
+            Err(RegistryError::NotFound)
         );
     }
 

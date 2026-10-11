@@ -48,13 +48,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{
     application_bridge::{
         AdmissionError, BridgeSender, BridgeSubmission, DispatchFailure, DispatchGuard,
-        MutationAdmission, RdpFrameStreamRegistry, RequestOwnerKey, ReservedMutation,
+        MutationAdmission, OwnerLocalCompletion, RdpFrameStreamRegistry, RequestOwnerKey,
+        ReservedMutation,
     },
     assets::VerifiedPackage,
     auth::{
         AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
     },
-    session_registry::SessionOwner,
+    session_registry::{ResolvedSession, SessionOwner},
     streaming::terminal::{TerminalSessionKey, TerminalStreamRegistry},
 };
 
@@ -1774,6 +1775,7 @@ async fn handle_command_text(
     let mut resolved_session = None;
     let mut resolved_challenge_id = None;
     let mut session_dispatch_check = None;
+    let mut retired_close = None;
     if command_has_session(&envelope.command) {
         let (Some(session_id), Some(session_generation)) = (
             envelope.session_id.0.as_ref(),
@@ -1801,10 +1803,35 @@ async fn handle_command_text(
                 | cm_web_protocol::CommandDto::DetachSession {}
         );
         let sessions = state.bridge.session_registry();
-        let resolved = sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resolve(session_id, session_generation.0, owner, require_input);
+        let (resolved, retired_receipt) = {
+            let sessions = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match sessions.resolve(session_id, session_generation.0, owner, require_input) {
+                Ok(resolved) => (Ok(resolved), None),
+                Err(crate::session_registry::RegistryError::NotFound)
+                    if matches!(
+                        envelope.command,
+                        cm_web_protocol::CommandDto::CloseSession {}
+                    ) =>
+                {
+                    match sessions.lookup_retired_close(session_id, session_generation.0, owner) {
+                        Ok(receipt) => (
+                            Ok(ResolvedSession {
+                                core_id: receipt.core_id,
+                                generation: receipt.generation,
+                                owner: receipt.owner,
+                                accepts_input: false,
+                                rdp_resize_ready: false,
+                            }),
+                            Some(receipt),
+                        ),
+                        Err(error) => (Err(error), None),
+                    }
+                }
+                Err(error) => (Err(error), None),
+            }
+        };
         let resolved = match resolved {
             Ok(value) => value,
             Err(crate::session_registry::RegistryError::WrongOwner) => {
@@ -1832,6 +1859,7 @@ async fn handle_command_text(
                 .await;
             }
         };
+        retired_close = retired_receipt;
         if let cm_web_protocol::CommandDto::RespondChallenge { challenge_id, .. } =
             &envelope.command
         {
@@ -1860,7 +1888,7 @@ async fn handle_command_text(
                 require_input,
                 challenge: Some((challenge_id.clone(), core_challenge_id)),
             });
-        } else {
+        } else if retired_receipt.is_none() {
             session_dispatch_check = Some(SessionDispatchCheck {
                 wire_session_id: session_id.clone(),
                 generation: session_generation.0,
@@ -2252,7 +2280,30 @@ async fn handle_command_text(
         owner_required,
         session_check: session_dispatch_check,
     });
-    let admission = if control_claim_requested {
+    let admission = if let Some(retired) = retired_close {
+        let registry = state.bridge.session_registry();
+        let retired_wire_id = CanonicalUuid(retired.wire_id);
+        let retired_owner = retired.owner;
+        let retired_generation = retired.generation;
+        let retired_core_id = retired.core_id;
+        state.bridge.try_admit_local_completion(
+            key,
+            command,
+            dispatch_guard,
+            OwnerLocalCompletion::new(move || {
+                let result = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .consume_retired_close(&retired_wire_id, retired_generation, retired_owner);
+                match result {
+                    Ok(consumed) if consumed.core_id == retired_core_id => {
+                        Ok(cm_core::application::AppResult::SessionClosed)
+                    }
+                    _ => Err(DispatchFailure::StaleSession),
+                }
+            }),
+        )
+    } else if control_claim_requested {
         let lease = Arc::clone(&state.lease);
         let auth_session_id = authority.auth_session_id;
         let socket_instance = authority.socket_instance;
@@ -2292,6 +2343,10 @@ async fn handle_command_text(
             }
             Err(error) => Err(error),
         }
+    } else if let Some((wire_id, _, _)) = closing_session.as_ref() {
+        state
+            .bridge
+            .try_admit_session_close(key, command, dispatch_guard, wire_id.clone())
     } else {
         state.bridge.try_admit_guarded(key, command, dispatch_guard)
     };
@@ -5233,8 +5288,8 @@ mod authority_tests {
         TerminalSize,
     };
     use cm_web_protocol::{
-        BinaryRecordHeader, TransferEndpoint, TransferPayload, TransferSessionBinding,
-        TransferSocketContext,
+        BinaryRecordHeader, TransferConsumer, TransferDirection, TransferEndpoint, TransferKindDto,
+        TransferPayload, TransferPermit, TransferSessionBinding, TransferSocketContext,
     };
     use std::{
         cell::RefCell,
@@ -6608,6 +6663,429 @@ mod authority_tests {
                 }
                 let _ = timeout_observed.send(timed_out_after);
             })
+    }
+
+    #[derive(Clone)]
+    struct RetiredCloseFixture {
+        state: HttpState,
+        authority: Arc<Mutex<Option<SocketAuthority>>>,
+        audit: tokio::sync::mpsc::UnboundedSender<(usize, usize, bool)>,
+        wire_session_id: CanonicalUuid,
+        core_session_id: SessionId,
+        session_generation: u64,
+    }
+
+    async fn retired_close_route(
+        State(fixture): State<RetiredCloseFixture>,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        upgrade.on_upgrade(move |mut socket| async move {
+            let Some(authority) = fixture
+                .authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            let owner = SessionOwner {
+                auth_session_id: authority.auth_session_id.as_uuid(),
+                socket_instance: authority.socket_instance,
+                lease_generation: authority.lease_generation,
+            };
+            let transfer_socket = fixture
+                .state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .open_connection(TransferSocketContext {
+                    endpoint: TransferEndpoint::Gateway,
+                    gateway_epoch: fixture.state.gateway_epoch.clone(),
+                    lease_generation: owner.lease_generation,
+                })
+                .expect("test transfer socket");
+            let sibling_wire_session_id = CanonicalUuid(Uuid::from_u128(0x994));
+            let transfer_id = CanonicalUuid(Uuid::from_u128(0x991));
+            {
+                let mut transfers = fixture
+                    .state
+                    .transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                transfers
+                    .register_permit(
+                        transfer_socket,
+                        TransferPermit {
+                            transfer_id,
+                            kind: TransferKindDto::TerminalSnapshot,
+                            direction: TransferDirection::GatewayToBrowser,
+                            consumer: TransferConsumer::TerminalSurface,
+                            request_id: None,
+                            lease_generation: owner.lease_generation,
+                            session: Some(TransferSessionBinding {
+                                session_id: fixture.wire_session_id.clone(),
+                                generation: fixture.session_generation,
+                            }),
+                        },
+                        monotonic_ms(),
+                    )
+                    .expect("session-bound test transfer permit");
+                transfers
+                    .register_permit(
+                        transfer_socket,
+                        TransferPermit {
+                            transfer_id: CanonicalUuid(Uuid::from_u128(0x995)),
+                            kind: TransferKindDto::TerminalSnapshot,
+                            direction: TransferDirection::GatewayToBrowser,
+                            consumer: TransferConsumer::TerminalSurface,
+                            request_id: None,
+                            lease_generation: owner.lease_generation,
+                            session: Some(TransferSessionBinding {
+                                session_id: sibling_wire_session_id.clone(),
+                                generation: fixture.session_generation + 1,
+                            }),
+                        },
+                        monotonic_ms(),
+                    )
+                    .expect("sibling session transfer permit");
+            }
+
+            let notification_budget = NotificationBudget::new();
+            let notification = notification_budget
+                .prepare(AppNotification::RemoteClipboardOfferedText {
+                    session_id: fixture.core_session_id,
+                    session_generation: fixture.session_generation,
+                    revision: 1,
+                    text: Arc::new(String::from("test clipboard")),
+                })
+                .expect("test clipboard offer");
+            let mut clipboard_offers = crate::clipboard_transfer::ClipboardOffers::new(
+                fixture.state.stream_staging_budget.clone(),
+            );
+            clipboard_offers
+                .offer(
+                    crate::clipboard_transfer::ClipboardSessionKey {
+                        owner,
+                        wire_session_id: fixture.wire_session_id.clone(),
+                        core_session_id: fixture.core_session_id,
+                        generation: fixture.session_generation,
+                    },
+                    CanonicalUuid(Uuid::from_u128(0x992)),
+                    notification,
+                )
+                .expect("retain test clipboard offer");
+            let sibling_notification = notification_budget
+                .prepare(AppNotification::RemoteClipboardOfferedText {
+                    session_id: SessionId(fixture.core_session_id.0 + 1),
+                    session_generation: fixture.session_generation + 1,
+                    revision: 1,
+                    text: Arc::new(String::from("sibling clipboard")),
+                })
+                .expect("sibling clipboard offer");
+            clipboard_offers
+                .offer(
+                    crate::clipboard_transfer::ClipboardSessionKey {
+                        owner,
+                        wire_session_id: sibling_wire_session_id,
+                        core_session_id: SessionId(fixture.core_session_id.0 + 1),
+                        generation: fixture.session_generation + 1,
+                    },
+                    CanonicalUuid(Uuid::from_u128(0x996)),
+                    sibling_notification,
+                )
+                .expect("retain sibling clipboard offer");
+
+            let authenticated_socket = Arc::new(AtomicBool::new(true));
+            let mut rdp_transfers = HashMap::new();
+            let mut rdp_send_order = VecDeque::new();
+            let mut workspace_transfers = HashMap::new();
+            let mut workspace_send_order = VecDeque::new();
+            let mut secret_uploads = HashMap::new();
+            let mut pending_clipboard_paste = None;
+            if let Some(Ok(Message::Text(text))) = socket.recv().await {
+                let _ = handle_command_text(
+                    &mut socket,
+                    &fixture.state,
+                    &authority,
+                    &authenticated_socket,
+                    transfer_socket,
+                    &mut rdp_transfers,
+                    &mut rdp_send_order,
+                    &mut workspace_transfers,
+                    &mut workspace_send_order,
+                    &mut secret_uploads,
+                    &mut pending_clipboard_paste,
+                    &mut clipboard_offers,
+                    text.as_bytes(),
+                )
+                .await;
+            }
+            let (live_permits, receipt_present) = {
+                let transfers = fixture
+                    .state
+                    .transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let sessions = fixture.state.bridge.session_registry();
+                let receipt_present = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup_retired_close(
+                        &fixture.wire_session_id,
+                        fixture.session_generation,
+                        owner,
+                    )
+                    .is_ok();
+                (transfers.usage().live_permits, receipt_present)
+            };
+            let _ = fixture.audit.send((
+                live_permits,
+                notification_budget.retained_records(),
+                receipt_present,
+            ));
+            close_transfer_socket(&fixture.state, transfer_socket);
+        })
+    }
+
+    fn websocket_text_roundtrip(address: std::net::SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect test WebSocket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set bounded WebSocket write timeout");
+        stream
+            .write_all(
+                format!(
+                    "GET /retired-close HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write test WebSocket handshake");
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            assert!(response.len() < 16 * 1024, "oversized handshake response");
+            assert_eq!(stream.read(&mut byte).expect("read handshake"), 1);
+            response.push(byte[0]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 101"), "{response:?}");
+
+        let mask = [0x19, 0x37, 0x55, 0x73];
+        let mut frame = vec![0x81];
+        match payload.len() {
+            length @ 0..=125 => frame.push(0x80 | length as u8),
+            length @ 126..=65535 => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            length => panic!("test WebSocket payload too large: {length}"),
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| *byte ^ mask[index % 4]),
+        );
+        stream
+            .write_all(&frame)
+            .expect("write masked command frame");
+
+        let mut header = [0u8; 2];
+        stream
+            .read_exact(&mut header)
+            .expect("read reply frame header");
+        assert_eq!(header[0] & 0x0f, 1, "reply must be a text frame");
+        assert_eq!(header[1] & 0x80, 0, "server frames must be unmasked");
+        let length = match header[1] & 0x7f {
+            length @ 0..=125 => length as usize,
+            126 => {
+                let mut extended = [0u8; 2];
+                stream.read_exact(&mut extended).expect("read frame length");
+                u16::from_be_bytes(extended) as usize
+            }
+            127 => {
+                let mut extended = [0u8; 8];
+                stream.read_exact(&mut extended).expect("read frame length");
+                usize::try_from(u64::from_be_bytes(extended))
+                    .expect("frame fits test address space")
+            }
+            _ => unreachable!("frame length is masked to seven bits"),
+        };
+        assert!(
+            length <= cm_web_protocol::MAX_CONTROL_JSON_BYTES,
+            "oversized test WebSocket reply"
+        );
+        let mut response = vec![0u8; length];
+        stream.read_exact(&mut response).expect("read reply frame");
+        response
+    }
+
+    async fn run_retired_close_http_case(
+        revoke_auth_before_command: bool,
+    ) -> (
+        cm_web_protocol::ReplyEnvelope,
+        usize,
+        (usize, usize, bool),
+        CanonicalUuid,
+    ) {
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
+        let auth_session_id = auth
+            .authenticate_http_session(&login.cookie, None, false)
+            .unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        let authority = lease.open_socket(auth_session_id).unwrap();
+        let owner = SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation: authority.lease_generation,
+        };
+        let wire_session_id = CanonicalUuid(Uuid::from_u128(0x993));
+        let core_session_id = SessionId(994);
+        let session_generation = 17;
+        let app = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
+        let observed_app = Rc::clone(&app.0);
+        let (bridge, mut bridge_owner) =
+            crate::application_bridge::bridge_channel(995, app).unwrap();
+        {
+            let sessions = bridge.session_registry();
+            let mut sessions = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .register_with_rdp_resize_ready(
+                    &wire_session_id,
+                    core_session_id,
+                    session_generation,
+                    owner,
+                    false,
+                )
+                .unwrap();
+            assert!(sessions.mark_close_acknowledgeable(core_session_id, session_generation));
+            assert!(sessions.invalidate(core_session_id, session_generation));
+            assert!(sessions.retire(core_session_id, session_generation));
+        }
+        if revoke_auth_before_command {
+            auth.revoke_all(crate::auth::RevocationReason::Logout);
+        }
+        let gateway_epoch = CanonicalUuid(Uuid::from_u128(996));
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let state = HttpState {
+            auth,
+            package: Arc::new(VerifiedPackage::test_package()),
+            external_origin: Arc::from("https://localhost:19443"),
+            external_authority: Arc::from("localhost:19443"),
+            bridge,
+            gateway_epoch: gateway_epoch.clone(),
+            lease,
+            transfers: Arc::new(Mutex::new(TransferRegistry::new())),
+            terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
+                cm_core::StreamStagingBudget::native_gateway(),
+            ))),
+            stream_staging_budget: cm_core::StreamStagingBudget::native_gateway(),
+            bridge_epoch: 995,
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
+            connection_permit: None,
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown,
+        };
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fixture = RetiredCloseFixture {
+            state,
+            authority: Arc::new(Mutex::new(Some(authority))),
+            audit: audit_tx,
+            wire_session_id: wire_session_id.clone(),
+            core_session_id,
+            session_generation,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/retired-close", get(retired_close_route))
+            .with_state(fixture);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let request_id = CanonicalUuid(Uuid::from_u128(997));
+        let command = cm_web_protocol::CommandEnvelope {
+            request_id: request_id.clone(),
+            gateway_epoch,
+            lease_generation: cm_web_protocol::DecimalU64(owner.lease_generation),
+            session_id: cm_web_protocol::RequiredNullable(Some(wire_session_id)),
+            session_generation: cm_web_protocol::RequiredNullable(Some(
+                cm_web_protocol::DecimalU64(session_generation),
+            )),
+            expected_revision: cm_web_protocol::RequiredNullable(None),
+            idempotency_id: cm_web_protocol::RequiredNullable(None),
+            command: cm_web_protocol::CommandDto::CloseSession {},
+        };
+        let payload = serde_json::to_vec(&command).unwrap();
+
+        let local = tokio::task::LocalSet::new();
+        let (reply, audit) = local
+            .run_until(async move {
+                tokio::task::spawn_local(async move {
+                    loop {
+                        bridge_owner.process_wake_turn();
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                let reply_bytes = tokio::task::spawn_blocking(move || {
+                    websocket_text_roundtrip(address, &payload)
+                })
+                .await
+                .unwrap();
+                let reply = serde_json::from_slice(&reply_bytes).unwrap();
+                let audit = tokio::time::timeout(Duration::from_secs(2), audit_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (reply, audit)
+            })
+            .await;
+        server.abort();
+        let accepted_count = observed_app.borrow().accepted_count();
+        (reply, accepted_count, audit, request_id)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retired_close_http_path_is_correlated_local_and_cleans_exact_session_state() {
+        let (reply, accepted_count, audit, request_id) = run_retired_close_http_case(false).await;
+        assert_eq!(reply.request_id, request_id);
+        assert_eq!(
+            reply.result.0,
+            Some(cm_web_protocol::ResultDto::SessionClosed {})
+        );
+        assert!(reply.error.0.is_none());
+        assert_eq!(accepted_count, 0, "retired close must not dispatch into C1");
+        assert_eq!(
+            audit,
+            (1, 1, false),
+            "target cleanup and one-shot receipt consumption preserve sibling state"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retired_close_http_path_rechecks_auth_before_consuming_or_cleaning() {
+        let (reply, accepted_count, audit, request_id) = run_retired_close_http_case(true).await;
+        assert_eq!(reply.request_id, request_id);
+        assert!(reply.result.0.is_none());
+        assert_eq!(reply.error.0.unwrap().code, WireErrorCode::Unauthenticated);
+        assert_eq!(accepted_count, 0, "retired close must not dispatch into C1");
+        assert_eq!(
+            audit,
+            (2, 2, true),
+            "failed guard preserves receipt and both sessions' state"
+        );
     }
 
     #[tokio::test]
