@@ -52,6 +52,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Restore browser keyboard focus after a session-tab switch once the selected
+  session surface has mounted.
+
 - Release browser transfer assembly ownership after final DATA while retaining
   the completed payload until acknowledgement, allowing other sessions to
   receive updates while a presentation ACK is pending.

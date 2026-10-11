@@ -611,7 +611,19 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     super::browser_clipboard::refresh(ui, shared);
     activate_pending_challenge(ui, shared, key);
     refresh_session_actions(ui, shared);
-    ui.invoke_focus_active_session();
+}
+
+fn request_session_tab_select(ui: &AppWindow, shared: &SharedUiState, index: i32) {
+    select_session_tab(ui, shared, index);
+    let weak = ui.as_weak();
+    // The selected session surface is conditional. Focus it only after its
+    // bindings have mounted the destination surface; resolve the active one
+    // when the timer fires so rapid tab changes focus the latest selection.
+    slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_focus_active_session();
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,7 +646,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
-            select_session_tab(&ui, &shared, index);
+            request_session_tab_select(&ui, &shared, index);
         }
     });
     ui.on_select_tab({
@@ -642,7 +654,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
-            select_session_tab(&ui, &shared, index);
+            request_session_tab_select(&ui, &shared, index);
         }
     });
 
@@ -3745,6 +3757,99 @@ mod tests {
             2,
             "tab selection does not duplicate frame ACKs"
         );
+    }
+
+    #[cfg(feature = "ui-introspection")]
+    #[test]
+    fn browser_tab_click_focuses_mounted_rdp_surface_for_the_next_window_key() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{
+            LogicalSize,
+            platform::{PointerEventButton, WindowEvent},
+        };
+
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        ui.window().set_size(LogicalSize::new(1280.0, 800.0));
+        ui.show().expect("AppWindow shown by testing backend");
+
+        let rdp = open_test_rdp_session(&ui, &app, &shared, SessionId(811), 41);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: rdp.id,
+                session_generation: rdp.generation,
+                frame: rdp_frame(2, 2, vec![0x11; 16]),
+            },
+        );
+        let ssh = open_test_ssh_session(&ui, &app, &shared, SessionId(812), 42);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: ssh.id,
+                session_generation: ssh.generation,
+                surface: snapshot("active ssh"),
+            },
+        );
+        assert_eq!(current_key(&shared), Some(ssh));
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(2));
+
+        let tab = ElementHandle::find_by_element_id(&ui, "AppWindow::tab-item")
+            .next()
+            .expect("first session tab");
+        let touch = tab
+            .query_descendants()
+            .match_id("Tab::touch")
+            .find_first()
+            .expect("first session tab pointer target");
+        touch.mock_single_click(PointerEventButton::Left);
+        assert_eq!(current_key(&shared), Some(rdp));
+        assert_eq!(ui.get_active_tab(), 0);
+        assert!(ui.get_rdp_active());
+
+        // The tab click changes `rdp-active` and mounts a new conditional
+        // RdpSurface. Advance the posted focus timer before injecting a real
+        // window key event; this proves the FocusScope routes input, not just
+        // that the active-tab property or focus-request counter changed.
+        i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(2));
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "x".into() });
+
+        let (_, down) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("focused RDP key-down");
+        assert!(matches!(
+            down,
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Rdp(events),
+            } if session_id == rdp.id && session_generation == rdp.generation
+                && events.iter().any(|event| matches!(event, RdpInputEvent::KeyDown { .. }))
+        ));
+        let (_, up) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("focused RDP key-up");
+        assert!(matches!(
+            up,
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Rdp(events),
+            } if session_id == rdp.id && session_generation == rdp.generation
+                && events.iter().any(|event| matches!(event, RdpInputEvent::KeyUp { .. }))
+        ));
     }
 
     #[test]
