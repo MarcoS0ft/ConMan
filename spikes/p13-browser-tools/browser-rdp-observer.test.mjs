@@ -669,7 +669,7 @@ test('typed failed session status requires the exact session identity and does n
   const wrongSession = textRecord({ notification: { type: 'session_changed', session_id: gatewayEpoch, session_generation: '1', status: { type: 'failed', reason: 'setup' } } });
   observer.pushText('in', wrongGeneration);
   observer.pushText('in', wrongSession);
-  assert.deepEqual(observer.session(`${sessionId}/1`), { sessionId, generation: '1', connectionId, status: 'connecting', connected: false, failed: false, failureReason: null, resizeReady: false, closed: false });
+  assert.deepEqual(observer.session(`${sessionId}/1`), { sessionId, generation: '1', connectionId, kind: 'rdp', status: 'connecting', connected: false, failed: false, failureReason: null, resizeReady: false, closed: false });
   observer.pushText('in', textRecord({ notification: { type: 'session_changed', session_id: sessionId, session_generation: '1', status: { type: 'failed', reason: 'trust_rejected' } } }));
   assert.equal(observer.hasFailedSession(`${sessionId}/1`), true);
   assert.equal(observer.session(`${sessionId}/1`)?.failureReason, 'trust_rejected');

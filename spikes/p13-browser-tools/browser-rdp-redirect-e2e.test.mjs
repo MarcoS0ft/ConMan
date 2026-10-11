@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { actionsFrom, captureRedirectFailureEvidence, createFailureProgressTracker, createRedirectProofGate, dispatchTrustedPointerMove, parseArgs, readGatewaySecret, validateRedirectProof } from './browser-rdp-redirect-e2e.mjs';
+import { createRdpObserver } from './browser-rdp-observer.mjs';
 
 const connectionId = '73';
 const credentialId = '74';
@@ -14,6 +15,19 @@ const connecting = { sessionId, generation: '9', connectionId, kind: 'rdp', stat
 const connected = { ...connecting, status: 'connected', connected: true };
 const failed = { ...connecting, status: 'failed', connected: false, failed: true, failureReason: 'setup' };
 const pointer = { sessionId, generation: '9', pointer: 1 };
+const gatewayEpoch = '33333333-3333-4333-8333-333333333333';
+const workspaceTransferId = '66666666-6666-4666-8666-666666666666';
+const workspaceRecordId = '55555555-5555-4555-8555-555555555555';
+
+function workspaceRecord(payload) {
+  const transfer = Buffer.alloc(16); Buffer.from(workspaceRecordId.replaceAll('-', ''), 'hex').copy(transfer);
+  const epoch = Buffer.alloc(16); Buffer.from(gatewayEpoch.replaceAll('-', ''), 'hex').copy(epoch);
+  const bytes = Buffer.alloc(60 + payload.length);
+  bytes.write('CMW2'); bytes[4] = 7; bytes[5] = 1; bytes.writeUInt16LE(60, 6); bytes.writeUInt32LE(payload.length, 8);
+  bytes.writeUInt32LE(1, 12); epoch.copy(bytes, 16); transfer.copy(bytes, 32); bytes.writeUInt32LE(0, 48);
+  bytes.writeUInt32LE(1, 52); bytes.writeUInt32LE(payload.length, 56); payload.copy(bytes, 60);
+  return bytes;
+}
 
 function actions({ certificate = true } = {}) {
   return [
@@ -137,6 +151,35 @@ test('redirect proof requires exact profile, connected session, accepted pointer
   assert.equal(gate.socketOpened('socket-2', 101), false);
   assert.equal(gate.error, 'socket_replaced');
   assert.equal(validateRedirectProof(gate), false);
+});
+
+test('authenticated SessionOpened kind from the shared WIRE observer binds the redirect gate', () => {
+  const observer = createRdpObserver({ profiles: [{ connectionId, credentialId, expectedHost: '127.0.0.1', expectedPort: 45671 }] });
+  assert.equal(observer.socketCreated('redirect-ws', 'ws://localhost/api/v1/ws', 'ws://localhost'), true);
+  assert.equal(observer.socketHandshake('redirect-ws', 101), true);
+  observer.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+  observer.pushText('in', JSON.stringify({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: workspaceTransferId, capabilities: ['rdp'], sessions: [] } }));
+
+  const snapshot = Buffer.from(JSON.stringify({ workspace: {
+    connections: [{ id: connectionId, name: 'Redirect fixture', kind: 'rdp', settings: { type: 'rdp', value: { host: '127.0.0.1', port: 45671 } }, credential_source: { kind: 'object', value: credentialId } }],
+    credentials: [{ id: credentialId, kind: 'password', username: 'fixture' }],
+  } }));
+  observer.pushBinary('in', workspaceRecord(snapshot));
+  const openRequestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', JSON.stringify({ request_id: openRequestId, gateway_epoch: gatewayEpoch, lease_generation: '1', session_id: null,
+    session_generation: null, expected_revision: null, idempotency_id: null,
+    command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { rows: 24, cols: 80 } } }));
+  observer.pushText('in', JSON.stringify({ request_id: openRequestId, gateway_epoch: gatewayEpoch, lease_generation: '1',
+    result: { type: 'session_opened', value: { id: sessionId, generation: '9', kind: 'rdp', status: { type: 'connecting' }, rdp_resize_ready: false } }, error: null }));
+
+  assert.equal(observer.error, null);
+  const session = observer.session(observer.sessionKeyForConnection(connectionId));
+  assert.equal(session.kind, 'rdp');
+  const gate = createRedirectProofGate({ connectionId, credentialId, port: 45671 });
+  assert.equal(gate.observeProfile(observer.profileEvidence(connectionId)), true);
+  assert.equal(gate.socketOpened('redirect-ws', 101), true);
+  assert.equal(gate.bindSession(session), true);
+  assert.equal(gate.error, null);
 });
 
 test('premature failure is rejected before Connected and accepted pointer input', () => {

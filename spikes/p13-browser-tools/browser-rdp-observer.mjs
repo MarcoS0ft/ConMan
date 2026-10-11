@@ -534,7 +534,7 @@ export function createRdpObserver({ profiles } = {}) {
             if (!validSessionDto(v)) return fail('RDP session-opened readiness fields invalid');
             const key = observeSession(v.id, v.generation);
             if (key && (sessions.has(key) || sessions.size >= 8)) return fail('RDP session identity or bound invalid');
-            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), status: v.status.type, connected: v.status.type === 'connected', failed: v.status.type === 'failed', failureReason: v.status.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, resizeReady: v.rdp_resize_ready, closed: false }); this.counts.sessionOpened++; }
+            if (key) { sessions.set(key, { sessionId: v.id, generation: v.generation, connectionId: openRequests.get(envelope.request_id), kind: v.kind, status: v.status.type, connected: v.status.type === 'connected', failed: v.status.type === 'failed', failureReason: v.status.type === 'failed' && typeof v.status.reason === 'string' ? v.status.reason : null, resizeReady: v.rdp_resize_ready, closed: false }); this.counts.sessionOpened++; }
           }
           openRequests.delete(envelope.request_id);
         }
