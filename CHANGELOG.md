@@ -41,6 +41,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Wire the browser RDP session action menu and its keyboard ownership through
+  the shared application UI, including local Escape dismissal.
 - Report the browser RDP pane's initial geometry after mounting, before the
   first frame, so opening a session can adapt without a user viewport change.
 - Preserve password input purpose in the browser's hidden Slint input, and

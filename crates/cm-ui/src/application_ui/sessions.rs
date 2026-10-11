@@ -322,6 +322,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                             generation: key.generation,
                         },
                     );
+                    refresh_session_actions(&ui, &shared);
                 }
             }
         }
@@ -468,8 +469,116 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     });
 
     wire_rdp_inputs(ui, shared);
+    wire_session_actions(ui, shared);
 
     wire_challenge_callbacks(ui, shared);
+}
+
+fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_open_session_actions({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            refresh_session_actions(&ui, &shared);
+            if ui.get_session_actions_rdp() {
+                ui.set_session_actions_open(true);
+            }
+        }
+    });
+
+    ui.on_session_rdp_ctrl_alt_delete({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_rdp_session_action(&ui, &shared, crate::input::rdp_ctrl_alt_delete_sequence());
+        }
+    });
+    ui.on_session_rdp_windows_key({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_rdp_session_action(&ui, &shared, crate::input::rdp_windows_key_sequence());
+        }
+    });
+    ui.on_session_rdp_alt_tab({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_rdp_session_action(&ui, &shared, crate::input::rdp_alt_tab_sequence());
+        }
+    });
+    ui.on_session_rdp_release_modifiers({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_rdp_session_action(
+                &ui,
+                &shared,
+                crate::input::rdp_release_all_modifiers_sequence(),
+            );
+        }
+    });
+    refresh_session_actions(ui, shared);
+}
+
+fn session_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
+    let state = shared.borrow();
+    if state.authority_latched_closed
+        || state.control
+            != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+    {
+        return None;
+    }
+    let view = state.sessions.current.as_ref().filter(|view| {
+        view.kind == ConnectionKind::Rdp
+            && view.status == "connected"
+            && view.surface_valid
+            && view.rdp_frame.is_some()
+    })?;
+    if state
+        .sessions
+        .pending
+        .values()
+        .any(|action| matches!(action, SessionAction::Close(key) if *key == view.key))
+    {
+        return None;
+    }
+    Some(view.key)
+}
+
+pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
+    let available = session_actions_key(shared).is_some();
+    ui.set_session_actions_terminal(false);
+    ui.set_session_actions_rdp(available);
+    ui.set_session_actions_has_selection(false);
+    if !available {
+        ui.set_session_actions_open(false);
+    }
+}
+
+fn submit_rdp_session_action(ui: &AppWindow, shared: &SharedUiState, events: Vec<RdpInputEvent>) {
+    let Some(key) = session_actions_key(shared) else {
+        refresh_session_actions(ui, shared);
+        return;
+    };
+    let submitted = submit_session(
+        ui,
+        shared,
+        AppCommand::SessionInput {
+            session_id: key.id,
+            session_generation: key.generation,
+            input: cm_core::SessionInput::Rdp(events),
+        },
+        SessionAction::Input(key),
+    );
+    if submitted.is_some() {
+        ui.invoke_focus_active_session();
+    }
 }
 
 fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
@@ -525,6 +634,9 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_session_actions_open() {
+                return;
+            }
             let events = crate::input::map_rdp_key_down(text.as_str(), special, mods);
             submit_rdp_events(&ui, &shared, events);
         }
@@ -534,6 +646,13 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_session_actions_open() {
+                if special == 4 {
+                    ui.set_session_actions_open(false);
+                    ui.invoke_focus_active_session();
+                }
+                return;
+            }
             let events = crate::input::map_rdp_key_up(text.as_str(), special, mods);
             submit_rdp_events(&ui, &shared, events);
         }
@@ -810,6 +929,7 @@ fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Op
             .terminal_presentation_observer
             .retired(key.id, key.generation, snapshot);
     }
+    refresh_session_actions(ui, shared);
     Some(offset)
 }
 
@@ -1014,6 +1134,7 @@ fn present_rdp_frame(
         .borrow()
         .rdp_presentation_observer
         .presented(key.id, key.generation, source);
+    refresh_session_actions(ui, shared);
 }
 
 fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, height: f32) {
@@ -1170,6 +1291,7 @@ fn fail_rdp_render_preserving_frame(
     if matched_challenge {
         clear_challenge(ui, shared);
     }
+    refresh_session_actions(ui, shared);
     submit_session(
         ui,
         shared,
@@ -1275,6 +1397,7 @@ pub(super) fn handle_completion(
             set_rdp_surface_key(ui, key);
             ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
             ui.invoke_focus_active_session();
+            refresh_session_actions(ui, shared);
         }
         (SessionAction::Open { .. }, Ok(AppResult::SessionOpened(session))) => {
             submit_session(
@@ -1324,6 +1447,7 @@ pub(super) fn handle_completion(
                 shared,
                 &format!("Session close did not complete: {other:?}"),
             );
+            refresh_session_actions(ui, shared);
         }
         (SessionAction::Respond(key, challenge_id), Ok(AppResult::ChallengeResponded)) => {
             if current_key(shared) == Some(key)
@@ -1435,6 +1559,8 @@ pub(super) fn handle_notification(
             ui.set_overlay_connecting(
                 *status == cm_core::application::ApplicationSessionStatus::Connecting,
             );
+            drop(state);
+            refresh_session_actions(ui, shared);
             true
         }
         AppNotification::TerminalSurface {
@@ -1560,6 +1686,7 @@ fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail:
     if matched {
         clear_challenge(ui, shared);
     }
+    refresh_session_actions(ui, shared);
 }
 
 fn show_challenge(
@@ -1864,6 +1991,7 @@ fn clear_session(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_session_identity(SharedString::default());
     ui.set_rdp_session_id(SharedString::default());
     ui.set_rdp_session_generation(SharedString::default());
+    refresh_session_actions(ui, shared);
 }
 
 fn set_rdp_surface_key(ui: &AppWindow, key: SessionKey) {
@@ -2474,6 +2602,70 @@ mod tests {
                 "presented callback follows image assignment"
             );
         }
+
+        // The browser composition uses this common wiring instead of the
+        // legacy native controller. Opening the toolbar action must expose
+        // RDP actions only for the current, presented, writable session.
+        ui.invoke_open_session_actions();
+        assert!(ui.get_session_actions_open());
+        assert!(ui.get_session_actions_rdp());
+        assert!(!ui.get_session_actions_terminal());
+        // While the popover owns keyboard input, key-downs are swallowed and
+        // Escape closes it locally without sending either half to Windows.
+        ui.invoke_rdp_key_down("r".into(), 0, 8);
+        ui.invoke_rdp_key_up("r".into(), 0, 8);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_rdp_key_down("".into(), 4, 0);
+        ui.invoke_rdp_key_up("".into(), 4, 0);
+        assert!(!ui.get_session_actions_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        ui.invoke_open_session_actions();
+        ui.invoke_session_rdp_windows_key();
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Rdp(events),
+            } if session_id == key.id
+                && session_generation == key.generation
+                && matches!(events.as_slice(), [
+                    RdpInputEvent::KeyDown { scancode: 0x5b, extended: true },
+                    RdpInputEvent::KeyUp { scancode: 0x5b, extended: true },
+                ])
+        ));
+        ui.set_session_actions_open(false); // the menu item closes before invoking its action
+
+        ui.invoke_open_session_actions();
+        ui.invoke_session_rdp_ctrl_alt_delete();
+        assert!(matches!(
+            app.0.borrow_mut().take_command().unwrap().1,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if matches!(events.as_slice(), [
+                RdpInputEvent::KeyDown { scancode: 0x1d, extended: false },
+                RdpInputEvent::KeyDown { scancode: 0x38, extended: false },
+                RdpInputEvent::KeyDown { scancode: 0x53, extended: true },
+                RdpInputEvent::KeyUp { scancode: 0x53, extended: true },
+                RdpInputEvent::KeyUp { scancode: 0x38, extended: false },
+                RdpInputEvent::KeyUp { scancode: 0x1d, extended: false },
+            ])
+        ));
+        ui.set_session_actions_open(false);
+
+        // Losing authority closes the menu and rejects even a stale direct
+        // callback invocation; the action is never rebound to a new owner.
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        refresh_session_actions(&ui, &shared);
+        assert!(!ui.get_session_actions_open());
+        assert!(!ui.get_session_actions_rdp());
+        ui.invoke_session_rdp_windows_key();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
 
         ui.invoke_rdp_key_down("a".into(), 0, 0);
         let (_, command) = app.0.borrow_mut().take_command().expect("RDP key-down");

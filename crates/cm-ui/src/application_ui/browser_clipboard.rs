@@ -59,6 +59,7 @@ fn wire_actions(ui: &crate::AppWindow, shared: &SharedUiState) {
                 // so the browser adapter starts readText in this user gesture.
                 port.paste_from_user_activation(key);
             }
+            ui.invoke_focus_active_session();
             refresh(&ui, &shared);
         }
     });
@@ -83,6 +84,7 @@ fn wire_actions(ui: &crate::AppWindow, shared: &SharedUiState) {
                 // so writeText begins before the trusted gesture returns.
                 port.copy_from_user_activation(key);
             }
+            ui.invoke_focus_active_session();
             refresh(&ui, &shared);
         }
     });

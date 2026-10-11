@@ -913,6 +913,7 @@ fn handle_notification(
                 )
             };
             ui.set_workspace_writable(writable);
+            super::sessions::refresh_session_actions(ui, shared);
             if writable && !was_writable {
                 super::sessions::resample_rdp_surface(ui);
             }
@@ -939,6 +940,7 @@ fn handle_notification(
                 state.sessions.clear_rdp_pointer_capture();
             }
             ui.set_workspace_writable(false);
+            super::sessions::refresh_session_actions(ui, shared);
             ui.set_workspace_control_request_pending(false);
             update_control_request_availability(ui, shared);
             discard_order_plan(shared, ui);
