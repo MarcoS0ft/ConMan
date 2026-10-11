@@ -3341,6 +3341,9 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         if let Some(guard) = dispatch_guard
             && let Err(failure) = guard.validate()
         {
+            if quick_connect.is_some() && failure == DispatchFailure::NotController {
+                eprintln!("CONMAN_QC_STAGE=dispatch_guard_rejected");
+            }
             if let Some(open) = quick_connect.as_ref() {
                 let _ = self.cancel_reserved_quick_connect(open.reservation_id, key);
             }
@@ -3596,15 +3599,15 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 ));
                 return;
             }
-            let authority_valid = reservation_guard.validate().is_ok();
-            if !authority_valid {
+            if let Err(failure) = reservation_guard.validate() {
+                if failure == DispatchFailure::NotController {
+                    eprintln!("CONMAN_QC_STAGE=reservation_guard_rejected");
+                }
                 let _ = self
                     .delivery_source
                     .cancel_reserved_open_session(service_reservation);
                 delivery_live.store(false, Ordering::Release);
-                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
-                    DispatchFailure::NotController,
-                )));
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(failure)));
                 drop((
                     credit,
                     command_reservation,
