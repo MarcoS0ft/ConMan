@@ -691,3 +691,23 @@ per-session trusted input, resize and explicit clipboard round trips. After B
 closes, A must pass fresh input/frame and clipboard checks before closing.
 `PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED` remains provisional until root reviews
 all foreground screenshots. Protocol ACKs alone do not prove visible delivery.
+
+## Read-only process RSS sampling
+
+Run the sampler beside the packaged live workload:
+
+```sh
+python3 sample-process-rss.py --gateway-pid PID --browser-driver-pid PID \
+  --duration-seconds 1800 --interval-seconds 5 --out NEW_PRIVATE_DIR
+```
+
+ It records gateway RSS/HWM, driver RSS and the current
+Chromium descendants' aggregate RSS/count in `samples.csv` and `summary.json`.
+Root PID identities are checked using process start times; reused PIDs or
+unreadable live descendants fail the measurement. Output uses private permissions.
+
+This is measurement evidence, not a soak PASS. Reparented processes outside the
+driver's current descendant tree are excluded, and summed process RSS may count
+shared pages more than once. A passing resource soak also needs the frozen RSS
+criteria, staging ledger observations, real input/presentation over the full
+interval and session cleanup. Never infer total RSS from the staging budget.
