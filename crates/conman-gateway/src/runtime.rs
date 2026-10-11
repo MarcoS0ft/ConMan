@@ -377,6 +377,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
             terminal_stream,
             rdp_stream,
+            stream_staging_budget,
             requests: Arc::new(Semaphore::new(crate::http::MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
             // Owner startup has already acquired the workspace, started the

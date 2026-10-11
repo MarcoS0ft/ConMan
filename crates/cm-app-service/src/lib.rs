@@ -79,7 +79,6 @@ pub trait NativeCommandBackend: Send + 'static {
 /// One event polled from the serialized native backend owner. Terminal
 /// snapshots retain the provider's source allocation credit through the C1
 /// notification lane; other notifications use Core's ordinary accounting.
-#[derive(Debug)]
 pub enum NativeBackendEvent {
     Notification(AppNotification),
     TerminalSurface {
@@ -92,6 +91,55 @@ pub enum NativeBackendEvent {
         session_generation: u64,
         frame: StagedArc<FrameUpdate>,
     },
+    RemoteClipboardText {
+        session_id: SessionId,
+        session_generation: u64,
+        revision: u64,
+        text: StagedArc<String>,
+    },
+}
+
+impl fmt::Debug for NativeBackendEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Notification(notification) => formatter
+                .debug_tuple("Notification")
+                .field(notification)
+                .finish(),
+            Self::TerminalSurface {
+                session_id,
+                session_generation,
+                ..
+            } => formatter
+                .debug_struct("TerminalSurface")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("surface", &"[REDACTED]")
+                .finish(),
+            Self::RdpFrame {
+                session_id,
+                session_generation,
+                ..
+            } => formatter
+                .debug_struct("RdpFrame")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("frame", &"[REDACTED]")
+                .finish(),
+            Self::RemoteClipboardText {
+                session_id,
+                session_generation,
+                revision,
+                ..
+            } => formatter
+                .debug_struct("RemoteClipboardText")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("revision", revision)
+                .field("text", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// Owner-issued identity for a session open accepted by this service epoch.
@@ -1156,6 +1204,17 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
                 } => {
                     notification_budget.prepare_staged_frame(session_id, session_generation, frame)
                 }
+                NativeBackendEvent::RemoteClipboardText {
+                    session_id,
+                    session_generation,
+                    revision,
+                    text,
+                } => notification_budget.prepare_staged_clipboard_text(
+                    session_id,
+                    session_generation,
+                    revision,
+                    text,
+                ),
             };
             match prepared {
                 Ok(delivery) => match notification_tx.try_send(delivery) {
@@ -1778,6 +1837,94 @@ mod tests {
             "mismatched credit is not adopted"
         );
         drop(resync);
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        service.finish_shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_clipboard_handoff_preserves_source_arc_credit_and_redacts_debug() {
+        let workspace = TempDir::new();
+        let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
+        let marker = "remote-clipboard-secret";
+        let text = marker.to_owned();
+        let backing_bytes =
+            std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>() + text.capacity();
+        let staged = StagedArc::new(
+            text,
+            path_budget.try_reserve(backing_bytes).unwrap().commit(),
+        );
+        let (source_text, source_credit) = staged.clone().into_parts();
+        let event = NativeBackendEvent::RemoteClipboardText {
+            session_id: SessionId(45),
+            session_generation: 7,
+            revision: 3,
+            text: staged,
+        };
+        assert!(!format!("{event:?}").contains(marker));
+        let mut service = NativeApplicationService::start(
+            WorkspaceGuard::acquire(&workspace.canonical()).unwrap(),
+            path_budget.clone(),
+            move || {
+                Ok(SurfaceNotificationBackend {
+                    notifications: VecDeque::from([event]),
+                    overflow_calls: None,
+                })
+            },
+        )
+        .unwrap();
+        service
+            .shared
+            .borrow_mut()
+            .mailbox
+            .register_session_marker(SessionId(45))
+            .unwrap();
+        let source = service.delivery_source();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut receipt = None;
+        while receipt.is_none() && Instant::now() < deadline {
+            service.pump();
+            while let Some(event) = source.try_recv_delivery() {
+                if let ApplicationDeliveryEvent::Notification(delivery) = event {
+                    receipt = Some(delivery);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let receipt = receipt.expect("worker forwards the staged clipboard offer");
+        let AppNotification::RemoteClipboardOfferedText {
+            session_id,
+            session_generation,
+            revision,
+            text,
+        } = receipt.notification()
+        else {
+            panic!("expected remote clipboard notification")
+        };
+        assert_eq!(
+            (*session_id, *session_generation, *revision),
+            (SessionId(45), 7, 3)
+        );
+        assert!(
+            Arc::ptr_eq(text, &source_text),
+            "the exact source Arc is adopted"
+        );
+        assert_eq!(text.as_str(), marker);
+        assert!(!format!("{:?}", receipt.notification()).contains(marker));
+        assert_eq!(
+            receipt.staging_credit().unwrap().bytes(),
+            backing_bytes,
+            "the receipt carries the original staged allocation credit"
+        );
+        assert_eq!(
+            path_budget.used_bytes(),
+            backing_bytes + std::mem::size_of::<AppNotification>()
+        );
+
+        drop(source_text);
+        drop(source_credit);
+        drop(receipt);
+        assert_eq!(path_budget.used_bytes(), 0);
         service.begin_shutdown();
         wait_for_shutdown(&mut service);
         service.finish_shutdown().unwrap();

@@ -80,6 +80,7 @@ pub(crate) struct HttpState {
     pub transfers: Arc<Mutex<TransferRegistry>>,
     pub terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
     pub rdp_stream: Arc<Mutex<RdpFrameStreamRegistry>>,
+    pub stream_staging_budget: cm_core::StreamStagingBudget,
     pub bridge_epoch: u64,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) connection_permit: Option<ConnectionPermit>,
@@ -889,6 +890,10 @@ async fn websocket_session(
     let mut terminal_send_order = VecDeque::with_capacity(8);
     let mut rdp_transfers: HashMap<CanonicalUuid, PendingRdpTransfer> = HashMap::with_capacity(1);
     let mut rdp_send_order = VecDeque::with_capacity(1);
+    let mut pending_clipboard_paste: Option<crate::clipboard_transfer::PendingClipboardPaste> =
+        None;
+    let mut clipboard_offers =
+        crate::clipboard_transfer::ClipboardOffers::new(state.stream_staging_budget.clone());
     let mut maintenance = tokio::time::interval_at(
         Instant::now() + TRANSFER_MAINTENANCE_INTERVAL,
         TRANSFER_MAINTENANCE_INTERVAL,
@@ -932,6 +937,20 @@ async fn websocket_session(
                         }
                     }
                     break;
+                }
+                if let Some(pending) = pending_clipboard_paste.take() {
+                    let _ = send_wire_reply(
+                        &mut socket,
+                        &pending.request_id,
+                        &state.gateway_epoch,
+                        lease_generation,
+                        None,
+                        Some(wire_error(WireErrorCode::LeaseRevoked, "request authority is no longer valid")),
+                    ).await;
+                    break;
+                }
+                if let Some(old_owner) = notification_owner {
+                    let _ = clipboard_offers.clear_owner(old_owner);
                 }
                 let (current_generation, control_state) = authority.current_context();
                 if current_generation != changed_generation
@@ -1001,6 +1020,8 @@ async fn websocket_session(
                     &mut rdp_transfers,
                     &mut rdp_send_order,
                     &mut secret_uploads,
+                    &mut pending_clipboard_paste,
+                    &mut clipboard_offers,
                     text.as_bytes(),
                 ).await {
                             break;
@@ -1026,27 +1047,44 @@ async fn websocket_session(
                         bytes.as_mut().zeroize();
                         match outcome {
                             Ok(TransferProgress::AcceptedChunk { .. }) => {
-                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, TransferKindDto::SecretPassword)) = parsed else { break; };
-                                if !secret_uploads.contains_key(&transfer_id) {
+                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, kind)) = parsed else { break; };
+                                let accepted = match kind {
+                                    TransferKindDto::SecretPassword => secret_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::ClipboardText => pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
+                                    _ => false,
+                                };
+                                if !accepted {
                                     break;
                                 }
                                 continue;
                             }
                             Ok(TransferProgress::AckRequired) => {
-                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, TransferKindDto::SecretPassword)) = parsed else { break; };
-                                if !handle_secret_upload_data(
-                                    &mut socket,
-                                    &state,
-                                    &authority,
-                                    transfer_socket,
-                                    &mut secret_uploads,
-                                    transfer_id,
-                                ).await {
+                                let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, kind)) = parsed else { break; };
+                                let handled = match kind {
+                                    TransferKindDto::SecretPassword => handle_secret_upload_data(
+                                        &mut socket, &state, &authority, transfer_socket,
+                                        &mut secret_uploads, transfer_id,
+                                    ).await,
+                                    TransferKindDto::ClipboardText => handle_clipboard_paste_data(
+                                        &mut socket, &state, &authority, &authenticated_socket,
+                                        transfer_socket, &mut pending_clipboard_paste, transfer_id,
+                                    ).await,
+                                    _ => false,
+                                };
+                                if !handled {
                                     break;
                                 }
                             }
                             Ok(TransferProgress::Acknowledged) => {
                                 let Some((transfer_id, BinaryRecordType::Ack, _)) = parsed else { break; };
+                                if let Some(key) = clipboard_offers.key_for_transfer(&transfer_id) {
+                                    if notification_owner != Some(key.owner)
+                                        || clipboard_offers.acknowledge(&key, &transfer_id).is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(pending) = rdp_transfers.remove(&transfer_id) {
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
                                         break;
@@ -1093,6 +1131,28 @@ async fn websocket_session(
                             }
                             Ok(TransferProgress::Cancelled) => {
                                 let Some((transfer_id, BinaryRecordType::Cancel, _)) = parsed else { break; };
+                                if pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
+                                    let pending = pending_clipboard_paste.take().expect("matched pending paste");
+                                    if !send_wire_reply(
+                                        &mut socket,
+                                        &pending.request_id,
+                                        &state.gateway_epoch,
+                                        pending.key.owner.lease_generation,
+                                        None,
+                                        Some(wire_error(WireErrorCode::InvalidRequest, "clipboard paste was cancelled")),
+                                    ).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if let Some(key) = clipboard_offers.key_for_transfer(&transfer_id) {
+                                    if notification_owner != Some(key.owner)
+                                        || clipboard_offers.accepted_cancel(&key, &transfer_id).is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(pending) = secret_uploads.remove(&transfer_id) {
                                     if !send_wire_reply(
                                         &mut socket,
@@ -1169,7 +1229,11 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
-                    &mut secret_uploads,
+                    TerminalTickUploadState {
+                        secret_uploads: &mut secret_uploads,
+                        clipboard_paste: &mut pending_clipboard_paste,
+                        clipboard_offers: &mut clipboard_offers,
+                    },
                 ).await {
                     break;
                 }
@@ -1183,10 +1247,16 @@ async fn websocket_session(
                 ).await {
                     break;
                 }
+                if !service_clipboard_tick(
+                    &mut socket, &state, transfer_socket, notification_owner, &mut clipboard_offers,
+                ).await {
+                    break;
+                }
             }
             _ = tokio::task::yield_now(), if stream_chunk_fastlane_allowed(
                 terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
-                    || rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0),
+                    || rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    || clipboard_offers.has_pending_chunks(),
                 chunk_fastlane_burst,
             ) => {
                 chunk_fastlane_burst += 1;
@@ -1198,7 +1268,11 @@ async fn websocket_session(
                     notification_owner,
                     &mut terminal_transfers,
                     &mut terminal_send_order,
-                    &mut secret_uploads,
+                    TerminalTickUploadState {
+                        secret_uploads: &mut secret_uploads,
+                        clipboard_paste: &mut pending_clipboard_paste,
+                        clipboard_offers: &mut clipboard_offers,
+                    },
                 ).await {
                     break;
                 }
@@ -1212,6 +1286,11 @@ async fn websocket_session(
                 ).await {
                     break;
                 }
+                if !service_clipboard_tick(
+                    &mut socket, &state, transfer_socket, notification_owner, &mut clipboard_offers,
+                ).await {
+                    break;
+                }
             }
             notification = async {
                 match notifications.as_mut() {
@@ -1219,16 +1298,65 @@ async fn websocket_session(
                     None => std::future::pending().await,
                 }
             } => {
-                let Some(notification) = notification else { break; };
+                let Some(mut notification) = notification else { break; };
                 let Some(notification_owner) = notification_owner else { break; };
-                let wire_notification = match (&notification.delivery, notification.control_state) {
+                if let Some(delivery) = notification.delivery.as_ref() {
+                    match delivery.notification() {
+                        cm_core::application::AppNotification::SessionChanged {
+                            session_id,
+                            session_generation,
+                            status: cm_core::application::ApplicationSessionStatus::Disconnected
+                                | cm_core::application::ApplicationSessionStatus::Exited(_)
+                                | cm_core::application::ApplicationSessionStatus::Failed(_),
+                        }
+                        | cm_core::application::AppNotification::SessionFailed {
+                            session_id,
+                            session_generation,
+                            ..
+                        } => {
+                            let _ = clipboard_offers.clear_session(*session_id, *session_generation);
+                            if let crate::application_bridge::NotificationIdentity::Session {
+                                session_id: wire_session_id,
+                            } = &notification.identity
+                            {
+                                let retired = state
+                                    .transfers
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .update_session_generation(
+                                        transfer_socket,
+                                        wire_session_id,
+                                        None,
+                                        monotonic_ms(),
+                                    );
+                                if retired.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let is_clipboard_offer = notification.delivery.as_ref().is_some_and(|delivery|
+                    matches!(delivery.notification(), cm_core::application::AppNotification::RemoteClipboardOfferedText { .. })
+                );
+                let wire_notification = if is_clipboard_offer {
+                    let Some(delivery) = notification.delivery.take() else { break; };
+                    match queue_clipboard_offer(
+                        &mut socket, &state, transfer_socket, notification_owner,
+                        delivery, &mut clipboard_offers,
+                    ).await {
+                        Some(value) => Some(value),
+                        None => break,
+                    }
+                } else { match (&notification.delivery, notification.control_state) {
                     (Some(delivery), None) => crate::wire_mapping::map_notification(
                         delivery,
                         &notification.identity,
                     ),
                     (None, Some(control)) => Some(cm_web_protocol::NotificationDto::ControlChanged { control }),
                     _ => None,
-                };
+                }};
                 let Some(wire_notification) = wire_notification else {
                     break;
                 };
@@ -1332,6 +1460,8 @@ async fn handle_command_text(
     rdp_transfers: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
     rdp_send_order: &mut VecDeque<CanonicalUuid>,
     secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    pending_clipboard_paste: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     input: &[u8],
 ) -> bool {
     if input.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
@@ -1502,6 +1632,103 @@ async fn handle_command_text(
         }
         resolved_session = Some(resolved);
     }
+    if let cm_web_protocol::CommandDto::ClipboardPasteText {
+        transfer_id: supplied,
+    } = &envelope.command
+    {
+        let Some(session) = resolved_session else {
+            return false;
+        };
+        if pending_clipboard_paste.is_some() {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::RateLimited,
+                    "a clipboard paste is already pending",
+                )),
+            )
+            .await;
+        }
+        let Some(wire_session_id) = envelope.session_id.0.clone() else {
+            return false;
+        };
+        let owner = SessionOwner {
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation,
+        };
+        let key = crate::clipboard_transfer::ClipboardSessionKey {
+            owner,
+            wire_session_id,
+            core_session_id: session.core_id,
+            generation: session.generation,
+        };
+        let pending = crate::clipboard_transfer::PendingClipboardPaste::new(
+            &envelope,
+            key,
+            state.gateway_epoch.clone(),
+            lease_generation,
+            supplied.clone(),
+            Instant::now(),
+        );
+        let Some(pending) = pending else {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::InvalidRequest,
+                    "invalid clipboard paste opening",
+                )),
+            )
+            .await;
+        };
+        let permit = pending.permit();
+        if state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_permit(transfer_socket, permit, monotonic_ms())
+            .is_err()
+        {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::ResourceLimit,
+                    "clipboard transfer unavailable",
+                )),
+            )
+            .await;
+        }
+        let ready = cm_web_protocol::NotificationEnvelope {
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation: cm_web_protocol::DecimalU64(lease_generation),
+            notification: pending.ready_notification(),
+        };
+        let Some(text) = encode_json_bounded(&ready, cm_web_protocol::MAX_CONTROL_JSON_BYTES)
+        else {
+            return false;
+        };
+        if send_ws_message(socket, Message::Text(text.into()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        *pending_clipboard_paste = Some(pending);
+        return true;
+    }
+
     if let cm_web_protocol::CommandDto::ResyncRdpFrame {
         frame_epoch,
         frame_sequence,
@@ -1728,6 +1955,21 @@ async fn handle_command_text(
     };
     let original_request_id = mapped.envelope.request_id.clone();
     let unknown_outcome_lookup = mapped.query_outcome_not_retained;
+    let closing_session = match &mapped.envelope.command {
+        cm_web_protocol::CommandDto::CloseSession {} => {
+            let wire_id = mapped.envelope.session_id.0.clone();
+            let generation = mapped
+                .envelope
+                .session_generation
+                .0
+                .map(|generation| generation.0);
+            wire_id
+                .zip(generation)
+                .zip(resolved_session.map(|session| session.core_id))
+                .map(|((wire_id, generation), core_id)| (wire_id, generation, core_id))
+        }
+        _ => None,
+    };
     if mapped.socket_instance != authority.socket_instance
         || mapped.auth_session_id != authority.auth_session_id.as_uuid()
     {
@@ -1908,6 +2150,19 @@ async fn handle_command_text(
             return sent;
         }
     };
+    if matches!(&result, cm_core::application::AppResult::SessionClosed)
+        && let Some((wire_session_id, generation, core_session_id)) = closing_session
+    {
+        let _ = clipboard_offers.clear_session(core_session_id, generation);
+        let retired = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update_session_generation(transfer_socket, &wire_session_id, None, monotonic_ms());
+        if retired.is_err() {
+            return false;
+        }
+    }
     let transfer_id = match crate::runtime::wire_uuid_from_random() {
         Ok(value) => value,
         Err(_) => return false,
@@ -2582,6 +2837,180 @@ async fn handle_secret_upload_data(
     send_mutation_submission(socket, state, authority, request_id, submission).await
 }
 
+async fn handle_clipboard_paste_data(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending_slot: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    transfer_id: CanonicalUuid,
+) -> bool {
+    let Some(pending) = pending_slot.take() else {
+        return false;
+    };
+    let request_id = pending.request_id.clone();
+    let current_lease = authority.current_context().0;
+    if pending.transfer_id != transfer_id
+        || pending.is_expired(Instant::now())
+        || current_lease != pending.key.owner.lease_generation
+        || pending.gateway_epoch != state.gateway_epoch
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::LeaseRevoked,
+                "clipboard paste authority expired",
+            )),
+        )
+        .await;
+    }
+    let session_binding = cm_web_protocol::TransferSessionBinding {
+        session_id: pending.key.wire_session_id.clone(),
+        generation: pending.key.generation,
+    };
+    let (ack, ack_bytes) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ack = match transfers.prepare_ack(transfer_socket, transfer_id.clone(), monotonic_ms())
+        {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&ack));
+        (ack, bytes)
+    };
+    if send_ws_message(socket, Message::Binary(ack_bytes))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let completed = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transfers.outbound_record_sent(ack, monotonic_ms()).is_err() {
+            return false;
+        }
+        match transfers.acknowledge_received(transfer_socket, transfer_id.clone(), monotonic_ms()) {
+            Ok(value) => value,
+            Err(_) => return false,
+        }
+    };
+    let validated = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match transfers.validate_completed(completed, Some(&session_binding)) {
+            Ok(value) => value,
+            Err(_) => return false,
+        }
+    };
+    if validated.transfer_id() != &transfer_id
+        || validated.request_id() != Some(&request_id)
+        || validated.kind() != TransferKindDto::ClipboardText
+        || validated.consumer() != TransferConsumer::ClipboardPaste
+    {
+        return false;
+    }
+    let payload = match validated.into_clipboard_text() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let (text, retention) = payload.into_parts();
+    if text.len() > crate::clipboard_transfer::MAX_CLIPBOARD_TEXT_BYTES || text.contains('\0') {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::InvalidRequest,
+                "clipboard text is invalid",
+            )),
+        )
+        .await;
+    }
+    let (lease_generation, _control_state) = authority.current_context();
+    if !retention.is_authority_valid() || lease_generation != pending.key.owner.lease_generation {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::LeaseRevoked,
+                "clipboard paste authority changed",
+            )),
+        )
+        .await;
+    }
+    let owner = pending.key.owner;
+    let check = SessionDispatchCheck {
+        wire_session_id: pending.key.wire_session_id.clone(),
+        generation: pending.key.generation,
+        owner,
+        core_session_id: pending.key.core_session_id,
+        require_input: true,
+        challenge: None,
+    };
+    let guard = external_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: authority.lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: Some(check),
+    });
+    let key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        lease_generation,
+        request_id.0,
+    );
+    let command = AppCommand::ClipboardPasteText {
+        session_id: pending.key.core_session_id,
+        session_generation: pending.key.generation,
+        text,
+    };
+    let admitted = state.bridge.try_admit_guarded(key, command, guard);
+    drop(retention);
+    match admitted {
+        Ok(submission) => {
+            send_mutation_submission(socket, state, authority, request_id, submission).await
+        }
+        Err(error) => {
+            send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    admission_error_code(error),
+                    "clipboard paste could not be admitted",
+                )),
+            )
+            .await
+        }
+    }
+}
+
 fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
     matches!(
         command,
@@ -2850,6 +3279,12 @@ async fn send_workspace_transfer(
     matches!(acknowledged, Ok(true))
 }
 
+struct TerminalTickUploadState<'a> {
+    secret_uploads: &'a mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    clipboard_paste: &'a mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    clipboard_offers: &'a mut crate::clipboard_transfer::ClipboardOffers,
+}
+
 async fn service_terminal_tick(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -2857,8 +3292,32 @@ async fn service_terminal_tick(
     owner: Option<SessionOwner>,
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
-    secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    upload_state: TerminalTickUploadState<'_>,
 ) -> bool {
+    let TerminalTickUploadState {
+        secret_uploads,
+        clipboard_paste,
+        clipboard_offers,
+    } = upload_state;
+    if clipboard_paste
+        .as_ref()
+        .is_some_and(|paste| paste.is_expired(Instant::now()))
+        && let Some(paste) = clipboard_paste.take()
+        && !send_wire_reply(
+            socket,
+            &paste.request_id,
+            &state.gateway_epoch,
+            paste.key.owner.lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::ResourceLimit,
+                "clipboard paste expired",
+            )),
+        )
+        .await
+    {
+        return false;
+    }
     let expired_secret_ids: Vec<_> = secret_uploads
         .iter()
         .filter_map(|(id, upload)| upload.is_expired(Instant::now()).then_some(id.clone()))
@@ -2885,11 +3344,27 @@ async fn service_terminal_tick(
         close_transfer_socket(state, transfer_socket);
         return false;
     }
-    let Ok(recoveries) =
-        expire_socket_transfers(state, transfer_socket, owner, pending, send_order)
-    else {
+    let now_ms = monotonic_ms();
+    let Ok(recoveries) = expire_socket_transfers_at(
+        state,
+        transfer_socket,
+        owner,
+        pending,
+        send_order,
+        clipboard_offers,
+        now_ms,
+    ) else {
         return false;
     };
+    // Clipboard source receipts and WIRE permits share the same monotonic
+    // creation timestamp and TTL. Expire the registry first above so its
+    // exact permit is settled before releasing the matching source receipt.
+    if clipboard_offers.expire(now_ms).iter().any(Option::is_some) {
+        // Every armed source offer has an exact matching WIRE permit and
+        // expires in the same pass. A source-only expiry means that invariant
+        // was broken, so tear down this socket instead of losing its ACK map.
+        return false;
+    }
     for (expired_owner, recovery) in recoveries {
         if owner != Some(expired_owner) {
             return false;
@@ -2987,6 +3462,186 @@ async fn service_terminal_tick(
         }
     }
     true
+}
+
+async fn service_clipboard_tick(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: Option<SessionOwner>,
+    offers: &mut crate::clipboard_transfer::ClipboardOffers,
+) -> bool {
+    let Some((key, transfer_id, expires_at_ms)) = offers.next_transfer() else {
+        return true;
+    };
+    if owner != Some(key.owner) {
+        return false;
+    }
+    let (record, bytes, _credit) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = match transfers.prepare_outbound_record(
+            transfer_socket,
+            transfer_id.clone(),
+            monotonic_ms(),
+        ) {
+            Ok(record) => record,
+            Err(_) => return false,
+        };
+        let source = transfers.outbound_record_bytes(&record);
+        let mut reservation = match state.stream_staging_budget.try_reserve(source.len()) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = transfers.outbound_record_failed(record, monotonic_ms());
+                return false;
+            }
+        };
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(source.len()).is_err() {
+            let _ = transfers.outbound_record_failed(record, monotonic_ms());
+            return false;
+        }
+        owned.extend_from_slice(source);
+        if reservation.reconcile(owned.capacity()).is_err() {
+            let _ = transfers.outbound_record_failed(record, monotonic_ms());
+            return false;
+        }
+        (record, Bytes::from(owned), reservation.commit())
+    };
+    let expires_at =
+        Instant::now() + Duration::from_millis(expires_at_ms.saturating_sub(monotonic_ms()));
+    if send_ws_message_before(socket, Message::Binary(bytes), expires_at)
+        .await
+        .is_err()
+    {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, monotonic_ms())
+        .is_err()
+    {
+        return false;
+    }
+    offers.record_chunk_sent(&transfer_id).is_ok()
+}
+
+async fn queue_clipboard_offer(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    owner: SessionOwner,
+    delivery: cm_core::application::NotificationDelivery,
+    offers: &mut crate::clipboard_transfer::ClipboardOffers,
+) -> Option<cm_web_protocol::NotificationDto> {
+    let (core_session_id, generation, revision) = match delivery.notification() {
+        cm_core::application::AppNotification::RemoteClipboardOfferedText {
+            session_id,
+            session_generation,
+            revision,
+            ..
+        } => (*session_id, *session_generation, *revision),
+        _ => return None,
+    };
+    let binding = {
+        let sessions = state.bridge.session_registry();
+        let sessions = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions
+            .owner_for_core(core_session_id, generation)
+            .zip(sessions.wire_for_core(core_session_id, generation))
+    }?;
+    if binding.0 != owner {
+        return None;
+    }
+    let key = crate::clipboard_transfer::ClipboardSessionKey {
+        owner,
+        wire_session_id: binding.1.clone(),
+        core_session_id,
+        generation,
+    };
+    let transfer_id = crate::runtime::wire_uuid_from_random().ok()?;
+    let replaced = offers
+        .offer(key.clone(), transfer_id.clone(), delivery)
+        .ok()?;
+    if let Some(old) = replaced.filter(|old| offers.needs_cancel(old)) {
+        let (record, bytes) = {
+            let mut transfers = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let record = transfers
+                .prepare_cancel(
+                    transfer_socket,
+                    old.clone(),
+                    TransferDirection::GatewayToBrowser,
+                )
+                .ok()?;
+            let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&record));
+            (record, bytes)
+        };
+        if send_ws_message(socket, Message::Binary(bytes))
+            .await
+            .is_err()
+            || state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .outbound_record_sent(record, monotonic_ms())
+                .is_err()
+        {
+            return None;
+        }
+    }
+    let payload = offers.payload(&key, &transfer_id).ok()?;
+    let chunks = payload
+        .as_bytes()
+        .len()
+        .div_ceil(TransferKindDto::ClipboardText.max_chunk_bytes())
+        .max(1);
+    let permit = TransferPermit {
+        transfer_id: transfer_id.clone(),
+        kind: TransferKindDto::ClipboardText,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer: TransferConsumer::RemoteClipboardOffer,
+        request_id: None,
+        lease_generation: owner.lease_generation,
+        session: Some(TransferSessionBinding {
+            session_id: key.wire_session_id.clone(),
+            generation,
+        }),
+    };
+    // Start both absolute deadlines from the exact sample used to register the
+    // permit. This follows any awaited replacement CANCEL write above.
+    let now_ms = monotonic_ms();
+    offers
+        .arm_permit_deadline(&key, &transfer_id, now_ms)
+        .ok()?;
+    state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue_outbound_owned(transfer_socket, permit, payload, now_ms)
+        .ok()?;
+    offers.mark_queued(&key, &transfer_id, chunks).ok()?;
+    Some(
+        cm_web_protocol::NotificationDto::RemoteClipboardOfferedText {
+            session_id: key.wire_session_id,
+            session_generation: cm_web_protocol::DecimalU64(generation),
+            revision: cm_web_protocol::DecimalU64(revision),
+            transfer_id,
+        },
+    )
 }
 
 async fn service_rdp_tick(
@@ -3360,35 +4015,13 @@ fn copy_rdp_record_for_send(
     Ok((Bytes::from(owned), reservation.commit()))
 }
 
-fn expire_socket_transfers(
-    state: &HttpState,
-    transfer_socket: cm_web_protocol::TransferSocketId,
-    socket_owner: Option<SessionOwner>,
-    pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
-    send_order: &mut VecDeque<CanonicalUuid>,
-) -> Result<
-    Vec<(
-        SessionOwner,
-        crate::streaming::terminal::TerminalRecoveryAction,
-    )>,
-    (),
-> {
-    expire_socket_transfers_at(
-        state,
-        transfer_socket,
-        socket_owner,
-        pending,
-        send_order,
-        monotonic_ms(),
-    )
-}
-
 fn expire_socket_transfers_at(
     state: &HttpState,
     transfer_socket: cm_web_protocol::TransferSocketId,
     socket_owner: Option<SessionOwner>,
     pending: &mut HashMap<CanonicalUuid, PendingTerminalTransfer>,
     send_order: &mut VecDeque<CanonicalUuid>,
+    clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     now_ms: u64,
 ) -> Result<
     Vec<(
@@ -3405,9 +4038,15 @@ fn expire_socket_transfers_at(
         .map_err(|_| ())?;
     let mut recoveries = Vec::new();
     if expired.iter().any(|event| {
-        event.kind != TransferKindDto::TerminalSnapshot
-            || event.consumer != TransferConsumer::TerminalSurface
-            || event.request_id.is_some()
+        !((event.kind == TransferKindDto::TerminalSnapshot
+            && event.consumer == TransferConsumer::TerminalSurface
+            && event.request_id.is_none())
+            || (event.kind == TransferKindDto::ClipboardText
+                && event.consumer == TransferConsumer::ClipboardPaste
+                && event.request_id.is_some())
+            || (event.kind == TransferKindDto::ClipboardText
+                && event.consumer == TransferConsumer::RemoteClipboardOffer
+                && event.request_id.is_none()))
     }) {
         // WIRE1 has already returned a workspace transfer handle before its
         // binary payload is sent. It has no frozen follow-up failure DTO, so
@@ -3415,20 +4054,27 @@ fn expire_socket_transfers_at(
         // socket-owned permits; never consume another socket's expiry.
         return Err(());
     }
-    if expired.iter().any(|event| {
-        pending.get(&event.transfer_id).is_none_or(|transfer| {
-            let key = &transfer.key;
-            let exact_owner = SessionOwner {
-                auth_session_id: key.auth_session_id,
-                socket_instance: key.socket_instance,
-                lease_generation: key.lease_generation,
-            };
-            socket_owner != Some(exact_owner)
+    if expired
+        .iter()
+        .filter(|event| event.kind == TransferKindDto::TerminalSnapshot)
+        .any(|event| {
+            pending.get(&event.transfer_id).is_none_or(|transfer| {
+                let key = &transfer.key;
+                let exact_owner = SessionOwner {
+                    auth_session_id: key.auth_session_id,
+                    socket_instance: key.socket_instance,
+                    lease_generation: key.lease_generation,
+                };
+                socket_owner != Some(exact_owner)
+            })
         })
-    }) {
+    {
         return Err(());
     }
-    for event in expired.iter() {
+    for event in expired
+        .iter()
+        .filter(|event| event.kind == TransferKindDto::TerminalSnapshot)
+    {
         let Some(transfer) = pending.get(&event.transfer_id) else {
             return Err(());
         };
@@ -3454,6 +4100,21 @@ fn expire_socket_transfers_at(
         if let Some(recovery) = recovery {
             recoveries.push((owner, recovery));
         }
+    }
+    for event in expired.iter().filter(|event| {
+        event.kind == TransferKindDto::ClipboardText
+            && event.consumer == TransferConsumer::RemoteClipboardOffer
+            && event.request_id.is_none()
+    }) {
+        let key = clipboard_offers
+            .key_for_transfer(&event.transfer_id)
+            .ok_or(())?;
+        if socket_owner != Some(key.owner) {
+            return Err(());
+        }
+        clipboard_offers
+            .expire_exact(&key, &event.transfer_id, now_ms)
+            .map_err(|_| ())?;
     }
     Ok(recoveries)
 }
@@ -4888,6 +5549,7 @@ mod authority_tests {
             rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
                 cm_core::StreamStagingBudget::native_gateway(),
             ))),
+            stream_staging_budget: cm_core::StreamStagingBudget::native_gateway(),
             bridge_epoch: 508,
             requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,
@@ -4895,12 +5557,15 @@ mod authority_tests {
             shutdown,
         };
         let mut send_order = VecDeque::from([first_id.clone()]);
+        let mut clipboard_offers =
+            crate::clipboard_transfer::ClipboardOffers::new(state.stream_staging_budget.clone());
         let recoveries = expire_socket_transfers_at(
             &state,
             first_socket,
             Some(first_owner),
             &mut pending,
             &mut send_order,
+            &mut clipboard_offers,
             30_000,
         )
         .unwrap();
@@ -4954,6 +5619,7 @@ mod authority_tests {
             rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
                 cm_core::StreamStagingBudget::native_gateway(),
             ))),
+            stream_staging_budget: cm_core::StreamStagingBudget::native_gateway(),
             bridge_epoch: 11,
             requests: Arc::new(Semaphore::new(MAX_ACTIVE_HTTP_REQUESTS)),
             connection_permit: None,

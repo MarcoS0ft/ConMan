@@ -804,7 +804,9 @@ pub(crate) fn map_result(
             return Err(unavailable(Capability::ControlTransfer));
         }
         A::Search(_) => return Err(unavailable(Capability::Search)),
-        A::ClipboardAccepted { .. } => return Err(unavailable(Capability::TextClipboard)),
+        A::ClipboardAccepted { sequence } => MappedResult::Inline(ResultDto::ClipboardAccepted {
+            sequence: DecimalU64(sequence),
+        }),
         A::ChallengeResponded => MappedResult::Inline(ResultDto::ChallengeResponded {}),
     })
 }
@@ -2049,6 +2051,12 @@ mod tests {
                 AppResult::SessionInputAccepted { sequence: 5 },
                 ResultDto::SessionInputAccepted {
                     sequence: DecimalU64(5),
+                },
+            ),
+            (
+                AppResult::ClipboardAccepted { sequence: 6 },
+                ResultDto::ClipboardAccepted {
+                    sequence: DecimalU64(6),
                 },
             ),
             (

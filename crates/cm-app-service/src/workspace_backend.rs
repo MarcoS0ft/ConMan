@@ -57,6 +57,8 @@ struct WorkspaceCommandBackend {
     actor: SessionActor,
     sessions: [Option<SessionKey>; cm_session::MAX_SESSION_ACTOR_SLOTS],
     rdp_session: Option<SessionKey>,
+    rdp_clipboard_authority: Option<SessionKey>,
+    rdp_clipboard_revision: Option<(SessionKey, u64)>,
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
     outcomes: VecDeque<RetainedOutcome>,
@@ -135,6 +137,8 @@ impl WorkspaceCommandBackend {
             ),
             sessions: [None; cm_session::MAX_SESSION_ACTOR_SLOTS],
             rdp_session: None,
+            rdp_clipboard_authority: None,
+            rdp_clipboard_revision: None,
             dependencies,
             preferences,
             revision: WorkspaceRevision(0),
@@ -679,7 +683,17 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                 Err(unavailable(Capability::ControlTransfer))
             }
             AppCommand::SearchTerminal { .. } => Err(unavailable(Capability::Search)),
-            AppCommand::ClipboardPasteText { .. } => Err(unavailable(Capability::TextClipboard)),
+            AppCommand::ClipboardPasteText {
+                session_id,
+                session_generation,
+                text,
+            } => self.paste_clipboard_text(
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                text,
+            ),
             command @ AppCommand::RespondChallenge { .. } => self
                 .actor
                 .respond_challenge(command)
@@ -690,7 +704,35 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
 
     fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
         let event = self.actor.try_poll_event()?;
-        Some(map_session_actor_event(event))
+        if let SessionActorEvent::Status { key, status } = &event
+            && self.rdp_session == Some(*key)
+        {
+            if status == &SessionStatus::Connected {
+                self.activate_rdp_clipboard(*key);
+            } else {
+                self.deactivate_rdp_clipboard(*key);
+            }
+        }
+        match event {
+            SessionActorEvent::RdpClipboard { key, event } => match event {
+                cm_core::RdpClipboardEvent::RemoteContent {
+                    revision,
+                    content: cm_core::RemoteClipboardContent::Text(text),
+                } if self.rdp_session == Some(key)
+                    && self.rdp_clipboard_authority == Some(key)
+                    && self.sessions.contains(&Some(key)) =>
+                {
+                    Some(NativeBackendEvent::RemoteClipboardText {
+                        session_id: key.id,
+                        session_generation: key.generation,
+                        revision: revision.0,
+                        text,
+                    })
+                }
+                _ => None,
+            },
+            event => Some(map_session_actor_event(event)),
+        }
     }
 
     fn try_recv_retired_session(&mut self) -> Option<crate::NativeSessionAllocation> {
@@ -700,6 +742,8 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         }
         if self.rdp_session == Some(key) {
             self.rdp_session = None;
+            self.rdp_clipboard_authority = None;
+            self.rdp_clipboard_revision = None;
         }
         Some(NativeSessionAllocation {
             session_id: key.id,
@@ -716,8 +760,12 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             generation: overflow.generation,
         };
         match overflow.action {
-            cm_core::application::OverflowAction::CancelChallenge
-            | cm_core::application::OverflowAction::CancelSession => {
+            cm_core::application::OverflowAction::CancelChallenge => {
+                let _ = self.actor.cancel(key);
+                None
+            }
+            cm_core::application::OverflowAction::CancelSession => {
+                self.deactivate_rdp_clipboard(key);
                 let _ = self.actor.cancel(key);
                 None
             }
@@ -730,6 +778,7 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                     | cm_core::AdmissionResult::Unavailable { .. }
                     | cm_core::AdmissionResult::ResourceLimit { .. }
                     | cm_core::AdmissionResult::SequenceExhausted => {
+                        self.deactivate_rdp_clipboard(key);
                         let _ = self.actor.cancel(key);
                         Some(cm_core::application::CriticalOverflow {
                             action: cm_core::application::OverflowAction::CancelSession,
@@ -742,7 +791,9 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
     }
 
     fn fail_closed_notification_overflow(&mut self) {
-        for key in self.sessions.iter().flatten().copied() {
+        let sessions = self.sessions;
+        for key in sessions.iter().flatten().copied() {
+            self.deactivate_rdp_clipboard(key);
             let _ = self.actor.cancel(key);
         }
     }
@@ -777,6 +828,9 @@ fn map_session_actor_event(event: SessionActorEvent) -> NativeBackendEvent {
                 session_id: key.id,
                 session_generation: key.generation,
             })
+        }
+        SessionActorEvent::RdpClipboard { .. } => {
+            unreachable!("clipboard events are handled with the exact session key")
         }
     }
 }
@@ -1020,7 +1074,8 @@ impl WorkspaceCommandBackend {
                 });
             }
         };
-        let status = status_to_application(session.status());
+        let session_status = session.status();
+        let status = status_to_application(session_status.clone());
         let rdp_resize_ready = session.rdp_resize_ready();
         match self.actor.commit(reservation, session) {
             Ok(()) => {
@@ -1031,6 +1086,10 @@ impl WorkspaceCommandBackend {
                     .expect("service and actor share the fixed eight-session bound");
                 *slot = Some(key);
                 self.rdp_session = Some(key);
+                self.rdp_clipboard_revision = Some((key, 0));
+                if session_status == SessionStatus::Connected {
+                    self.activate_rdp_clipboard(key);
+                }
                 Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: key.id,
                     generation: key.generation,
@@ -1094,8 +1153,42 @@ impl WorkspaceCommandBackend {
     }
 
     fn close_session(&mut self, key: SessionKey) -> Result<AppResult, AppError> {
+        self.deactivate_rdp_clipboard(key);
         self.actor.cancel(key).map_err(map_actor_error)?;
         Ok(AppResult::SessionClosed)
+    }
+
+    fn try_set_rdp_clipboard_active(&mut self, key: SessionKey, active: bool) -> bool {
+        if self.rdp_session != Some(key) || !self.sessions.contains(&Some(key)) {
+            return false;
+        }
+        matches!(
+            self.actor.try_admit(
+                key,
+                SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
+                    cm_core::RdpClipboardCommand::SetActive(active),
+                )),
+            ),
+            cm_core::AdmissionResult::Accepted { .. }
+        )
+    }
+
+    fn activate_rdp_clipboard(&mut self, key: SessionKey) {
+        if self
+            .rdp_clipboard_revision
+            .is_none_or(|(revision_key, _)| revision_key != key)
+        {
+            self.rdp_clipboard_revision = Some((key, 0));
+        }
+        self.rdp_clipboard_authority = self.try_set_rdp_clipboard_active(key, true).then_some(key);
+    }
+
+    fn deactivate_rdp_clipboard(&mut self, key: SessionKey) {
+        if self.rdp_clipboard_authority == Some(key) {
+            let _ = self.try_set_rdp_clipboard_active(key, false);
+            self.rdp_clipboard_authority = None;
+            self.rdp_clipboard_revision = None;
+        }
     }
 
     fn admit_session(
@@ -1186,6 +1279,53 @@ impl WorkspaceCommandBackend {
         }
     }
 
+    fn paste_clipboard_text(
+        &mut self,
+        key: SessionKey,
+        text: String,
+    ) -> Result<AppResult, AppError> {
+        if !self.sessions.contains(&Some(key)) {
+            return Err(AppError::StaleSession);
+        }
+        if self.rdp_session != Some(key) || self.rdp_clipboard_authority != Some(key) {
+            return Err(AppError::Validation {
+                field: AppField::Input,
+            });
+        }
+        if text.len() > 1024 * 1024 {
+            return Err(AppError::ResourceLimit);
+        }
+        if text.as_bytes().contains(&0) {
+            return Err(AppError::Validation {
+                field: AppField::Input,
+            });
+        }
+
+        let Some((revision_key, previous_revision)) = self.rdp_clipboard_revision else {
+            return Err(AppError::StaleSession);
+        };
+        if revision_key != key {
+            return Err(AppError::StaleSession);
+        }
+        let revision = previous_revision
+            .checked_add(1)
+            .filter(|revision| *revision > 0)
+            .ok_or(AppError::ResourceLimit)?;
+        // Revisions are consumed for every valid publication attempt, even if
+        // the session actor declines admission. A retry always has a new id.
+        self.rdp_clipboard_revision = Some((key, revision));
+
+        self.admit_session(
+            key,
+            SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
+                cm_core::RdpClipboardCommand::PublishLocal {
+                    revision: cm_core::LocalClipboardRevision(revision),
+                    snapshot: cm_core::ClipboardSnapshot::Text(text),
+                },
+            )),
+        )
+    }
+
     fn set_viewport(&mut self, key: SessionKey, offset: u32) -> Result<AppResult, AppError> {
         match self.actor.try_admit(
             key,
@@ -1262,7 +1402,12 @@ impl WorkspaceCommandBackend {
     fn bootstrap(&self) -> Result<cm_core::application::BootstrapDto, AppError> {
         let secret_mutations_available =
             self.secret_access.secret_mutation_capability() == SecretMutationCapability::Available;
-        let mut capabilities = vec![Capability::Ssh, Capability::Rdp, Capability::RdpResize];
+        let mut capabilities = vec![
+            Capability::Ssh,
+            Capability::Rdp,
+            Capability::RdpResize,
+            Capability::TextClipboard,
+        ];
         if secret_mutations_available {
             capabilities.push(Capability::SecretStore);
             capabilities.push(Capability::SavedCredentials);
@@ -1293,7 +1438,7 @@ impl WorkspaceCommandBackend {
                     cm_session::MAX_TERMINAL_HISTORY_BYTES_PER_PANE as u64
                 },
                 max_import_bytes: 0,
-                max_clipboard_bytes: 0,
+                max_clipboard_bytes: 1_048_576,
                 max_secret_bytes: if secret_mutations_available {
                     secret_mutations::MAX_SECRET_BYTES as u32
                 } else {
@@ -2349,7 +2494,21 @@ mod tests {
         fail_ssh: bool,
         rdp_resize_ready: Arc<AtomicBool>,
         rdp_admitted: Arc<AtomicU64>,
+        rdp_connected: Arc<AtomicBool>,
+        rdp_clipboard_available: Arc<AtomicBool>,
+        clipboard_admissions: Arc<AtomicUsize>,
+        clipboard_revision: Arc<AtomicU64>,
+        clipboard_text_checksum: Arc<AtomicU64>,
+        clipboard_active: Arc<AtomicBool>,
+        clipboard_activations: Arc<AtomicUsize>,
+        clipboard_deactivations: Arc<AtomicUsize>,
         staging: cm_core::StreamStagingBudget,
+    }
+
+    fn test_clipboard_checksum(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        })
     }
 
     struct TestSession {
@@ -2358,6 +2517,14 @@ mod tests {
         admitted: Arc<AtomicU64>,
         is_rdp: bool,
         rdp_resize_ready: Arc<AtomicBool>,
+        rdp_connected: Arc<AtomicBool>,
+        rdp_clipboard_available: Arc<AtomicBool>,
+        clipboard_admissions: Arc<AtomicUsize>,
+        clipboard_revision: Arc<AtomicU64>,
+        clipboard_text_checksum: Arc<AtomicU64>,
+        clipboard_active: Arc<AtomicBool>,
+        clipboard_activations: Arc<AtomicUsize>,
+        clipboard_deactivations: Arc<AtomicUsize>,
     }
 
     impl cm_core::Session for TestSession {
@@ -2366,7 +2533,11 @@ mod tests {
         }
 
         fn status(&self) -> cm_core::SessionStatus {
-            cm_core::SessionStatus::Connecting
+            if self.is_rdp && self.rdp_connected.load(Ordering::SeqCst) {
+                cm_core::SessionStatus::Connected
+            } else {
+                cm_core::SessionStatus::Connecting
+            }
         }
 
         fn rdp_resize_ready(&self) -> bool {
@@ -2386,6 +2557,41 @@ mod tests {
         }
 
         fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            if let cm_core::SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
+                cm_core::RdpClipboardCommand::SetActive(active),
+            )) = &command
+            {
+                self.clipboard_active.store(*active, Ordering::SeqCst);
+                if *active {
+                    self.clipboard_activations.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.clipboard_deactivations.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let is_clipboard_publish = matches!(
+                &command,
+                cm_core::SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
+                    cm_core::RdpClipboardCommand::PublishLocal { .. }
+                ))
+            );
+            if let cm_core::SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
+                cm_core::RdpClipboardCommand::PublishLocal {
+                    revision,
+                    snapshot: cm_core::ClipboardSnapshot::Text(text),
+                },
+            )) = &command
+            {
+                self.clipboard_admissions.fetch_add(1, Ordering::SeqCst);
+                self.clipboard_revision.store(revision.0, Ordering::SeqCst);
+                self.clipboard_text_checksum
+                    .store(test_clipboard_checksum(text), Ordering::SeqCst);
+            }
+            if is_clipboard_publish && !self.rdp_clipboard_available.load(Ordering::SeqCst) {
+                return cm_core::AdmissionResult::Unavailable {
+                    command: cm_core::SessionCommandKind::Input,
+                    session: cm_core::SessionKind::Rdp,
+                };
+            }
             if matches!(command, cm_core::SessionCommand::ResizePixels { .. }) {
                 if !self.is_rdp {
                     return cm_core::AdmissionResult::Unsupported {
@@ -2404,6 +2610,19 @@ mod tests {
                 sequence: self.admitted.fetch_add(1, Ordering::Relaxed) + 1,
             }
         }
+    }
+
+    struct TestRdpSessionConfig {
+        rdp_resize_ready: Arc<AtomicBool>,
+        admitted: Arc<AtomicU64>,
+        rdp_connected: Arc<AtomicBool>,
+        rdp_clipboard_available: Arc<AtomicBool>,
+        clipboard_admissions: Arc<AtomicUsize>,
+        clipboard_revision: Arc<AtomicU64>,
+        clipboard_text_checksum: Arc<AtomicU64>,
+        clipboard_active: Arc<AtomicBool>,
+        clipboard_activations: Arc<AtomicUsize>,
+        clipboard_deactivations: Arc<AtomicUsize>,
     }
 
     impl TestSession {
@@ -2443,17 +2662,33 @@ mod tests {
                 admitted: Arc::new(AtomicU64::new(0)),
                 is_rdp: false,
                 rdp_resize_ready: Arc::new(AtomicBool::new(false)),
+                rdp_connected: Arc::new(AtomicBool::new(false)),
+                rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
+                clipboard_admissions: Arc::new(AtomicUsize::new(0)),
+                clipboard_revision: Arc::new(AtomicU64::new(0)),
+                clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
+                clipboard_active: Arc::new(AtomicBool::new(false)),
+                clipboard_activations: Arc::new(AtomicUsize::new(0)),
+                clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
             }
         }
 
-        fn new_rdp(rdp_resize_ready: Arc<AtomicBool>, admitted: Arc<AtomicU64>) -> Self {
+        fn new_rdp(config: TestRdpSessionConfig) -> Self {
             let (_, receiver) = cm_core::latest::latest_channel();
             Self {
                 surface: cm_core::Surface::Framebuffer(receiver),
                 cancel: cm_core::SessionCancelHandle::new(|| {}),
-                admitted,
+                admitted: config.admitted,
                 is_rdp: true,
-                rdp_resize_ready,
+                rdp_resize_ready: config.rdp_resize_ready,
+                rdp_connected: config.rdp_connected,
+                rdp_clipboard_available: config.rdp_clipboard_available,
+                clipboard_admissions: config.clipboard_admissions,
+                clipboard_revision: config.clipboard_revision,
+                clipboard_text_checksum: config.clipboard_text_checksum,
+                clipboard_active: config.clipboard_active,
+                clipboard_activations: config.clipboard_activations,
+                clipboard_deactivations: config.clipboard_deactivations,
             }
         }
     }
@@ -2517,10 +2752,18 @@ mod tests {
                 && auth.password.expose() == b"test-only-rdp-password"
                 && endpoint_id.0 == 77;
             self.rdp_parameters_valid.store(valid, Ordering::Relaxed);
-            Ok(Box::new(TestSession::new_rdp(
-                Arc::clone(&self.rdp_resize_ready),
-                Arc::clone(&self.rdp_admitted),
-            )))
+            Ok(Box::new(TestSession::new_rdp(TestRdpSessionConfig {
+                rdp_resize_ready: Arc::clone(&self.rdp_resize_ready),
+                admitted: Arc::clone(&self.rdp_admitted),
+                rdp_connected: Arc::clone(&self.rdp_connected),
+                rdp_clipboard_available: Arc::clone(&self.rdp_clipboard_available),
+                clipboard_admissions: Arc::clone(&self.clipboard_admissions),
+                clipboard_revision: Arc::clone(&self.clipboard_revision),
+                clipboard_text_checksum: Arc::clone(&self.clipboard_text_checksum),
+                clipboard_active: Arc::clone(&self.clipboard_active),
+                clipboard_activations: Arc::clone(&self.clipboard_activations),
+                clipboard_deactivations: Arc::clone(&self.clipboard_deactivations),
+            })))
         }
     }
 
@@ -2555,6 +2798,14 @@ mod tests {
                 fail_ssh: false,
                 rdp_resize_ready: Arc::new(AtomicBool::new(true)),
                 rdp_admitted: Arc::new(AtomicU64::new(0)),
+                rdp_connected: Arc::new(AtomicBool::new(false)),
+                rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
+                clipboard_admissions: Arc::new(AtomicUsize::new(0)),
+                clipboard_revision: Arc::new(AtomicU64::new(0)),
+                clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
+                clipboard_active: Arc::new(AtomicBool::new(false)),
+                clipboard_activations: Arc::new(AtomicUsize::new(0)),
+                clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
                 staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
             credentials: Arc::new(TestCredentialStore {
@@ -2575,6 +2826,14 @@ mod tests {
         password_purpose_requested: Arc<AtomicBool>,
         rdp_resize_ready: Arc<AtomicBool>,
         rdp_admitted: Arc<AtomicU64>,
+        rdp_connected: Arc<AtomicBool>,
+        rdp_clipboard_available: Arc<AtomicBool>,
+        clipboard_admissions: Arc<AtomicUsize>,
+        clipboard_revision: Arc<AtomicU64>,
+        clipboard_text_checksum: Arc<AtomicU64>,
+        clipboard_active: Arc<AtomicBool>,
+        clipboard_activations: Arc<AtomicUsize>,
+        clipboard_deactivations: Arc<AtomicUsize>,
     }
 
     fn rdp_test_backend(
@@ -2611,6 +2870,14 @@ mod tests {
         let password_purpose_requested = Arc::new(AtomicBool::new(false));
         let rdp_resize_ready = Arc::new(AtomicBool::new(rdp_resize_ready));
         let rdp_admitted = Arc::new(AtomicU64::new(0));
+        let rdp_connected = Arc::new(AtomicBool::new(false));
+        let rdp_clipboard_available = Arc::new(AtomicBool::new(true));
+        let clipboard_admissions = Arc::new(AtomicUsize::new(0));
+        let clipboard_revision = Arc::new(AtomicU64::new(0));
+        let clipboard_text_checksum = Arc::new(AtomicU64::new(0));
+        let clipboard_active = Arc::new(AtomicBool::new(false));
+        let clipboard_activations = Arc::new(AtomicUsize::new(0));
+        let clipboard_deactivations = Arc::new(AtomicUsize::new(0));
         let dependencies = WorkspaceBackendDependencies {
             session_provider: Arc::new(TestSessionProvider {
                 calls: Arc::clone(&calls),
@@ -2619,6 +2886,14 @@ mod tests {
                 fail_ssh: false,
                 rdp_resize_ready: Arc::clone(&rdp_resize_ready),
                 rdp_admitted: Arc::clone(&rdp_admitted),
+                rdp_connected: Arc::clone(&rdp_connected),
+                rdp_clipboard_available: Arc::clone(&rdp_clipboard_available),
+                clipboard_admissions: Arc::clone(&clipboard_admissions),
+                clipboard_revision: Arc::clone(&clipboard_revision),
+                clipboard_text_checksum: Arc::clone(&clipboard_text_checksum),
+                clipboard_active: Arc::clone(&clipboard_active),
+                clipboard_activations: Arc::clone(&clipboard_activations),
+                clipboard_deactivations: Arc::clone(&clipboard_deactivations),
                 staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
             }),
             credentials: Arc::new(TestCredentialStore {
@@ -2640,6 +2915,14 @@ mod tests {
             password_purpose_requested,
             rdp_resize_ready,
             rdp_admitted,
+            rdp_connected,
+            rdp_clipboard_available,
+            clipboard_admissions,
+            clipboard_revision,
+            clipboard_text_checksum,
+            clipboard_active,
+            clipboard_activations,
+            clipboard_deactivations,
         }
     }
 
@@ -3185,6 +3468,7 @@ mod tests {
                 Capability::Ssh,
                 Capability::Rdp,
                 Capability::RdpResize,
+                Capability::TextClipboard,
                 Capability::SecretStore,
                 Capability::SavedCredentials,
             ]
@@ -3193,6 +3477,7 @@ mod tests {
             bootstrap.limits.max_secret_bytes,
             secret_mutations::MAX_SECRET_BYTES as u32
         );
+        assert_eq!(bootstrap.limits.max_clipboard_bytes, 1_048_576);
         assert!(bootstrap.sessions.is_empty());
         assert_eq!(bootstrap.limits.max_sessions, 8);
         assert_eq!(bootstrap.limits.max_rdp_sessions, 1);
@@ -3244,9 +3529,15 @@ mod tests {
         };
         assert_eq!(
             bootstrap.capabilities,
-            [Capability::Ssh, Capability::Rdp, Capability::RdpResize]
+            [
+                Capability::Ssh,
+                Capability::Rdp,
+                Capability::RdpResize,
+                Capability::TextClipboard,
+            ]
         );
         assert_eq!(bootstrap.limits.max_secret_bytes, 0);
+        assert_eq!(bootstrap.limits.max_clipboard_bytes, 1_048_576);
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_dir_all(workspace);
     }
@@ -3366,6 +3657,255 @@ mod tests {
             })
         );
         assert_eq!(backend.rdp_session, None);
+        remove_config(&path);
+    }
+
+    #[test]
+    fn rdp_clipboard_paste_is_connected_owner_gated_and_consumes_attempt_revisions() {
+        let RdpTestFixture {
+            mut backend,
+            connection_id,
+            path,
+            rdp_connected,
+            rdp_clipboard_available,
+            clipboard_admissions,
+            clipboard_revision,
+            clipboard_text_checksum,
+            rdp_admitted,
+            clipboard_active,
+            clipboard_activations,
+            clipboard_deactivations,
+            ..
+        } = rdp_test_backend(
+            false,
+            Some(b"test-only-rdp-password".to_vec()),
+            Some("rdp-user"),
+            true,
+            true,
+        );
+        let AppResult::Bootstrap(bootstrap) = backend
+            .execute(request_ids(1)[0], None, AppCommand::Bootstrap)
+            .expect("bootstrap reports the service's current capabilities")
+        else {
+            panic!("expected bootstrap")
+        };
+        assert!(bootstrap.capabilities.contains(&Capability::TextClipboard));
+        assert_eq!(bootstrap.limits.max_clipboard_bytes, 1_048_576);
+        let key = SessionKey {
+            id: cm_core::SessionId(77),
+            generation: 6,
+        };
+        let opened = backend.execute(
+            request_ids(1)[0],
+            Some(crate::NativeSessionAllocation {
+                session_id: key.id,
+                generation: key.generation,
+            }),
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                size: cm_core::TerminalSize { cols: 0, rows: 0 },
+            },
+        );
+        assert!(matches!(opened, Ok(AppResult::SessionOpened(_))));
+        let paste = |key: SessionKey, text| AppCommand::ClipboardPasteText {
+            session_id: key.id,
+            session_generation: key.generation,
+            text,
+        };
+        assert_eq!(
+            backend.execute(request_ids(1)[0], None, paste(key, "connecting".to_owned())),
+            Err(AppError::Validation {
+                field: AppField::Input,
+            })
+        );
+        assert_eq!(clipboard_admissions.load(Ordering::SeqCst), 0);
+
+        rdp_connected.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            backend.try_recv_event(),
+            Some(NativeBackendEvent::Notification(
+                AppNotification::SessionChanged {
+                    session_id: cm_core::SessionId(77),
+                    session_generation: 6,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                }
+            ))
+        ));
+        assert!(clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(clipboard_activations.load(Ordering::SeqCst), 1);
+        assert_eq!(rdp_admitted.load(Ordering::SeqCst), 1);
+        let marker = "clipboard-secret-marker";
+        rdp_clipboard_available.store(false, Ordering::SeqCst);
+        let rejected_command = paste(key, marker.to_owned());
+        assert!(!format!("{rejected_command:?}").contains(marker));
+        assert_eq!(
+            backend.execute(request_ids(1)[0], None, rejected_command),
+            Err(AppError::Validation {
+                field: AppField::Input,
+            })
+        );
+        assert_eq!(clipboard_revision.load(Ordering::SeqCst), 1);
+        assert_eq!(rdp_admitted.load(Ordering::SeqCst), 1);
+
+        rdp_clipboard_available.store(true, Ordering::SeqCst);
+        let accepted = backend
+            .execute(request_ids(1)[0], None, paste(key, marker.to_owned()))
+            .expect("connected RDP clipboard command is admitted");
+        assert_eq!(accepted, AppResult::SessionInputAccepted { sequence: 2 });
+        assert!(!format!("{accepted:?}").contains(marker));
+        assert_eq!(clipboard_revision.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            clipboard_text_checksum.load(Ordering::SeqCst),
+            test_clipboard_checksum(marker)
+        );
+        assert_eq!(rdp_admitted.load(Ordering::SeqCst), 2);
+
+        let exact_text = "é".repeat(512 * 1024);
+        let exact_checksum = test_clipboard_checksum(&exact_text);
+        let exact_limit = backend
+            .execute(request_ids(1)[0], None, paste(key, exact_text))
+            .expect("UTF-8 payload at the 1 MiB byte limit is admitted");
+        assert_eq!(exact_limit, AppResult::SessionInputAccepted { sequence: 3 });
+        assert_eq!(clipboard_revision.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            clipboard_text_checksum.load(Ordering::SeqCst),
+            exact_checksum
+        );
+
+        assert_eq!(
+            backend.execute(request_ids(1)[0], None, paste(key, "nul\0text".to_owned())),
+            Err(AppError::Validation {
+                field: AppField::Input,
+            })
+        );
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(key, "x".repeat(1024 * 1024 + 1)),
+            ),
+            Err(AppError::ResourceLimit)
+        );
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(
+                    SessionKey {
+                        generation: key.generation + 1,
+                        ..key
+                    },
+                    "stale".to_owned(),
+                ),
+            ),
+            Err(AppError::StaleSession)
+        );
+        backend.rdp_clipboard_revision = Some((key, u64::MAX));
+        assert_eq!(
+            backend.execute(request_ids(1)[0], None, paste(key, "no-wrap".to_owned())),
+            Err(AppError::ResourceLimit)
+        );
+        assert_eq!(clipboard_revision.load(Ordering::SeqCst), 3);
+        assert_eq!(clipboard_admissions.load(Ordering::SeqCst), 3);
+
+        rdp_connected.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            backend.try_recv_event(),
+            Some(NativeBackendEvent::Notification(
+                AppNotification::SessionChanged {
+                    status: cm_core::application::ApplicationSessionStatus::Connecting,
+                    ..
+                }
+            ))
+        ));
+        assert!(!clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(clipboard_deactivations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                paste(key, "disconnected".to_owned())
+            ),
+            Err(AppError::Validation {
+                field: AppField::Input,
+            })
+        );
+        assert_eq!(backend.rdp_clipboard_revision, None);
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::CloseSession {
+                    session_id: key.id,
+                    session_generation: key.generation,
+                },
+            ),
+            Ok(AppResult::SessionClosed)
+        );
+        let retirement_deadline = Instant::now() + Duration::from_secs(2);
+        let mut retired = None;
+        while Instant::now() < retirement_deadline && retired.is_none() {
+            retired = backend.try_recv_retired_session();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            retired,
+            Some(crate::NativeSessionAllocation {
+                session_id: key.id,
+                generation: key.generation,
+            })
+        );
+        assert_eq!(backend.rdp_session, None);
+        assert_eq!(backend.rdp_clipboard_authority, None);
+        assert_eq!(backend.rdp_clipboard_revision, None);
+
+        rdp_connected.store(true, Ordering::SeqCst);
+        let replacement_key = SessionKey {
+            generation: key.generation + 1,
+            ..key
+        };
+        assert!(matches!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: replacement_key.id,
+                    generation: replacement_key.generation,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 0, rows: 0 },
+                },
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert!(clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(clipboard_activations.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::CloseSession {
+                    session_id: replacement_key.id,
+                    session_generation: replacement_key.generation,
+                },
+            ),
+            Ok(AppResult::SessionClosed)
+        );
+        assert!(!clipboard_active.load(Ordering::SeqCst));
+        assert_eq!(clipboard_deactivations.load(Ordering::SeqCst), 2);
+        let retirement_deadline = Instant::now() + Duration::from_secs(2);
+        let mut retired = None;
+        while Instant::now() < retirement_deadline && retired.is_none() {
+            retired = backend.try_recv_retired_session();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            retired,
+            Some(crate::NativeSessionAllocation {
+                session_id: replacement_key.id,
+                generation: replacement_key.generation,
+            })
+        );
         remove_config(&path);
     }
 
@@ -5187,7 +5727,7 @@ mod tests {
                     text: "x".to_owned(),
                 }
             ),
-            Err(unavailable(Capability::TextClipboard))
+            Err(AppError::StaleSession)
         );
 
         let cases = [
@@ -5440,6 +5980,14 @@ mod tests {
             fail_ssh: true,
             rdp_resize_ready: Arc::new(AtomicBool::new(true)),
             rdp_admitted: Arc::new(AtomicU64::new(0)),
+            rdp_connected: Arc::new(AtomicBool::new(false)),
+            rdp_clipboard_available: Arc::new(AtomicBool::new(false)),
+            clipboard_admissions: Arc::new(AtomicUsize::new(0)),
+            clipboard_revision: Arc::new(AtomicU64::new(0)),
+            clipboard_text_checksum: Arc::new(AtomicU64::new(0)),
+            clipboard_active: Arc::new(AtomicBool::new(false)),
+            clipboard_activations: Arc::new(AtomicUsize::new(0)),
+            clipboard_deactivations: Arc::new(AtomicUsize::new(0)),
             staging: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
         });
         let mut backend = backend_with_dependencies(repository, config, dependencies);

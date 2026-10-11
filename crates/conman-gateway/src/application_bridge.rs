@@ -2974,10 +2974,24 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     NotificationIdentity::None,
                 )
             }
-            // The stream and clipboard consumers own these payload routes.
-            AppNotification::TerminalSurface { .. }
-            | AppNotification::RdpFrame { .. }
-            | AppNotification::RemoteClipboardOfferedText { .. } => return,
+            // The stream owns its payload route.
+            AppNotification::TerminalSurface { .. } | AppNotification::RdpFrame { .. } => return,
+            AppNotification::RemoteClipboardOfferedText {
+                session_id,
+                session_generation,
+                ..
+            } => {
+                let sessions = lock(&self.sessions);
+                match (
+                    sessions.owner_for_core(*session_id, *session_generation),
+                    sessions.wire_for_core(*session_id, *session_generation),
+                ) {
+                    (Some(owner), Some(session_id)) => {
+                        (Some(owner), NotificationIdentity::Session { session_id })
+                    }
+                    _ => return,
+                }
+            }
         };
 
         if let Some((session_id, generation)) = session_to_invalidate {
@@ -3111,10 +3125,14 @@ fn notification_session_key(notification: &AppNotification) -> Option<(SessionId
             session_generation,
             ..
         } => Some((*session_id, *session_generation)),
+        AppNotification::RemoteClipboardOfferedText {
+            session_id,
+            session_generation,
+            ..
+        } => Some((*session_id, *session_generation)),
         AppNotification::ApplicationFailure { .. }
         | AppNotification::ControlChanged { .. }
-        | AppNotification::TerminalSurface { .. }
-        | AppNotification::RemoteClipboardOfferedText { .. } => None,
+        | AppNotification::TerminalSurface { .. } => None,
     }
 }
 
@@ -4974,7 +4992,7 @@ mod tests {
                 session_id: SessionId(7),
                 session_generation: 3,
                 revision: 1,
-                text: "bounded clipboard notification".to_owned(),
+                text: std::sync::Arc::new("bounded clipboard notification".to_owned()),
             })
             .expect("reserve credited notification");
 
