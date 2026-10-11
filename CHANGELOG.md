@@ -29,7 +29,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Browser Quick Connect for temporary SSH and RDP password sessions, without
   saved connection rows or credential-store writes. Session admission and
   password uploads are bounded and canceled on authentication or control loss.
-  Automated tests pass; packaged live qualification remains pending.
+  Chromium live RDP qualification reached the Windows desktop and confirmed
+  session close and native resource cleanup. SSH live qualification remains pending.
 - Browser ConMan JSON import with a bounded preview and explicit commit, plus
   secret-free JSON export and download. Secret-bearing imports use durable
   gateway recovery records, with exact-reference guards and explicit recovery.

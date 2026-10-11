@@ -36,7 +36,9 @@ Browser Quick Connect supports SSH and RDP passwords when the gateway advertises
 the corresponding capabilities. It opens a temporary session without saving a
 connection or writing the password to the operating-system credential store.
 Uploads reserve a session slot and are canceled when authentication or control
-is lost. Live Quick Connect qualification remains pending.
+is lost. Chromium live RDP Quick Connect reached the Windows desktop and closed
+the session with native resource cleanup verified. SSH Quick Connect remains
+pending live qualification.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI also supports bounded saved Password
