@@ -9,6 +9,8 @@ Restart=on-failure
 RestartSec=3
 UMask=0077
 UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 
 [Install]
 WantedBy=default.target

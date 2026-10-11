@@ -5,8 +5,9 @@ It serves the browser application from a verified browser package and binds
 HTTP only to loopback. Put an HTTPS reverse proxy in front of it. Run it under
 a dedicated, non-root Linux account if desired; the gateway does not require a
 desktop or display. Saved credentials require a Secret Service provider
-reachable through that account's D-Bus session and an unlocked wallet. A
-desktop login is one way to provide that session. Transient Quick Connect
+reachable through that account's user D-Bus socket and an unlocked wallet. A
+desktop login is one way to provide the session and unlock the wallet, but the
+gateway has no desktop application dependency. Transient Quick Connect
 passwords do not depend on saved-credential storage.
 
 This guide starts from a packaged directory that has already passed the
@@ -88,8 +89,11 @@ gateway listener on loopback; do not publish port 39080 directly.
 ## Start and stop
 
 Install the example user unit and start it with the account's systemd user
-manager. The manager must have access to the account's D-Bus session for saved
-credential access:
+manager. The unit explicitly uses the normal user runtime directory and
+`$XDG_RUNTIME_DIR/bus` socket for D-Bus. A Secret Service provider must be
+available on that bus and its wallet unlocked when saved credentials are used.
+For a direct `serve` invocation outside this unit, set `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` to that same user runtime directory and bus socket.
 
 ```sh
 install -d -m 700 "$HOME/.config/systemd/user"
