@@ -1315,7 +1315,7 @@ impl WorkspaceCommandBackend {
         // the session actor declines admission. A retry always has a new id.
         self.rdp_clipboard_revision = Some((key, revision));
 
-        self.admit_session(
+        match self.actor.try_admit(
             key,
             SessionCommand::Input(cm_core::SessionInput::RdpClipboard(
                 cm_core::RdpClipboardCommand::PublishLocal {
@@ -1323,7 +1323,19 @@ impl WorkspaceCommandBackend {
                     snapshot: cm_core::ClipboardSnapshot::Text(text),
                 },
             )),
-        )
+        ) {
+            cm_core::AdmissionResult::Accepted { sequence } => {
+                Ok(AppResult::ClipboardAccepted { sequence })
+            }
+            cm_core::AdmissionResult::Full
+            | cm_core::AdmissionResult::ResourceLimit { .. }
+            | cm_core::AdmissionResult::SequenceExhausted => Err(AppError::ResourceLimit),
+            cm_core::AdmissionResult::Unavailable { .. }
+            | cm_core::AdmissionResult::Unsupported { .. } => Err(AppError::Validation {
+                field: AppField::Input,
+            }),
+            cm_core::AdmissionResult::Closed => Err(AppError::StaleSession),
+        }
     }
 
     fn set_viewport(&mut self, key: SessionKey, offset: u32) -> Result<AppResult, AppError> {
@@ -3751,7 +3763,7 @@ mod tests {
         let accepted = backend
             .execute(request_ids(1)[0], None, paste(key, marker.to_owned()))
             .expect("connected RDP clipboard command is admitted");
-        assert_eq!(accepted, AppResult::SessionInputAccepted { sequence: 2 });
+        assert_eq!(accepted, AppResult::ClipboardAccepted { sequence: 2 });
         assert!(!format!("{accepted:?}").contains(marker));
         assert_eq!(clipboard_revision.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -3765,7 +3777,7 @@ mod tests {
         let exact_limit = backend
             .execute(request_ids(1)[0], None, paste(key, exact_text))
             .expect("UTF-8 payload at the 1 MiB byte limit is admitted");
-        assert_eq!(exact_limit, AppResult::SessionInputAccepted { sequence: 3 });
+        assert_eq!(exact_limit, AppResult::ClipboardAccepted { sequence: 3 });
         assert_eq!(clipboard_revision.load(Ordering::SeqCst), 3);
         assert_eq!(
             clipboard_text_checksum.load(Ordering::SeqCst),

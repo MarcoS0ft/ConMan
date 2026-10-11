@@ -41,6 +41,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Return the clipboard-specific admission result for browser RDP paste so the
+  browser can correlate the accepted upload without a protocol error.
 - Register browser RDP clipboard paste transfers once when upload readiness
   arrives, so DATA can be sent without closing the gateway connection.
 - Wire the browser RDP session action menu and its keyboard ownership through
