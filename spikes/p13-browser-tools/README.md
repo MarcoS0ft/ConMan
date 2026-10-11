@@ -568,6 +568,10 @@ non-secret browser clipboard marker, invokes the Slint Paste text action, and
 uses Ctrl+V in the remote desktop. It then selects/types/copies a distinct
 remote marker in Notepad, invokes Copy offered text, and compares the browser
 clipboard to that marker without writing the clipboard contents to evidence.
+Immediately before trusted Ctrl+C, the observer arms the remote-copy proof.
+Only the first exact-session clipboard offer notified after that point can
+qualify; earlier offers remain protocol-checked, and their later-arriving DATA
+cannot satisfy the marker proof.
 
 Example invocation (the test markers are non-secret ASCII fixture values):
 

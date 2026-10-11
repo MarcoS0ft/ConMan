@@ -146,6 +146,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
       finally { password = ''; secrets.gateway = ''; }
     } else if (action.type === 'key') {
       await assertCanvasKeyboard(cdp, action.key);
+      if (action.key === 'CTRL+C') evidence.checks.remoteCopyArmed = observer.armRemoteCopy();
       const events = trustedKeyEvents(action.key);
       if (events) for (const event of events) await cdp.send('Input.dispatchKeyEvent', event);
       else if (action.key === 'ENTER') {

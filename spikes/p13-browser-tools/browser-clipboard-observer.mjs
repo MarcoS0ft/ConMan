@@ -43,7 +43,7 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
   const directions = { in: null, out: null };
   let activeRequestId = null, authenticated = false, authSent = false, epoch = null, lease = null, error = null;
   let sessionId = null, sessionGeneration = null, connected = false, controlState = null, negotiatedMaxBytes = maxBytes;
-  let pasteProof = null, remoteProof = null;
+  let pasteProof = null, remoteProof = null, remoteCopyArmAfterOffer = null, remoteCopyCandidate = null;
   const fail = (reason) => { error ??= reason; };
   const validEnvelope = (item) => item?.gateway_epoch === epoch && item?.lease_generation === lease;
   const acceptPayload = (transfer, record, direction) => {
@@ -55,13 +55,16 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
     if (transfer.bytes !== transfer.total) return fail('clipboard transfer byte total mismatch');
     const bytes = Buffer.concat(transfer.parts, transfer.bytes);
     try {
+      if (bytes.includes(0)) return fail('clipboard payload contains NUL');
       new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const expected = direction === 'paste' ? expectedPaste : expectedRemote;
       const digest = createHash('sha256').update(bytes).digest('hex');
-      const proof = { transferId: transfer.transferId, ...(transfer.revision !== undefined ? { revision: transfer.revision } : {}), bytes: bytes.length, sha256: digest, matchesFixtureMarker: bytes.equals(expected), complete: true };
-      if (!proof.matchesFixtureMarker) fail('clipboard payload did not match its non-secret fixture marker');
+      const matchesFixtureMarker = bytes.equals(direction === 'paste' ? expectedPaste : expectedRemote);
+      const proof = { transferId: transfer.transferId, ...(transfer.revision !== undefined ? { revision: transfer.revision } : {}), bytes: bytes.length, sha256: digest, matchesFixtureMarker, complete: true };
+      if (direction === 'paste' && !matchesFixtureMarker) fail('clipboard payload did not match its non-secret fixture marker');
+      if (direction === 'remote' && transfer.eligibleForRemoteCopy && !matchesFixtureMarker) fail('armed remote clipboard offer did not match its non-secret fixture marker');
       transfer.proof = proof; transfer.complete = true;
-      if (direction === 'paste') pasteProof = proof; else remoteProof = proof;
+      if (direction === 'paste') pasteProof = proof;
+      else if (transfer.eligibleForRemoteCopy) remoteProof = proof;
     } catch { fail('clipboard payload is not valid UTF-8'); }
     finally { bytes.fill(0); for (const part of transfer.parts) part?.fill(0); transfer.parts.fill(null); }
   };
@@ -80,6 +83,12 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
     get pasteProof() { return pasteProof && { ...pasteProof }; },
     get remoteProof() { return remoteProof && { ...remoteProof }; },
     get evidence() { return { counts: { ...counts }, sessionId, sessionGeneration, connectionId, connected, controlState, certificatePending: this.certificatePending, certificateAccepted: this.certificateAccepted, paste: pasteProof && { ...pasteProof, queueAdmission: requests.get(pasteProof.transferId)?.accepted === true, serverAck: requests.get(pasteProof.transferId)?.acked === true }, remote: remoteProof && { ...remoteProof, browserAck: offers.get(remoteProof.transferId)?.acked === true }, observerError: error }; },
+    armRemoteCopy() {
+      if (error) throw new Error(error);
+      if (!authenticated || !connected || controlState !== 'controlled_by_this_browser' || remoteCopyArmAfterOffer !== null) throw new Error('remote clipboard copy proof cannot be armed in the current observer state');
+      remoteCopyArmAfterOffer = counts.remoteOffers;
+      return { afterOfferOrdinal: remoteCopyArmAfterOffer };
+    },
     socketCreated(requestId, url, origin) {
       try { const parsed = new URL(url); if (parsed.origin !== origin || parsed.pathname !== '/api/v1/ws') return false; } catch { return false; }
       if (sockets.size >= 8) return fail('clipboard observer WebSocket bound exceeded'), false;
@@ -183,7 +192,10 @@ export function createClipboardObserver({ expectedPasteText, expectedRemoteText,
           if (!validEnvelope(envelope) || !connected || controlState !== 'controlled_by_this_browser' || !UUID_RE.test(n.session_id ?? '') || n.session_id.toLowerCase() !== sessionId || n.session_generation !== sessionGeneration || !positiveDecimal(revision) || !UUID_RE.test(n.transfer_id ?? '')) return fail('remote clipboard offer session/revision identity invalid');
           const prior = revisions.get(sessionId) ?? '0';
           if (BigInt(revision) <= BigInt(prior) || offers.size >= 4 || offers.has(n.transfer_id)) return fail('remote clipboard offer revision or bound invalid');
-          revisions.set(sessionId, revision); offers.set(n.transfer_id, { transferId: n.transfer_id, revision, sessionId, generation: sessionGeneration, parts: [], total: null, received: 0, bytes: 0, complete: false, acked: false }); counts.remoteOffers++;
+          const offerOrdinal = ++counts.remoteOffers;
+          const eligibleForRemoteCopy = remoteCopyArmAfterOffer !== null && offerOrdinal > remoteCopyArmAfterOffer && remoteCopyCandidate === null;
+          revisions.set(sessionId, revision); offers.set(n.transfer_id, { transferId: n.transfer_id, revision, offerOrdinal, eligibleForRemoteCopy, sessionId, generation: sessionGeneration, parts: [], total: null, received: 0, bytes: 0, complete: false, acked: false });
+          if (eligibleForRemoteCopy) remoteCopyCandidate = n.transfer_id;
         }
       }
     },

@@ -65,7 +65,7 @@ test('clipboard observer joins trusted paste request, upload-ready, exact transf
 });
 
 test('remote clipboard offer requires exact session generation, increasing revision, full text and browser ACK', () => {
-  const value = observer(); offer(value);
+  const value = observer(); value.armRemoteCopy(); offer(value);
   value.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from(REMOTE_MARKER) }));
   value.pushBinary('out', record({ flag: 4, sequence: 1, transferId: REMOTE_TRANSFER }));
   assert.equal(value.error, null);
@@ -97,7 +97,7 @@ test('multi-chunk remote clipboard text assembles reordered chunks and ACKs only
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
   value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
   value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
-  sessionOpened(value);
+  sessionOpened(value); value.armRemoteCopy();
   offer(value);
   const bytes = Buffer.from(marker), chunkSize = 256 * 1024, total = bytes.length;
   const first = bytes.subarray(0, chunkSize), last = bytes.subarray(chunkSize);
@@ -167,6 +167,44 @@ test('remote clipboard DATA cannot arrive without a preceding offer or use anoth
   const wrongId = observer(); offer(wrongId); wrongId.pushBinary('in', record({ sequence: 1, transferId: PASTE_TRANSFER, bytes: Buffer.from(REMOTE_MARKER) })); assert.match(wrongId.error, /no preceding remote offer/);
 });
 
+test('valid preexisting clipboard text is protocol-checked but only the armed copy offer qualifies', () => {
+  const value = observer();
+  offer(value, { revision: '1' });
+  value.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('old Windows clipboard text') }));
+  value.pushBinary('out', record({ flag: 4, sequence: 1, transferId: REMOTE_TRANSFER }));
+  assert.equal(value.error, null);
+  assert.equal(value.remoteProof, null);
+
+  value.armRemoteCopy();
+  const transferId = '77777777-7777-4777-8777-777777777777';
+  offer(value, { transferId, revision: '2' });
+  value.pushBinary('in', record({ sequence: 2, transferId, bytes: Buffer.from(REMOTE_MARKER) }));
+  value.pushBinary('out', record({ flag: 4, sequence: 2, transferId }));
+  assert.equal(value.error, null);
+  assert.equal(value.remoteProof.matchesFixtureMarker, true);
+  assert.equal(value.remoteProof.transferId, transferId);
+  assert.equal(value.hasRemoteTransferAcked(transferId), true);
+  assert.equal(value.hasRemoteTransferAcked(REMOTE_TRANSFER), false);
+});
+
+test('a pre-arm offer whose DATA is delayed until after arming cannot qualify', () => {
+  const value = observer();
+  offer(value, { revision: '1' });
+  value.armRemoteCopy();
+  value.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from(REMOTE_MARKER) }));
+  value.pushBinary('out', record({ flag: 4, sequence: 1, transferId: REMOTE_TRANSFER }));
+  assert.equal(value.error, null);
+  assert.equal(value.remoteProof, null);
+  assert.equal(value.hasRemoteTransferAcked(REMOTE_TRANSFER), false);
+
+  const nextTransferId = '77777777-7777-4777-8777-777777777777';
+  offer(value, { transferId: nextTransferId, revision: '2' });
+  value.pushBinary('in', record({ sequence: 2, transferId: nextTransferId, bytes: Buffer.from(REMOTE_MARKER) }));
+  value.pushBinary('out', record({ flag: 4, sequence: 2, transferId: nextTransferId }));
+  assert.equal(value.error, null);
+  assert.equal(value.hasRemoteTransferAcked(nextTransferId), true);
+});
+
 test('ClipboardAccepted correlates by exact original request and validates its queue sequence', () => {
   const unrelated = observer(); command(unrelated); ready(unrelated); accepted(unrelated, { requestId: '77777777-7777-4777-8777-777777777777' });
   assert.equal(unrelated.error, null); assert.equal(unrelated.hasPasteAdmission(PASTE_TRANSFER), false);
@@ -179,7 +217,8 @@ test('clipboard record validation rejects duplicate ACK, early ACK, malformed UT
   const early = observer(); offer(early); early.pushBinary('out', record({ flag: 4, sequence: 1, transferId: REMOTE_TRANSFER })); assert.match(early.error, /ACK preceded complete DATA/);
   const duplicate = observer(); offer(duplicate); duplicate.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from(REMOTE_MARKER) })); duplicate.pushBinary('out', record({ flag: 4, sequence: 1, transferId: REMOTE_TRANSFER })); duplicate.pushBinary('out', record({ flag: 4, sequence: 2, transferId: REMOTE_TRANSFER })); assert.match(duplicate.error, /ACK preceded complete DATA or was duplicated/);
   const utf8 = observer(); offer(utf8); utf8.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from([0xff]) })); assert.match(utf8.error, /valid UTF-8/);
-  const mismatch = observer(); offer(mismatch); mismatch.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('unexpected') })); assert.match(mismatch.error, /fixture marker/);
+  const mismatch = observer(); mismatch.armRemoteCopy(); offer(mismatch); mismatch.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('unexpected') })); assert.match(mismatch.error, /armed remote clipboard offer.*fixture marker/);
+  const nul = observer(); offer(nul); nul.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('text\0tail') })); assert.match(nul.error, /NUL/);
   const bounded = createClipboardObserver({ expectedPasteText: 'x', expectedRemoteText: 'y', maxBytes: 1, connectionId: CONNECTION });
   bounded.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); bounded.socketHandshake('ws1', 101); bounded.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
   bounded.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
