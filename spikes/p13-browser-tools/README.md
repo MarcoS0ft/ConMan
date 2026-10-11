@@ -656,7 +656,8 @@ bounded post-failure window. Run the two tests with
 An opt-in standalone loopback peer is available through
 `cargo run -p cm-session --features rdp-redirect-test-peer --example rdp-redirect-peer`.
 Its bounded READY record names the initial and monitored redirect endpoints on
-one ephemeral port. After activation and decoded mouse input, it sends the
+one ephemeral port. It allows up to 120 seconds for the initial browser connection;
+subsequent protocol steps retain their five-second deadlines. After activation and decoded mouse input, it sends the
 scripted redirect and monitors both endpoints until exactly
 `{"command":"STOP"}` plus a newline and stdin EOF. RESULT reports total accepts
 and joined-task flags; success requires one initial connection, zero redials and

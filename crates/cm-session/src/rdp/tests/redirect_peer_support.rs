@@ -31,7 +31,7 @@ use ironrdp_pdu::rdp::server_license::{
 };
 use ironrdp_pdu::x224::{X224, X224Data};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -63,6 +63,20 @@ pub(super) enum PeerStep {
 pub(super) struct ActivePeerReport {
     pub(super) steps: Vec<PeerStep>,
     pub(super) channel_joins: usize,
+}
+
+async fn accept_initial_connection(
+    listener: &TcpListener,
+    initial_accept_timeout: Duration,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    timeout(initial_accept_timeout, listener.accept())
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for initial approved RDP endpoint",
+            )
+        })?
 }
 
 async fn read_tpkt<R: AsyncRead + Unpin>(stream: &mut R) -> std::io::Result<Vec<u8>> {
@@ -240,16 +254,16 @@ pub(super) fn make_enhanced_redirect_pdu(target: &str) -> Vec<u8> {
 pub(super) async fn run_active_peer(
     listener: Arc<TcpListener>,
     initial_accepts: Arc<AtomicUsize>,
+    initial_accept_timeout: Duration,
     inject_redirect: oneshot::Receiver<()>,
     progress: watch::Sender<Option<PeerStep>>,
 ) -> ActivePeerReport {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     let mut steps = Vec::new();
-    let (mut tcp, initial_peer) = timeout(PEER_STEP_TIMEOUT, listener.accept())
+    let (mut tcp, initial_peer) = accept_initial_connection(&listener, initial_accept_timeout)
         .await
-        .expect("accept initial approved RDP endpoint")
-        .expect("accept scripted peer connection");
+        .expect("accept initial approved RDP endpoint");
     initial_accepts.fetch_add(1, Ordering::SeqCst);
     assert!(
         initial_peer.ip().is_loopback(),
@@ -589,5 +603,38 @@ pub(super) async fn run_active_peer(
     ActivePeerReport {
         steps,
         channel_joins: joined.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_initial_connection_is_accepted_within_custom_deadline() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let waiting_listener = Arc::clone(&listener);
+        let waiting = tokio::spawn(async move {
+            accept_initial_connection(&waiting_listener, Duration::from_millis(250)).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let client = TcpStream::connect(address).await.unwrap();
+        let (accepted, peer_address) = waiting.await.unwrap().unwrap();
+        assert_eq!(peer_address, client.local_addr().unwrap());
+        drop((accepted, client));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_accept_deadline_remains_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let result = timeout(
+            Duration::from_secs(1),
+            accept_initial_connection(&listener, Duration::from_millis(20)),
+        )
+        .await
+        .expect("short initial accept deadline terminates the wait");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 }

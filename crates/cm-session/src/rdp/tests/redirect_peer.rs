@@ -90,6 +90,7 @@ async fn active_tls_redirect_fails_closed_without_second_dial() {
     let peer = tokio::spawn(run_active_peer(
         Arc::clone(&initial),
         Arc::clone(&initial_accepts),
+        PEER_STEP_TIMEOUT,
         connected_rx,
         progress_tx,
     ));

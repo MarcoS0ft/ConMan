@@ -76,6 +76,7 @@ async fn run() -> Result<(), &'static str> {
         run_active_peer(
             peer_listener,
             peer_initial_accepts,
+            FIXTURE_TIMEOUT,
             redirect_rx,
             progress_tx,
         )
