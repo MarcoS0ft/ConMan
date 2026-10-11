@@ -219,6 +219,11 @@ enum CoordinatedFailure {
         metadata_committed: bool,
         changed: bool,
     },
+    PartialReference {
+        reference: cm_core::application::SecretRefId,
+        metadata_committed: bool,
+        changed: bool,
+    },
 }
 
 fn coordinate_password_upsert(
@@ -290,6 +295,7 @@ fn coordinate_password_upsert(
         false,
         creating,
         metadata_unchanged,
+        None,
     )
     .map(|changed| (id, changed))
 }
@@ -351,14 +357,266 @@ fn coordinate_password_delete(
         true,
         false,
         false,
+        None,
     )
     .map(|_| ())
+}
+
+fn coordinate_connection_delete(
+    repository: &SqliteRepository,
+    coordinator: &secret_mutations::SecretCoordinator,
+    id: cm_core::ConnectionId,
+) -> Result<(), CoordinatedFailure> {
+    use cm_core::application::SecretRefId;
+    let reference = SecretRefId::Connection {
+        id,
+        purpose: CredentialPurpose::Password,
+    };
+    let key = cm_core::CredentialRef::for_connection(id, CredentialPurpose::Password);
+    let unresolved = coordinator.unresolved_operation();
+    let degraded = coordinator.degraded_reference();
+    if unresolved.is_some() != degraded.is_some()
+        || unresolved.is_some_and(|(target, operation)| {
+            target != reference || operation != secret_mutations::Operation::Delete
+        })
+        || degraded.is_some_and(|(target, _)| {
+            unresolved.is_some_and(|(journal_target, _)| journal_target != target)
+        })
+    {
+        let (target, metadata_committed) = degraded
+            .or_else(|| unresolved.map(|(target, _)| (target, false)))
+            .unwrap_or((reference, false));
+        return Err(CoordinatedFailure::PartialReference {
+            reference: target,
+            metadata_committed,
+            changed: false,
+        });
+    }
+    let reconciling = unresolved.is_some();
+    let mut tx = repository
+        .begin_secret_mutation()
+        .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
+    let current = match tx.get_connection(id) {
+        Ok(current) => current,
+        Err(_) => {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded_reference(reference, true);
+                return Err(CoordinatedFailure::PartialReference {
+                    reference,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+        }
+    };
+    if let Some(connection) = current.as_ref()
+        && !matches!(
+            connection.credential_source.as_ref(),
+            Some(CredentialSource::Inline { .. })
+        )
+    {
+        if tx.rollback().is_err() {
+            coordinator.mark_degraded_reference(reference, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        return Err(if reconciling {
+            unresolved_connection_failure(coordinator, reference, false)
+        } else {
+            CoordinatedFailure::Ordinary(AppError::NotFound)
+        });
+    }
+    if current.is_none() && !reconciling {
+        if tx.rollback().is_err() {
+            coordinator.mark_degraded_reference(reference, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        return Err(CoordinatedFailure::Ordinary(AppError::NotFound));
+    }
+    if current.is_some()
+        && let Err(error) = tx.delete_connection(id)
+    {
+        if tx.rollback().is_err() {
+            coordinator.mark_degraded_reference(reference, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
+    }
+    let prior = match coordinator.raw_store().get(&key) {
+        Ok(value)
+            if value.as_ref().is_none_or(|secret| {
+                secret.expose().len() <= secret_mutations::MAX_SECRET_BYTES
+            }) =>
+        {
+            value
+        }
+        _ => {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded_reference(reference, true);
+                return Err(CoordinatedFailure::PartialReference {
+                    reference,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return if reconciling {
+                Err(unresolved_connection_failure(coordinator, reference, false))
+            } else {
+                Err(CoordinatedFailure::Ordinary(
+                    AppError::SecretStoreUnavailable,
+                ))
+            };
+        }
+    };
+    if !reconciling
+        && coordinator
+            .begin_entry_for(
+                reference,
+                secret_mutations::Operation::Delete,
+                secret_mutations::SecretCoordinator::operation_id(),
+            )
+            .is_err()
+    {
+        let metadata_committed = tx.rollback().is_err();
+        if metadata_committed {
+            coordinator.mark_degraded_reference(reference, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+        let (target, metadata_committed) = coordinator
+            .degraded_reference()
+            .unwrap_or((reference, false));
+        return Err(CoordinatedFailure::PartialReference {
+            reference: target,
+            metadata_committed,
+            changed: false,
+        });
+    }
+    let delete_result = match coordinator.raw_store().delete(&key) {
+        Ok(()) | Err(CredentialError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if delete_result.is_err() {
+        let restored = coordinator
+            .compensate_uncertain(&key, prior.as_ref())
+            .is_ok();
+        let rolled_back = tx.rollback().is_ok();
+        if restored && rolled_back && !reconciling && coordinator.clear_journal().is_ok() {
+            return Err(CoordinatedFailure::Ordinary(AppError::SecretMutationFailed));
+        }
+        let metadata_committed = if rolled_back {
+            unresolved.is_some_and(|_| {
+                coordinator
+                    .degraded_reference()
+                    .is_some_and(|(_, committed)| committed)
+            })
+        } else {
+            true
+        };
+        coordinator.mark_degraded_reference(reference, metadata_committed);
+        return Err(CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed,
+            changed: !restored || !rolled_back,
+        });
+    }
+    if !reconciling && coordinator.keychain_changed_for(reference, false).is_err() {
+        let restored = coordinator.restore(&key, prior.as_ref()).is_ok();
+        let rolled_back = tx.rollback().is_ok();
+        if restored && rolled_back && coordinator.clear_journal().is_ok() {
+            return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+        }
+        let metadata_committed = !rolled_back;
+        coordinator.mark_degraded_reference(reference, metadata_committed);
+        return Err(CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed,
+            changed: !restored || !rolled_back,
+        });
+    }
+    match tx.commit() {
+        Ok(()) => {}
+        Err(SecretCommitError::NotCommitted(_)) => {
+            let restored = coordinator.restore(&key, prior.as_ref()).is_ok();
+            if restored && !reconciling && coordinator.clear_journal().is_ok() {
+                return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
+            }
+            let metadata_committed = unresolved.is_some_and(|_| {
+                coordinator
+                    .degraded_reference()
+                    .is_some_and(|(_, committed)| committed)
+            });
+            coordinator.mark_degraded_reference(reference, metadata_committed);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed,
+                changed: !restored,
+            });
+        }
+        Err(SecretCommitError::Unknown) => {
+            coordinator.mark_degraded_reference(reference, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference,
+                metadata_committed: true,
+                changed: true,
+            });
+        }
+    }
+    if !reconciling && coordinator.keychain_changed_for(reference, true).is_err() {
+        coordinator.mark_degraded_reference(reference, true);
+        return Err(CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed: true,
+            changed: true,
+        });
+    }
+    if coordinator.clear_journal().is_err() {
+        coordinator.mark_degraded_reference(reference, true);
+        return Err(CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed: true,
+            changed: true,
+        });
+    }
+    coordinator.clear_degraded();
+    Ok(())
+}
+
+fn unresolved_connection_failure(
+    coordinator: &secret_mutations::SecretCoordinator,
+    fallback: cm_core::application::SecretRefId,
+    changed: bool,
+) -> CoordinatedFailure {
+    let (reference, metadata_committed) = coordinator
+        .degraded_reference()
+        .unwrap_or((fallback, false));
+    CoordinatedFailure::PartialReference {
+        reference,
+        metadata_committed,
+        changed,
+    }
 }
 
 fn coordinate_unresolved_cleanup(
     repository: &SqliteRepository,
     coordinator: &secret_mutations::SecretCoordinator,
     id: cm_core::CredentialId,
+    operation: secret_mutations::Operation,
 ) -> Result<(), CoordinatedFailure> {
     let tx = repository
         .begin_secret_mutation()
@@ -371,6 +629,7 @@ fn coordinate_unresolved_cleanup(
         false,
         false,
         false,
+        Some(operation),
     )
     .map(|_| ())
 }
@@ -383,23 +642,62 @@ fn run_password_transaction(
     delete_metadata: bool,
     creating: bool,
     metadata_unchanged: bool,
+    recovery_operation: Option<secret_mutations::Operation>,
 ) -> Result<bool, CoordinatedFailure> {
     use cm_core::application::SecretChange;
+    let reference = cm_core::application::SecretRefId::Credential {
+        id,
+        purpose: CredentialPurpose::Password,
+    };
     let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
-    let unresolved = coordinator.degraded();
-    if unresolved.is_some_and(|(degraded_id, _)| degraded_id != id) {
+    let unresolved = coordinator.degraded_reference();
+    let expected_operation = recovery_operation.unwrap_or_else(|| {
+        if creating {
+            secret_mutations::Operation::Create
+        } else if delete_metadata {
+            secret_mutations::Operation::Delete
+        } else if matches!(&change, SecretChange::Replace(_)) {
+            secret_mutations::Operation::Replace
+        } else {
+            secret_mutations::Operation::Clear
+        }
+    });
+    let journal_operation = coordinator.unresolved_operation();
+    if unresolved.is_some() != journal_operation.is_some()
+        || journal_operation.is_some_and(|(unresolved_reference, unresolved_operation)| {
+            unresolved_reference != reference || unresolved_operation != expected_operation
+        })
+    {
+        let rolled_back = tx.rollback().is_ok();
+        let (reference, metadata_committed) = unresolved
+            .or_else(|| journal_operation.map(|(reference, _)| (reference, false)))
+            .unwrap_or((reference, false));
+        if !rolled_back {
+            coordinator.mark_degraded_reference(reference, true);
+        }
+        return Err(CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed: if rolled_back {
+                metadata_committed
+            } else {
+                true
+            },
+            changed: !rolled_back,
+        });
+    }
+    if unresolved.is_some_and(|(degraded_ref, _)| degraded_ref != reference) {
         if tx.rollback().is_err() {
-            let (degraded_id, _) = unresolved.expect("checked unresolved record");
-            coordinator.mark_degraded(degraded_id, true);
-            return Err(CoordinatedFailure::Partial {
-                id: degraded_id,
+            let (degraded_ref, _) = unresolved.expect("checked unresolved record");
+            coordinator.mark_degraded_reference(degraded_ref, true);
+            return Err(CoordinatedFailure::PartialReference {
+                reference: degraded_ref,
                 metadata_committed: true,
                 changed: true,
             });
         }
-        let (degraded_id, metadata_committed) = unresolved.expect("checked unresolved record");
-        return Err(CoordinatedFailure::Partial {
-            id: degraded_id,
+        let (degraded_ref, metadata_committed) = unresolved.expect("checked unresolved record");
+        return Err(CoordinatedFailure::PartialReference {
+            reference: degraded_ref,
             metadata_committed,
             changed: false,
         });
@@ -477,8 +775,8 @@ fn run_password_transaction(
     }
     if !reconciling
         && coordinator
-            .begin_entry(
-                id,
+            .begin_entry_for(
+                reference,
                 if creating {
                     secret_mutations::Operation::Create
                 } else if delete_metadata {
@@ -529,7 +827,7 @@ fn run_password_transaction(
             changed: !restored || !rolled_back,
         });
     }
-    if !reconciling && coordinator.keychain_changed(id, false).is_err() {
+    if !reconciling && coordinator.keychain_changed_for(reference, false).is_err() {
         let restored = coordinator.restore(&key, prior.as_ref()).is_ok();
         let rolled_back = tx.rollback().is_ok();
         if restored && rolled_back && coordinator.clear_journal().is_ok() {
@@ -570,7 +868,7 @@ fn run_password_transaction(
             });
         }
     }
-    if !reconciling && coordinator.keychain_changed(id, true).is_err() {
+    if !reconciling && coordinator.keychain_changed_for(reference, true).is_err() {
         coordinator.mark_degraded(id, true);
         return Err(CoordinatedFailure::Partial {
             id,
@@ -594,10 +892,14 @@ fn partial_for_degraded(
     coordinator: &secret_mutations::SecretCoordinator,
     revision: WorkspaceRevision,
 ) -> AppError {
-    let (id, committed) = coordinator
-        .degraded()
-        .unwrap_or((cm_core::CredentialId::UNSAVED, false));
-    partial_reconcile_error(id, committed, revision)
+    let (reference, committed) = coordinator.degraded_reference().unwrap_or((
+        cm_core::application::SecretRefId::Credential {
+            id: cm_core::CredentialId::UNSAVED,
+            purpose: CredentialPurpose::Password,
+        },
+        false,
+    ));
+    partial_reconcile_error_reference(reference, committed, revision)
 }
 
 fn partial_reconcile_error(
@@ -605,14 +907,25 @@ fn partial_reconcile_error(
     metadata_committed: bool,
     current_revision: WorkspaceRevision,
 ) -> AppError {
+    partial_reconcile_error_reference(
+        cm_core::application::SecretRefId::Credential {
+            id,
+            purpose: CredentialPurpose::Password,
+        },
+        metadata_committed,
+        current_revision,
+    )
+}
+
+fn partial_reconcile_error_reference(
+    reference: cm_core::application::SecretRefId,
+    metadata_committed: bool,
+    current_revision: WorkspaceRevision,
+) -> AppError {
     AppError::PartialRequiresReconcile {
         metadata_committed,
         current_revision,
-        affected: vec![cm_core::application::SecretRefId::Credential {
-            id,
-            purpose: CredentialPurpose::Password,
-        }]
-        .into_boxed_slice(),
+        affected: vec![reference].into_boxed_slice(),
         affected_total: 1,
         affected_truncated: false,
     }
@@ -948,12 +1261,31 @@ impl WorkspaceCommandBackend {
         if let Some((degraded_id, metadata_committed)) = self
             .secret_coordinator
             .as_ref()
-            .and_then(|coordinator| coordinator.degraded())
+            .and_then(|coordinator| coordinator.degraded_credential_password())
             && cm_core::resolve_effective_credential(connection, &snapshot.groups)
                 == Some(degraded_id)
         {
             return Err(partial_reconcile_error(
                 degraded_id,
+                metadata_committed,
+                self.revision,
+            ));
+        }
+        let inline_reference = cm_core::application::SecretRefId::Connection {
+            id: connection_id,
+            purpose: CredentialPurpose::Password,
+        };
+        if matches!(
+            connection.credential_source.as_ref(),
+            Some(CredentialSource::Inline { .. })
+        ) && let Some((reference, metadata_committed)) = self
+            .secret_coordinator
+            .as_ref()
+            .and_then(|coordinator| coordinator.degraded_reference())
+            && reference == inline_reference
+        {
+            return Err(partial_reconcile_error_reference(
+                reference,
                 metadata_committed,
                 self.revision,
             ));
@@ -1667,15 +1999,74 @@ impl WorkspaceCommandBackend {
                 local_settings_intent,
             } => self.upsert_connection(&snapshot, value, secret_intent, local_settings_intent),
             WorkspaceMutation::DeleteConnection { id } => {
-                let Some(connection) = snapshot.connections.iter().find(|value| value.id == id)
-                else {
-                    return Err(AppError::NotFound);
+                let current = snapshot.connections.iter().find(|value| value.id == id);
+                let reference = cm_core::application::SecretRefId::Connection {
+                    id,
+                    purpose: CredentialPurpose::Password,
                 };
-                if matches!(
-                    connection.credential_source.as_ref(),
-                    Some(CredentialSource::Inline { .. })
-                ) {
-                    return Err(unavailable(Capability::SecretStore));
+                let unresolved = self.secret_coordinator.as_ref().and_then(|coordinator| {
+                    coordinator
+                        .unresolved_operation()
+                        .map(|(target, operation)| (coordinator, target, operation))
+                });
+                let matching_recovery = if let Some((coordinator, target, operation)) = unresolved {
+                    if target == reference && operation == secret_mutations::Operation::Delete {
+                        true
+                    } else {
+                        return Err(partial_for_degraded(coordinator, self.revision));
+                    }
+                } else {
+                    false
+                };
+                if current.is_none() && !matching_recovery {
+                    return Err(AppError::NotFound);
+                }
+                let inline = current.is_some_and(|connection| {
+                    matches!(
+                        connection.credential_source.as_ref(),
+                        Some(CredentialSource::Inline { .. })
+                    )
+                });
+                if inline || matching_recovery {
+                    let Some(coordinator) = self.secret_coordinator.clone() else {
+                        return Err(unavailable(Capability::SecretStore));
+                    };
+                    self.ensure_revision_room()?;
+                    return match coordinate_connection_delete(&self.repository, &coordinator, id) {
+                        Ok(()) => {
+                            self.bump_revision();
+                            Ok((MutationResult::Deleted, true))
+                        }
+                        Err(CoordinatedFailure::Ordinary(error)) => Err(error),
+                        Err(CoordinatedFailure::PartialReference {
+                            reference,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error_reference(
+                                reference,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
+                        Err(CoordinatedFailure::Partial {
+                            id,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error(
+                                id,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
+                    };
                 }
                 self.ensure_revision_room()?;
                 self.repository
@@ -1766,7 +2157,11 @@ impl WorkspaceCommandBackend {
                         .as_ref()
                         .and_then(|coordinator| coordinator.unresolved_operation())
                         .is_some_and(|(degraded_id, operation)| {
-                            degraded_id == id
+                            degraded_id
+                                == (cm_core::application::SecretRefId::Credential {
+                                    id,
+                                    purpose: CredentialPurpose::Password,
+                                })
                                 && matches!(
                                     operation,
                                     secret_mutations::Operation::Create
@@ -1778,7 +2173,16 @@ impl WorkspaceCommandBackend {
                         unreachable!()
                     };
                     self.ensure_revision_room()?;
-                    match coordinate_unresolved_cleanup(&self.repository, &coordinator, id) {
+                    let operation = coordinator
+                        .unresolved_operation()
+                        .expect("matching recovery operation checked")
+                        .1;
+                    match coordinate_unresolved_cleanup(
+                        &self.repository,
+                        &coordinator,
+                        id,
+                        operation,
+                    ) {
                         Ok(()) => {
                             self.bump_revision();
                             Ok((MutationResult::Deleted, true))
@@ -1798,6 +2202,20 @@ impl WorkspaceCommandBackend {
                                 self.revision,
                             ))
                         }
+                        Err(CoordinatedFailure::PartialReference {
+                            reference,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error_reference(
+                                reference,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
                     }
                 } else {
                     let current = current.ok_or(AppError::NotFound)?;
@@ -1808,7 +2226,7 @@ impl WorkspaceCommandBackend {
                         return Err(unavailable(Capability::SecretStore));
                     };
                     if coordinator
-                        .degraded()
+                        .degraded_credential_password()
                         .is_some_and(|(degraded_id, _)| degraded_id != id)
                     {
                         return Err(partial_for_degraded(&coordinator, self.revision));
@@ -1830,6 +2248,20 @@ impl WorkspaceCommandBackend {
                             }
                             Err(partial_reconcile_error(
                                 id,
+                                metadata_committed,
+                                self.revision,
+                            ))
+                        }
+                        Err(CoordinatedFailure::PartialReference {
+                            reference,
+                            metadata_committed,
+                            changed,
+                        }) => {
+                            if changed {
+                                self.bump_revision();
+                            }
+                            Err(partial_reconcile_error_reference(
+                                reference,
                                 metadata_committed,
                                 self.revision,
                             ))
@@ -2117,13 +2549,19 @@ impl WorkspaceCommandBackend {
             let Some(coordinator) = self.secret_coordinator.clone() else {
                 return Err(unavailable(Capability::SecretStore));
             };
-            if coordinator.degraded().is_some_and(|(id, _)| id != value.id) {
+            if coordinator
+                .degraded_credential_password()
+                .is_some_and(|(id, _)| id != value.id)
+            {
                 return Err(partial_for_degraded(&coordinator, self.revision));
             }
             if coordinator
                 .unresolved_operation()
                 .is_some_and(|(id, operation)| {
-                    id == value.id && operation == secret_mutations::Operation::Create
+                    id == (cm_core::application::SecretRefId::Credential {
+                        id: value.id,
+                        purpose: CredentialPurpose::Password,
+                    }) && operation == secret_mutations::Operation::Create
                 })
             {
                 return Err(partial_for_degraded(&coordinator, self.revision));
@@ -2156,10 +2594,24 @@ impl WorkspaceCommandBackend {
                         self.revision,
                     ))
                 }
+                Err(CoordinatedFailure::PartialReference {
+                    reference,
+                    metadata_committed,
+                    changed,
+                }) => {
+                    if changed {
+                        self.bump_revision();
+                    }
+                    Err(partial_reconcile_error_reference(
+                        reference,
+                        metadata_committed,
+                        self.revision,
+                    ))
+                }
             };
         }
         if let Some(coordinator) = self.secret_coordinator.as_ref()
-            && let Some((degraded_id, _)) = coordinator.degraded()
+            && let Some((degraded_id, _)) = coordinator.degraded_credential_password()
             && !value.id.is_unsaved()
             && value.id == degraded_id
         {
@@ -4437,6 +4889,71 @@ mod tests {
         remove_config(&path);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_inline_session_reports_only_its_exact_connection_recovery_reference() {
+        for (pending_id_matches, session_id) in [(true, 881), (false, 882)] {
+            let RdpTestFixture {
+                mut backend,
+                connection_id,
+                path,
+                rdp_calls,
+                ..
+            } = rdp_test_backend(false, None, Some("rdp-user"), false, true);
+            let pending_id = if pending_id_matches {
+                connection_id
+            } else {
+                ConnectionId::new(connection_id.get() + 1)
+            };
+            let reference = cm_core::application::SecretRefId::Connection {
+                id: pending_id,
+                purpose: CredentialPurpose::Password,
+            };
+            let coordinator = backend.secret_coordinator.as_ref().unwrap();
+            coordinator
+                .begin_entry_for(
+                    reference,
+                    secret_mutations::Operation::Delete,
+                    secret_mutations::SecretCoordinator::operation_id(),
+                )
+                .unwrap();
+            coordinator.mark_degraded_reference(reference, false);
+
+            let result = backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(session_id),
+                    generation: 1,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 0, rows: 0 },
+                },
+            );
+            if pending_id_matches {
+                assert_eq!(
+                    result,
+                    Err(AppError::PartialRequiresReconcile {
+                        metadata_committed: false,
+                        current_revision: WorkspaceRevision(0),
+                        affected: vec![reference].into_boxed_slice(),
+                        affected_total: 1,
+                        affected_truncated: false,
+                    })
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(AppError::Validation {
+                        field: AppField::Credential,
+                    })
+                );
+            }
+            assert_eq!(rdp_calls.load(Ordering::Relaxed), 0);
+            remove_config(&path);
+        }
+    }
+
     #[test]
     fn rdp_clipboard_paste_is_connected_owner_gated_and_consumes_attempt_revisions() {
         let RdpTestFixture {
@@ -5984,7 +6501,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_inline_connection_remains_fail_closed_and_preserves_its_secret() {
+    fn deleting_inline_connection_removes_its_secret_and_replays_the_committed_outcome() {
         let (mut backend, path, _) = backend();
         let target_id = backend
             .repository
@@ -6004,28 +6521,380 @@ mod tests {
             .unwrap();
         let request_id = request_ids(1)[0];
 
+        let result = mutate(
+            &mut backend,
+            request_id,
+            0,
+            WorkspaceMutation::DeleteConnection { id: target_id },
+        )
+        .unwrap();
         assert_eq!(
-            mutate(
-                &mut backend,
-                request_id,
-                0,
-                WorkspaceMutation::DeleteConnection { id: target_id },
-            ),
-            Err(unavailable(Capability::SecretStore))
+            result,
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            }
+        );
+        assert_eq!(
+            query(&mut backend, request_id),
+            MutationOutcome::Committed {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            }
         );
         assert!(
             backend
                 .repository
                 .get_connection(target_id)
                 .unwrap()
+                .is_none()
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(1));
+        assert!(raw_store.get(&target).unwrap().is_none());
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_inline_secret_delete_restores_secret_and_connection_row() {
+        use cm_core::CredentialStore;
+
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let target_id = repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "inline-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("inline", None)
+            })
+            .unwrap();
+        let raw = Arc::new(FaultCredentialStore::default());
+        let target = cm_core::CredentialRef::for_connection(target_id, CredentialPurpose::Password);
+        raw.store(&target, &cm_core::Secret::new(b"inline-secret".to_vec()))
+            .unwrap();
+        raw.fail_delete.store(true, Ordering::SeqCst);
+        let mut fixture = ready_import_fixture(repository, Arc::clone(&raw));
+        let request_id = request_ids(1)[0];
+
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                request_id,
+                0,
+                WorkspaceMutation::DeleteConnection { id: target_id },
+            ),
+            Err(AppError::SecretMutationFailed)
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .get_connection(target_id)
+                .unwrap()
                 .is_some()
         );
-        assert_eq!(backend.revision, WorkspaceRevision(0));
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(0));
         assert_eq!(
-            raw_store.get(&target).unwrap().unwrap().expose(),
+            raw.get(&target).unwrap().unwrap().expose(),
             b"inline-secret"
         );
-        remove_config(&path);
+        assert!(
+            fixture
+                .backend
+                .secret_access
+                .unresolved_recovery_refs()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = fs::remove_file(fixture.workspace.join("preferences.ini"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_connection_delete_clear_failure_restarts_and_retries_exact_delete() {
+        let config_path = config_path();
+        let config = config_store(&config_path, "theme=system\n");
+        let workspace = config_path.with_extension("connection-delete-clear-recovery");
+        let db_path = config_path.with_extension("connection-delete-clear.db");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open(&db_path).unwrap();
+        let id = repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "inline-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("inline restart", None)
+            })
+            .unwrap();
+        let reference = cm_core::application::SecretRefId::Connection {
+            id,
+            purpose: CredentialPurpose::Password,
+        };
+        let key = cm_core::CredentialRef::for_connection(id, CredentialPurpose::Password);
+        let raw = Arc::new(FaultCredentialStore::default());
+        raw.values
+            .lock()
+            .unwrap()
+            .insert(key.account().to_owned(), b"inline-secret".to_vec());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        prepared.inject_journal_failure(5, 4);
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config.clone(), dependencies, prepared)
+                .unwrap();
+
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteConnection { id },
+            ),
+            Err(AppError::PartialRequiresReconcile {
+                metadata_committed: true,
+                current_revision: WorkspaceRevision(1),
+                ..
+            })
+        ));
+        assert!(backend.repository.get_connection(id).unwrap().is_none());
+        assert!(raw.values.lock().unwrap().get(key.account()).is_none());
+        drop(backend);
+
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        assert_eq!(
+            prepared.unresolved_recovery_refs().unwrap().as_ref(),
+            &[reference]
+        );
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut recovered = WorkspaceCommandBackend::prepare(
+            SqliteRepository::open(&db_path).unwrap(),
+            config,
+            dependencies,
+            prepared,
+        )
+        .unwrap();
+        assert!(matches!(
+            mutate(
+                &mut recovered,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteConnection { id },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            })
+        ));
+        assert!(recovered.repository.get_connection(id).unwrap().is_none());
+        assert!(raw.values.lock().unwrap().get(key.account()).is_none());
+        assert!(
+            recovered
+                .secret_access
+                .unresolved_recovery_refs()
+                .unwrap()
+                .is_empty()
+        );
+        drop(recovered);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_connection_delete_mark_phase_failure_recovers_and_retries_exact_delete() {
+        let config_path = config_path();
+        let config = config_store(&config_path, "theme=system\n");
+        let workspace = config_path.with_extension("connection-delete-phase-recovery");
+        let db_path = config_path.with_extension("connection-delete-phase.db");
+        fs::create_dir_all(&workspace).unwrap();
+        let repository = SqliteRepository::open(&db_path).unwrap();
+        let id = repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "inline-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("inline phase", None)
+            })
+            .unwrap();
+        let reference = cm_core::application::SecretRefId::Connection {
+            id,
+            purpose: CredentialPurpose::Password,
+        };
+        let key = cm_core::CredentialRef::for_connection(id, CredentialPurpose::Password);
+        let raw = Arc::new(FaultCredentialStore::default());
+        raw.values
+            .lock()
+            .unwrap()
+            .insert(key.account().to_owned(), b"inline-secret".to_vec());
+        // The compensation writes the old secret and returns an uncertain error.
+        raw.fail_through.store(1, Ordering::SeqCst);
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        prepared.inject_journal_failure(2, 1);
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut backend =
+            WorkspaceCommandBackend::prepare(repository, config.clone(), dependencies, prepared)
+                .unwrap();
+
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteConnection { id },
+            ),
+            Err(AppError::PartialRequiresReconcile {
+                metadata_committed: false,
+                ..
+            })
+        ));
+        assert!(backend.repository.get_connection(id).unwrap().is_some());
+        assert_eq!(
+            raw.values.lock().unwrap().get(key.account()),
+            Some(&b"inline-secret".to_vec())
+        );
+        drop(backend);
+
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
+        assert_eq!(
+            prepared.unresolved_recovery_refs().unwrap().as_ref(),
+            &[reference]
+        );
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = prepared.guarded_store();
+        let mut recovered = WorkspaceCommandBackend::prepare(
+            SqliteRepository::open(&db_path).unwrap(),
+            config,
+            dependencies,
+            prepared,
+        )
+        .unwrap();
+        assert!(matches!(
+            mutate(
+                &mut recovered,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteConnection { id },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            })
+        ));
+        assert!(recovered.repository.get_connection(id).unwrap().is_none());
+        assert!(raw.values.lock().unwrap().get(key.account()).is_none());
+        assert!(
+            recovered
+                .secret_access
+                .unresolved_recovery_refs()
+                .unwrap()
+                .is_empty()
+        );
+        drop(recovered);
+        let _ = fs::remove_file(config_path);
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_connection_delete_blocks_inline_delete_for_another_owner_without_store_write() {
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let first_id = repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "first-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("first inline", None)
+            })
+            .unwrap();
+        let second_id = repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "second-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("second inline", None)
+            })
+            .unwrap();
+        let first_reference = cm_core::application::SecretRefId::Connection {
+            id: first_id,
+            purpose: CredentialPurpose::Password,
+        };
+        let first_key =
+            cm_core::CredentialRef::for_connection(first_id, CredentialPurpose::Password);
+        let second_key =
+            cm_core::CredentialRef::for_connection(second_id, CredentialPurpose::Password);
+        let raw = Arc::new(FaultCredentialStore::default());
+        {
+            let mut values = raw.values.lock().unwrap();
+            values.insert(first_key.account().to_owned(), b"first-secret".to_vec());
+            values.insert(second_key.account().to_owned(), b"second-secret".to_vec());
+        }
+        let mut fixture = ready_import_fixture(repository, Arc::clone(&raw));
+        let coordinator = fixture.backend.secret_coordinator.as_ref().unwrap();
+        coordinator
+            .begin_entry_for(
+                first_reference,
+                secret_mutations::Operation::Delete,
+                secret_mutations::SecretCoordinator::operation_id(),
+            )
+            .unwrap();
+        coordinator.mark_degraded_reference(first_reference, false);
+
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteConnection { id: second_id },
+            ),
+            Err(partial_reconcile_error_reference(
+                first_reference,
+                false,
+                WorkspaceRevision(0),
+            ))
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .get_connection(first_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .get_connection(second_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(raw.delete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(raw.store_calls.load(Ordering::SeqCst), 0);
+        let values = raw.values.lock().unwrap();
+        assert_eq!(
+            values.get(first_key.account()),
+            Some(&b"first-secret".to_vec())
+        );
+        assert_eq!(
+            values.get(second_key.account()),
+            Some(&b"second-secret".to_vec())
+        );
+        let _ = fs::remove_file(fixture.workspace.join("preferences.ini"));
     }
 
     #[test]
@@ -6649,7 +7518,11 @@ mod tests {
             })
         ));
         assert_eq!(
-            recovered.secret_coordinator.as_ref().unwrap().degraded(),
+            recovered
+                .secret_coordinator
+                .as_ref()
+                .unwrap()
+                .degraded_credential_password(),
             None
         );
         let _ = fs::remove_file(config_path);
@@ -6830,7 +7703,11 @@ mod tests {
                 if pending { 1 } else { 0 }
             );
             assert_eq!(
-                backend.secret_coordinator.as_ref().unwrap().degraded(),
+                backend
+                    .secret_coordinator
+                    .as_ref()
+                    .unwrap()
+                    .degraded_credential_password(),
                 None
             );
             assert_eq!(
@@ -7509,17 +8386,26 @@ mod tests {
     fn secret_import_commit_is_rejected_while_main_secret_recovery_is_pending() {
         let raw = Arc::new(FaultCredentialStore::default());
         let mut fixture = ready_import_fixture(SqliteRepository::open_in_memory().unwrap(), raw);
-        let recovery_id = CredentialId::new(880_099);
+        let recovery_id = ConnectionId::new(880_099);
         let coordinator = fixture.backend.secret_coordinator.as_ref().unwrap().clone();
         coordinator
-            .begin_entry(
-                recovery_id,
+            .begin_entry_for(
+                cm_core::application::SecretRefId::Connection {
+                    id: recovery_id,
+                    purpose: CredentialPurpose::Password,
+                },
                 secret_mutations::Operation::Delete,
                 secret_mutations::SecretCoordinator::operation_id(),
             )
             .unwrap();
-        coordinator.keychain_changed(recovery_id, true).unwrap();
-        coordinator.mark_degraded(recovery_id, true);
+        let recovery_reference = cm_core::application::SecretRefId::Connection {
+            id: recovery_id,
+            purpose: CredentialPurpose::Password,
+        };
+        coordinator
+            .keychain_changed_for(recovery_reference, true)
+            .unwrap();
+        coordinator.mark_degraded_reference(recovery_reference, true);
 
         let ids = request_ids(2);
         let preview_result = fixture
@@ -7540,11 +8426,7 @@ mod tests {
         let expected_error = AppError::PartialRequiresReconcile {
             metadata_committed: true,
             current_revision: WorkspaceRevision(0),
-            affected: vec![cm_core::application::SecretRefId::Credential {
-                id: recovery_id,
-                purpose: CredentialPurpose::Password,
-            }]
-            .into_boxed_slice(),
+            affected: vec![recovery_reference].into_boxed_slice(),
             affected_total: 1,
             affected_truncated: false,
         };

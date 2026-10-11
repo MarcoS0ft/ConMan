@@ -223,16 +223,12 @@ impl super::WorkspaceCommandBackend {
                 .secret_access
                 .unresolved_recovery_refs()
                 .map_err(|_| AppError::PersistenceFailed)?;
-            if let Some((id, metadata_committed)) = self
+            if let Some((reference, metadata_committed)) = self
                 .secret_coordinator
                 .as_ref()
-                .and_then(|coordinator| coordinator.degraded())
+                .and_then(|coordinator| coordinator.degraded_reference())
             {
-                let expected = [cm_core::application::SecretRefId::Credential {
-                    id,
-                    purpose: cm_core::CredentialPurpose::Password,
-                }];
-                if recovery_required.as_ref() != expected {
+                if recovery_required.as_ref() != [reference] {
                     return Err(AppError::PersistenceFailed);
                 }
                 return Err(AppError::PartialRequiresReconcile {

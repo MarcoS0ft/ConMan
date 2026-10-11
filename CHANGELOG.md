@@ -65,6 +65,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Delete saved connections with inline passwords through a typed recovery
+  journal, preserving exact connection-secret ownership across interrupted
+  deletion and retry. Service tests cover restart and journal-write failures;
+  packaged browser qualification remains pending.
+
 - Prevent the browser canvas focus outline from covering the rightmost RDP
   pixel column.
 - Disable Quick Connect's Local option when browser terminal capability is

@@ -16,8 +16,8 @@ use std::{
 };
 
 use cm_core::{
-    ConnectionRepository, CredentialError, CredentialId, CredentialPurpose, CredentialRef,
-    CredentialStore, Secret, SecretRefId,
+    ConnectionId, ConnectionRepository, CredentialError, CredentialId, CredentialPurpose,
+    CredentialRef, CredentialStore, Secret, SecretRefId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -100,7 +100,7 @@ impl JournalDocument {
 
 #[derive(Debug, Clone, Copy)]
 struct DegradedReference {
-    id: CredentialId,
+    reference: SecretRefId,
     metadata_committed: bool,
 }
 
@@ -117,13 +117,12 @@ impl DegradedRegistry {
             .reference
             .lock()
             .map_err(|_| CredentialError::Degraded)?;
-        if slot.is_some_and(|degraded| {
-            key == &CredentialRef::new(degraded.id, CredentialPurpose::Password)
-        }) || self
-            .import_references
-            .lock()
-            .map_err(|_| CredentialError::Degraded)?
-            .contains(key)
+        if slot.is_some_and(|degraded| key == &credential_ref_for(degraded.reference))
+            || self
+                .import_references
+                .lock()
+                .map_err(|_| CredentialError::Degraded)?
+                .contains(key)
         {
             Err(CredentialError::Degraded)
         } else {
@@ -317,7 +316,13 @@ impl PreparedCredentialAccess {
     pub(crate) fn degraded_id(&self) -> Option<(CredentialId, bool)> {
         self.registry
             .get()
-            .map(|record| (record.id, record.metadata_committed))
+            .and_then(|record| match record.reference {
+                SecretRefId::Credential {
+                    id,
+                    purpose: CredentialPurpose::Password,
+                } => Some((id, record.metadata_committed)),
+                _ => None,
+            })
     }
 
     #[cfg(test)]
@@ -422,10 +427,10 @@ pub fn prepare_credential_access_guard(
             main_doc.entry = Some(recovery_entry);
         }
         if let Some(entry) = main_doc.entry.as_ref() {
-            let id = parse_target(&entry.target)
+            let reference = parse_target(&entry.target)
                 .ok_or_else(CredentialAccessInitError::invalid_journal)?;
             registry.set(Some(DegradedReference {
-                id,
+                reference,
                 metadata_committed: entry.metadata_committed,
             }));
         }
@@ -592,21 +597,19 @@ impl Journal {
             }
             return Ok(None);
         };
-        let id =
+        let reference =
             parse_target(&entry.target).ok_or_else(CredentialAccessInitError::invalid_journal)?;
         if registry
             .try_get()
             .map_err(|_| CredentialAccessInitError::invalid_journal())?
             .is_none_or(|registered| {
-                registered.id != id || registered.metadata_committed != entry.metadata_committed
+                registered.reference != reference
+                    || registered.metadata_committed != entry.metadata_committed
             })
         {
             return Err(CredentialAccessInitError::invalid_journal());
         }
-        Ok(Some(SecretRefId::Credential {
-            id,
-            purpose: CredentialPurpose::Password,
-        }))
+        Ok(Some(reference))
     }
 
     fn write(&self, document: &JournalDocument) -> Result<(), ()> {
@@ -751,15 +754,36 @@ pub(crate) struct SecretCoordinator {
 }
 
 impl SecretCoordinator {
-    pub(crate) fn degraded(&self) -> Option<(CredentialId, bool)> {
+    /// Returns the typed owner only when the unresolved target is a credential password.
+    pub(crate) fn degraded_credential_password(&self) -> Option<(CredentialId, bool)> {
+        self.registry.get().and_then(|value| match value.reference {
+            SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            } => Some((id, value.metadata_committed)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn degraded_reference(&self) -> Option<(SecretRefId, bool)> {
         self.registry
             .get()
-            .map(|value| (value.id, value.metadata_committed))
+            .map(|value| (value.reference, value.metadata_committed))
     }
 
     pub(crate) fn mark_degraded(&self, id: CredentialId, metadata_committed: bool) {
+        self.mark_degraded_reference(
+            SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
+            metadata_committed,
+        );
+    }
+
+    pub(crate) fn mark_degraded_reference(&self, reference: SecretRefId, metadata_committed: bool) {
         self.registry.set(Some(DegradedReference {
-            id,
+            reference,
             metadata_committed,
         }));
     }
@@ -776,12 +800,10 @@ impl SecretCoordinator {
         Uuid::new_v4()
     }
 
-    pub(crate) fn unresolved_operation(&self) -> Option<(CredentialId, Operation)> {
-        self.journal
-            .read()
-            .ok()?
-            .entry
-            .and_then(|entry| parse_target(&entry.target).map(|id| (id, entry.operation)))
+    pub(crate) fn unresolved_operation(&self) -> Option<(SecretRefId, Operation)> {
+        self.journal.read().ok()?.entry.and_then(|entry| {
+            parse_target(&entry.target).map(|reference| (reference, entry.operation))
+        })
     }
 
     pub(crate) fn begin_entry(
@@ -790,6 +812,25 @@ impl SecretCoordinator {
         operation: Operation,
         operation_id: Uuid,
     ) -> Result<(), ()> {
+        self.begin_entry_for(
+            SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
+            operation,
+            operation_id,
+        )
+    }
+
+    pub(crate) fn begin_entry_for(
+        &self,
+        reference: SecretRefId,
+        operation: Operation,
+        operation_id: Uuid,
+    ) -> Result<(), ()> {
+        if !is_supported_journal_operation(reference, operation) {
+            return Err(());
+        }
         let _admission = self.registry.lock_admission();
         if !self.registry.import_references().is_empty() {
             return Err(());
@@ -801,7 +842,7 @@ impl SecretCoordinator {
             version: 1,
             entry: Some(JournalEntry {
                 operation_id: operation_id.to_string(),
-                target: target_for(id),
+                target: target_for_reference(reference),
                 operation,
                 phase: Phase::Prepared,
                 metadata_committed: false,
@@ -809,14 +850,14 @@ impl SecretCoordinator {
         })
     }
 
-    pub(crate) fn keychain_changed(
+    pub(crate) fn keychain_changed_for(
         &self,
-        id: CredentialId,
+        reference: SecretRefId,
         metadata_committed: bool,
     ) -> Result<(), ()> {
         let mut doc = self.journal.read().map_err(|_| ())?;
         let entry = doc.entry.as_mut().ok_or(())?;
-        if entry.target != target_for(id) {
+        if entry.target != target_for_reference(reference) {
             return Err(());
         }
         entry.phase = Phase::KeychainChanged;
@@ -863,13 +904,74 @@ impl SecretCoordinator {
 }
 
 fn target_for(id: CredentialId) -> String {
-    format!("cred:{}:password", id.get())
+    target_for_reference(SecretRefId::Credential {
+        id,
+        purpose: CredentialPurpose::Password,
+    })
 }
 
-fn parse_target(target: &str) -> Option<CredentialId> {
-    let inner = target.strip_prefix("cred:")?.strip_suffix(":password")?;
-    let raw = inner.parse::<i64>().ok()?;
-    (raw > 0).then_some(CredentialId::new(raw))
+fn target_for_reference(reference: SecretRefId) -> String {
+    match reference {
+        SecretRefId::Credential { id, purpose } => {
+            format!("cred:{}:{}", id.get(), purpose.as_str())
+        }
+        SecretRefId::Connection { id, purpose } => {
+            format!("conn:{}:{}", id.get(), purpose.as_str())
+        }
+    }
+}
+
+fn is_supported_journal_reference(reference: SecretRefId) -> bool {
+    matches!(
+        reference,
+        SecretRefId::Credential {
+            purpose: CredentialPurpose::Password,
+            ..
+        } | SecretRefId::Connection {
+            purpose: CredentialPurpose::Password,
+            ..
+        }
+    )
+}
+
+fn is_supported_journal_operation(reference: SecretRefId, operation: Operation) -> bool {
+    is_supported_journal_reference(reference)
+        && match reference {
+            SecretRefId::Credential { .. } => true,
+            SecretRefId::Connection { .. } => operation == Operation::Delete,
+        }
+}
+
+fn credential_ref_for(reference: SecretRefId) -> CredentialRef {
+    match reference {
+        SecretRefId::Credential { id, purpose } => CredentialRef::new(id, purpose),
+        SecretRefId::Connection { id, purpose } => CredentialRef::for_connection(id, purpose),
+    }
+}
+
+fn parse_target(target: &str) -> Option<SecretRefId> {
+    let mut parts = target.split(':');
+    let owner = parts.next()?;
+    let id = parts.next()?.parse::<i64>().ok()?;
+    let purpose = match parts.next()? {
+        "password" => CredentialPurpose::Password,
+        _ => return None,
+    };
+    if parts.next().is_some() || id <= 0 {
+        return None;
+    }
+    let reference = match owner {
+        "cred" => SecretRefId::Credential {
+            id: CredentialId::new(id),
+            purpose,
+        },
+        "conn" => SecretRefId::Connection {
+            id: ConnectionId::new(id),
+            purpose,
+        },
+        _ => return None,
+    };
+    (target_for_reference(reference) == target).then_some(reference)
 }
 
 fn parse_document(bytes: &[u8]) -> Result<JournalDocument, CredentialAccessInitError> {
@@ -884,9 +986,13 @@ fn parse_document(bytes: &[u8]) -> Result<JournalDocument, CredentialAccessInitE
     if let Some(entry) = &doc.entry {
         let uuid = Uuid::parse_str(&entry.operation_id)
             .map_err(|_| CredentialAccessInitError::invalid_journal())?;
-        let id = parse_target(&entry.target);
+        let reference = parse_target(&entry.target);
         if uuid.to_string() != entry.operation_id
-            || id.is_none_or(|id| entry.target != target_for(id))
+            || reference.is_none_or(|reference| {
+                !is_supported_journal_reference(reference)
+                    || !is_supported_journal_operation(reference, entry.operation)
+                    || entry.target != target_for_reference(reference)
+            })
         {
             return Err(CredentialAccessInitError::invalid_journal());
         }
@@ -961,6 +1067,151 @@ fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_journal_targets_are_typed_positive_password_references_only() {
+        assert_eq!(
+            parse_target("conn:17:password"),
+            Some(SecretRefId::Connection {
+                id: cm_core::ConnectionId::new(17),
+                purpose: CredentialPurpose::Password,
+            })
+        );
+        assert_eq!(
+            parse_target("cred:18:password"),
+            Some(SecretRefId::Credential {
+                id: CredentialId::new(18),
+                purpose: CredentialPurpose::Password,
+            })
+        );
+        for malformed in [
+            "conn:0:password",
+            "conn:-1:password",
+            "conn:17:ssh-key",
+            "conn:17:password:extra",
+            "connection:17:password",
+            "conn:017:password",
+        ] {
+            assert_eq!(parse_target(malformed), None, "accepted {malformed}");
+        }
+    }
+
+    #[test]
+    fn connection_main_journal_target_accepts_delete_only() {
+        let reference = SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(19),
+            purpose: CredentialPurpose::Password,
+        };
+        for operation in [Operation::Create, Operation::Replace, Operation::Clear] {
+            let bytes = serde_json::to_vec(&JournalDocument {
+                version: 1,
+                entry: Some(JournalEntry {
+                    operation_id: Uuid::new_v4().to_string(),
+                    target: target_for_reference(reference),
+                    operation,
+                    phase: Phase::Prepared,
+                    metadata_committed: false,
+                }),
+            })
+            .unwrap();
+            assert!(
+                parse_document(&bytes).is_err(),
+                "accepted connection operation {operation:?}"
+            );
+        }
+        let delete = serde_json::to_vec(&JournalDocument {
+            version: 1,
+            entry: Some(JournalEntry {
+                operation_id: Uuid::new_v4().to_string(),
+                target: target_for_reference(reference),
+                operation: Operation::Delete,
+                phase: Phase::Prepared,
+                metadata_committed: false,
+            }),
+        })
+        .unwrap();
+        assert!(parse_document(&delete).is_ok());
+    }
+
+    #[test]
+    fn startup_rejects_connection_main_journals_with_non_delete_operations() {
+        let reference = SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(20),
+            purpose: CredentialPurpose::Password,
+        };
+        for operation in [Operation::Create, Operation::Replace, Operation::Clear] {
+            let workspace = TempPath::new();
+            ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+            make_journal(&workspace, None, Some(Arc::new(AtomicU8::new(0))))
+                .write(&JournalDocument {
+                    version: 1,
+                    entry: Some(JournalEntry {
+                        operation_id: Uuid::new_v4().to_string(),
+                        target: target_for_reference(reference),
+                        operation,
+                        phase: Phase::Prepared,
+                        metadata_committed: false,
+                    }),
+                })
+                .unwrap();
+
+            assert!(
+                prepare_credential_access_guard(Arc::new(Store::default()), &workspace.0).is_err(),
+                "startup accepted connection operation {operation:?}"
+            );
+        }
+
+        let workspace = TempPath::new();
+        ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+        let journal = make_journal(&workspace, None, Some(Arc::new(AtomicU8::new(0))));
+        journal
+            .write(&JournalDocument {
+                version: 1,
+                entry: Some(JournalEntry {
+                    operation_id: Uuid::new_v4().to_string(),
+                    target: "conn:20:ssh-key".to_owned(),
+                    operation: Operation::Delete,
+                    phase: Phase::Prepared,
+                    metadata_committed: false,
+                }),
+            })
+            .unwrap();
+        let raw = Arc::new(Store::default());
+        assert!(prepare_credential_access_guard(raw.clone(), &workspace.0).is_err());
+        assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn connection_main_journal_writer_rejects_non_delete_operations_without_state() {
+        let workspace = TempPath::new();
+        ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+        let prepared =
+            prepare_credential_access_guard(Arc::new(Store::default()), &workspace.0).unwrap();
+        let coordinator = prepared.coordinator().unwrap();
+        let reference = SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(21),
+            purpose: CredentialPurpose::Password,
+        };
+        for operation in [Operation::Create, Operation::Replace, Operation::Clear] {
+            assert!(
+                coordinator
+                    .begin_entry_for(reference, operation, SecretCoordinator::operation_id())
+                    .is_err()
+            );
+            assert!(prepared.registry.get().is_none());
+            assert!(
+                prepared
+                    .journal
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .unwrap()
+                    .entry
+                    .is_none()
+            );
+            assert!(prepared.unresolved_recovery_refs().unwrap().is_empty());
+        }
+    }
     use std::{
         collections::HashMap,
         sync::atomic::{AtomicUsize, Ordering},
@@ -1094,6 +1345,44 @@ mod tests {
     }
 
     #[test]
+    fn connection_recovery_guard_blocks_only_the_exact_inline_password_key() {
+        let workspace = TempPath::new();
+        let private = workspace.0.join(".conman").join("gateway-private");
+        ensure_private_directory(&private).unwrap();
+        let connection_id = cm_core::ConnectionId::new(61);
+        let reference = SecretRefId::Connection {
+            id: connection_id,
+            purpose: CredentialPurpose::Password,
+        };
+        let journal = make_journal(&workspace, None, Some(Arc::new(AtomicU8::new(0))));
+        journal
+            .write(&JournalDocument {
+                version: 1,
+                entry: Some(JournalEntry {
+                    operation_id: Uuid::new_v4().to_string(),
+                    target: target_for_reference(reference),
+                    operation: Operation::Delete,
+                    phase: Phase::KeychainChanged,
+                    metadata_committed: false,
+                }),
+            })
+            .unwrap();
+        let raw = Arc::new(Store::default());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace.0).unwrap();
+        let guarded = prepared.guarded_store();
+        let exact_key = CredentialRef::for_connection(connection_id, CredentialPurpose::Password);
+        let same_numeric_credential_key =
+            CredentialRef::new(CredentialId::new(61), CredentialPurpose::Password);
+
+        assert!(matches!(
+            guarded.get(&exact_key),
+            Err(CredentialError::Degraded)
+        ));
+        assert!(guarded.get(&same_numeric_credential_key).unwrap().is_none());
+        assert_eq!(raw.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn recovery_summary_is_empty_for_healthy_state_and_fails_on_guard_mismatch() {
         let workspace = TempPath::new();
         ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
@@ -1103,7 +1392,10 @@ mod tests {
 
         let id = CredentialId::new(42);
         prepared.registry.set(Some(DegradedReference {
-            id,
+            reference: SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
             metadata_committed: false,
         }));
         assert!(prepared.unresolved_recovery_refs().is_err());
@@ -1134,6 +1426,43 @@ mod tests {
             .registry
             .replace_import_references([batch_ref].into_iter().collect());
         assert!(prepared.unresolved_recovery_refs().is_err());
+    }
+
+    #[test]
+    fn recovery_summary_preserves_exact_connection_secret_reference() {
+        let workspace = TempPath::new();
+        ensure_private_directory(&workspace.0.join(".conman").join("gateway-private")).unwrap();
+        let reference = SecretRefId::Connection {
+            id: cm_core::ConnectionId::new(52),
+            purpose: CredentialPurpose::Password,
+        };
+        let journal = make_journal(&workspace, None, Some(Arc::new(AtomicU8::new(0))));
+        journal
+            .write(&JournalDocument {
+                version: 1,
+                entry: Some(JournalEntry {
+                    operation_id: Uuid::new_v4().to_string(),
+                    target: target_for_reference(reference),
+                    operation: Operation::Delete,
+                    phase: Phase::KeychainChanged,
+                    metadata_committed: false,
+                }),
+            })
+            .unwrap();
+        let prepared =
+            prepare_credential_access_guard(Arc::new(Store::default()), &workspace.0).unwrap();
+
+        assert_eq!(
+            prepared.unresolved_recovery_refs().unwrap().as_ref(),
+            &[reference]
+        );
+        assert_eq!(
+            prepared
+                .registry
+                .get()
+                .map(|record| (record.reference, record.metadata_committed)),
+            Some((reference, false))
+        );
     }
 
     #[test]
