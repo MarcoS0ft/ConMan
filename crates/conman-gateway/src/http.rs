@@ -1300,6 +1300,21 @@ async fn websocket_session(
             } => {
                 let Some(mut notification) = notification else { break; };
                 let Some(notification_owner) = notification_owner else { break; };
+                let timeout_notification = if notification.stream_timeout.is_some() {
+                    match apply_stream_timeout_notification(
+                        &notification,
+                        notification_owner,
+                        &state.lease,
+                        &mut clipboard_offers,
+                        &state.transfers,
+                        transfer_socket,
+                    ) {
+                        Some(wire_notification) => Some(wire_notification),
+                        None => break,
+                    }
+                } else {
+                    None
+                };
                 if let Some(delivery) = notification.delivery.as_ref() {
                     match delivery.notification() {
                         cm_core::application::AppNotification::SessionChanged {
@@ -1340,7 +1355,9 @@ async fn websocket_session(
                 let is_clipboard_offer = notification.delivery.as_ref().is_some_and(|delivery|
                     matches!(delivery.notification(), cm_core::application::AppNotification::RemoteClipboardOfferedText { .. })
                 );
-                let wire_notification = if is_clipboard_offer {
+                let wire_notification = if timeout_notification.is_some() {
+                    timeout_notification
+                } else if is_clipboard_offer {
                     let Some(delivery) = notification.delivery.take() else { break; };
                     match queue_clipboard_offer(
                         &mut socket, &state, transfer_socket, notification_owner,
@@ -3644,6 +3661,50 @@ async fn queue_clipboard_offer(
     )
 }
 
+fn apply_stream_timeout_notification(
+    notification: &crate::application_bridge::QueuedNotification,
+    expected_owner: SessionOwner,
+    lease: &GatewayLease,
+    clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
+    transfers: &Arc<Mutex<TransferRegistry>>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+) -> Option<NotificationDto> {
+    let timeout = notification.stream_timeout.as_ref()?;
+    if timeout.owner != expected_owner
+        || notification.lease_generation != expected_owner.lease_generation
+        || lease
+            .validate_dispatch(
+                AuthSessionId::from_uuid(expected_owner.auth_session_id),
+                expected_owner.socket_instance,
+                expected_owner.lease_generation,
+            )
+            .is_err()
+        || !matches!(
+            &notification.identity,
+            crate::application_bridge::NotificationIdentity::Session { session_id }
+                if session_id == &timeout.wire_session_id
+        )
+    {
+        return None;
+    }
+    let _ = clipboard_offers.clear_session(timeout.core_session_id, timeout.generation);
+    transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .update_session_generation(
+            transfer_socket,
+            &timeout.wire_session_id,
+            None,
+            monotonic_ms(),
+        )
+        .ok()?;
+    Some(NotificationDto::SessionFailed {
+        session_id: timeout.wire_session_id.clone(),
+        session_generation: DecimalU64(timeout.generation),
+        reason: cm_web_protocol::SessionFailureKindDto::Timeout,
+    })
+}
+
 async fn service_rdp_tick(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -3653,6 +3714,14 @@ async fn service_rdp_tick(
     send_order: &mut VecDeque<CanonicalUuid>,
 ) -> bool {
     if let Some(owner) = owner {
+        let diagnostic = state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostic_summary_if_due(std::time::Instant::now());
+        if let Some(summary) = diagnostic {
+            summary.emit(false);
+        }
         let actions = state
             .rdp_stream
             .lock()
@@ -3702,6 +3771,16 @@ async fn service_rdp_tick(
                         )
                         .await
                     {
+                        return false;
+                    }
+                    if !state.bridge.notify_stream_timeout(
+                        owner,
+                        session_id,
+                        generation,
+                        key.wire_session_id.clone(),
+                    ) {
+                        // A full or stale writer cannot silently lose the
+                        // browser-visible timeout outcome.
                         return false;
                     }
                     if !request_terminal_session_cancel(state, owner, session_id, generation) {
@@ -6133,5 +6212,164 @@ mod authority_tests {
             Err(DispatchFailure::StaleSession)
         );
         assert!(exhausted.state.lock().unwrap().exhausted);
+    }
+
+    #[test]
+    fn queued_rdp_timeout_serializes_existing_failure_and_cleans_only_exact_session() {
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(0x711),
+            socket_instance: 0x712,
+            lease_generation: 0x713,
+        };
+        let target_core = SessionId(0x714);
+        let other_core = SessionId(0x715);
+        let target_wire = CanonicalUuid(Uuid::from_u128(0x716));
+        let other_wire = CanonicalUuid(Uuid::from_u128(0x717));
+        let (bridge, _owner_thread) = crate::application_bridge::bridge_channel(
+            0x718,
+            TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default()))),
+        )
+        .unwrap();
+        let mut registration = bridge.register_notification_writer(owner).unwrap();
+        let lease = Arc::new(GatewayLease::new());
+        {
+            let mut state = lease.state.lock().unwrap();
+            state.generation = owner.lease_generation;
+            state.owner = Some(AuthSessionId::from_uuid(owner.auth_session_id));
+            state.active_socket = Some(owner.socket_instance);
+        }
+        {
+            let sessions = bridge.session_registry();
+            let mut sessions = sessions.lock().unwrap();
+            sessions
+                .register_with_rdp_resize_ready(&target_wire, target_core, 3, owner, false)
+                .unwrap();
+            sessions
+                .register_with_rdp_resize_ready(&other_wire, other_core, 4, owner, false)
+                .unwrap();
+        }
+        assert!(bridge.notify_stream_timeout(owner, target_core, 3, target_wire.clone()));
+        let queued = registration.receiver.try_recv().unwrap();
+
+        let epoch = CanonicalUuid(Uuid::from_u128(0x719));
+        let mut transfer_registry = TransferRegistry::new();
+        let transfer_socket = transfer_registry
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Gateway,
+                gateway_epoch: epoch.clone(),
+                lease_generation: owner.lease_generation,
+            })
+            .unwrap();
+        for (wire_id, generation, transfer_id) in [
+            (&target_wire, 3, CanonicalUuid(Uuid::from_u128(0x71a))),
+            (&other_wire, 4, CanonicalUuid(Uuid::from_u128(0x71b))),
+        ] {
+            transfer_registry
+                .queue_outbound_owned(
+                    transfer_socket,
+                    TransferPermit {
+                        transfer_id,
+                        kind: TransferKindDto::ClipboardText,
+                        direction: TransferDirection::GatewayToBrowser,
+                        consumer: TransferConsumer::RemoteClipboardOffer,
+                        request_id: None,
+                        lease_generation: owner.lease_generation,
+                        session: Some(TransferSessionBinding {
+                            session_id: wire_id.clone(),
+                            generation,
+                        }),
+                    },
+                    TransferPayload::new(vec![b'x']),
+                    0,
+                )
+                .unwrap();
+        }
+
+        let staging = StreamStagingBudget::native_gateway();
+        let notification_budget = NotificationBudget::with_stream_staging_budget(staging.clone());
+        let mut clipboard_offers = crate::clipboard_transfer::ClipboardOffers::new(staging);
+        for (core_id, wire_id, generation, transfer_id) in [
+            (
+                target_core,
+                &target_wire,
+                3,
+                CanonicalUuid(Uuid::from_u128(0x71c)),
+            ),
+            (
+                other_core,
+                &other_wire,
+                4,
+                CanonicalUuid(Uuid::from_u128(0x71d)),
+            ),
+        ] {
+            let delivery = notification_budget
+                .prepare(AppNotification::RemoteClipboardOfferedText {
+                    session_id: core_id,
+                    session_generation: generation,
+                    revision: 1,
+                    text: Arc::new(String::from("clipboard")),
+                })
+                .unwrap();
+            clipboard_offers
+                .offer(
+                    crate::clipboard_transfer::ClipboardSessionKey {
+                        owner,
+                        wire_session_id: wire_id.clone(),
+                        core_session_id: core_id,
+                        generation,
+                    },
+                    transfer_id,
+                    delivery,
+                )
+                .unwrap();
+        }
+        assert_eq!(notification_budget.retained_records(), 2);
+
+        let transfers = Arc::new(Mutex::new(transfer_registry));
+        let wire_notification = apply_stream_timeout_notification(
+            &queued,
+            owner,
+            &lease,
+            &mut clipboard_offers,
+            &transfers,
+            transfer_socket,
+        )
+        .unwrap();
+        let envelope = NotificationEnvelope {
+            gateway_epoch: epoch,
+            lease_generation: DecimalU64(owner.lease_generation),
+            notification: wire_notification,
+        };
+        let json = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES).unwrap();
+        let decoded: NotificationEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, envelope);
+        assert_eq!(transfers.lock().unwrap().usage().live_permits, 1);
+        assert_eq!(
+            decoded.notification,
+            NotificationDto::SessionFailed {
+                session_id: target_wire,
+                session_generation: DecimalU64(3),
+                reason: cm_web_protocol::SessionFailureKindDto::Timeout,
+            }
+        );
+        assert_eq!(notification_budget.retained_records(), 1);
+        assert_eq!(
+            clipboard_offers
+                .clear_session(target_core, 3)
+                .into_iter()
+                .flatten()
+                .count(),
+            0,
+            "the target offer was already cleared by timeout handling",
+        );
+        assert_eq!(
+            clipboard_offers
+                .clear_session(other_core, 4)
+                .into_iter()
+                .flatten()
+                .count(),
+            1,
+            "the unrelated session's offer remains live",
+        );
     }
 }

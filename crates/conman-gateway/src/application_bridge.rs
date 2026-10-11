@@ -267,6 +267,7 @@ const WAKE_TURN_BUDGET: usize = 64;
 const MAX_NOTIFICATION_WRITERS: usize = 16;
 const MAX_NATIVE_SESSION_CANCELLATIONS: usize = 8;
 const NOTIFICATION_QUEUE_CAPACITY: usize = 8;
+const SYNTHETIC_NOTIFICATION_BYTES: usize = 128;
 const MAX_PREOPEN_NOTIFICATIONS: usize = 64;
 const MAX_CANCELLED_PREOPEN_SESSIONS: usize = REQUEST_CREDITS;
 const MAX_RDP_STREAM_SESSIONS: usize = 8;
@@ -589,6 +590,7 @@ pub(crate) struct BridgeSender {
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
+    synthetic_notification_pool: BytePool,
     native_session_cancellations: Arc<NativeSessionCancellationQueue>,
 }
 
@@ -621,6 +623,16 @@ pub(crate) struct QueuedNotification {
     pub(crate) identity: NotificationIdentity,
     pub(crate) lease_generation: u64,
     pub(crate) control_state: Option<cm_web_protocol::ControlStateDto>,
+    pub(crate) stream_timeout: Option<StreamTimeoutNotification>,
+    _synthetic_credit: Option<ByteReservation>,
+}
+
+/// A fixed-schema gateway stream failure for one validated native session.
+pub(crate) struct StreamTimeoutNotification {
+    pub(crate) owner: SessionOwner,
+    pub(crate) core_session_id: SessionId,
+    pub(crate) wire_session_id: cm_web_protocol::CanonicalUuid,
+    pub(crate) generation: u64,
 }
 
 pub(crate) struct NotificationRegistration {
@@ -779,6 +791,54 @@ impl BridgeSender {
                 identity: NotificationIdentity::None,
                 lease_generation: owner.lease_generation,
                 control_state: Some(cm_web_protocol::ControlStateDto::ControlledByThisBrowser),
+                stream_timeout: None,
+                _synthetic_credit: None,
+            })
+            .is_ok()
+    }
+
+    /// Queue the existing WIRE SessionFailed timeout outcome for the exact
+    /// still-active session and its current browser owner.
+    pub(crate) fn notify_stream_timeout(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+        wire_session_id: cm_web_protocol::CanonicalUuid,
+    ) -> bool {
+        let matches = {
+            let sessions = lock(&self.sessions);
+            sessions.active_owner_for_core(session_id, generation) == Some(owner)
+                && sessions.wire_for_core(session_id, generation) == Some(wire_session_id.clone())
+        };
+        if !matches {
+            return false;
+        }
+        let Some(credit) = self
+            .synthetic_notification_pool
+            .reserve(SYNTHETIC_NOTIFICATION_BYTES)
+        else {
+            return false;
+        };
+        let sender = lock(&self.notification_writers).sender(owner);
+        let Some(sender) = sender else {
+            return false;
+        };
+        sender
+            .try_send(QueuedNotification {
+                delivery: None,
+                identity: NotificationIdentity::Session {
+                    session_id: wire_session_id.clone(),
+                },
+                lease_generation: owner.lease_generation,
+                control_state: None,
+                stream_timeout: Some(StreamTimeoutNotification {
+                    owner,
+                    core_session_id: session_id,
+                    wire_session_id,
+                    generation,
+                }),
+                _synthetic_credit: Some(credit),
             })
             .is_ok()
     }
@@ -1550,6 +1610,75 @@ pub(crate) struct RdpFrameStreamRegistry {
     budget: StreamStagingBudget,
     slots: [Option<RdpStreamSlot>; MAX_RDP_STREAM_SESSIONS],
     round_robin: usize,
+    last_diagnostic: Option<std::time::Instant>,
+    diagnostic_counts: RdpOverloadCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RdpOverloadCounts {
+    stored_latest: u64,
+    stored_replaced: u64,
+    awaiting_ack: u64,
+    rate_limited: u64,
+}
+
+impl RdpOverloadCounts {
+    fn has_overload(self) -> bool {
+        self.stored_replaced != 0 || self.awaiting_ack != 0 || self.rate_limited != 0
+    }
+
+    fn has_activity(self) -> bool {
+        self.stored_latest != 0 || self.has_overload()
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record(&mut self, outcome: crate::streaming::rdp::RdpOfferResult) {
+        match outcome {
+            crate::streaming::rdp::RdpOfferResult::StoredLatest { replaced } => {
+                self.stored_latest = self.stored_latest.saturating_add(1);
+                if replaced {
+                    self.stored_replaced = self.stored_replaced.saturating_add(1);
+                }
+            }
+            crate::streaming::rdp::RdpOfferResult::AwaitingAck => {
+                self.awaiting_ack = self.awaiting_ack.saturating_add(1);
+            }
+            crate::streaming::rdp::RdpOfferResult::RateLimited => {
+                self.rate_limited = self.rate_limited.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RdpOverloadSummary {
+    counts: RdpOverloadCounts,
+    active_streams: usize,
+    ledger_used: usize,
+    ledger_peak: usize,
+    ledger_limit: usize,
+}
+
+impl RdpOverloadSummary {
+    pub(crate) fn emit(self, final_summary: bool) {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "rdp_stream_overload phase={} stored_latest={} stored_replaced={} awaiting_ack={} rate_limited={} active_streams={} ledger_used={} ledger_peak={} ledger_limit={}",
+            if final_summary { "final" } else { "periodic" },
+            self.counts.stored_latest,
+            self.counts.stored_replaced,
+            self.counts.awaiting_ack,
+            self.counts.rate_limited,
+            self.active_streams,
+            self.ledger_used,
+            self.ledger_peak,
+            self.ledger_limit,
+        );
+    }
 }
 
 impl RdpFrameStreamRegistry {
@@ -1558,6 +1687,8 @@ impl RdpFrameStreamRegistry {
             budget,
             slots: std::array::from_fn(|_| None),
             round_robin: 0,
+            last_diagnostic: None,
+            diagnostic_counts: RdpOverloadCounts::default(),
         }
     }
 
@@ -1623,13 +1754,21 @@ impl RdpFrameStreamRegistry {
             return Err(RdpStreamError::StaleGeneration);
         }
         let credit = delivery.staging_credit();
-        match slot
+        let outcome = slot
             .producer
-            .offer(generation, frame, credit, std::time::Instant::now())?
-        {
-            crate::streaming::rdp::RdpOfferResult::StoredLatest { .. }
-            | crate::streaming::rdp::RdpOfferResult::AwaitingAck
-            | crate::streaming::rdp::RdpOfferResult::RateLimited => {
+            .offer(generation, frame, credit, std::time::Instant::now())?;
+        self.diagnostic_counts.record(outcome);
+        match outcome {
+            crate::streaming::rdp::RdpOfferResult::StoredLatest { .. } => {
+                // Newest wins; replacing this receipt releases only the
+                // previous delivery's inline charge while source Arc credit
+                // remains paired with the producer's retained frame.
+                slot.latest_receipt = Some(delivery);
+            }
+            crate::streaming::rdp::RdpOfferResult::AwaitingAck => {
+                slot.latest_receipt = Some(delivery);
+            }
+            crate::streaming::rdp::RdpOfferResult::RateLimited => {
                 // Newest wins; replacing this receipt releases only the
                 // previous delivery's inline charge while source Arc credit
                 // remains paired with the producer's retained frame.
@@ -1875,6 +2014,42 @@ impl RdpFrameStreamRegistry {
             cancel_transfer_id,
         })
     }
+
+    pub(crate) fn diagnostic_summary_if_due(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<RdpOverloadSummary> {
+        if !self.diagnostic_counts.has_overload() {
+            return None;
+        }
+        if self.last_diagnostic.is_some_and(|last| {
+            now.saturating_duration_since(last) < std::time::Duration::from_secs(30)
+        }) {
+            return None;
+        }
+        self.last_diagnostic = Some(now);
+        Some(self.take_diagnostic_summary())
+    }
+
+    fn take_diagnostic_summary(&mut self) -> RdpOverloadSummary {
+        let counts = self.diagnostic_counts;
+        self.diagnostic_counts.reset();
+        RdpOverloadSummary {
+            counts,
+            active_streams: self.slots.iter().flatten().count(),
+            ledger_used: self.budget.used_bytes(),
+            ledger_peak: self.budget.peak_bytes(),
+            ledger_limit: self.budget.limit_bytes(),
+        }
+    }
+}
+
+impl Drop for RdpFrameStreamRegistry {
+    fn drop(&mut self) {
+        if self.diagnostic_counts.has_activity() {
+            self.take_diagnostic_summary().emit(true);
+        }
+    }
 }
 
 pub(crate) struct RdpResyncDispatch {
@@ -1947,6 +2122,9 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
     let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
     let sessions = Arc::new(Mutex::new(SessionRegistry::new()));
     let notification_writers = Arc::new(Mutex::new(NotificationWriters::new()));
+    let synthetic_notification_pool = BytePool::new(
+        SYNTHETIC_NOTIFICATION_BYTES * MAX_NOTIFICATION_WRITERS * NOTIFICATION_QUEUE_CAPACITY,
+    );
     let native_session_cancellations = Arc::new(NativeSessionCancellationQueue::new());
 
     Ok((
@@ -1964,6 +2142,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             idempotency: Arc::clone(&idempotency),
             sessions: Arc::clone(&sessions),
             notification_writers: Arc::clone(&notification_writers),
+            synthetic_notification_pool,
             native_session_cancellations: Arc::clone(&native_session_cancellations),
         },
         BridgeOwner {
@@ -3026,6 +3205,8 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             identity,
             lease_generation: owner.lease_generation,
             control_state: None,
+            stream_timeout: None,
+            _synthetic_credit: None,
         };
         if let Err(error) = sender.try_send(queued) {
             drop(error.into_inner());
@@ -3232,6 +3413,86 @@ mod tests {
             wire_session_id: cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xD00D)),
             session_generation: 9,
         }
+    }
+
+    #[test]
+    fn rdp_overload_diagnostics_are_bounded_and_rate_limited() {
+        let now = std::time::Instant::now();
+        let budget = StreamStagingBudget::with_limit(4096);
+        let mut registry = RdpFrameStreamRegistry::new(budget.clone());
+        registry.diagnostic_counts.stored_latest = u64::MAX;
+        registry.diagnostic_counts.awaiting_ack = 1;
+        registry
+            .diagnostic_counts
+            .record(crate::streaming::rdp::RdpOfferResult::StoredLatest { replaced: true });
+        registry
+            .diagnostic_counts
+            .record(crate::streaming::rdp::RdpOfferResult::RateLimited);
+        let first = registry.diagnostic_summary_if_due(now).unwrap();
+        assert_eq!(first.counts.stored_latest, u64::MAX);
+        assert_eq!(first.counts.stored_replaced, 1);
+        assert_eq!(first.counts.awaiting_ack, 1);
+        assert_eq!(first.counts.rate_limited, 1);
+        assert_eq!(first.active_streams, 0);
+        assert_eq!(first.ledger_used, 0);
+        assert_eq!(first.ledger_peak, 0);
+        assert_eq!(first.ledger_limit, 4096);
+
+        registry
+            .diagnostic_counts
+            .record(crate::streaming::rdp::RdpOfferResult::AwaitingAck);
+        assert!(
+            registry
+                .diagnostic_summary_if_due(now + std::time::Duration::from_secs(29))
+                .is_none()
+        );
+        let second = registry
+            .diagnostic_summary_if_due(now + std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(second.counts.awaiting_ack, 1);
+    }
+
+    #[test]
+    fn synthetic_stream_timeout_uses_exact_bounded_writer_and_releases_credit() {
+        let (sender, _owner_thread) = bridge_channel(49, LocalApplication::new()).unwrap();
+        let owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(61),
+            socket_instance: 62,
+            lease_generation: 63,
+        };
+        let stale_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(64),
+            ..owner
+        };
+        let mut writer = sender.register_notification_writer(owner).unwrap();
+        let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(65));
+        sender
+            .session_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_with_rdp_resize_ready(&wire_id, SessionId(66), 67, owner, false)
+            .unwrap();
+
+        assert!(!sender.notify_stream_timeout(stale_owner, SessionId(66), 67, wire_id.clone()));
+        assert!(!sender.notify_stream_timeout(owner, SessionId(66), 68, wire_id.clone()));
+        for _ in 0..NOTIFICATION_QUEUE_CAPACITY {
+            assert!(sender.notify_stream_timeout(owner, SessionId(66), 67, wire_id.clone()));
+        }
+        assert!(!sender.notify_stream_timeout(owner, SessionId(66), 67, wire_id.clone()));
+        assert_eq!(
+            sender.synthetic_notification_pool.used(),
+            NOTIFICATION_QUEUE_CAPACITY * SYNTHETIC_NOTIFICATION_BYTES,
+        );
+        for _ in 0..NOTIFICATION_QUEUE_CAPACITY {
+            let queued = writer.receiver.try_recv().unwrap();
+            let timeout = queued.stream_timeout.unwrap();
+            assert_eq!(timeout.owner, owner);
+            assert_eq!(timeout.core_session_id, SessionId(66));
+            assert_eq!(timeout.generation, 67);
+            assert_eq!(timeout.wire_session_id, wire_id);
+            assert!(queued.delivery.is_none());
+        }
+        assert_eq!(sender.synthetic_notification_pool.used(), 0);
     }
 
     #[test]

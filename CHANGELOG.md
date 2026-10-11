@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Bounded gateway RDP overload summaries on stderr, including shared staging
+  usage and peak accounting. These counters describe allocations with explicit
+  credits; they do not measure total process RSS.
 - Browser Request control action for reclaiming an inactive gateway connection
   after reload and sign-in, before opening a fresh saved session.
 - Browser RDP session support through the headless gateway, with certificate
@@ -44,6 +47,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Report repeated browser RDP frame-acknowledgement timeouts as a visible
+  session failure before cancelling the affected session.
 - Preserve the exact session binding when completing a browser RDP clipboard
   offer after its ACK, avoiding a connection close before Copy offered text.
 - Return the clipboard-specific admission result for browser RDP paste so the

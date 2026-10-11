@@ -657,3 +657,15 @@ allocation limits, sustained throughput or the resource soak.
 The observer tests use the Rust WIRE2 golden fixtures to validate command nesting
 and request/epoch/lease correlation:
 `node --test browser-stream-fairness-e2e.test.mjs`.
+
+
+## Gateway RDP overload diagnostics
+
+The gateway reports RDP frame coalescing and deferred delivery on stderr with a
+fixed scalar schema. Periodic summaries occur no more than once every 30 seconds
+when overload occurred; a final summary records remaining offer activity. Fields
+include stored/replaced latest frames, awaiting-ACK and rate-limited offers, active
+streams, and shared staging ledger used/peak/limit. No payload, destination, session
+or transfer identity is logged. Staging counts cover explicitly credited allocations
+and remain separate from RSS. Three repeated frame-ACK timeouts produce the
+existing visible session Timeout failure and cancel only that generation.
