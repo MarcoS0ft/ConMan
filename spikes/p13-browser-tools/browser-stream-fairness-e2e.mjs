@@ -20,6 +20,30 @@ const FAIRNESS_ASCII_PACE_MS = 70;
 const MAX_FAILURE_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_FAILURE_SCREENSHOT_DIMENSION = 4096;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CLOSE_RESULT_TYPES = new Set([
+  'bootstrap', 'workspace', 'import_preview', 'export', 'session_opened', 'session_closed', 'session_detached',
+  'session_attached', 'session_input_accepted', 'session_resized', 'rdp_resize_accepted', 'rdp_frame_resync',
+  'viewport_set', 'search', 'clipboard_accepted', 'challenge_responded', 'control_transfer_requested',
+  'mutation_committed', 'mutation_outcome',
+]);
+const WIRE_ERROR_CODES = new Set([
+  'invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied',
+  'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session',
+  'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found',
+  'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable',
+  'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired',
+  'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed',
+  'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error',
+]);
+
+function projectCloseReply(envelope) {
+  const result = envelope.result;
+  const error = envelope.error;
+  const resultType = result === null ? 'null' : typeof result?.type === 'string' && CLOSE_RESULT_TYPES.has(result.type) ? result.type : 'unknown';
+  const errorCode = error === null ? null : typeof error?.code === 'string' && WIRE_ERROR_CODES.has(error.code) ? error.code : 'unknown';
+  const replyStatus = result !== null ? 'result' : error !== null ? 'error' : 'invalid';
+  return { replyStatus, resultType, errorCode };
+}
 
 export function createFailureProgressTracker() {
   let stepIndex = 0;
@@ -65,7 +89,7 @@ export async function captureFailureScreenshot(cdp, outDir) {
 
 export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) {
   const expected = new Map([['rdp', String(rdpConnectionId)], ['ssh', String(sshConnectionId)]]);
-  const opens = new Map(), sessions = new Map(), inputs = new Map(), closeRequests = new Map();
+  const opens = new Map(), sessions = new Map(), inputs = new Map(), closeRequests = new Map(), closeResults = [];
   const earlyRdpCertificateSessionKeys = new Set();
   const notifications = new Map(), transfers = new Map(), validFrames = new Map();
   const sockets = new Map();
@@ -212,6 +236,8 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
       }
       if (direction === 'in' && typeof envelope.request_id === 'string' && closeRequests.has(envelope.request_id)) {
         const expectedSession = closeRequests.get(envelope.request_id); closeRequests.delete(envelope.request_id);
+        closeResults.push(projectCloseReply(envelope));
+        if (closeResults.length > 4) closeResults.shift();
         const session = sessions.get(expectedSession.key);
         if (session && envelope.result?.type === 'session_closed') { session.closed = true; session.connected = false; counts.sessionsClosed[session.kind]++; }
         else return fail('GUI close result did not match exact RDP or SSH session');
@@ -316,7 +342,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
     },
     assertHealthy() { if (error) throw new Error(error); },
     evidence() {
-      return { counts, pendingInputCount: inputs.size, designatedKeyboardAccepted, designatedFrameGateOpen, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
+      return { counts, pendingInputCount: inputs.size, designatedKeyboardAccepted, designatedFrameGateOpen, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), closeResults: closeResults.map((row) => ({ ...row })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
     },
   };
 }

@@ -399,6 +399,38 @@ test('RDP input and close commands bind exact session tuples; strict replies cor
   }
 });
 
+test('correlated GUI close evidence projects only bounded known result and WIRE error labels', () => {
+  const close = (observer, requestId, response, sessionId = SESSION) => {
+    observer.pushText('out', JSON.stringify(commandEnvelope({ requestId, sessionId, generation: '7', command: { type: 'close_session' } })));
+    observer.pushText('in', JSON.stringify(replyEnvelope({ requestId, ...response })));
+  };
+  const good = openedObserver();
+  close(good, '88888888-8888-4888-8888-888888888888', { result: { type: 'session_closed' } });
+  good.assertHealthy();
+  assert.deepEqual(good.evidence().closeResults, [{ replyStatus: 'result', resultType: 'session_closed', errorCode: null }]);
+
+  const notFound = openedObserver();
+  close(notFound, '88888888-8888-4888-8888-888888888888', { result: null, error: { code: 'not_found', message: 'private details', retry: 'never', details: null } });
+  assert.throws(() => notFound.assertHealthy(), /GUI close result did not match/);
+  assert.deepEqual(notFound.evidence().closeResults, [{ replyStatus: 'error', resultType: 'null', errorCode: 'not_found' }]);
+
+  const unknown = openedObserver();
+  close(unknown, '88888888-8888-4888-8888-888888888888', { result: { type: 'private_future_result', value: 'secret payload' } });
+  assert.throws(() => unknown.assertHealthy(), /GUI close result did not match/);
+  assert.deepEqual(unknown.evidence().closeResults, [{ replyStatus: 'result', resultType: 'unknown', errorCode: null }]);
+
+  const unknownError = openedObserver();
+  close(unknownError, '88888888-8888-4888-8888-888888888888', { result: null, error: { code: 'private_future_code', message: 'secret payload', retry: 'never', details: null } });
+  assert.throws(() => unknownError.assertHealthy(), /GUI close result did not match/);
+  assert.deepEqual(unknownError.evidence().closeResults, [{ replyStatus: 'error', resultType: 'null', errorCode: 'unknown' }]);
+
+  const bounded = openedObserver();
+  close(bounded, '00000001-8888-4888-8888-888888888888', { result: { type: 'session_closed' } });
+  close(bounded, '00000002-8888-4888-8888-888888888888', { result: { type: 'session_closed' } }, OTHER);
+  assert.equal(bounded.evidence().closeResults.length, 2);
+  assert.ok(bounded.evidence().closeResults.every((row) => Object.keys(row).sort().join(',') === 'errorCode,replyStatus,resultType'));
+});
+
 test('valid pointer input is correlated without opening the keyboard fault gate', async () => {
   const observer = openedObserver();
   const pointer = await fixtureEnvelope('valid_commands.jsonl', (row) => row.command?.type === 'session_input' && row.command.input?.type === 'rdp' && row.command.input.events?.[0]?.type === 'mouse_move');
