@@ -30,7 +30,9 @@ PRIVATE_INDEX_SCHEMA = 1
 BUILD_ID_RE = re.compile(r"[0-9a-f]{64}\Z")
 ROUTE_CHARS_RE = re.compile(r"[A-Za-z0-9/._~-]+\Z")
 PLACEHOLDER = b"__CONMAN_BROWSER_BUILD_ID__"
-BOOTSTRAP_CAP = b"const MAX_ASSET_HASHES = 513;"
+AUTH_WIRE_SCHEMA = f"const WIRE_SCHEMA = {stamp.WIRE_SCHEMA};".encode("ascii")
+AUTH_WIRE_SCHEMA_CHECK = b"manifest.schema !== WIRE_SCHEMA"
+AUTH_MANIFEST_CAP = f"const MAX_MANIFEST_HASHES = {MAX_PUBLIC_DIGESTS};".encode("ascii")
 PRIVATE_INDEX_FIELDS = {"format", "build_id", "schema", "gateway", "assets"}
 PRIVATE_GATEWAY_FIELDS = {"file", "sha256"}
 PRIVATE_ASSET_FIELDS = {"route", "file", "sha256", "mime", "encoding"}
@@ -327,16 +329,22 @@ def verify_source_stamp(source_root: Path, stamp_path: Path) -> tuple[dict[str, 
 def ensure_bootstrap_template(source: bytes) -> None:
     if source.count(PLACEHOLDER) != 1:
         fail("bootstrap must contain exactly one __CONMAN_BROWSER_BUILD_ID__ token")
-    if BOOTSTRAP_CAP not in source:
-        fail("bootstrap asset-hash bound must be exactly 513 before package assembly")
 
 
 def ensure_substituted_bootstrap(source: bytes, build_id: str) -> None:
     if not BUILD_ID_RE.fullmatch(build_id) or PLACEHOLDER in source:
         fail("packaged bootstrap has an invalid or unresolved build identity")
     expected = f'const EXPECTED_BUILD_ID = "{build_id}";'.encode("ascii")
-    if source.count(expected) != 1 or BOOTSTRAP_CAP not in source:
-        fail("packaged bootstrap identity or 513-digest bound is invalid")
+    if source.count(expected) != 1:
+        fail("packaged bootstrap identity is invalid")
+
+
+def ensure_auth_protocol_contract(source: bytes) -> None:
+    if (source.count(AUTH_WIRE_SCHEMA) != 1 or
+            source.count(AUTH_WIRE_SCHEMA_CHECK) != 1):
+        fail(f"auth protocol startup schema must be exactly {stamp.WIRE_SCHEMA}")
+    if source.count(AUTH_MANIFEST_CAP) != 1:
+        fail(f"auth protocol manifest digest bound must be exactly {MAX_PUBLIC_DIGESTS}")
 
 
 def expected_mime(route: str) -> str:
@@ -412,6 +420,8 @@ def assemble(args: argparse.Namespace) -> None:
     gateway_source_rel = gateway_source.name
     gateway_size = regular_file_size(gateway_source_root, gateway_source_rel)
     preflight_input_budget(generated_inventory, static_sizes, gateway_size)
+    auth_protocol = read_regular(source_assets, "auth-protocol.mjs")
+    ensure_auth_protocol_contract(auth_protocol)
     generated_modules = run_module_scanner(generated_root, SCANNER)
     expected_generated = set(generated_modules) | {"conman_web_bg.wasm"}
     if runtime_generated != expected_generated:
@@ -421,7 +431,6 @@ def assemble(args: argparse.Namespace) -> None:
 
     source_index = read_regular(source_assets, "index.html")
     bootstrap_css = read_regular(source_assets, "bootstrap.css")
-    auth_protocol = read_regular(source_assets, "auth-protocol.mjs")
     gateway_bytes = read_regular(gateway_source_root, gateway_source_rel)
     generated_bytes = {relative: read_regular(generated_root, relative) for relative in sorted(expected_generated)}
     generated_root_resolved = generated_root.resolve(strict=True)
@@ -598,6 +607,8 @@ def verify_package(package_root: Path, *, scanner: Path) -> tuple[dict[str, Any]
 
     bootstrap = read_regular(root, route_files["/assets/bootstrap.js"])
     ensure_substituted_bootstrap(bootstrap, build_id)
+    auth_protocol = read_regular(root, route_files["/assets/auth-protocol.mjs"])
+    ensure_auth_protocol_contract(auth_protocol)
     expected_public = build_manifest(build_id, index["assets"], gateway_hash)
     expected_public_bytes = canonical_json(expected_public)
     if public != expected_public or public_bytes != expected_public_bytes:

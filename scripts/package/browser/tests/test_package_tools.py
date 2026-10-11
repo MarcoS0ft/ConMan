@@ -31,9 +31,15 @@ def fixture(root: Path) -> tuple[Path, Path]:
     build_id = "a" * 64
     contents = {
         "assets/index.html": b"<!doctype html>\n",
-        "assets/bootstrap.js": f'const EXPECTED_BUILD_ID = "{build_id}";\nconst MAX_ASSET_HASHES = 513;\n'.encode(),
+        "assets/bootstrap.js": f'const EXPECTED_BUILD_ID = "{build_id}";\n'.encode(),
         "assets/bootstrap.css": b"body{}\n",
-        "assets/auth-protocol.mjs": b"export const schema = 1;\n",
+        "assets/auth-protocol.mjs": (
+            b"const WIRE_SCHEMA = 2;\n"
+            b"const MAX_MANIFEST_HASHES = 513;\n"
+            b"export function validateManifest(manifest) {\n"
+            b"  if (manifest.schema !== WIRE_SCHEMA) throw new Error();\n"
+            b"}\n"
+        ),
         "assets/pkg/conman_web.js": b'new URL("conman_web_bg.wasm", import.meta.url);\n',
         "assets/pkg/conman_web_bg.wasm": b"wasm-fixture",
         "bin/conman-gateway": b"gateway-fixture",
@@ -60,6 +66,26 @@ def fixture(root: Path) -> tuple[Path, Path]:
 
 
 class PackageToolTests(unittest.TestCase):
+    def test_auth_protocol_startup_schema_matches_package_wire_schema_and_keeps_digest_limit(self):
+        valid = (
+            f"const WIRE_SCHEMA = {stamp.WIRE_SCHEMA};\n".encode()
+            + f"const MAX_MANIFEST_HASHES = {pt.MAX_PUBLIC_DIGESTS};\n".encode()
+            + b"function validateManifest(manifest) {\n"
+            + b"  if (manifest.schema !== WIRE_SCHEMA) throw new Error();\n"
+            + b"}\n"
+        )
+        pt.ensure_auth_protocol_contract(valid)
+        with self.assertRaisesRegex(pt.PackageError, "startup schema"):
+            pt.ensure_auth_protocol_contract(valid.replace(
+                f"const WIRE_SCHEMA = {stamp.WIRE_SCHEMA};".encode(),
+                b"const WIRE_SCHEMA = 1;",
+            ))
+        with self.assertRaisesRegex(pt.PackageError, "manifest digest bound"):
+            pt.ensure_auth_protocol_contract(valid.replace(
+                f"const MAX_MANIFEST_HASHES = {pt.MAX_PUBLIC_DIGESTS};".encode(),
+                b"const MAX_MANIFEST_HASHES = 512;",
+            ))
+
     def test_verifies_finite_package_and_exact_public_projection(self):
         with tempfile.TemporaryDirectory() as directory:
             pkg, scanner = fixture(Path(directory))
@@ -206,10 +232,13 @@ class PackageToolTests(unittest.TestCase):
             assets.mkdir(parents=True)
             (assets / "index.html").write_bytes(b"index")
             (assets / "bootstrap.css").write_bytes(b"css")
-            (assets / "auth-protocol.mjs").write_bytes(b"export const schema = 1;\n")
+            (assets / "auth-protocol.mjs").write_bytes(
+                b"const WIRE_SCHEMA = 2;\n"
+                b"const MAX_MANIFEST_HASHES = 513;\n"
+                b"if (manifest.schema !== WIRE_SCHEMA) throw new Error();\n"
+            )
             (assets / "bootstrap.js").write_bytes(
                 b'const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";\n'
-                b'const MAX_ASSET_HASHES = 513;\n'
             )
             binary = root / "conman-gateway"
             binary.write_bytes(b"gateway")
