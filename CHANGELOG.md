@@ -23,19 +23,21 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   after reload and sign-in, before opening a fresh saved session.
 - Browser RDP session support through the headless gateway, with certificate
   decisions, bounded keyframe and delta delivery, and keyboard and pointer input.
-  The initial profile uses a saved password credential and fixed
-  dimensions up to 1920 × 1080. The browser UI now supports bounded saved
+  Profiles use a saved password credential and dimensions up to
+  1920 × 1080. The browser UI now supports bounded saved
   Password credential creation, replacement, clearing, and deletion through
   the headless gateway's operating-system credential store. Linux requires
   durable private state and an available, unlocked Secret Service provider.
-  Clipboard redirection and SSH-key credential editing remain
-  unavailable. Chromium qualification passed password creation, replacement,
+  SSH-key credential editing remains unavailable. Chromium qualification passed password creation, replacement,
   clearing and deletion, including an RDP connection using the created credential.
 - Browser RDP pixel resize from the active pane's size and display scale, gated
   by DisplayControl readiness and bounded to 1920 × 1080. Resize acceptance
   confirms command admission; acknowledged native frames confirm the actual
   dimensions. Chromium passed pane-size and display-scale changes, visible
   keyboard/pointer input afterward, initial pane sizing, and fresh reopen.
+- Browser RDP text clipboard with explicit Paste text and Copy offered text
+  actions, a 1 MiB UTF-8 limit, and exact session/control ownership checks.
+  Live Chromium qualification remains pending.
 
 ### Fixed
 

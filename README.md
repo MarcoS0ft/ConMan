@@ -31,8 +31,9 @@ provider. Browser RDP pixel resizing follows the active pane's size and display
 scale after DisplayControl becomes ready, within 1920 × 1080. Chromium passed
 pane-size and display-scale changes with acknowledged native frames and visible
 input afterward, initial pane sizing, and fresh reopen.
-Clipboard redirection and SSH-key credential editing
-are not supported in the browser. Chromium qualification passed the saved
+Browser RDP text clipboard uses explicit Paste text and Copy offered text
+actions and is undergoing Chromium qualification. SSH-key credential editing
+is not supported in the browser. Chromium qualification passed the saved
 password workflow, including an RDP connection using the created credential.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.

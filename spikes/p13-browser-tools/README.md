@@ -538,3 +538,64 @@ connected because trust was previously established, it does not click. The
 action. Fixture launch, private verifier, target, and workspace paths remain
 owned by the external test setup. Node tests do not establish live browser or
 Windows visual proof; review the saved desktop screenshot.
+
+## RDP text clipboard round-trip
+
+`browser-clipboard-e2e.mjs` qualifies both directions of the frozen P13.4
+browser/RDP text clipboard contract against the integrated disposable gateway.
+It requires a preseeded saved RDP profile, an authenticated fixture that
+advertises `text_clipboard`, and coordinates measured from that exact package.
+It does not seed an app session or synthesize WIRE1/WIRE2 traffic. The saved
+profile must open through the Slint UI and its exact `session_opened` reply
+binds the observer to the returned session ID and generation.
+
+The action file is a bounded JSON sequence. It uses named coordinate targets
+`password-field`, `login`, `profile`, `certificate-accept`, `paste-menu`,
+`paste-text`, `remote-focus`, `copy-menu`, and `copy-offered`; the profile is
+opened with a trusted double-click. The fresh fixture's exact RDP session must
+issue one certificate challenge; the driver waits for it, performs one trusted
+Slint acceptance click, and requires the correlated `ChallengeResponded` before
+waiting for Connected. The `remote-focus` click returns focus to Notepad after
+the Paste menu action and before trusted Ctrl+V. The
+remaining allowed steps are `gateway-password`, fixed `text` tokens (`notepad`
+or `remote-marker`), trusted `key` actions (`WIN+R`, `ENTER`, `CTRL+A`,
+`CTRL+V`, `CTRL+C`), bounded `wait`/`wait-for` steps, explicit fixture-only
+`seed-browser-clipboard` and `clipboard-readback`, and screenshots named
+`notepad-open`, `browser-to-remote`, and `remote-to-browser`. Arbitrary text,
+unknown actions, extra properties, out-of-viewport coordinates, and reordered
+stages are rejected. The flow opens Notepad using Windows+R, seeds one
+non-secret browser clipboard marker, invokes the Slint Paste text action, and
+uses Ctrl+V in the remote desktop. It then selects/types/copies a distinct
+remote marker in Notepad, invokes Copy offered text, and compares the browser
+clipboard to that marker without writing the clipboard contents to evidence.
+
+Example invocation (the test markers are non-secret ASCII fixture values):
+
+```sh
+P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
+node spikes/p13-browser-tools/browser-clipboard-e2e.mjs \
+  --base-url https://localhost:PORT/ \
+  --tls-cert /path/to/task-owned-test-cert.pem \
+  --out-dir /path/to/task-owned/clipboard-evidence \
+  --actions-file /path/to/task-owned/clipboard-flow.json \
+  --connection-id 73 \
+  --paste-marker BROWSER_TO_REMOTE_UNIQUE \
+  --remote-marker REMOTE_TO_BROWSER_UNIQUE \
+  < /path/to/one-line-password-input
+```
+
+The driver grants `clipboardReadWrite` and `clipboardSanitizedWrite` only to
+the exact HTTPS origin in its isolated Chromium process, and resets browser
+permissions during cleanup. The browser password comes from stdin only; it is
+not accepted in argv/environment and is not persisted. Test markers may appear
+in the actual Notepad screenshots, but never in qualification JSON. WIRE2
+payload text is compared transiently, transfer buffers are cleared, and the
+JSON keeps request/session/transfer identity, byte lengths, hashes and result
+flags only. Paste proof requires the matching browser upload request,
+`clipboard_upload_ready`, complete `ClipboardText` DATA, server ACK, and
+correlated `ClipboardAccepted`; the result explicitly describes that final
+message as native actor admission only. Copy proof requires a current offer,
+full `ClipboardText` assembly, browser ACK, trusted UI action, and exact
+clipboard readback. The captured Notepad screenshots still require
+visual review; the script reports `PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED` so
+queue admission is not presented as visible remote paste.

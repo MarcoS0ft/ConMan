@@ -42,7 +42,7 @@ function help() {
   return `Usage: node browser-rdp-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --marker UNIQUE_MARKER --connection-id ID --credential-id ID [--browser PATH]\n\nReads only the gateway password from stdin. Fixture setup must preseed the existing saved RDP profile and native-keyring credential identified by the required IDs. Actions edit that profile through trusted browser input and retain its credential reference. The driver observes the authenticated same-origin WIRE2 socket and CMRF structure; it does not inject API messages or decode PNGs.`;
 }
 
-function spkiPin(cert, host) {
+export function spkiPin(cert, host) {
   const flag = /^[0-9.]+$/.test(host) || host.includes(':') ? '-checkip' : '-checkhost';
   execFileSync('openssl', ['x509', '-in', cert, flag, host, '-noout'], { stdio: 'ignore' });
   const pub = execFileSync('openssl', ['x509', '-in', cert, '-pubkey', '-noout'], { maxBuffer: 65536 });
@@ -150,6 +150,15 @@ export function trustedKeyEvents(key) {
     { type: 'keyUp', key: 'Escape', code: 'Escape', modifiers: 2, windowsVirtualKeyCode: 27 },
     controlUp,
   ];
+  for (const [chord, letter, code, vk] of [['CTRL+C', 'c', 'KeyC', 67], ['CTRL+V', 'v', 'KeyV', 86]]) {
+    if (key === chord) return [controlDown, { type: 'rawKeyDown', key: letter, code, modifiers: 2, windowsVirtualKeyCode: vk }, { type: 'keyUp', key: letter, code, modifiers: 2, windowsVirtualKeyCode: vk }, controlUp];
+  }
+  if (key === 'WIN+R') return [
+    { type: 'rawKeyDown', key: 'Meta', code: 'MetaLeft', modifiers: 4, windowsVirtualKeyCode: 91 },
+    { type: 'rawKeyDown', key: 'r', code: 'KeyR', modifiers: 4, windowsVirtualKeyCode: 82 },
+    { type: 'keyUp', key: 'r', code: 'KeyR', modifiers: 4, windowsVirtualKeyCode: 82 },
+    { type: 'keyUp', key: 'Meta', code: 'MetaLeft', modifiers: 0, windowsVirtualKeyCode: 91 },
+  ];
   return null;
 }
 
@@ -165,7 +174,7 @@ export function keyboardFocusAllowed({ key, profileEditActive, profileSaved, pro
   return canvasFocused;
 }
 
-async function readGatewayPassword() {
+export async function readGatewayPassword() {
   const buffers = [];
   for await (const chunk of process.stdin) {
     const b = Buffer.from(chunk); buffers.push(b);
@@ -186,7 +195,7 @@ async function readGatewayPassword() {
   return { gateway };
 }
 
-class Cdp {
+export class Cdp {
   constructor(ws) { this.ws = ws; this.id = 0; this.pending = new Map(); this.handlers = new Map(); this.closed = false; ws.addEventListener('message', (e) => { const raw = typeof e.data === 'string' ? e.data : ''; if (raw.length > MAX_CDP_MESSAGE) return this.close(new Error('CDP message limit exceeded')); let m; try { m = JSON.parse(raw); } catch { return; } if (m.id) { const p = this.pending.get(m.id); if (!p) return; this.pending.delete(m.id); clearTimeout(p.timer); m.error ? p.reject(new Error(`CDP ${p.method} failed`)) : p.resolve(m.result); } else if (m.method) for (const fn of this.handlers.get(m.method) ?? []) fn(m.params); }); ws.addEventListener('close', () => this.close(new Error('CDP socket closed'))); }
   on(name, fn) { const set = this.handlers.get(name) ?? new Set(); set.add(fn); this.handlers.set(name, set); }
   send(method, params = {}) { if (this.closed) return Promise.reject(new Error('CDP closed')); const id = ++this.id; return new Promise((resolve, reject) => { const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`CDP ${method} timed out after ${CDP_TIMEOUT} ms`)); try { this.ws.close(); } catch {} }, CDP_TIMEOUT); this.pending.set(id, { resolve, reject, timer, method }); try { this.ws.send(JSON.stringify({ id, method, params })); } catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); } }); }
@@ -194,8 +203,8 @@ class Cdp {
 }
 
 export async function waitFor(fn, ms, label) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn(); if (v) return v; await delay(100); } throw new Error(`Timed out waiting for ${label}`); }
-async function evaluate(cdp, expression) { const out = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }); if (out.exceptionDetails) throw new Error('Page state evaluation failed'); return out.result?.value; }
-async function click(cdp, x, y, count = 1, button = 'left') {
+export async function evaluate(cdp, expression) { const out = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }); if (out.exceptionDetails) throw new Error('Page state evaluation failed'); return out.result?.value; }
+export async function click(cdp, x, y, count = 1, button = 'left') {
   if (!['left', 'right'].includes(button) || (button === 'right' && count !== 1)) throw new Error('Right mouse input must be a single click');
   const buttons = button === 'right' ? 2 : 1;
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
