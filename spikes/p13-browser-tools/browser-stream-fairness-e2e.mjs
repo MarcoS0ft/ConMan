@@ -74,6 +74,18 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
   const sequences = { in: null, out: null };
   const fail = (message) => { error ??= message; return null; };
   const sessionFor = (id, generation) => sessions.get(`${id}/${String(generation)}`) ?? null;
+  const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+  const u16 = (value) => Number.isInteger(value) && value >= 0 && value <= 0xffff;
+  const validRdpEvent = (event) => {
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return false;
+    switch (event.type) {
+      case 'key_down': case 'key_up': return exactKeys(event, ['type', 'scancode', 'extended']) && Number.isInteger(event.scancode) && event.scancode >= 0 && event.scancode <= 0xff && typeof event.extended === 'boolean';
+      case 'mouse_move': return exactKeys(event, ['type', 'x', 'y']) && u16(event.x) && u16(event.y);
+      case 'mouse_down': case 'mouse_up': return exactKeys(event, ['type', 'button', 'x', 'y']) && ['left', 'middle', 'right', 'x1', 'x2'].includes(event.button) && u16(event.x) && u16(event.y);
+      case 'scroll': return exactKeys(event, ['type', 'delta', 'vertical', 'x', 'y']) && Number.isInteger(event.delta) && event.delta >= -0x8000 && event.delta <= 0x7fff && typeof event.vertical === 'boolean' && u16(event.x) && u16(event.y);
+      default: return false;
+    }
+  };
   const parseEnvelope = (value, direction) => {
     const items = Array.isArray(value) ? value : [value];
     for (const envelope of items) {
@@ -168,14 +180,15 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
         const key = `${session?.sessionId}/${session?.generation}`;
         if (!session || session.kind !== 'rdp' || !session.connected || !UUID_RE.test(envelope.request_id ?? '') || inputs.size >= 8 || inputs.has(envelope.request_id) || !Array.isArray(envelope.command.input.events) || envelope.command.input.events.length < 1 || envelope.command.input.events.length > 16
             || envelope.gateway_epoch?.toLowerCase() !== gatewayEpoch || String(envelope.lease_generation) !== leaseGeneration || envelope.expected_revision !== null || envelope.idempotency_id !== null) return fail('trusted RDP input did not bind to the connected configured session and authenticated command envelope');
+        if (!envelope.command.input.events.every(validRdpEvent)) return fail('trusted RDP input contained an unsupported or malformed event');
         const keyboard = envelope.command.input.events.some((event) => event?.type === 'key_down' || event?.type === 'key_up');
-        if (!keyboard) return fail('RDP fairness input lacked a keyboard event');
-        inputs.set(envelope.request_id, { sessionId: session.sessionId, generation: session.generation, key }); counts.rdpInputSent++;
+        inputs.set(envelope.request_id, { sessionId: session.sessionId, generation: session.generation, key, keyboard });
+        if (keyboard) counts.rdpInputSent++;
       }
       if (direction === 'in' && typeof envelope.request_id === 'string' && inputs.has(envelope.request_id)) {
-        inputs.delete(envelope.request_id);
+        const input = inputs.get(envelope.request_id); inputs.delete(envelope.request_id);
         if (envelope.result?.type !== 'session_input_accepted' || !/^\d{1,20}$/.test(String(envelope.result.sequence))) return fail('trusted RDP input request did not receive its exact acceptance result');
-        counts.rdpInputAccepted++;
+        if (input.keyboard) counts.rdpInputAccepted++;
       }
       if (direction === 'out' && envelope.command?.type === 'close_session') {
         const session = sessionFor(envelope.session_id, envelope.session_generation);

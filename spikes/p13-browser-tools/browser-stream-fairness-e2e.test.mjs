@@ -361,6 +361,38 @@ test('RDP input and close commands bind exact session tuples; strict replies cor
   }
 });
 
+test('valid pointer input is correlated without opening the keyboard fault gate', async () => {
+  const observer = openedObserver();
+  const pointer = await fixtureEnvelope('valid_commands.jsonl', (row) => row.command?.type === 'session_input' && row.command.input?.type === 'rdp' && row.command.input.events?.[0]?.type === 'mouse_move');
+  const pointerRequest = '77777777-7777-4777-8777-777777777777';
+  Object.assign(pointer, { request_id: pointerRequest, gateway_epoch: EPOCH, lease_generation: '1', session_id: SESSION, session_generation: '7' });
+  pointer.command.input.events = [
+    { type: 'mouse_move', x: 10, y: 20 },
+    { type: 'mouse_down', button: 'left', x: 10, y: 20 },
+    { type: 'mouse_up', button: 'left', x: 10, y: 20 },
+    { type: 'scroll', delta: -120, vertical: true, x: 10, y: 20 },
+  ];
+  observer.pushText('out', JSON.stringify(pointer));
+  const acceptedPointer = await fixtureEnvelope('valid_replies_notifications.jsonl', (row) => row.result?.type === 'challenge_responded');
+  Object.assign(acceptedPointer, { request_id: pointerRequest, gateway_epoch: EPOCH, lease_generation: '1' });
+  acceptedPointer.result = { type: 'session_input_accepted', sequence: '3' };
+  observer.pushText('in', JSON.stringify(acceptedPointer));
+  observer.assertHealthy();
+  assert.equal(observer.counts.rdpInputSent, 0);
+  assert.equal(observer.counts.rdpInputAccepted, 0);
+
+  const keyRequest = '88888888-8888-4888-8888-888888888888';
+  observer.pushText('out', JSON.stringify(commandEnvelope({ requestId: keyRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  observer.pushText('in', JSON.stringify(replyEnvelope({ requestId: keyRequest, result: { type: 'session_input_accepted', sequence: '4' } })));
+  observer.assertHealthy();
+  assert.equal(observer.counts.rdpInputSent, 1);
+  assert.equal(observer.counts.rdpInputAccepted, 1);
+
+  const malformed = openedObserver();
+  malformed.pushText('out', JSON.stringify(commandEnvelope({ requestId: pointerRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move', x: 10, y: 20, invented: true }] } } })));
+  assert.throws(() => malformed.assertHealthy(), /unsupported or malformed event/);
+});
+
 test('page fault wrapper one-shot match holds for bounded time while unrelated binary traffic passes', () => {
   const { context, timers, advance } = pageHook();
   const ws = pageApiSocket(context);
