@@ -107,7 +107,7 @@ pub enum AppCommand {
     ImportPreview {
         format: ImportFormat,
         filename: String,
-        bytes: Vec<u8>,
+        bytes: Secret,
     },
     ExportSecretFree,
     OpenSession {
@@ -588,6 +588,7 @@ pub enum AppError {
     NotController,
     StaleEpoch,
     StaleSession,
+    PreviewExpired,
     PersistenceFailed,
     SecretStoreUnavailable,
     SecretMutationFailed,
@@ -2078,6 +2079,7 @@ fn add_app_error(total: &mut usize, value: &AppError) -> Result<(), SubmitError>
         | AppError::NotController
         | AppError::StaleEpoch
         | AppError::StaleSession
+        | AppError::PreviewExpired
         | AppError::PersistenceFailed
         | AppError::SecretStoreUnavailable
         | AppError::SecretMutationFailed
@@ -2172,11 +2174,11 @@ fn command_capacity(value: &AppCommand) -> Result<usize, SubmitError> {
         AppCommand::ImportPreview {
             filename, bytes, ..
         } => {
-            if bytes.len() > 16 * 1024 * 1024 {
+            if bytes.expose().len() > 16 * 1024 * 1024 {
                 return Err(SubmitError::ResourceLimit);
             }
             add_string(&mut n, filename)?;
-            add_vec(&mut n, bytes)?
+            add_cap(&mut n, bytes.allocated_bytes())?
         }
         AppCommand::Mutate { operation, .. } => match operation {
             WorkspaceMutation::UpsertConnection {
@@ -3351,7 +3353,7 @@ mod tests {
         let too_large = AppCommand::ImportPreview {
             format: ImportFormat::ConManJson,
             filename: String::new(),
-            bytes: vec![0; INGRESS_BYTES],
+            bytes: Secret::new(vec![0; INGRESS_BYTES]),
         };
         assert_eq!(mailbox.accept(too_large), Err(SubmitError::ResourceLimit));
         assert_eq!(mailbox.accept(AppCommand::Bootstrap).unwrap().get(), 1);
@@ -3433,6 +3435,7 @@ mod tests {
             AppError::NotController,
             AppError::StaleEpoch,
             AppError::StaleSession,
+            AppError::PreviewExpired,
         ] {
             assert!(error_capacity(&error).unwrap() <= ERROR_RESERVATION);
         }
@@ -3793,7 +3796,7 @@ mod tests {
         let import = || AppCommand::ImportPreview {
             format: ImportFormat::ConManJson,
             filename: String::new(),
-            bytes: Vec::new(),
+            bytes: Secret::new(Vec::new()),
         };
         let first = mailbox.accept(import()).unwrap();
         assert_eq!(mailbox.accept(import()), Err(SubmitError::ResourceLimit));
@@ -3821,6 +3824,41 @@ mod tests {
             .unwrap();
         let _ = mailbox.try_recv();
         assert_eq!(mailbox.accept(import()).unwrap().get(), 2);
+    }
+
+    #[test]
+    fn import_preview_capacity_counts_zeroizing_secret_allocation() {
+        let mut filename = String::with_capacity(80);
+        filename.push_str("workspace.json");
+        let mut payload = Vec::with_capacity(4096);
+        payload.extend_from_slice(b"import-secret-marker");
+        let payload_capacity = payload.capacity();
+        let filename_capacity = filename.capacity();
+        let command = AppCommand::ImportPreview {
+            format: ImportFormat::ConManJson,
+            filename,
+            bytes: Secret::new(payload),
+        };
+        assert_eq!(
+            command.capacity_bytes().unwrap(),
+            size_of::<AppCommand>() + filename_capacity + payload_capacity
+        );
+        let debug = format!("{command:?}");
+        assert!(!debug.contains("import-secret-marker"));
+        assert!(debug.contains("payload omitted"));
+    }
+
+    #[test]
+    fn import_preview_rejects_payload_over_limit_before_acceptance() {
+        let command = AppCommand::ImportPreview {
+            format: ImportFormat::ConManJson,
+            filename: String::new(),
+            bytes: Secret::new(vec![0; 16 * 1024 * 1024 + 1]),
+        };
+        assert_eq!(command.capacity_bytes(), Err(SubmitError::ResourceLimit));
+        let mut mailbox = ApplicationMailbox::default();
+        assert_eq!(mailbox.accept(command), Err(SubmitError::ResourceLimit));
+        assert_eq!(mailbox.accept(AppCommand::Bootstrap).unwrap().get(), 1);
     }
 
     #[test]

@@ -2815,7 +2815,7 @@ mod tests {
             AppCommand::ImportPreview {
                 format: ImportFormat::ConManJson,
                 filename: String::new(),
-                bytes: Vec::new(),
+                bytes: cm_core::Secret::new(Vec::new()),
             }
             .result_class(),
             ResultClass::ImportPreview

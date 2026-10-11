@@ -28,6 +28,9 @@ use cm_storage::{
     WorkspaceSnapshotError,
 };
 
+mod backend_import;
+mod backend_reconciliation;
+mod import_mutations;
 mod secret_mutations;
 pub use secret_mutations::{
     CredentialAccessInitError, PreparedCredentialAccess, SecretMutationCapability,
@@ -79,6 +82,7 @@ struct WorkspaceCommandBackend {
     outcomes: VecDeque<RetainedOutcome>,
     secret_access: PreparedCredentialAccess,
     secret_coordinator: Option<secret_mutations::SecretCoordinator>,
+    import_previews: backend_import::ImportPreviewManager,
 }
 
 /// Required native session adapters. The gateway supplies an authorizer that
@@ -127,6 +131,9 @@ impl WorkspaceCommandBackend {
         mut dependencies: WorkspaceBackendDependencies,
         prepared_access: PreparedCredentialAccess,
     ) -> Result<Self, BackendInitError> {
+        prepared_access
+            .recover_import_batch(&repository)
+            .map_err(|_| BackendInitError::new("failed to recover import secret state"))?;
         dependencies.credentials = prepared_access.guarded_store();
         let settings = SettingsService::new(config.as_ref())
             .load()
@@ -158,6 +165,7 @@ impl WorkspaceCommandBackend {
             outcomes,
             secret_coordinator: prepared_access.coordinator(),
             secret_access: prepared_access,
+            import_previews: Default::default(),
         })
     }
 
@@ -637,6 +645,7 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
         session: Option<crate::NativeSessionAllocation>,
         command: AppCommand,
     ) -> Result<AppResult, AppError> {
+        self.import_previews.expire(Instant::now());
         if matches!(&command, AppCommand::OpenSession { .. }) != session.is_some() {
             return Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::Setup,
@@ -655,7 +664,15 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             AppCommand::RequestControl => Err(unavailable(Capability::ControlTransfer)),
             AppCommand::Mutate { meta, operation } => {
                 self.reserve_outcome(request_id);
-                let result = self.mutate(meta, operation);
+                let result = match operation {
+                    WorkspaceMutation::ImportCommit {
+                        preview_id,
+                        preview_revision,
+                    } => self
+                        .commit_import(request_id, meta, preview_id, preview_revision)
+                        .map(|value| (value, true)),
+                    operation => self.mutate(meta, operation),
+                };
                 let outcome = match &result {
                     Ok((value, _changed)) => MutationOutcome::Committed {
                         revision: self.revision,
@@ -672,8 +689,12 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                     result: value,
                 })
             }
-            AppCommand::ImportPreview { .. } => Err(unavailable(Capability::Import)),
-            AppCommand::ExportSecretFree => Err(unavailable(Capability::Export)),
+            AppCommand::ImportPreview {
+                format,
+                filename,
+                bytes,
+            } => self.prepare_import_preview(format, filename, bytes),
+            AppCommand::ExportSecretFree => self.export_secret_free(),
             AppCommand::OpenSession { target, size } => self.open_session(
                 session.expect("service allocates session opens"),
                 target,
@@ -758,6 +779,7 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
     }
 
     fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+        self.import_previews.expire(Instant::now());
         let event = self.actor.try_poll_event()?;
         if let SessionActorEvent::Status { key, status } = &event
             && self.rdp_state(*key).is_some()
@@ -1577,6 +1599,40 @@ impl WorkspaceCommandBackend {
             return self.set_preferences(value.clone());
         }
 
+        if let Some(mut coordinator) = self.secret_access.import_coordinator() {
+            let guarded_delete = match &operation {
+                WorkspaceMutation::DeleteCredential { id } => coordinator
+                    .unresolved_targets_for_credential(*id)
+                    .map(|targets| targets.is_some()),
+                WorkspaceMutation::DeleteConnection { id } => coordinator
+                    .unresolved_target_for_connection(*id)
+                    .map(|target| target.is_some()),
+                _ => Ok(false),
+            }
+            .map_err(|_| self.import_batch_guard_error(&coordinator))?;
+            if guarded_delete {
+                self.ensure_revision_room()?;
+                let result = match operation {
+                    WorkspaceMutation::DeleteCredential { id } => {
+                        backend_reconciliation::reconcile_credential_delete(
+                            &self.repository,
+                            &mut coordinator,
+                            id,
+                        )
+                    }
+                    WorkspaceMutation::DeleteConnection { id } => {
+                        backend_reconciliation::reconcile_connection_delete(
+                            &self.repository,
+                            &mut coordinator,
+                            id,
+                        )
+                    }
+                    _ => unreachable!("guarded delete was checked"),
+                };
+                return self.finish_import_reconciliation(result, MutationResult::Deleted);
+            }
+        }
+
         let snapshot = self.load_workspace(WorkspaceResultOverhead::Workspace)?;
         match operation {
             WorkspaceMutation::UpsertConnection {
@@ -1874,6 +1930,23 @@ impl WorkspaceCommandBackend {
         {
             return Err(AppError::NotFound);
         }
+        if let Some(mut coordinator) = self.secret_access.import_coordinator()
+            && coordinator
+                .unresolved_target_for_connection(value.id)
+                .map_err(|_| self.import_batch_guard_error(&coordinator))?
+                .is_some()
+        {
+            self.ensure_revision_room()?;
+            let id = value.id;
+            let result = backend_reconciliation::reconcile_inline_connection_secret(
+                &self.repository,
+                &mut coordinator,
+                id,
+                value,
+                secret_intent,
+            );
+            return self.finish_import_reconciliation(result, MutationResult::ConnectionId(id));
+        }
         match &secret_intent {
             InlineSecretIntent::Keep => {}
             InlineSecretIntent::Clear
@@ -1975,6 +2048,23 @@ impl WorkspaceCommandBackend {
             &secret_intent,
             existing.map(|credential| credential.kind),
         )?;
+        if let Some(mut coordinator) = self.secret_access.import_coordinator()
+            && coordinator
+                .unresolved_targets_for_credential(value.id)
+                .map_err(|_| self.import_batch_guard_error(&coordinator))?
+                .is_some()
+        {
+            self.ensure_revision_room()?;
+            let id = value.id;
+            let result = backend_reconciliation::reconcile_credential_secret(
+                &self.repository,
+                &mut coordinator,
+                id,
+                value,
+                secret_intent,
+            );
+            return self.finish_import_reconciliation(result, MutationResult::CredentialId(id));
+        }
         let metadata_only = match existing {
             None => intent_is_clear(&secret_intent),
             Some(current) if current.kind == value.kind => {
@@ -2081,8 +2171,66 @@ impl WorkspaceCommandBackend {
         }
     }
 
+    fn import_batch_guard_error(
+        &self,
+        coordinator: &import_mutations::ImportCoordinator,
+    ) -> AppError {
+        let report = coordinator.unresolved_report(cm_storage::ImportDatabaseOutcome::Unknown);
+        AppError::PartialRequiresReconcile {
+            metadata_committed: true,
+            current_revision: self.revision,
+            affected: report.affected,
+            affected_total: report.affected_total,
+            affected_truncated: report.affected_truncated,
+        }
+    }
+
+    fn finish_import_reconciliation(
+        &mut self,
+        result: Result<
+            backend_reconciliation::BatchReconcileResult,
+            backend_reconciliation::BatchReconcileError,
+        >,
+        value: MutationResult,
+    ) -> Result<(MutationResult, bool), AppError> {
+        use backend_reconciliation::{
+            BatchReconcileError as Error, BatchReconcileResult as Outcome,
+        };
+        match result {
+            Ok(Outcome::Committed) => {
+                self.bump_revision();
+                Ok((value, true))
+            }
+            Ok(Outcome::NotApplicable) | Err(Error::PersistenceFailed) => {
+                Err(AppError::PersistenceFailed)
+            }
+            Err(Error::InvalidIntent) => Err(AppError::Validation {
+                field: AppField::Credential,
+            }),
+            Err(Error::SecretStoreFailed) => Err(AppError::SecretMutationFailed),
+            Err(Error::ResourceLimit) => Err(AppError::ResourceLimit),
+            Err(Error::Partial {
+                metadata_committed,
+                changed,
+                report,
+            }) => {
+                if changed {
+                    self.bump_revision();
+                }
+                Err(AppError::PartialRequiresReconcile {
+                    metadata_committed,
+                    current_revision: self.revision,
+                    affected: report.affected,
+                    affected_total: report.affected_total,
+                    affected_truncated: report.affected_truncated,
+                })
+            }
+        }
+    }
+
     fn bump_revision(&mut self) {
         self.revision.0 += 1;
+        self.import_previews.invalidate_for_revision(self.revision);
     }
 }
 
@@ -2436,6 +2584,8 @@ mod tests {
         CredentialId, Density, GroupId, LocalSettings, RdpSettings, SshAuthMethod, SshSettings,
         TelnetSettings, ThemeMode,
     };
+    #[cfg(target_os = "linux")]
+    use cm_storage::{ImportSecretCoordinator, ImportSecretResolution};
 
     #[test]
     fn rdp_resize_ready_actor_edge_maps_to_exact_generation_notification() {
@@ -2484,6 +2634,7 @@ mod tests {
     struct FaultCredentialStore {
         values: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
         store_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
         fail_through: AtomicUsize,
         fail_delete: AtomicBool,
     }
@@ -2521,6 +2672,7 @@ mod tests {
         }
 
         fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
             self.values
                 .lock()
                 .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
@@ -3114,6 +3266,123 @@ mod tests {
             .expect("prepare backend")
     }
 
+    #[cfg(target_os = "linux")]
+    struct ImportCommandFixture {
+        backend: WorkspaceCommandBackend,
+        raw: Arc<FaultCredentialStore>,
+        workspace: PathBuf,
+        _workspace_guard: Option<cm_platform::WorkspaceGuard>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_command_fixture(
+        repository: SqliteRepository,
+        targets: &[(cm_core::CredentialRef, &'static [u8])],
+    ) -> ImportCommandFixture {
+        use std::os::unix::fs::PermissionsExt;
+
+        let index = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "conman-import-command-{}-{index}",
+            std::process::id()
+        ));
+        fs::create_dir(&workspace).expect("create private test workspace");
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))
+            .expect("protect test workspace");
+        let app_private = workspace.join(".conman");
+        let private = app_private.join("gateway-private");
+        fs::create_dir(&app_private).expect("create app-private test directory");
+        fs::set_permissions(&app_private, fs::Permissions::from_mode(0o700))
+            .expect("protect app-private test directory");
+        fs::create_dir(&private).expect("create gateway-private test directory");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+            .expect("protect gateway-private test directory");
+        let workspace_guard = cm_platform::WorkspaceGuard::acquire(&workspace)
+            .expect("hold exclusive workspace ownership during backend lifetime");
+
+        let config_path = workspace.join("preferences.ini");
+        let config = config_store(&config_path, "theme=system\n");
+        let raw = Arc::new(FaultCredentialStore::default());
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace)
+            .expect("prepare secret access");
+        let mut coordinator = prepared
+            .import_coordinator()
+            .expect("prepare import coordinator");
+        let references = targets
+            .iter()
+            .map(|(reference, _)| reference.clone())
+            .collect::<Vec<_>>();
+        coordinator.begin(&references).expect("begin test import");
+        for (reference, bytes) in targets {
+            coordinator
+                .store(reference.clone(), cm_core::Secret::new(bytes.to_vec()))
+                .expect("stage test secret");
+        }
+        assert!(matches!(
+            coordinator.resolve_database_outcome(cm_storage::ImportDatabaseOutcome::Unknown),
+            ImportSecretResolution::NeedsReconcile(_)
+        ));
+        drop(coordinator);
+        drop(prepared);
+
+        // Reopen the prepared owner before backend construction so recovery
+        // reloads the durable exact-ref set instead of inheriting its cache.
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace)
+            .expect("reopen prepared secret access");
+
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = raw.clone();
+        let backend = WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared)
+            .expect("prepare backend with recovered import refs");
+        ImportCommandFixture {
+            backend,
+            raw,
+            workspace,
+            _workspace_guard: Some(workspace_guard),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ready_import_fixture(
+        repository: SqliteRepository,
+        raw: Arc<FaultCredentialStore>,
+    ) -> ImportCommandFixture {
+        use std::os::unix::fs::PermissionsExt;
+
+        let index = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "conman-ready-import-{}-{index}",
+            std::process::id()
+        ));
+        fs::create_dir(&workspace).expect("create private test workspace");
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))
+            .expect("protect test workspace");
+        let app_private = workspace.join(".conman");
+        let private = app_private.join("gateway-private");
+        fs::create_dir(&app_private).expect("create app-private test directory");
+        fs::set_permissions(&app_private, fs::Permissions::from_mode(0o700))
+            .expect("protect app-private test directory");
+        fs::create_dir(&private).expect("create gateway-private test directory");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+            .expect("protect gateway-private test directory");
+        let workspace_guard = cm_platform::WorkspaceGuard::acquire(&workspace)
+            .expect("hold exclusive workspace ownership during backend lifetime");
+        let config_path = workspace.join("preferences.ini");
+        let config = config_store(&config_path, "theme=system\n");
+        let prepared = prepare_credential_access_guard(raw.clone(), &workspace)
+            .expect("prepare secret access");
+        let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
+        dependencies.credentials = raw.clone();
+        let backend = WorkspaceCommandBackend::prepare(repository, config, dependencies, prepared)
+            .expect("prepare backend with import coordinator");
+        ImportCommandFixture {
+            backend,
+            raw,
+            workspace,
+            _workspace_guard: Some(workspace_guard),
+        }
+    }
+
     fn backend() -> (WorkspaceCommandBackend, PathBuf, Arc<TextConfigStore>) {
         let path = config_path();
         let config = config_store(
@@ -3608,6 +3877,206 @@ mod tests {
             path.file_name().unwrap().to_string_lossy()
         ));
         let _ = fs::remove_file(lock);
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ImportCommandFixture {
+        fn drop(&mut self) {
+            self._workspace_guard.take();
+            let _ = fs::remove_dir_all(&self.workspace);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_delete_reconciles_both_present_ssh_purposes_and_caches_revision() {
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let id = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "imported SSH key".to_owned(),
+                kind: CredentialKind::SshKeyWithPassphrase,
+                folder_id: None,
+                username: Some("ssh-user".to_owned()),
+            })
+            .unwrap();
+        let key = cm_core::CredentialRef::new(id, CredentialPurpose::SshKey);
+        let passphrase = cm_core::CredentialRef::new(id, CredentialPurpose::SshPassphrase);
+        let mut fixture = import_command_fixture(
+            repository,
+            &[
+                (key.clone(), b"imported-key"),
+                (passphrase.clone(), b"imported-pass"),
+            ],
+        );
+        let request_id = request_ids(1)[0];
+
+        assert!(matches!(
+            mutate(
+                &mut fixture.backend,
+                request_id,
+                0,
+                WorkspaceMutation::DeleteCredential { id },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            })
+        ));
+        assert!(
+            fixture
+                .backend
+                .repository
+                .get_credential(id)
+                .unwrap()
+                .is_none()
+        );
+        let values = fixture.raw.values.lock().unwrap();
+        assert!(!values.contains_key(key.account()));
+        assert!(!values.contains_key(passphrase.account()));
+        drop(values);
+        let guarded = fixture.backend.secret_access.guarded_store();
+        assert!(guarded.get(&key).unwrap().is_none());
+        assert!(guarded.get(&passphrase).unwrap().is_none());
+        assert!(matches!(
+            query(&mut fixture.backend, request_id),
+            MutationOutcome::Committed {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            }
+        ));
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(1));
+        assert_eq!(fixture.raw.store_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_delete_reconciles_import_secret_when_owner_row_is_absent() {
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let id = CredentialId::new(880_001);
+        let target = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+        let mut fixture =
+            import_command_fixture(repository, &[(target.clone(), b"orphaned-secret")]);
+        let request_id = request_ids(1)[0];
+
+        assert!(matches!(
+            mutate(
+                &mut fixture.backend,
+                request_id,
+                0,
+                WorkspaceMutation::DeleteCredential { id },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            })
+        ));
+        assert!(
+            fixture
+                .backend
+                .repository
+                .get_credential(id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(fixture.raw.values.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .backend
+                .secret_access
+                .guarded_store()
+                .get(&target)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            query(&mut fixture.backend, request_id),
+            MutationOutcome::Committed {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::Deleted,
+            }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_inline_clear_uses_expected_revision_and_retains_outcome_cache() {
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = Connection {
+            credential_source: Some(CredentialSource::Inline {
+                username: "inline-user".to_owned(),
+                domain: None,
+                has_secret: false,
+            }),
+            ..new_connection("imported inline connection", None)
+        };
+        connection.id = repository.upsert_connection(&connection).unwrap();
+        let id = connection.id;
+        let target = cm_core::CredentialRef::for_connection(id, CredentialPurpose::Password);
+        let mut fixture = import_command_fixture(repository, &[(target.clone(), b"staged-inline")]);
+        let request_ids = request_ids(2);
+        let request_id = request_ids[0];
+
+        assert!(matches!(
+            mutate(
+                &mut fixture.backend,
+                request_id,
+                0,
+                WorkspaceMutation::UpsertConnection {
+                    value: connection.clone(),
+                    secret_intent: InlineSecretIntent::Clear,
+                    local_settings_intent: LocalSettingsIntent::Replace,
+                },
+            ),
+            Ok(AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ConnectionId(saved),
+            }) if saved == id
+        ));
+        assert!(fixture.raw.values.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.backend.repository.get_connection(id).unwrap(),
+            Some(connection)
+        );
+        assert!(
+            fixture
+                .backend
+                .secret_access
+                .guarded_store()
+                .get(&target)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            query(&mut fixture.backend, request_id),
+            MutationOutcome::Committed {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ConnectionId(saved),
+            } if saved == id
+        ));
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(1));
+
+        let stale_id = request_ids[1];
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                stale_id,
+                0,
+                WorkspaceMutation::DeleteConnection { id },
+            ),
+            Err(AppError::RevisionConflict {
+                current_revision: WorkspaceRevision(1),
+            })
+        );
+        assert!(matches!(
+            query(&mut fixture.backend, stale_id),
+            MutationOutcome::Failed {
+                current_revision: WorkspaceRevision(1),
+                error: AppError::RevisionConflict {
+                    current_revision: WorkspaceRevision(1),
+                },
+            }
+        ));
     }
 
     #[test]
@@ -6237,22 +6706,6 @@ mod tests {
         );
         assert_eq!(
             backend.execute(
-                ids[1],
-                None,
-                AppCommand::ImportPreview {
-                    format: cm_core::ImportFormat::ConManJson,
-                    filename: "x.json".to_owned(),
-                    bytes: vec![],
-                }
-            ),
-            Err(unavailable(Capability::Import))
-        );
-        assert_eq!(
-            backend.execute(ids[2], None, AppCommand::ExportSecretFree),
-            Err(unavailable(Capability::Export))
-        );
-        assert_eq!(
-            backend.execute(
                 ids[3],
                 Some(crate::NativeSessionAllocation {
                     session_id: cm_core::SessionId(1),
@@ -6395,18 +6848,6 @@ mod tests {
             );
         }
         assert_eq!(
-            mutate(
-                &mut backend,
-                ids[0],
-                0,
-                WorkspaceMutation::ImportCommit {
-                    preview_id: cm_core::PreviewId(1),
-                    preview_revision: 0,
-                },
-            ),
-            Err(unavailable(Capability::Import))
-        );
-        assert_eq!(
             backend.execute(
                 ids[0],
                 None,
@@ -6421,6 +6862,495 @@ mod tests {
             ),
             Err(AppError::StaleSession)
         );
+        remove_config(&path);
+    }
+
+    #[test]
+    fn bounded_import_preview_commit_and_secret_free_export_paths_are_real() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(5);
+        let bootstrap = backend
+            .execute(ids[0], None, AppCommand::Bootstrap)
+            .expect("bootstrap");
+        let AppResult::Bootstrap(bootstrap) = bootstrap else {
+            panic!("expected bootstrap result");
+        };
+        assert!(!bootstrap.capabilities.contains(&Capability::Import));
+        assert!(!bootstrap.capabilities.contains(&Capability::Export));
+        assert_eq!(bootstrap.limits.max_import_bytes, 0);
+
+        let payload = br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec();
+        let preview = backend
+            .execute(
+                ids[1],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "client-name-is-not-retained.json".to_owned(),
+                    bytes: cm_core::Secret::new(payload),
+                },
+            )
+            .expect("prepare preview");
+        let AppResult::ImportPreview(preview) = preview else {
+            panic!("expected import preview");
+        };
+        assert_eq!(preview.preview_id, cm_core::PreviewId(1));
+        assert_eq!(preview.revision, 0);
+        assert!(!preview.contains_secrets);
+
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[2],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: cm_core::PreviewId(2),
+                    preview_revision: 0,
+                },
+            ),
+            Err(AppError::NotFound)
+        );
+        assert!(backend.import_previews.has_active(preview.preview_id));
+
+        let committed = mutate(
+            &mut backend,
+            ids[3],
+            0,
+            WorkspaceMutation::ImportCommit {
+                preview_id: preview.preview_id,
+                preview_revision: preview.revision,
+            },
+        )
+        .expect("commit prepared import");
+        assert!(matches!(
+            committed,
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ImportCommitted(cm_core::application::ImportStatsDto {
+                    counts: cm_core::ImportCounts {
+                        connections: 0,
+                        groups: 0,
+                        credentials: 0,
+                        credential_folders: 0,
+                    },
+                    secrets_imported: 0,
+                }),
+            }
+        ));
+        assert!(matches!(
+            query(&mut backend, ids[3]),
+            MutationOutcome::Committed {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ImportCommitted(_),
+            }
+        ));
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[4],
+                1,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(AppError::PreviewExpired)
+        );
+
+        let exported = backend
+            .execute(ids[0], None, AppCommand::ExportSecretFree)
+            .expect("secret-free export");
+        let AppResult::Export(exported) = exported else {
+            panic!("expected export result");
+        };
+        assert_eq!(exported.filename, "conman-export.json");
+        assert_eq!(exported.content_type, "application/json");
+        let json = std::str::from_utf8(&exported.bytes).expect("JSON UTF-8");
+        assert!(json.contains("\"conman_export_version\":1"));
+        assert!(!json.contains("credential_secrets"));
+        remove_config(&path);
+    }
+
+    fn secret_bearing_import_payload(secret: &[u8]) -> Vec<u8> {
+        let secret_hex = secret
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!(
+            r#"{{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[{{"id":1,"name":"imported credential","kind":"password","folder_id":null,"username":"import-user"}}],"groups":[],"connections":[],"credential_secrets":[{{"credential_id":1,"purpose":"password","secret_hex":"{secret_hex}"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_bearing_import_commits_retained_secret_without_result_leak() {
+        use cm_core::{CredentialPurpose, CredentialRef};
+
+        let raw = Arc::new(FaultCredentialStore::default());
+        let mut fixture = ready_import_fixture(SqliteRepository::open_in_memory().unwrap(), raw);
+        let secret = b"private-import-secret";
+        let secret_hex = secret
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let command = AppCommand::ImportPreview {
+            format: cm_core::ImportFormat::ConManJson,
+            filename: "secret-import.json".to_owned(),
+            bytes: cm_core::Secret::new(secret_bearing_import_payload(secret)),
+        };
+        let debug = format!("{command:?}");
+        assert!(!debug.contains(std::str::from_utf8(secret).unwrap()));
+        assert!(!debug.contains(&secret_hex));
+        let ids = request_ids(3);
+        let preview = fixture
+            .backend
+            .execute(ids[0], None, command)
+            .expect("prepare secret-bearing preview");
+        let AppResult::ImportPreview(preview) = preview else {
+            panic!("expected import preview");
+        };
+        assert!(preview.contains_secrets);
+
+        let committed = mutate(
+            &mut fixture.backend,
+            ids[1],
+            0,
+            WorkspaceMutation::ImportCommit {
+                preview_id: preview.preview_id,
+                preview_revision: preview.revision,
+            },
+        )
+        .expect("commit secret-bearing import");
+        assert!(matches!(
+            committed,
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(1),
+                result: MutationResult::ImportCommitted(cm_core::application::ImportStatsDto {
+                    counts: cm_core::ImportCounts { credentials: 1, .. },
+                    secrets_imported: 1,
+                }),
+            }
+        ));
+        let credential = fixture
+            .backend
+            .repository
+            .list_credentials()
+            .expect("list imported credentials")
+            .into_iter()
+            .next()
+            .expect("imported credential");
+        let reference = CredentialRef::new(credential.id, CredentialPurpose::Password);
+        let stored = fixture
+            .backend
+            .secret_access
+            .guarded_store()
+            .get(&reference)
+            .expect("read imported secret")
+            .expect("secret retained");
+        assert_eq!(stored.expose(), secret);
+        let outcome = query(&mut fixture.backend, ids[1]);
+        let outcome_debug = format!("{outcome:?}");
+        assert!(!outcome_debug.contains(std::str::from_utf8(secret).unwrap()));
+        assert!(!outcome_debug.contains(&secret_hex));
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(1));
+    }
+
+    #[test]
+    fn unavailable_secret_store_rejects_secret_preview_without_replacing_safe_preview() {
+        let (mut backend, path, _) = backend();
+        let raw = Arc::clone(&backend.dependencies.credentials);
+        backend.secret_access =
+            secret_mutations::PreparedCredentialAccess::unavailable_for_test(raw);
+        let ids = request_ids(4);
+        let safe = br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec();
+        let result = backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "safe.json".to_owned(),
+                    bytes: cm_core::Secret::new(safe),
+                },
+            )
+            .expect("prepare safe preview");
+        let AppResult::ImportPreview(preview) = result else {
+            panic!("expected safe import preview");
+        };
+        assert_eq!(
+            backend.execute(
+                ids[1],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "secret.json".to_owned(),
+                    bytes: cm_core::Secret::new(secret_bearing_import_payload(b"unavailable")),
+                },
+            ),
+            Err(AppError::SecretStoreUnavailable)
+        );
+        assert!(backend.import_previews.has_active(preview.preview_id));
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                ids[2],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Ok(AppResult::MutationCommitted { .. })
+        ));
+        assert_eq!(backend.revision, WorkspaceRevision(1));
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_secret_preflight_rejects_existing_fresh_key_without_metadata_write() {
+        use cm_core::{CredentialId, CredentialPurpose, CredentialRef};
+
+        let raw = Arc::new(FaultCredentialStore::default());
+        let reference = CredentialRef::new(CredentialId::new(1), CredentialPurpose::Password);
+        raw.values.lock().unwrap().insert(
+            reference.account().to_owned(),
+            b"preexisting-secret".to_vec(),
+        );
+        let mut fixture = ready_import_fixture(SqliteRepository::open_in_memory().unwrap(), raw);
+        let ids = request_ids(2);
+        let result = fixture
+            .backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "secret.json".to_owned(),
+                    bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
+                },
+            )
+            .expect("prepare secret preview");
+        let AppResult::ImportPreview(preview) = result else {
+            panic!("expected secret import preview");
+        };
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                ids[1],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(AppError::PersistenceFailed)
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .list_credentials()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.raw.values.lock().unwrap().get(reference.account()),
+            Some(&b"preexisting-secret".to_vec())
+        );
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_admission_preserves_preexisting_unresolved_batch_guard_and_secret() {
+        use cm_core::{CredentialPurpose, CredentialRef, CredentialStore};
+
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let old_id = CredentialId::new(880_011);
+        let old_reference = CredentialRef::new(old_id, CredentialPurpose::Password);
+        let mut fixture = import_command_fixture(
+            repository,
+            &[(old_reference.clone(), b"old-unresolved-secret")],
+        );
+        let private = fixture.workspace.join(".conman/gateway-private");
+        let journal = fs::read(private.join("pending-import-secrets.json"))
+            .expect("read pre-existing batch journal");
+        let recovery = fs::read(private.join("pending-import-secrets.recovery.json"))
+            .expect("read pre-existing recovery journal");
+        let ids = request_ids(2);
+        let result = fixture
+            .backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "new-import.json".to_owned(),
+                    bytes: cm_core::Secret::new(secret_bearing_import_payload(b"new-secret")),
+                },
+            )
+            .expect("prepare new secret preview");
+        let AppResult::ImportPreview(preview) = result else {
+            panic!("expected import preview");
+        };
+
+        let expected_error = AppError::PartialRequiresReconcile {
+            metadata_committed: true,
+            current_revision: WorkspaceRevision(0),
+            affected: vec![cm_core::application::SecretRefId::Credential {
+                id: old_id,
+                purpose: CredentialPurpose::Password,
+            }]
+            .into_boxed_slice(),
+            affected_total: 1,
+            affected_truncated: false,
+        };
+        assert_eq!(
+            mutate(
+                &mut fixture.backend,
+                ids[1],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(expected_error.clone())
+        );
+        assert_eq!(
+            query(&mut fixture.backend, ids[1]),
+            MutationOutcome::Failed {
+                current_revision: WorkspaceRevision(0),
+                error: expected_error,
+            }
+        );
+        assert!(
+            fixture
+                .backend
+                .import_previews
+                .has_active(preview.preview_id)
+        );
+        assert!(
+            fixture
+                .backend
+                .repository
+                .list_credentials()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.raw.get(&old_reference).unwrap().unwrap().expose(),
+            b"old-unresolved-secret"
+        );
+        assert!(
+            fixture
+                .backend
+                .secret_access
+                .guarded_store()
+                .get(&old_reference)
+                .is_err()
+        );
+        assert_eq!(fixture.raw.store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.raw.delete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read(private.join("pending-import-secrets.json")).unwrap(),
+            journal,
+            "failed new admission must not rewrite the old journal identity or outcome"
+        );
+        assert_eq!(
+            fs::read(private.join("pending-import-secrets.recovery.json")).unwrap(),
+            recovery,
+            "failed new admission must not rewrite the old recovery marker"
+        );
+        assert_eq!(fixture.backend.revision, WorkspaceRevision(0));
+    }
+
+    #[test]
+    fn import_preview_expected_revision_mismatch_consumes_matching_preview() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(3);
+        let result = backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "safe.json".to_owned(),
+                    bytes: cm_core::Secret::new(
+                        br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec(),
+                    ),
+                },
+            )
+            .expect("prepare preview");
+        let AppResult::ImportPreview(preview) = result else {
+            panic!("expected import preview");
+        };
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[1],
+                1,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(AppError::RevisionConflict {
+                current_revision: WorkspaceRevision(0),
+            })
+        );
+        assert!(!backend.import_previews.has_active(preview.preview_id));
+        assert_eq!(
+            mutate(
+                &mut backend,
+                ids[2],
+                0,
+                WorkspaceMutation::ImportCommit {
+                    preview_id: preview.preview_id,
+                    preview_revision: preview.revision,
+                },
+            ),
+            Err(AppError::PreviewExpired)
+        );
+        remove_config(&path);
+    }
+
+    #[test]
+    fn import_preview_rejects_invalid_input_and_preserves_prior_preview() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(3);
+        let valid = br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec();
+        let preview = backend
+            .execute(
+                ids[0],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "valid.json".to_owned(),
+                    bytes: cm_core::Secret::new(valid),
+                },
+            )
+            .expect("first preview");
+        let AppResult::ImportPreview(preview) = preview else {
+            panic!("expected import preview");
+        };
+        assert_eq!(
+            backend.execute(
+                ids[1],
+                None,
+                AppCommand::ImportPreview {
+                    format: cm_core::ImportFormat::ConManJson,
+                    filename: "invalid.json".to_owned(),
+                    bytes: cm_core::Secret::new(b"not json".to_vec()),
+                },
+            ),
+            Err(AppError::Validation {
+                field: AppField::Import,
+            })
+        );
+        assert!(backend.import_previews.has_active(preview.preview_id));
         remove_config(&path);
     }
 

@@ -82,6 +82,86 @@ pub(crate) fn map_command(
     map_command_inner(envelope, context, None)
 }
 
+/// Map ExportSecretFree only after the owning socket's bootstrap advertised
+/// the Export capability. The default mapper remains closed to this command.
+pub(crate) fn map_export_secret_free_command(
+    envelope: CommandEnvelope,
+    context: CommandContext,
+) -> Result<MappedCommand, MappingError> {
+    envelope.validate().map_err(MappingError::Protocol)?;
+    validate_command_authority(
+        &envelope,
+        &context.expected_epoch,
+        context.current_lease_generation,
+        context.control_state == ControlStateDto::ControlledByThisBrowser,
+    )
+    .map_err(MappingError::Protocol)?;
+    if !matches!(&envelope.command, CommandDto::ExportSecretFree {}) {
+        return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+    }
+    Ok(MappedCommand {
+        envelope,
+        command: AppCommand::ExportSecretFree,
+        socket_instance: context.socket_instance,
+        auth_session_id: context.auth_session_id,
+        query_outcome_not_retained: false,
+    })
+}
+
+/// Construct an import commit only from a socket-local preview alias that
+/// HTTP already resolved against the current owner and workspace revision.
+pub(crate) fn map_import_commit_command(
+    envelope: CommandEnvelope,
+    context: CommandContext,
+    expected_wire_preview_id: &CanonicalUuid,
+    preview_id: cm_core::application::PreviewId,
+) -> Result<MappedCommand, MappingError> {
+    envelope.validate().map_err(MappingError::Protocol)?;
+    validate_command_authority(
+        &envelope,
+        &context.expected_epoch,
+        context.current_lease_generation,
+        context.control_state == ControlStateDto::ControlledByThisBrowser,
+    )
+    .map_err(MappingError::Protocol)?;
+    let (wire_preview_id, preview_revision) = match &envelope.command {
+        CommandDto::Mutate {
+            operation:
+                cm_web_protocol::WorkspaceMutationDto::ImportCommit {
+                    preview_id,
+                    preview_revision,
+                },
+        } => (preview_id, preview_revision),
+        _ => return Err(MappingError::Protocol(ProtocolError::InvalidRequest)),
+    };
+    if context.resolved_session.is_some() || wire_preview_id != expected_wire_preview_id {
+        return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+    }
+    let expected_revision = envelope
+        .expected_revision
+        .0
+        .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?;
+    if envelope.idempotency_id.0.is_none() {
+        return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+    }
+    let preview_revision = preview_revision.0;
+    Ok(MappedCommand {
+        envelope,
+        command: AppCommand::Mutate {
+            meta: cm_core::MutationMeta {
+                expected_revision: WorkspaceRevision(expected_revision.0),
+            },
+            operation: WorkspaceMutation::ImportCommit {
+                preview_id,
+                preview_revision,
+            },
+        },
+        socket_instance: context.socket_instance,
+        auth_session_id: context.auth_session_id,
+        query_outcome_not_retained: false,
+    })
+}
+
 /// Map the one authorized secret-upload shape after its request-bound WIRE2
 /// payload has been validated and moved into a zeroizing Core owner.
 pub(crate) fn map_secret_password_command(
@@ -651,6 +731,11 @@ pub(crate) enum MappedResult {
         transfer_id: CanonicalUuid,
         payload: Vec<u8>,
     },
+    ExportTransfer {
+        result: ResultDto,
+        transfer_id: CanonicalUuid,
+        payload: Vec<u8>,
+    },
     AuthenticatedBootstrap {
         value: AuthenticatedDto,
         transfer_id: CanonicalUuid,
@@ -761,8 +846,65 @@ pub(crate) fn map_result(
             })
         }
         A::ControlTransferRequested => MappedResult::Inline(ResultDto::ControlTransferRequested {}),
-        A::ImportPreview(_) => return Err(unavailable(Capability::Import)),
-        A::Export(_) => return Err(unavailable(Capability::Export)),
+        A::ImportPreview(value) => {
+            if context.delivery != ResultDelivery::Reply {
+                return Err(unavailable(Capability::Import));
+            }
+            let preview_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
+            MappedResult::Inline(ResultDto::ImportPreview {
+                value: cm_web_protocol::command::ImportPreviewDto {
+                    preview_id,
+                    revision: DecimalU64(value.revision),
+                    format: match value.format {
+                        cm_core::application::ImportFormat::ConManJson => {
+                            cm_web_protocol::ImportFormatDto::ConManJson
+                        }
+                    },
+                    profile_counts: cm_web_protocol::command::ImportCountsDto {
+                        connections: value.profile_counts.connections,
+                        groups: value.profile_counts.groups,
+                        credentials: value.profile_counts.credentials,
+                        credential_folders: value.profile_counts.credential_folders,
+                    },
+                    warnings: value
+                        .warnings
+                        .into_iter()
+                        .map(|warning| cm_web_protocol::command::ImportWarningDto {
+                            code: match warning.code {
+                                cm_core::application::ImportWarningCode::UnsupportedCredential => {
+                                    cm_web_protocol::ImportWarningCodeDto::UnsupportedCredential
+                                }
+                                cm_core::application::ImportWarningCode::InvalidEntry => {
+                                    cm_web_protocol::ImportWarningCodeDto::InvalidEntry
+                                }
+                                cm_core::application::ImportWarningCode::DuplicateEntry => {
+                                    cm_web_protocol::ImportWarningCodeDto::DuplicateEntry
+                                }
+                            },
+                            count: warning.count,
+                        })
+                        .collect(),
+                    contains_secrets: value.contains_secrets,
+                },
+            })
+        }
+        A::Export(value) => {
+            if context.delivery != ResultDelivery::Reply
+                || value.bytes.len() > cm_web_protocol::MAX_IMPORT_BYTES
+            {
+                return Err(unavailable(Capability::Export));
+            }
+            let transfer_id = context.transfer_id.ok_or(MappingError::InternalContract)?;
+            MappedResult::ExportTransfer {
+                result: ResultDto::Export {
+                    filename: value.filename,
+                    content_type: value.content_type,
+                    transfer_id: transfer_id.clone(),
+                },
+                transfer_id,
+                payload: value.bytes,
+            }
+        }
         A::SessionOpened(value) => {
             if context.delivery == ResultDelivery::InitialAuthentication {
                 return Err(MappingError::InternalContract);
@@ -1228,7 +1370,17 @@ fn map_mutation_result(value: MutationResult) -> Result<MutationResultDto, Mappi
         MutationResult::Preferences(value) => MutationResultDto::Preferences {
             value: map_preferences_to_wire(value),
         },
-        MutationResult::ImportCommitted(_) => return Err(unavailable(Capability::Import)),
+        MutationResult::ImportCommitted(value) => MutationResultDto::ImportCommitted {
+            value: cm_web_protocol::command::ImportStatsDto {
+                counts: cm_web_protocol::command::ImportCountsDto {
+                    connections: value.counts.connections,
+                    groups: value.counts.groups,
+                    credentials: value.counts.credentials,
+                    credential_folders: value.counts.credential_folders,
+                },
+                secrets_imported: value.secrets_imported,
+            },
+        },
     })
 }
 
@@ -1286,6 +1438,11 @@ pub(crate) fn map_error(error: AppError, original_request_id: CanonicalUuid) -> 
         AppError::NotFound => (
             WireErrorCode::NotFound,
             "requested resource was not found",
+            None,
+        ),
+        AppError::PreviewExpired => (
+            WireErrorCode::PreviewExpired,
+            "import preview expired",
             None,
         ),
         AppError::Validation { field } => (
@@ -1723,6 +1880,95 @@ mod tests {
             panic!("expected group upsert");
         };
         assert_eq!(value.name, "wire group");
+    }
+
+    #[test]
+    fn import_preview_commit_and_export_sources_remain_capability_gated() {
+        let mut preview = envelope(CommandDto::ImportPreview {
+            format: cm_web_protocol::ImportFormatDto::ConManJson,
+            filename: "workspace.json".to_owned(),
+            transfer_id: uuid(49),
+        });
+        preview.expected_revision = RequiredNullable(None);
+        preview.idempotency_id = RequiredNullable(None);
+        assert!(matches!(
+            map_command(preview, context(ControlStateDto::ControlledByThisBrowser)),
+            Err(MappingError::Application(AppError::CapabilityUnavailable {
+                capability: Capability::Import
+            }))
+        ));
+
+        let mut export = envelope(CommandDto::ExportSecretFree {});
+        export.expected_revision = RequiredNullable(None);
+        export.idempotency_id = RequiredNullable(None);
+        assert!(matches!(
+            map_command(export, context(ControlStateDto::ControlledByThisBrowser)),
+            Err(MappingError::Application(AppError::CapabilityUnavailable {
+                capability: Capability::Export
+            }))
+        ));
+
+        let commit = envelope(CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::ImportCommit {
+                preview_id: uuid(50),
+                preview_revision: DecimalU64(5),
+            },
+        });
+        assert!(matches!(
+            map_command(commit, context(ControlStateDto::ControlledByThisBrowser)),
+            Err(MappingError::Application(AppError::CapabilityUnavailable {
+                capability: Capability::Import
+            }))
+        ));
+
+        let alias = uuid(51);
+        let mapped = map_import_commit_command(
+            envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::ImportCommit {
+                    preview_id: alias.clone(),
+                    preview_revision: DecimalU64(5),
+                },
+            }),
+            context(ControlStateDto::ControlledByThisBrowser),
+            &alias,
+            cm_core::application::PreviewId(77),
+        )
+        .unwrap();
+        let AppCommand::Mutate { operation, .. } = mapped.command else {
+            panic!("preview commit must map to an application mutation");
+        };
+        assert!(matches!(
+            operation,
+            WorkspaceMutation::ImportCommit {
+                preview_id: cm_core::application::PreviewId(77),
+                preview_revision: 5,
+            }
+        ));
+        let mismatched_alias = map_import_commit_command(
+            envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::ImportCommit {
+                    preview_id: uuid(50),
+                    preview_revision: DecimalU64(5),
+                },
+            }),
+            context(ControlStateDto::ControlledByThisBrowser),
+            &alias,
+            cm_core::application::PreviewId(77),
+        );
+        assert!(matches!(
+            mismatched_alias,
+            Err(MappingError::Protocol(ProtocolError::InvalidRequest))
+        ));
+
+        let mut export = envelope(CommandDto::ExportSecretFree {});
+        export.expected_revision = RequiredNullable(None);
+        export.idempotency_id = RequiredNullable(None);
+        let mapped = map_export_secret_free_command(
+            export,
+            context(ControlStateDto::ControlledByThisBrowser),
+        )
+        .unwrap();
+        assert!(matches!(mapped.command, AppCommand::ExportSecretFree));
     }
 
     #[test]
@@ -2290,6 +2536,92 @@ mod tests {
     }
 
     #[test]
+    fn import_preview_result_uses_socket_alias_and_only_summary_fields() {
+        let preview_id = uuid(75);
+        let mut context = result_context(None);
+        context.transfer_id = Some(preview_id.clone());
+        let result = map_result(
+            AppResult::ImportPreview(cm_core::application::ImportPreviewDto {
+                preview_id: cm_core::application::PreviewId(9),
+                revision: 10,
+                format: cm_core::application::ImportFormat::ConManJson,
+                profile_counts: cm_core::application::ImportCounts {
+                    connections: 1,
+                    groups: 2,
+                    credentials: 3,
+                    credential_folders: 4,
+                },
+                warnings: Vec::new(),
+                contains_secrets: true,
+            }),
+            context,
+        )
+        .unwrap();
+        let MappedResult::Inline(ResultDto::ImportPreview { value }) = result else {
+            panic!("expected inline import preview summary");
+        };
+        assert_eq!(value.preview_id, preview_id);
+        assert_eq!(value.revision, DecimalU64(10));
+        assert!(value.contains_secrets);
+        assert_eq!(value.profile_counts.connections, 1);
+        assert!(value.warnings.is_empty());
+    }
+
+    #[test]
+    fn secret_free_export_maps_to_typed_outbound_transfer() {
+        let transfer_id = uuid(47);
+        let mut context = result_context(None);
+        context.transfer_id = Some(transfer_id.clone());
+        let mapped = map_result(
+            AppResult::Export(cm_core::application::ExportDto {
+                filename: "workspace.json".to_owned(),
+                content_type: "application/json".to_owned(),
+                bytes: b"{\"version\":1}".to_vec(),
+            }),
+            context,
+        )
+        .unwrap();
+        let MappedResult::ExportTransfer {
+            result:
+                ResultDto::Export {
+                    filename,
+                    content_type,
+                    transfer_id: result_transfer_id,
+                },
+            transfer_id: payload_transfer_id,
+            payload,
+        } = mapped
+        else {
+            panic!("expected export transfer");
+        };
+        assert_eq!(filename, "workspace.json");
+        assert_eq!(content_type, "application/json");
+        assert_eq!(result_transfer_id, transfer_id);
+        assert_eq!(payload_transfer_id, transfer_id);
+        assert_eq!(payload.as_slice(), b"{\"version\":1}");
+    }
+
+    #[test]
+    fn export_mapping_rejects_non_reply_delivery() {
+        let mut context = result_context(None);
+        context.transfer_id = Some(uuid(48));
+        context.delivery = ResultDelivery::InitialAuthentication;
+        assert!(matches!(
+            map_result(
+                AppResult::Export(cm_core::application::ExportDto {
+                    filename: "workspace.json".to_owned(),
+                    content_type: "application/json".to_owned(),
+                    bytes: Vec::new(),
+                }),
+                context,
+            ),
+            Err(MappingError::Application(AppError::CapabilityUnavailable {
+                capability: Capability::Export
+            }))
+        ));
+    }
+
+    #[test]
     fn initial_bootstrap_contains_actual_metadata_and_workspace_payload() {
         let transfer_id = uuid(46);
         let preferences = GatewayPreferences {
@@ -2493,6 +2825,15 @@ mod tests {
                 field: AppFieldDto::Input
             })
         );
+        error.validate().unwrap();
+    }
+
+    #[test]
+    fn expired_import_preview_uses_the_frozen_wire_error() {
+        let error = map_error(AppError::PreviewExpired, uuid(779));
+        assert_eq!(error.code, WireErrorCode::PreviewExpired);
+        assert_eq!(error.retry, error.code.retry_hint());
+        assert_eq!(error.details.0, None);
         error.validate().unwrap();
     }
 }

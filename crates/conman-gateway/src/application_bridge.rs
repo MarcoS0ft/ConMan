@@ -5304,7 +5304,7 @@ mod tests {
         let oversized = AppCommand::ImportPreview {
             format: ImportFormat::ConManJson,
             filename: "large.json".into(),
-            bytes: vec![0; 17 * 1024 * 1024],
+            bytes: cm_core::Secret::new(vec![0; 17 * 1024 * 1024]),
         };
         assert_eq!(
             sender.try_admit(key(8, 1), oversized).unwrap_err(),
@@ -5315,7 +5315,7 @@ mod tests {
         let import = || AppCommand::ImportPreview {
             format: ImportFormat::ConManJson,
             filename: "bounded.json".into(),
-            bytes: vec![0; 16 * 1024 * 1024],
+            bytes: cm_core::Secret::new(vec![0; 16 * 1024 * 1024]),
         };
         let first = sender.try_admit(key(8, 2), import()).unwrap();
         let charged = sender.command_pool.used();

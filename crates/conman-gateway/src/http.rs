@@ -43,6 +43,7 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
+use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -117,6 +118,128 @@ struct QueuedWorkspaceTransfer {
 struct PendingWorkspaceTransfer {
     remaining_chunks: usize,
     expires_at: Instant,
+}
+
+struct PendingImportUpload {
+    request_id: CanonicalUuid,
+    transfer_id: CanonicalUuid,
+    filename: String,
+    format: cm_web_protocol::ImportFormatDto,
+    lease_generation: u64,
+    expires_at: Instant,
+}
+
+struct ImportUploadRequest {
+    request_id: CanonicalUuid,
+    transfer_id: CanonicalUuid,
+    filename: String,
+    format: cm_web_protocol::ImportFormatDto,
+    lease_generation: u64,
+}
+
+struct ImportUploadDataContext<'a> {
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending_slot: &'a mut Option<PendingImportUpload>,
+    preview_slot: &'a mut ImportPreviewSlot,
+    import_enabled: bool,
+    transfer_id: CanonicalUuid,
+}
+
+impl PendingImportUpload {
+    fn permit(&self) -> TransferPermit {
+        TransferPermit {
+            transfer_id: self.transfer_id.clone(),
+            kind: TransferKindDto::Import,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::ImportPreview,
+            request_id: Some(self.request_id.clone()),
+            lease_generation: self.lease_generation,
+            session: None,
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+const IMPORT_PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImportPreviewOwner {
+    auth_session_id: Uuid,
+    socket_instance: u64,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+}
+
+struct ImportPreviewBinding {
+    wire_id: CanonicalUuid,
+    backend_id: cm_core::application::PreviewId,
+    backend_revision: u64,
+    workspace_revision: u64,
+    owner: ImportPreviewOwner,
+    expires_at: Instant,
+}
+
+/// One opaque browser preview alias per authenticated socket. Kept inert until
+/// the C1 preview/commit implementation is qualified and enabled.
+#[derive(Default)]
+struct ImportPreviewSlot(Option<ImportPreviewBinding>);
+
+#[allow(dead_code)]
+impl ImportPreviewSlot {
+    fn store(
+        &mut self,
+        wire_id: CanonicalUuid,
+        backend_id: cm_core::application::PreviewId,
+        backend_revision: u64,
+        workspace_revision: u64,
+        owner: ImportPreviewOwner,
+        now: Instant,
+    ) {
+        self.0 = Some(ImportPreviewBinding {
+            wire_id,
+            backend_id,
+            backend_revision,
+            workspace_revision,
+            owner,
+            expires_at: now + IMPORT_PREVIEW_TTL,
+        });
+    }
+
+    fn resolve(
+        &mut self,
+        wire_id: &CanonicalUuid,
+        backend_revision: u64,
+        workspace_revision: u64,
+        owner: &ImportPreviewOwner,
+        now: Instant,
+    ) -> Option<cm_core::application::PreviewId> {
+        let binding = self.0.as_ref()?;
+        if now >= binding.expires_at || binding.workspace_revision != workspace_revision {
+            self.0 = None;
+            return None;
+        }
+        (binding.wire_id == *wire_id
+            && binding.backend_revision == backend_revision
+            && binding.owner == *owner)
+            .then_some(binding.backend_id)
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn clear_if_workspace_revision_changed(&mut self, current_revision: u64) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|binding| binding.workspace_revision != current_revision)
+        {
+            self.clear();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -899,6 +1022,14 @@ async fn websocket_session(
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
+    let import_enabled = value
+        .bootstrap
+        .capabilities
+        .contains(&cm_web_protocol::CapabilityDto::Import);
+    let export_enabled = value
+        .bootstrap
+        .capabilities
+        .contains(&cm_web_protocol::CapabilityDto::Export);
     let Some(bootstrap_transfer) = queue_workspace_transfer(
         &state,
         transfer_socket,
@@ -944,6 +1075,8 @@ async fn websocket_session(
     let mut workspace_send_order = VecDeque::with_capacity(cm_web_protocol::MAX_CONNECTION_PERMITS);
     let mut secret_uploads: HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload> =
         HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
+    let mut import_preview = ImportPreviewSlot::default();
+    let mut pending_import_upload: Option<PendingImportUpload> = None;
     let mut terminal_send_order = VecDeque::with_capacity(8);
     let mut rdp_transfers: HashMap<CanonicalUuid, PendingRdpTransfer> = HashMap::with_capacity(1);
     let mut rdp_send_order = VecDeque::with_capacity(1);
@@ -974,6 +1107,7 @@ async fn websocket_session(
                 if changed_generation == lease_generation {
                     continue;
                 }
+                import_preview.clear();
                 if !secret_uploads.is_empty() {
                     // A pending password upload was authorized for the exact
                     // old lease. Tear it down with its socket and reservation.
@@ -1002,6 +1136,17 @@ async fn websocket_session(
                         &pending.request_id,
                         &state.gateway_epoch,
                         lease_generation,
+                        None,
+                        Some(wire_error(WireErrorCode::LeaseRevoked, "request authority is no longer valid")),
+                    ).await;
+                    break;
+                }
+                if let Some(pending) = pending_import_upload.take() {
+                    let _ = send_wire_reply(
+                        &mut socket,
+                        &pending.request_id,
+                        &state.gateway_epoch,
+                        pending.lease_generation,
                         None,
                         Some(wire_error(WireErrorCode::LeaseRevoked, "request authority is no longer valid")),
                     ).await;
@@ -1089,6 +1234,10 @@ async fn websocket_session(
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut import_preview,
+                    &mut pending_import_upload,
+                    import_enabled,
+                    export_enabled,
                     &mut pending_clipboard_paste,
                     &mut clipboard_offers,
                     text.as_bytes(),
@@ -1119,6 +1268,7 @@ async fn websocket_session(
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, kind)) = parsed else { break; };
                                 let accepted = match kind {
                                     TransferKindDto::SecretPassword => secret_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::Import => pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     TransferKindDto::ClipboardText => pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     _ => false,
                                 };
@@ -1133,6 +1283,16 @@ async fn websocket_session(
                                     TransferKindDto::SecretPassword => handle_secret_upload_data(
                                         &mut socket, &state, &authority, transfer_socket,
                                         &mut secret_uploads, transfer_id,
+                                    ).await,
+                                    TransferKindDto::Import => handle_import_upload_data(
+                                        &mut socket, &state, &authority, &authenticated_socket,
+                                        ImportUploadDataContext {
+                                            transfer_socket,
+                                            pending_slot: &mut pending_import_upload,
+                                            preview_slot: &mut import_preview,
+                                            import_enabled,
+                                            transfer_id,
+                                        },
                                     ).await,
                                     TransferKindDto::ClipboardText => handle_clipboard_paste_data(
                                         &mut socket, &state, &authority, &authenticated_socket,
@@ -1291,6 +1451,20 @@ async fn websocket_session(
                                     }
                                     continue;
                                 }
+                                if pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
+                                    let pending = pending_import_upload.take().expect("matched import upload");
+                                    if !send_wire_reply(
+                                        &mut socket,
+                                        &pending.request_id,
+                                        &state.gateway_epoch,
+                                        pending.lease_generation,
+                                        None,
+                                        Some(wire_error(WireErrorCode::InvalidRequest, "import upload was cancelled")),
+                                    ).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(pending) = rdp_transfers.remove(&transfer_id) {
                                     if notification_owner.is_none_or(|owner| !owner_matches_key(owner, &pending.key)) {
                                         break;
@@ -1368,6 +1542,26 @@ async fn websocket_session(
             }
             _ = maintenance.tick() => {
                 control_messages_since_media = 0;
+                if pending_import_upload.as_ref().is_some_and(|pending| pending.is_expired(Instant::now()))
+                    && let Some(pending) = pending_import_upload.take()
+                {
+                    let sent = send_wire_reply(
+                        &mut socket,
+                        &pending.request_id,
+                        &state.gateway_epoch,
+                        pending.lease_generation,
+                        None,
+                        Some(wire_error(WireErrorCode::ResourceLimit, "import upload expired")),
+                    ).await;
+                    close_transfer_socket(&state, transfer_socket);
+                    if !sent {
+                        report_gateway_socket_failure(
+                            &mut gateway_failure_reported,
+                            GatewaySocketFailureStage::IncomingBinaryRejected,
+                        );
+                    }
+                    break;
+                }
                 if !service_terminal_tick(
                     &mut socket,
                     &state,
@@ -1653,6 +1847,7 @@ async fn websocket_session(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close(&pending.key);
     }
+    import_preview.clear();
     for pending in rdp_transfers.values() {
         let _ = state
             .rdp_stream
@@ -1728,6 +1923,10 @@ async fn handle_command_text(
     workspace_transfers: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
     workspace_send_order: &mut VecDeque<CanonicalUuid>,
     secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    import_preview: &mut ImportPreviewSlot,
+    pending_import_upload: &mut Option<PendingImportUpload>,
+    import_enabled: bool,
+    export_enabled: bool,
     pending_clipboard_paste: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
     clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     input: &[u8],
@@ -1740,6 +1939,20 @@ async fn handle_command_text(
         Err(_) => return false,
     };
     let request_id = envelope.request_id.clone();
+    if let Err(error) = envelope.validate() {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            authority.current_context().0,
+            None,
+            Some(mapping_error(
+                crate::wire_mapping::MappingError::Protocol(error),
+                request_id.clone(),
+            )),
+        )
+        .await;
+    }
     let query_target = match &envelope.command {
         cm_web_protocol::CommandDto::QueryOutcome { idempotency_id } => {
             Some(idempotency_id.clone())
@@ -1769,6 +1982,41 @@ async fn handle_command_text(
             lease_generation,
             None,
             Some(error),
+        )
+        .await;
+    }
+    if let cm_web_protocol::CommandDto::ImportPreview {
+        format,
+        filename,
+        transfer_id,
+    } = &envelope.command
+    {
+        if !import_enabled {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::CapabilityUnavailable,
+                    "import is unavailable",
+                )),
+            )
+            .await;
+        }
+        return start_import_upload(
+            socket,
+            state,
+            transfer_socket,
+            pending_import_upload,
+            ImportUploadRequest {
+                request_id,
+                transfer_id: transfer_id.clone(),
+                filename: filename.clone(),
+                format: *format,
+                lease_generation,
+            },
         )
         .await;
     }
@@ -2220,19 +2468,77 @@ async fn handle_command_text(
         }
         return sent;
     }
-    let mapped = crate::wire_mapping::map_command(
-        envelope,
-        crate::wire_mapping::CommandContext {
-            expected_epoch: state.gateway_epoch.clone(),
-            current_lease_generation: lease_generation,
-            control_state,
-            socket_instance: authority.socket_instance,
-            auth_session_id: authority.auth_session_id.as_uuid(),
-            resolved_session,
-            challenge_id: resolved_challenge_id,
-            query_request_id,
-        },
-    );
+    let command_context = crate::wire_mapping::CommandContext {
+        expected_epoch: state.gateway_epoch.clone(),
+        current_lease_generation: lease_generation,
+        control_state,
+        socket_instance: authority.socket_instance,
+        auth_session_id: authority.auth_session_id.as_uuid(),
+        resolved_session,
+        challenge_id: resolved_challenge_id,
+        query_request_id,
+    };
+    let mapped = match envelope.command.clone() {
+        cm_web_protocol::CommandDto::Mutate {
+            operation:
+                cm_web_protocol::WorkspaceMutationDto::ImportCommit {
+                    preview_id,
+                    preview_revision,
+                },
+        } if import_enabled => {
+            let Some(workspace_revision) = envelope.expected_revision.0.as_ref() else {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::InvalidRequest,
+                        "invalid import commit",
+                    )),
+                )
+                .await;
+            };
+            let wire_preview_id = preview_id;
+            let owner = ImportPreviewOwner {
+                auth_session_id: authority.auth_session_id.as_uuid(),
+                socket_instance: authority.socket_instance,
+                gateway_epoch: state.gateway_epoch.clone(),
+                lease_generation,
+            };
+            let Some(backend_preview_id) = import_preview.resolve(
+                &wire_preview_id,
+                preview_revision.0,
+                workspace_revision.0,
+                &owner,
+                Instant::now(),
+            ) else {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::PreviewExpired,
+                        "import preview expired",
+                    )),
+                )
+                .await;
+            };
+            crate::wire_mapping::map_import_commit_command(
+                envelope,
+                command_context,
+                &wire_preview_id,
+                backend_preview_id,
+            )
+        }
+        cm_web_protocol::CommandDto::ExportSecretFree {} if export_enabled => {
+            crate::wire_mapping::map_export_secret_free_command(envelope, command_context)
+        }
+        _ => crate::wire_mapping::map_command(envelope, command_context),
+    };
     let mapped = match mapped {
         Ok(value) => value,
         Err(error) => {
@@ -2456,6 +2762,12 @@ async fn handle_command_text(
     let result = match *result {
         Ok(result) => result,
         Err(error) => {
+            if matches!(&error, cm_core::application::AppError::PreviewExpired) {
+                import_preview.clear();
+            }
+            if let cm_core::application::AppError::RevisionConflict { current_revision } = &error {
+                import_preview.clear_if_workspace_revision_changed(current_revision.0);
+            }
             let error = crate::wire_mapping::map_error(error, original_request_id.clone());
             let sent = send_wire_reply(
                 socket,
@@ -2472,6 +2784,22 @@ async fn handle_command_text(
             return sent;
         }
     };
+    if matches!(
+        &result,
+        cm_core::application::AppResult::MutationCommitted { .. }
+            | cm_core::application::AppResult::MutationOutcome(
+                cm_core::application::MutationOutcome::Committed { .. }
+            )
+    ) {
+        import_preview.clear();
+    } else if let cm_core::application::AppResult::MutationOutcome(
+        cm_core::application::MutationOutcome::Failed {
+            current_revision, ..
+        },
+    ) = &result
+    {
+        import_preview.clear_if_workspace_revision_changed(current_revision.0);
+    }
     if matches!(&result, cm_core::application::AppResult::SessionClosed)
         && let Some((wire_session_id, generation, core_session_id)) = closing_session
     {
@@ -2489,6 +2817,29 @@ async fn handle_command_text(
         {
             return false;
         }
+    }
+    if matches!(&result, cm_core::application::AppResult::Export(_))
+        && !matches!(
+            &envelope.command,
+            cm_web_protocol::CommandDto::ExportSecretFree {}
+        )
+    {
+        let sent = send_wire_reply(
+            socket,
+            &original_request_id,
+            &state.gateway_epoch,
+            lease_generation,
+            None,
+            Some(wire_error(
+                WireErrorCode::CapabilityUnavailable,
+                "export is unavailable for this request",
+            )),
+        )
+        .await;
+        if sent {
+            receipt.written();
+        }
+        return sent;
     }
     let transfer_id = match crate::runtime::wire_uuid_from_random() {
         Ok(value) => value,
@@ -2616,8 +2967,179 @@ async fn handle_command_text(
             receipt.written();
             true
         }
+        crate::wire_mapping::MappedResult::ExportTransfer {
+            result,
+            transfer_id,
+            payload,
+        } => {
+            if !workspace_transfer_capacity_available(workspace_transfers.len()) {
+                let sent = send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "too many pending export transfers",
+                    )),
+                )
+                .await;
+                if sent {
+                    receipt.written();
+                }
+                return sent;
+            }
+            let Some(queued_transfer) = queue_export_transfer(
+                state,
+                transfer_socket,
+                transfer_id.clone(),
+                lease_generation,
+                Some(original_request_id.clone()),
+                payload,
+            ) else {
+                let sent = send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "export transfer capacity is full",
+                    )),
+                )
+                .await;
+                if sent {
+                    receipt.written();
+                }
+                return sent;
+            };
+            let sent = send_workspace_reply_then_schedule(
+                send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    Some(result),
+                    None,
+                ),
+                transfer_id.clone(),
+                queued_transfer,
+                workspace_transfers,
+                workspace_send_order,
+            )
+            .await;
+            if !sent {
+                return false;
+            }
+            receipt.written();
+            true
+        }
         crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. } => false,
     }
+}
+
+async fn start_import_upload(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut Option<PendingImportUpload>,
+    request: ImportUploadRequest,
+) -> bool {
+    let ImportUploadRequest {
+        request_id,
+        transfer_id,
+        filename,
+        format,
+        lease_generation,
+    } = request;
+    if pending.is_some() {
+        return send_import_error_reply(
+            socket,
+            state,
+            &request_id,
+            lease_generation,
+            WireErrorCode::RateLimited,
+            "an import upload is already pending",
+        )
+        .await;
+    }
+    if !matches!(format, cm_web_protocol::ImportFormatDto::ConManJson) {
+        return send_import_error_reply(
+            socket,
+            state,
+            &request_id,
+            lease_generation,
+            WireErrorCode::InvalidRequest,
+            "invalid import format",
+        )
+        .await;
+    }
+    let transfer = PendingImportUpload {
+        request_id: request_id.clone(),
+        transfer_id: transfer_id.clone(),
+        filename,
+        format,
+        lease_generation,
+        expires_at: Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+    };
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .register_permit(transfer_socket, transfer.permit(), monotonic_ms())
+        .is_err()
+    {
+        return send_import_error_reply(
+            socket,
+            state,
+            &request_id,
+            lease_generation,
+            WireErrorCode::ResourceLimit,
+            "import upload is unavailable",
+        )
+        .await;
+    }
+    let ready = match import_upload_ready_envelope(
+        state.gateway_epoch.clone(),
+        lease_generation,
+        request_id,
+        transfer_id,
+    ) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let Some(text) = encode_json_bounded(&ready, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    if send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    *pending = Some(transfer);
+    true
+}
+
+async fn send_import_error_reply(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    request_id: &CanonicalUuid,
+    lease_generation: u64,
+    code: WireErrorCode,
+    message: &'static str,
+) -> bool {
+    send_wire_reply(
+        socket,
+        request_id,
+        &state.gateway_epoch,
+        lease_generation,
+        None,
+        Some(wire_error(code, message)),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3202,6 +3724,301 @@ async fn handle_secret_upload_data(
     send_mutation_submission(socket, state, authority, request_id, submission).await
 }
 
+async fn handle_import_upload_data(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    context: ImportUploadDataContext<'_>,
+) -> bool {
+    let ImportUploadDataContext {
+        transfer_socket,
+        pending_slot,
+        preview_slot,
+        import_enabled,
+        transfer_id,
+    } = context;
+    let Some(upload) = pending_slot.take() else {
+        return false;
+    };
+    let request_id = upload.request_id.clone();
+    let current_lease = authority.current_context().0;
+    if !import_enabled
+        || upload.transfer_id != transfer_id
+        || upload.is_expired(Instant::now())
+        || current_lease != upload.lease_generation
+    {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            current_lease,
+            None,
+            Some(wire_error(
+                WireErrorCode::LeaseRevoked,
+                "import upload authority expired",
+            )),
+        )
+        .await;
+    }
+
+    let (ack, ack_bytes) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ack = match transfers.prepare_ack(transfer_socket, transfer_id.clone(), monotonic_ms())
+        {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&ack));
+        (ack, bytes)
+    };
+    if send_ws_message(socket, Message::Binary(ack_bytes))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let completed = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transfers.outbound_record_sent(ack, monotonic_ms()).is_err() {
+            return false;
+        }
+        match transfers.acknowledge_received(transfer_socket, transfer_id.clone(), monotonic_ms()) {
+            Ok(value) => value,
+            Err(_) => return false,
+        }
+    };
+    let validated = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers
+            .validate_completed(completed, None)
+            .map_err(|_| ())
+    };
+    let completed = match validated {
+        Ok(value) => value,
+        Err(()) => {
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                current_lease,
+                WireErrorCode::LeaseRevoked,
+                "import upload authority expired",
+            )
+            .await;
+        }
+    };
+    if completed.transfer_id() != &transfer_id
+        || completed.request_id() != Some(&request_id)
+        || completed.kind() != TransferKindDto::Import
+        || completed.consumer() != TransferConsumer::ImportPreview
+    {
+        return send_import_error_reply(
+            socket,
+            state,
+            &request_id,
+            current_lease,
+            WireErrorCode::InvalidRequest,
+            "import upload does not match request",
+        )
+        .await;
+    }
+    let payload = match completed.into_import_payload(&request_id) {
+        Ok(value) => value,
+        Err(_) => {
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                current_lease,
+                WireErrorCode::LeaseRevoked,
+                "import upload authority expired",
+            )
+            .await;
+        }
+    };
+    let (bytes, retention) = payload.into_parts();
+    let secret = cm_core::Secret::new_with_retention(bytes, Some(Box::new(retention)));
+    let command = cm_core::application::AppCommand::ImportPreview {
+        format: match upload.format {
+            cm_web_protocol::ImportFormatDto::ConManJson => {
+                cm_core::application::ImportFormat::ConManJson
+            }
+        },
+        filename: upload.filename,
+        bytes: secret,
+    };
+    let key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        upload.lease_generation,
+        request_id.0,
+    );
+    let dispatch_guard = external_dispatch_guard(ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: upload.lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: None,
+    });
+    let mut submission = match state.bridge.try_admit_guarded(key, command, dispatch_guard) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                current_lease,
+                admission_error_code(error),
+                "import preview could not be admitted",
+            )
+            .await;
+        }
+    };
+    let _delivery = submission.delivery;
+    let received = tokio::time::timeout(Duration::from_secs(10), submission.response.recv()).await;
+    let Ok(Some(response)) = received else {
+        return false;
+    };
+    let (result, session_wire_id, receipt) = match response.into_completion() {
+        Ok(value) => value,
+        Err(crate::application_bridge::BridgeFailure::Dispatch(failure)) => {
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                authority.current_context().0,
+                dispatch_failure_code(failure),
+                "request authority is no longer valid",
+            )
+            .await;
+        }
+        Err(crate::application_bridge::BridgeFailure::Submit(error)) => {
+            let code = match error {
+                cm_core::application::SubmitError::QueueFull => WireErrorCode::RateLimited,
+                cm_core::application::SubmitError::Closed => WireErrorCode::ServiceStopping,
+                cm_core::application::SubmitError::RequestIdsExhausted
+                | cm_core::application::SubmitError::ResourceLimit => WireErrorCode::ResourceLimit,
+            };
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                authority.current_context().0,
+                code,
+                "import preview could not be admitted",
+            )
+            .await;
+        }
+    };
+    let preview = match *result {
+        Ok(cm_core::application::AppResult::ImportPreview(preview)) => preview,
+        Ok(_) => {
+            return send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                authority.current_context().0,
+                WireErrorCode::InternalContractError,
+                "request failed",
+            )
+            .await;
+        }
+        Err(error) => {
+            let sent = send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                authority.current_context().0,
+                None,
+                Some(crate::wire_mapping::map_error(error, request_id.clone())),
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+    let preview_id = match crate::runtime::wire_uuid_from_random() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let preview_revision = preview.revision;
+    preview_slot.store(
+        preview_id.clone(),
+        preview.preview_id,
+        preview_revision,
+        preview_revision,
+        ImportPreviewOwner {
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation: upload.lease_generation,
+        },
+        Instant::now(),
+    );
+    let (lease_generation, control_state) = authority.current_context();
+    let mapped = crate::wire_mapping::map_result(
+        cm_core::application::AppResult::ImportPreview(preview),
+        crate::wire_mapping::ResultContext {
+            build_id: state.package.build_id().clone(),
+            gateway_epoch: state.gateway_epoch.clone(),
+            lease_generation,
+            control_state,
+            transfer_id: Some(preview_id),
+            delivery: crate::wire_mapping::ResultDelivery::Reply,
+            session_wire_id,
+            original_request_id: request_id.clone(),
+        },
+    );
+    let result = match mapped {
+        Ok(crate::wire_mapping::MappedResult::Inline(result)) => result,
+        _ => {
+            let sent = send_import_error_reply(
+                socket,
+                state,
+                &request_id,
+                lease_generation,
+                WireErrorCode::InternalContractError,
+                "request failed",
+            )
+            .await;
+            if sent {
+                receipt.written();
+            }
+            return sent;
+        }
+    };
+    let sent = send_wire_reply(
+        socket,
+        &request_id,
+        &state.gateway_epoch,
+        lease_generation,
+        Some(result),
+        None,
+    )
+    .await;
+    if sent {
+        receipt.written();
+    }
+    sent
+}
+
 async fn handle_clipboard_paste_data(
     socket: &mut WebSocket,
     state: &HttpState,
@@ -3517,17 +4334,50 @@ fn queue_workspace_transfer(
     request_id: Option<CanonicalUuid>,
     payload: Vec<u8>,
 ) -> Option<QueuedWorkspaceTransfer> {
+    queue_owned_transfer(
+        state,
+        socket,
+        outbound_transfer_permit(
+            transfer_id,
+            lease_generation,
+            request_id,
+            TransferKindDto::WorkspaceSnapshot,
+            TransferConsumer::WorkspaceSnapshot,
+        ),
+        payload,
+    )
+}
+
+fn queue_export_transfer(
+    state: &HttpState,
+    socket: cm_web_protocol::TransferSocketId,
+    transfer_id: CanonicalUuid,
+    lease_generation: u64,
+    request_id: Option<CanonicalUuid>,
+    payload: Vec<u8>,
+) -> Option<QueuedWorkspaceTransfer> {
+    queue_owned_transfer(
+        state,
+        socket,
+        outbound_transfer_permit(
+            transfer_id,
+            lease_generation,
+            request_id,
+            TransferKindDto::Export,
+            TransferConsumer::Export,
+        ),
+        payload,
+    )
+}
+
+fn queue_owned_transfer(
+    state: &HttpState,
+    socket: cm_web_protocol::TransferSocketId,
+    permit: TransferPermit,
+    payload: Vec<u8>,
+) -> Option<QueuedWorkspaceTransfer> {
     let chunk_count = payload.len().div_ceil(MAX_BINARY_PAYLOAD_BYTES).max(1);
     let expires_at = Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS);
-    let permit = TransferPermit {
-        transfer_id,
-        kind: TransferKindDto::WorkspaceSnapshot,
-        direction: TransferDirection::GatewayToBrowser,
-        consumer: TransferConsumer::WorkspaceSnapshot,
-        request_id,
-        lease_generation,
-        session: None,
-    };
     state
         .transfers
         .lock()
@@ -3543,6 +4393,24 @@ fn queue_workspace_transfer(
             chunk_count,
             expires_at,
         })
+}
+
+fn outbound_transfer_permit(
+    transfer_id: CanonicalUuid,
+    lease_generation: u64,
+    request_id: Option<CanonicalUuid>,
+    kind: TransferKindDto,
+    consumer: TransferConsumer,
+) -> TransferPermit {
+    TransferPermit {
+        transfer_id,
+        kind,
+        direction: TransferDirection::GatewayToBrowser,
+        consumer,
+        request_id,
+        lease_generation,
+        session: None,
+    }
 }
 
 fn workspace_transfer_capacity_available(pending: usize) -> bool {
@@ -5322,6 +6190,27 @@ fn encode_json_bounded(value: &impl Serialize, limit: usize) -> Option<String> {
     String::from_utf8(output.0).ok()
 }
 
+/// Build the exact import upload grant notification after a transfer permit
+/// has been registered. Import remains capability-gated until its consumer
+/// path is enabled.
+fn import_upload_ready_envelope(
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    request_id: CanonicalUuid,
+    transfer_id: CanonicalUuid,
+) -> Result<NotificationEnvelope, cm_web_protocol::ProtocolError> {
+    let notification = NotificationDto::ImportUploadReady {
+        request_id,
+        transfer_id,
+    };
+    cm_web_protocol::validate_notification(&notification)?;
+    Ok(NotificationEnvelope {
+        gateway_epoch,
+        lease_generation: DecimalU64(lease_generation),
+        notification,
+    })
+}
+
 async fn asset(
     State(state): State<HttpState>,
     request: axum::http::Request<axum::body::Body>,
@@ -5462,6 +6351,128 @@ mod authority_tests {
         sync::atomic::AtomicBool,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn import_preview_alias_is_single_owner_revision_and_five_minute_bound() {
+        let now = Instant::now();
+        let owner = ImportPreviewOwner {
+            auth_session_id: Uuid::from_u128(11),
+            socket_instance: 12,
+            gateway_epoch: CanonicalUuid(Uuid::from_u128(13)),
+            lease_generation: 14,
+        };
+        let alias = CanonicalUuid(Uuid::from_u128(15));
+        let mut slot = ImportPreviewSlot::default();
+        slot.store(
+            alias.clone(),
+            cm_core::application::PreviewId(16),
+            17,
+            18,
+            owner.clone(),
+            now,
+        );
+        assert_eq!(
+            slot.resolve(&alias, 17, 18, &owner, now),
+            Some(cm_core::application::PreviewId(16))
+        );
+        assert_eq!(slot.resolve(&alias, 18, 18, &owner, now), None);
+        let other_socket = ImportPreviewOwner {
+            socket_instance: 20,
+            ..owner.clone()
+        };
+        assert_eq!(slot.resolve(&alias, 17, 18, &other_socket, now), None);
+        assert_eq!(slot.resolve(&alias, 17, 19, &owner, now), None);
+        assert!(slot.0.is_none());
+
+        slot.store(
+            alias.clone(),
+            cm_core::application::PreviewId(16),
+            17,
+            18,
+            owner.clone(),
+            now,
+        );
+        assert_eq!(
+            slot.resolve(&alias, 17, 18, &owner, now + IMPORT_PREVIEW_TTL),
+            None
+        );
+        assert!(slot.0.is_none());
+
+        slot.store(
+            alias.clone(),
+            cm_core::application::PreviewId(21),
+            22,
+            23,
+            owner.clone(),
+            now,
+        );
+        slot.clear();
+        assert_eq!(slot.resolve(&alias, 22, 23, &owner, now), None);
+    }
+
+    #[test]
+    fn import_upload_ready_http_envelope_has_only_correlated_authority_fields() {
+        let envelope = import_upload_ready_envelope(
+            CanonicalUuid(Uuid::from_u128(31)),
+            32,
+            CanonicalUuid(Uuid::from_u128(33)),
+            CanonicalUuid(Uuid::from_u128(34)),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&envelope).unwrap(),
+            serde_json::json!({
+                "gateway_epoch": "00000000-0000-0000-0000-00000000001f",
+                "lease_generation": "32",
+                "notification": {
+                    "type": "import_upload_ready",
+                    "request_id": "00000000-0000-0000-0000-000000000021",
+                    "transfer_id": "00000000-0000-0000-0000-000000000022"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn import_upload_permit_is_exact_request_bound_browser_upload() {
+        let pending = PendingImportUpload {
+            request_id: CanonicalUuid(Uuid::from_u128(41)),
+            transfer_id: CanonicalUuid(Uuid::from_u128(42)),
+            filename: "backup.json".to_owned(),
+            format: cm_web_protocol::ImportFormatDto::ConManJson,
+            lease_generation: 43,
+            expires_at: Instant::now() + Duration::from_secs(1),
+        };
+        let permit = pending.permit();
+        assert_eq!(permit.request_id, Some(pending.request_id.clone()));
+        assert_eq!(permit.transfer_id, pending.transfer_id);
+        assert_eq!(permit.kind, TransferKindDto::Import);
+        assert_eq!(permit.direction, TransferDirection::BrowserToGateway);
+        assert_eq!(permit.consumer, TransferConsumer::ImportPreview);
+        assert_eq!(permit.lease_generation, 43);
+        assert!(permit.session.is_none());
+        assert!(!pending.is_expired(Instant::now()));
+    }
+
+    #[test]
+    fn export_transfer_permit_is_typed_correlated_and_lease_scoped() {
+        let transfer_id = CanonicalUuid(Uuid::from_u128(31));
+        let request_id = CanonicalUuid(Uuid::from_u128(32));
+        let permit = outbound_transfer_permit(
+            transfer_id.clone(),
+            33,
+            Some(request_id.clone()),
+            TransferKindDto::Export,
+            TransferConsumer::Export,
+        );
+        assert_eq!(permit.transfer_id, transfer_id);
+        assert_eq!(permit.request_id, Some(request_id));
+        assert_eq!(permit.kind, TransferKindDto::Export);
+        assert_eq!(permit.consumer, TransferConsumer::Export);
+        assert_eq!(permit.direction, TransferDirection::GatewayToBrowser);
+        assert_eq!(permit.lease_generation, 33);
+        assert!(permit.session.is_none());
+    }
 
     #[test]
     fn rdp_resize_requires_exact_session_binding_at_the_gateway_boundary() {
@@ -7141,6 +8152,8 @@ mod authority_tests {
             let mut workspace_transfers = HashMap::new();
             let mut workspace_send_order = VecDeque::new();
             let mut secret_uploads = HashMap::new();
+            let mut import_preview = ImportPreviewSlot::default();
+            let mut pending_import_upload = None;
             let mut pending_clipboard_paste = None;
             if let Some(Ok(Message::Text(text))) = socket.recv().await {
                 let _ = handle_command_text(
@@ -7154,6 +8167,10 @@ mod authority_tests {
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut import_preview,
+                    &mut pending_import_upload,
+                    false,
+                    false,
                     &mut pending_clipboard_paste,
                     &mut clipboard_offers,
                     text.as_bytes(),

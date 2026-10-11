@@ -8,14 +8,16 @@ use std::fs;
 #[cfg(all(test, target_os = "linux"))]
 use std::path::PathBuf;
 #[cfg(all(test, target_os = "linux"))]
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
 };
 
 use cm_core::{
-    CredentialError, CredentialId, CredentialPurpose, CredentialRef, CredentialStore, Secret,
+    ConnectionRepository, CredentialError, CredentialId, CredentialPurpose, CredentialRef,
+    CredentialStore, Secret,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -47,7 +49,7 @@ impl std::fmt::Display for CredentialAccessInitError {
 impl std::error::Error for CredentialAccessInitError {}
 
 impl CredentialAccessInitError {
-    fn invalid_journal() -> Self {
+    pub(super) fn invalid_journal() -> Self {
         Self {
             message: "pending credential recovery record is invalid or inaccessible",
         }
@@ -72,7 +74,7 @@ enum Phase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JournalEntry {
+pub(super) struct JournalEntry {
     operation_id: String,
     target: String,
     operation: Operation,
@@ -82,9 +84,9 @@ struct JournalEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JournalDocument {
+pub(super) struct JournalDocument {
     version: u8,
-    entry: Option<JournalEntry>,
+    pub(super) entry: Option<JournalEntry>,
 }
 
 impl JournalDocument {
@@ -103,8 +105,10 @@ struct DegradedReference {
 }
 
 #[derive(Default)]
-struct DegradedRegistry {
+pub(super) struct DegradedRegistry {
     reference: Mutex<Option<DegradedReference>>,
+    import_references: Mutex<HashSet<CredentialRef>>,
+    admission: Mutex<()>,
 }
 
 impl DegradedRegistry {
@@ -115,11 +119,36 @@ impl DegradedRegistry {
             .map_err(|_| CredentialError::Degraded)?;
         if slot.is_some_and(|degraded| {
             key == &CredentialRef::new(degraded.id, CredentialPurpose::Password)
-        }) {
+        }) || self
+            .import_references
+            .lock()
+            .map_err(|_| CredentialError::Degraded)?
+            .contains(key)
+        {
             Err(CredentialError::Degraded)
         } else {
             Ok(())
         }
+    }
+
+    pub(super) fn replace_import_references(&self, references: HashSet<CredentialRef>) {
+        *self
+            .import_references
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = references;
+    }
+
+    pub(super) fn import_references(&self) -> HashSet<CredentialRef> {
+        self.import_references
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn lock_admission(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, value: Option<DegradedReference>) {
@@ -144,6 +173,7 @@ pub struct PreparedCredentialAccess {
     guarded_store: Arc<dyn CredentialStore>,
     registry: Arc<DegradedRegistry>,
     journal: Option<Journal>,
+    pub(super) import_journal: Option<super::import_mutations::ImportJournal>,
     capability: SecretMutationCapability,
 }
 
@@ -177,6 +207,7 @@ impl PreparedCredentialAccess {
             guarded_store,
             registry,
             journal: None,
+            import_journal: None,
             capability: SecretMutationCapability::Unavailable,
         }
     }
@@ -187,6 +218,26 @@ impl PreparedCredentialAccess {
             journal: journal.clone(),
             registry: Arc::clone(&self.registry),
         })
+    }
+
+    pub(crate) fn import_coordinator(&self) -> Option<super::import_mutations::ImportCoordinator> {
+        self.import_journal.as_ref().map(|journal| {
+            super::import_mutations::ImportCoordinator::new(
+                Arc::clone(&self.raw_store),
+                journal.clone(),
+                Arc::clone(&self.registry),
+            )
+        })
+    }
+
+    pub(crate) fn recover_import_batch(
+        &self,
+        repository: &dyn ConnectionRepository,
+    ) -> Result<(), CredentialAccessInitError> {
+        if let Some(journal) = &self.import_journal {
+            journal.recover(repository, &self.registry)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -222,6 +273,7 @@ pub fn prepare_credential_access_guard(
             guarded_store,
             registry,
             journal: None,
+            import_journal: None,
             capability: SecretMutationCapability::Unavailable,
         });
     }
@@ -243,6 +295,7 @@ pub fn prepare_credential_access_guard(
                         guarded_store,
                         registry,
                         journal: None,
+                        import_journal: None,
                         capability: SecretMutationCapability::Unavailable,
                     });
                 }
@@ -286,13 +339,23 @@ pub fn prepare_credential_access_guard(
             }
             main_doc.entry = Some(recovery_entry);
         }
-        if let Some(entry) = main_doc.entry {
+        if let Some(entry) = main_doc.entry.as_ref() {
             let id = parse_target(&entry.target)
                 .ok_or_else(CredentialAccessInitError::invalid_journal)?;
             registry.set(Some(DegradedReference {
                 id,
                 metadata_committed: entry.metadata_committed,
             }));
+        }
+        let import_journal = match super::import_mutations::ImportJournal::open(
+            journal.clone(),
+            Arc::clone(&registry),
+        ) {
+            Ok(batch) => batch,
+            Err(_) => return Err(CredentialAccessInitError::invalid_journal()),
+        };
+        if !registry.import_references().is_empty() && main_doc.entry.is_some() {
+            return Err(CredentialAccessInitError::invalid_journal());
         }
         match &journal.state {
             #[cfg(target_os = "linux")]
@@ -314,6 +377,7 @@ pub fn prepare_credential_access_guard(
                         guarded_store,
                         registry,
                         journal: None,
+                        import_journal: None,
                         capability: SecretMutationCapability::Unavailable,
                     });
                 }
@@ -340,6 +404,7 @@ pub fn prepare_credential_access_guard(
             guarded_store,
             registry,
             journal: Some(journal),
+            import_journal: Some(import_journal),
             capability: SecretMutationCapability::Available,
         })
     }
@@ -368,7 +433,7 @@ impl CredentialStore for GuardCredentialStore {
 }
 
 #[derive(Clone)]
-enum JournalState {
+pub(super) enum JournalState {
     #[cfg(target_os = "linux")]
     Linux(cm_platform::private_state::GatewayPrivateState),
     #[cfg(not(target_os = "linux"))]
@@ -376,8 +441,8 @@ enum JournalState {
 }
 
 #[derive(Clone)]
-struct Journal {
-    state: JournalState,
+pub(super) struct Journal {
+    pub(super) state: JournalState,
     #[cfg(all(test, target_os = "linux"))]
     fault: Option<Arc<AtomicU16>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -387,7 +452,7 @@ struct Journal {
 }
 
 impl Journal {
-    fn read_bytes_optional(
+    pub(super) fn read_bytes_optional(
         &self,
         name: &str,
     ) -> Result<Option<Vec<u8>>, CredentialAccessInitError> {
@@ -410,7 +475,7 @@ impl Journal {
             .transpose()
     }
 
-    fn read(&self) -> Result<JournalDocument, CredentialAccessInitError> {
+    pub(super) fn read(&self) -> Result<JournalDocument, CredentialAccessInitError> {
         let main = self.read_optional(JOURNAL_NAME)?;
         let recovery = self.read_optional(RECOVERY_NAME)?;
         let mut effective = main.unwrap_or_else(JournalDocument::empty);
@@ -611,6 +676,10 @@ impl SecretCoordinator {
         operation: Operation,
         operation_id: Uuid,
     ) -> Result<(), ()> {
+        let _admission = self.registry.lock_admission();
+        if !self.registry.import_references().is_empty() {
+            return Err(());
+        }
         if self.journal.read().map_err(|_| ())?.entry.is_some() {
             return Err(());
         }
@@ -731,7 +800,16 @@ fn reject_existing_private_state(workspace: &Path) -> Result<(), CredentialAcces
         }
         Ok(_) => {}
     }
-    for name in [JOURNAL_NAME, TEMP_NAME, RECOVERY_NAME, RECOVERY_TEMP_NAME] {
+    for name in [
+        JOURNAL_NAME,
+        TEMP_NAME,
+        RECOVERY_NAME,
+        RECOVERY_TEMP_NAME,
+        "pending-import-secrets.json",
+        "pending-import-secrets.json.tmp",
+        "pending-import-secrets.recovery.json",
+        "pending-import-secrets.recovery.json.tmp",
+    ] {
         match fs::symlink_metadata(directory.join(name)) {
             Ok(_) => return Err(CredentialAccessInitError::invalid_journal()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -883,14 +961,12 @@ mod tests {
         ));
         assert!(matches!(store.delete(&key), Err(CredentialError::Degraded)));
         assert_eq!(raw.calls.load(Ordering::SeqCst), 0);
-        assert!(
-            store
-                .get(&CredentialRef::new(
-                    CredentialId::new(42),
-                    CredentialPurpose::Password
-                ))
-                .is_ok()
-        );
+        assert!(store
+            .get(&CredentialRef::new(
+                CredentialId::new(42),
+                CredentialPurpose::Password
+            ))
+            .is_ok());
         assert_eq!(raw.calls.load(Ordering::SeqCst), 1);
     }
 
