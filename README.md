@@ -32,7 +32,8 @@ credential creation, replacement, clearing, and deletion. These operations
 use the headless gateway's operating-system credential store; on Linux, the
 gateway needs durable private state and an available, unlocked Secret Service
 provider. Browser RDP pixel resizing follows the active pane's size and display
-scale after DisplayControl becomes ready, within 1920 × 1080. Chromium passed
+scale after DisplayControl becomes ready and the first desktop bitmap arrives,
+within 1920 × 1080. Chromium passed
 pane-size and display-scale changes with acknowledged native frames and visible
 input afterward, initial pane sizing, and fresh reopen.
 Browser RDP text clipboard uses explicit Paste text and Copy offered text

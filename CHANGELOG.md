@@ -52,6 +52,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Defer initial RDP resize requests until the first desktop bitmap, retaining
+  the latest requested size while the remote desktop starts rendering.
 - Keep the browser connection alive when closing an RDP session with an
   announced frame still in flight. Cancel unsent chunks before acknowledging
   closure and finish exact acknowledgments for frames already sent.

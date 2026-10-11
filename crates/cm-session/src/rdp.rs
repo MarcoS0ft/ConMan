@@ -65,8 +65,12 @@
 //! - `Action::FastPath` processes the already-read frame normally and keeps
 //!   the session at its current size.
 //!
-//! Resize: admitted pixel-resize commands are handled in FIFO order and
-//! `resize_px` sends a Display Control resize PDU (`ActiveStage::encode_resize`).
+//! Resize: admitted pixel-resize commands are handled in FIFO order after the
+//! first real bitmap. Before that bitmap, the active loop keeps only the latest
+//! admitted target and settles each command's admission credit immediately;
+//! once image content is usable, it sends that target once. Later commands
+//! retain FIFO handling, and each sent request uses `ActiveStage::encode_resize`
+//! to produce a Display Control resize PDU.
 //!
 //! `encode_resize` returns `None` unless the `DisplayControl` DVC is
 //! registered and the server has opened it. `drive_inner` registers a
@@ -430,6 +434,28 @@ enum RdpCmd {
 /// Whether a settled resize differs from the most recently requested target.
 fn is_new_resize_target(last: (u32, u32), requested: (u32, u32)) -> bool {
     last != requested
+}
+
+/// Retain only the latest pre-frame resize dimensions, then settle the
+/// admitted command immediately so the bounded admission consumer can deliver
+/// the next command. The pending target owns no admission or staging credit.
+fn defer_rdp_resize_until_initial_frame(
+    mut admitted: AdmittedCommand,
+    pending_resize: &mut Option<(u32, u32)>,
+) {
+    let Some(cm_core::SessionCommand::ResizePixels { width, height }) = admitted.command.take()
+    else {
+        unreachable!("only pixel resizes are deferred before the first frame");
+    };
+    *pending_resize = Some((width, height));
+    drop(admitted);
+}
+
+fn take_pending_rdp_resize_after_initial_frame(
+    pending_resize: &mut Option<(u32, u32)>,
+    image_has_content: bool,
+) -> Option<(u32, u32)> {
+    image_has_content.then(|| pending_resize.take()).flatten()
 }
 
 // RdpError
@@ -1690,6 +1716,10 @@ where
     // Start with the server-confirmed desktop size, so the UI's first settled
     // geometry callback does not send a no-op DisplayControl request.
     let mut last_resize_target = (u32::from(image.width()), u32::from(image.height()));
+    // Capabilities may arrive before the remote desktop has produced its
+    // first real bitmap. Retain only dimensions until the native active path
+    // has a usable image, then issue the latest request once.
+    let mut pending_resize_target = None;
     let mut clipboard_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut clipboard_timeout_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -1750,7 +1780,30 @@ where
                 )
                 .await?
                 {
-                    PduOutcome::Continue => {}
+                    PduOutcome::Continue => {
+                        if let Some(requested) = take_pending_rdp_resize_after_initial_frame(
+                            &mut pending_resize_target,
+                            image_has_content,
+                        ) {
+                            let observe_resize = resize_diagnostics.begin(
+                                requested,
+                                (u32::from(image.width()), u32::from(image.height())),
+                                std::time::Instant::now(),
+                            );
+                            resize_diagnostics.emit_if_complete();
+                            handle_admitted_resize(
+                                requested,
+                                framebuffer_limits,
+                                framed,
+                                active_stage,
+                                &mut last_resize_target,
+                                status,
+                                observe_resize.then_some(&mut resize_diagnostics),
+                            )
+                            .await?;
+                            resize_diagnostics.emit_if_complete();
+                        }
+                    }
                     PduOutcome::Terminated => return Ok(()),
                     PduOutcome::Reactivate(cas) => {
                         // Deactivation-Reactivation Sequence (MS-RDPBCGR
@@ -1786,6 +1839,15 @@ where
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     RdpCmd::Admitted(mut admitted) => {
+                        if !image_has_content
+                            && matches!(
+                                admitted.command.as_ref(),
+                                Some(cm_core::SessionCommand::ResizePixels { .. })
+                            )
+                        {
+                            defer_rdp_resize_until_initial_frame(admitted, &mut pending_resize_target);
+                            continue;
+                        }
                         let sequence = admitted.sequence;
                         let retention = admitted.retention.take();
                         let operation = match admitted.command.take().expect("command is present") {
@@ -3117,6 +3179,53 @@ mod tests {
         assert!(readiness.take_event());
         assert!(!readiness.take_event());
         assert!(readiness.is_ready());
+    }
+
+    #[test]
+    fn pre_frame_resize_keeps_latest_dimensions_and_settles_each_admission() {
+        let (producer, consumer) = admission::channel();
+        let budget = StreamStagingBudget::with_limit(16);
+        for (width, height) in [(974, 734), (1100, 740)] {
+            let credit = budget.try_reserve(8).unwrap().commit();
+            assert!(matches!(
+                producer.try_admit_with_retention(
+                    cm_core::SessionCommand::ResizePixels { width, height },
+                    cm_core::SessionKind::Rdp,
+                    Some(credit),
+                ),
+                cm_core::AdmissionResult::Accepted { .. }
+            ));
+        }
+        assert_eq!(budget.used_bytes(), 16);
+
+        let mut pending_resize = None;
+        for expected_used in [8, 0] {
+            let admitted = consumer
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .expect("dropping the previous deferred command releases the consumer");
+            defer_rdp_resize_until_initial_frame(admitted, &mut pending_resize);
+            assert_eq!(budget.used_bytes(), expected_used);
+            assert_eq!(
+                take_pending_rdp_resize_after_initial_frame(&mut pending_resize, false),
+                None
+            );
+        }
+        assert_eq!(pending_resize, Some((1100, 740)));
+        assert!(
+            consumer
+                .recv_timeout(std::time::Duration::from_millis(2))
+                .is_none()
+        );
+
+        assert_eq!(
+            take_pending_rdp_resize_after_initial_frame(&mut pending_resize, true),
+            Some((1100, 740))
+        );
+        assert_eq!(
+            take_pending_rdp_resize_after_initial_frame(&mut pending_resize, true),
+            None
+        );
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
