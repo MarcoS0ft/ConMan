@@ -112,6 +112,11 @@ struct QueuedWorkspaceTransfer {
     expires_at: Instant,
 }
 
+struct PendingWorkspaceTransfer {
+    remaining_chunks: usize,
+    expires_at: Instant,
+}
+
 #[derive(Clone)]
 struct SessionDispatchCheck {
     wire_session_id: CanonicalUuid,
@@ -871,7 +876,8 @@ async fn websocket_session(
         return;
     }
     receipt.written();
-    if !send_workspace_transfer(
+    // Bootstrap stays a hard ACK barrier before the command/media loop starts.
+    if !send_bootstrap_workspace_transfer(
         &mut socket,
         &state,
         transfer_socket,
@@ -885,6 +891,9 @@ async fn websocket_session(
     }
     let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
         HashMap::with_capacity(8);
+    let mut workspace_transfers: HashMap<CanonicalUuid, PendingWorkspaceTransfer> =
+        HashMap::with_capacity(cm_web_protocol::MAX_CONNECTION_PERMITS);
+    let mut workspace_send_order = VecDeque::with_capacity(cm_web_protocol::MAX_CONNECTION_PERMITS);
     let mut secret_uploads: HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload> =
         HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
     let mut terminal_send_order = VecDeque::with_capacity(8);
@@ -949,6 +958,13 @@ async fn websocket_session(
                     ).await;
                     break;
                 }
+                if !workspace_transfers.is_empty() {
+                    // A workspace reply already exposed these transfer IDs
+                    // under the old lease. There is no frozen revocation DTO
+                    // for them, so retire this socket instead of dropping the
+                    // permits and leaving a browser transfer unresolved.
+                    break;
+                }
                 if let Some(old_owner) = notification_owner {
                     let _ = clipboard_offers.clear_owner(old_owner);
                 }
@@ -1002,6 +1018,8 @@ async fn websocket_session(
                 control_messages_since_media = control_messages_since_media.saturating_add(1);
                 if !terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
                     && !rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    && !workspace_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    && !clipboard_offers.has_pending_chunks()
                 {
                     chunk_fastlane_burst = 0;
                 }
@@ -1019,6 +1037,8 @@ async fn websocket_session(
                     transfer_socket,
                     &mut rdp_transfers,
                     &mut rdp_send_order,
+                    &mut workspace_transfers,
+                    &mut workspace_send_order,
                     &mut secret_uploads,
                     &mut pending_clipboard_paste,
                     &mut clipboard_offers,
@@ -1103,6 +1123,13 @@ async fn websocket_session(
                                     rdp_send_order.retain(|queued| queued != &transfer_id);
                                     continue;
                                 }
+                                if settle_workspace_transfer(
+                                    &transfer_id,
+                                    &mut workspace_transfers,
+                                    &mut workspace_send_order,
+                                ) {
+                                    continue;
+                                }
                                 let Some(pending) = terminal_transfers.remove(&transfer_id) else { break; };
                                 let mut terminal = state.terminal_stream.lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1180,6 +1207,13 @@ async fn websocket_session(
                                     rdp_send_order.retain(|queued| queued != &transfer_id);
                                     continue;
                                 }
+                                if settle_workspace_transfer(
+                                    &transfer_id,
+                                    &mut workspace_transfers,
+                                    &mut workspace_send_order,
+                                ) {
+                                    continue;
+                                }
                                 if let Some(pending) = terminal_transfers.remove(&transfer_id) {
                                     let mut terminal = state.terminal_stream.lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1247,6 +1281,15 @@ async fn websocket_session(
                 ).await {
                     break;
                 }
+                if !service_workspace_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    &mut workspace_transfers,
+                    &mut workspace_send_order,
+                ).await {
+                    break;
+                }
                 if !service_clipboard_tick(
                     &mut socket, &state, transfer_socket, notification_owner, &mut clipboard_offers,
                 ).await {
@@ -1256,6 +1299,7 @@ async fn websocket_session(
             _ = tokio::task::yield_now(), if stream_chunk_fastlane_allowed(
                 terminal_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
                     || rdp_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
+                    || workspace_transfers.values().any(|transfer| transfer.remaining_chunks > 0)
                     || clipboard_offers.has_pending_chunks(),
                 chunk_fastlane_burst,
             ) => {
@@ -1283,6 +1327,15 @@ async fn websocket_session(
                     notification_owner,
                     &mut rdp_transfers,
                     &mut rdp_send_order,
+                ).await {
+                    break;
+                }
+                if !service_workspace_tick(
+                    &mut socket,
+                    &state,
+                    transfer_socket,
+                    &mut workspace_transfers,
+                    &mut workspace_send_order,
                 ).await {
                     break;
                 }
@@ -1476,6 +1529,8 @@ async fn handle_command_text(
     transfer_socket: cm_web_protocol::TransferSocketId,
     rdp_transfers: &mut HashMap<CanonicalUuid, PendingRdpTransfer>,
     rdp_send_order: &mut VecDeque<CanonicalUuid>,
+    workspace_transfers: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
+    workspace_send_order: &mut VecDeque<CanonicalUuid>,
     secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
     pending_clipboard_paste: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
     clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
@@ -2242,6 +2297,24 @@ async fn handle_command_text(
             transfer_id,
             payload,
         } => {
+            if !workspace_transfer_capacity_available(workspace_transfers.len()) {
+                let sent = send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "too many pending workspace transfers",
+                    )),
+                )
+                .await;
+                if sent {
+                    receipt.written();
+                }
+                return sent;
+            }
             let Some(queued_transfer) = queue_workspace_transfer(
                 state,
                 transfer_socket,
@@ -2250,23 +2323,43 @@ async fn handle_command_text(
                 Some(original_request_id.clone()),
                 payload,
             ) else {
-                return false;
+                let sent = send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "workspace transfer capacity is full",
+                    )),
+                )
+                .await;
+                if sent {
+                    receipt.written();
+                }
+                return sent;
             };
-            let sent = send_wire_reply(
-                socket,
-                &original_request_id,
-                &state.gateway_epoch,
-                lease_generation,
-                Some(result),
-                None,
+            let sent = send_workspace_reply_then_schedule(
+                send_wire_reply(
+                    socket,
+                    &original_request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    Some(result),
+                    None,
+                ),
+                transfer_id.clone(),
+                queued_transfer,
+                workspace_transfers,
+                workspace_send_order,
             )
             .await;
             if !sent {
                 return false;
             }
             receipt.written();
-            send_workspace_transfer(socket, state, transfer_socket, transfer_id, queued_transfer)
-                .await
+            true
         }
         crate::wire_mapping::MappedResult::AuthenticatedBootstrap { .. } => false,
     }
@@ -3197,7 +3290,33 @@ fn queue_workspace_transfer(
         })
 }
 
-async fn send_workspace_transfer(
+fn workspace_transfer_capacity_available(pending: usize) -> bool {
+    pending < cm_web_protocol::MAX_CONNECTION_PERMITS
+}
+
+async fn send_workspace_reply_then_schedule(
+    reply: impl std::future::Future<Output = bool>,
+    transfer_id: CanonicalUuid,
+    queued: QueuedWorkspaceTransfer,
+    pending: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if !reply.await {
+        return false;
+    }
+    debug_assert!(workspace_transfer_capacity_available(pending.len()));
+    pending.insert(
+        transfer_id.clone(),
+        PendingWorkspaceTransfer {
+            remaining_chunks: queued.chunk_count,
+            expires_at: queued.expires_at,
+        },
+    );
+    send_order.push_back(transfer_id);
+    true
+}
+
+async fn send_bootstrap_workspace_transfer(
     socket: &mut WebSocket,
     state: &HttpState,
     transfer_socket: cm_web_protocol::TransferSocketId,
@@ -3294,6 +3413,109 @@ async fn send_workspace_transfer(
         return false;
     }
     matches!(acknowledged, Ok(true))
+}
+
+async fn service_workspace_tick(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    let prepared = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match prepare_next_queued_record(
+            &mut transfers,
+            transfer_socket,
+            send_order,
+            monotonic_ms(),
+            |id| {
+                pending
+                    .get(id)
+                    .is_some_and(|transfer| transfer.remaining_chunks > 0)
+            },
+        ) {
+            Ok(Some(value)) => value,
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    };
+    let (transfer_id, record) = prepared;
+    let Some(deadline) = pending
+        .get(&transfer_id)
+        .map(|transfer| transfer.expires_at)
+    else {
+        return false;
+    };
+    if Instant::now() >= deadline {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expire_socket(transfer_socket, monotonic_ms());
+        return false;
+    }
+    let bytes = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Bytes::copy_from_slice(transfers.outbound_record_bytes(&record))
+    };
+    if send_ws_message_before(socket, Message::Binary(bytes), deadline)
+        .await
+        .is_err()
+    {
+        let _ = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound_record_failed(record, monotonic_ms());
+        return false;
+    }
+    if state
+        .transfers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .outbound_record_sent(record, monotonic_ms())
+        .is_err()
+    {
+        return false;
+    }
+    workspace_record_sent(&transfer_id, pending, send_order)
+}
+
+fn workspace_record_sent(
+    transfer_id: &CanonicalUuid,
+    pending: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    let Some(transfer) = pending.get_mut(transfer_id) else {
+        return false;
+    };
+    let Some(remaining_chunks) = transfer.remaining_chunks.checked_sub(1) else {
+        return false;
+    };
+    transfer.remaining_chunks = remaining_chunks;
+    if transfer.remaining_chunks > 0 {
+        send_order.push_back(transfer_id.clone());
+    }
+    true
+}
+
+fn settle_workspace_transfer(
+    transfer_id: &CanonicalUuid,
+    pending: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
+    send_order: &mut VecDeque<CanonicalUuid>,
+) -> bool {
+    if pending.remove(transfer_id).is_none() {
+        return false;
+    }
+    send_order.retain(|queued| queued != transfer_id);
+    true
 }
 
 struct TerminalTickUploadState<'a> {
@@ -4936,9 +5158,11 @@ mod authority_tests {
                 consumer,
                 request_id: None,
                 lease_generation: 1,
-                session: Some(TransferSessionBinding {
-                    session_id: session.clone(),
-                    generation: 1,
+                session: (kind != TransferKindDto::WorkspaceSnapshot).then(|| {
+                    TransferSessionBinding {
+                        session_id: session.clone(),
+                        generation: 1,
+                    }
                 }),
             };
             transfers
@@ -4971,6 +5195,18 @@ mod authority_tests {
             TransferKindDto::ClipboardText,
             TransferConsumer::RemoteClipboardOffer,
         );
+        let workspace = queue(
+            uuid(90_016),
+            TransferKindDto::WorkspaceSnapshot,
+            TransferConsumer::WorkspaceSnapshot,
+        );
+        let mut workspace_pending = HashMap::from([(
+            workspace.clone(),
+            PendingWorkspaceTransfer {
+                remaining_chunks: 2,
+                expires_at: Instant::now() + Duration::from_secs(5),
+            },
+        )]);
         // Start a multi-chunk RDP transfer. Its active-send reservation must
         // not turn the next class's valid transfer into a socket failure.
         let record = transfers
@@ -4993,6 +5229,14 @@ mod authority_tests {
             transfers.prepare_outbound_record(socket, clipboard.clone(), 3),
             Err(TransferError::OutboundBusy)
         ));
+        let mut workspace_order = VecDeque::from([workspace.clone()]);
+        assert!(
+            prepare_next_queued_record(&mut transfers, socket, &mut workspace_order, 3, |id| id
+                == &workspace,)
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(workspace_order, VecDeque::from([workspace.clone()]));
 
         // The RDP lane can finish its own active permit, after which terminal
         // selection resumes. A second terminal remains behind its own active
@@ -5033,6 +5277,12 @@ mod authority_tests {
         assert_eq!(selected, terminal_a);
         transfers.outbound_record_sent(record, 7).unwrap();
         terminal_order.push_back(selected.clone());
+        assert!(
+            prepare_next_queued_record(&mut transfers, socket, &mut workspace_order, 7, |id| id
+                == &workspace,)
+            .unwrap()
+            .is_none()
+        );
         let waiting_rdp = uuid(90_015);
         transfers
             .queue_outbound_owned(
@@ -5086,9 +5336,45 @@ mod authority_tests {
         assert_eq!(selected, waiting_rdp);
         transfers.outbound_record_sent(record, 10).unwrap();
 
+        for now_ms in 11..=12 {
+            let (selected, record) = prepare_next_queued_record(
+                &mut transfers,
+                socket,
+                &mut workspace_order,
+                now_ms,
+                |id| id == &workspace,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(selected, workspace);
+            transfers.outbound_record_sent(record, now_ms).unwrap();
+            assert!(workspace_record_sent(
+                &selected,
+                &mut workspace_pending,
+                &mut workspace_order,
+            ));
+        }
+        assert_eq!(
+            workspace_pending.get(&workspace).unwrap().remaining_chunks,
+            0
+        );
+        assert!(!settle_workspace_transfer(
+            &terminal_a,
+            &mut workspace_pending,
+            &mut workspace_order,
+        ));
+        assert!(workspace_pending.contains_key(&workspace));
+        assert!(settle_workspace_transfer(
+            &workspace,
+            &mut workspace_pending,
+            &mut workspace_order,
+        ));
+        assert!(workspace_pending.is_empty());
+        assert!(workspace_order.is_empty());
+
         // Clipboard preparation was deferred without consuming its queued
         // permit; it is eligible once the other DATA lane is idle.
-        for now_ms in 11..=12 {
+        for now_ms in 13..=14 {
             let record = transfers
                 .prepare_outbound_record(socket, clipboard.clone(), now_ms)
                 .unwrap();
@@ -5096,7 +5382,7 @@ mod authority_tests {
         }
         let mut exhausted_order = VecDeque::from([clipboard.clone()]);
         assert!(matches!(
-            prepare_next_queued_record(&mut transfers, socket, &mut exhausted_order, 13, |id| id
+            prepare_next_queued_record(&mut transfers, socket, &mut exhausted_order, 15, |id| id
                 == &clipboard,),
             Err(TransferError::NotReady)
         ));
@@ -5117,15 +5403,56 @@ mod authority_tests {
                         generation: 1,
                     }),
                 },
-                13,
+                15,
             )
             .unwrap();
         let mut unqueued_order = VecDeque::from([unqueued.clone()]);
         assert!(matches!(
-            prepare_next_queued_record(&mut transfers, socket, &mut unqueued_order, 14, |id| id
+            prepare_next_queued_record(&mut transfers, socket, &mut unqueued_order, 16, |id| id
                 == &unqueued,),
             Err(TransferError::NotReady)
         ));
+    }
+
+    #[tokio::test]
+    async fn workspace_transfer_is_scheduled_only_after_reply_write_succeeds() {
+        let id = CanonicalUuid(Uuid::from_u128(91_000));
+        let mut pending = HashMap::new();
+        let mut send_order = VecDeque::new();
+        assert!(workspace_transfer_capacity_available(0));
+        assert!(!workspace_transfer_capacity_available(
+            cm_web_protocol::MAX_CONNECTION_PERMITS
+        ));
+
+        let failed = send_workspace_reply_then_schedule(
+            std::future::ready(false),
+            id.clone(),
+            QueuedWorkspaceTransfer {
+                chunk_count: 1,
+                expires_at: Instant::now() + Duration::from_secs(5),
+            },
+            &mut pending,
+            &mut send_order,
+        )
+        .await;
+        assert!(!failed);
+        assert!(pending.is_empty());
+        assert!(send_order.is_empty());
+
+        let sent = send_workspace_reply_then_schedule(
+            std::future::ready(true),
+            id.clone(),
+            QueuedWorkspaceTransfer {
+                chunk_count: 2,
+                expires_at: Instant::now() + Duration::from_secs(5),
+            },
+            &mut pending,
+            &mut send_order,
+        )
+        .await;
+        assert!(sent);
+        assert_eq!(send_order, VecDeque::from([id.clone()]));
+        assert_eq!(pending.get(&id).unwrap().remaining_chunks, 2);
     }
 
     #[test]

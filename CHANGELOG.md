@@ -52,6 +52,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Queue browser workspace refresh DATA with ongoing media transfers so a
+  refresh can wait for the active transfer without closing the socket.
 - Defer browser terminal, RDP, and clipboard DATA while another transfer is
   active on the same socket, preserving queued updates instead of closing
   the gateway connection.
