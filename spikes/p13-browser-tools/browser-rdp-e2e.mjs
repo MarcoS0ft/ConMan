@@ -136,8 +136,8 @@ export function takeGatewayPassword(secrets) {
 }
 
 export function trustedKeyEvents(key) {
-  const controlDown = { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', modifiers: 2, windowsVirtualKeyCode: 17 };
-  const controlUp = { type: 'keyUp', key: 'Control', code: 'ControlLeft', modifiers: 0, windowsVirtualKeyCode: 17 };
+  const controlDown = { type: 'rawKeyDown', key: 'Control', code: 'ControlLeft', location: 1, modifiers: 2, windowsVirtualKeyCode: 17 };
+  const controlUp = { type: 'keyUp', key: 'Control', code: 'ControlLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 17 };
   if (key === 'CTRL+A') return [
     controlDown,
     { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 },
@@ -154,10 +154,10 @@ export function trustedKeyEvents(key) {
     if (key === chord) return [controlDown, { type: 'rawKeyDown', key: letter, code, modifiers: 2, windowsVirtualKeyCode: vk }, { type: 'keyUp', key: letter, code, modifiers: 2, windowsVirtualKeyCode: vk }, controlUp];
   }
   if (key === 'WIN+R') return [
-    { type: 'rawKeyDown', key: 'Meta', code: 'MetaLeft', modifiers: 4, windowsVirtualKeyCode: 91 },
+    { type: 'rawKeyDown', key: 'Meta', code: 'MetaLeft', location: 1, modifiers: 4, windowsVirtualKeyCode: 91 },
     { type: 'rawKeyDown', key: 'r', code: 'KeyR', modifiers: 4, windowsVirtualKeyCode: 82 },
     { type: 'keyUp', key: 'r', code: 'KeyR', modifiers: 4, windowsVirtualKeyCode: 82 },
-    { type: 'keyUp', key: 'Meta', code: 'MetaLeft', modifiers: 0, windowsVirtualKeyCode: 91 },
+    { type: 'keyUp', key: 'Meta', code: 'MetaLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 91 },
   ];
   return null;
 }
@@ -182,10 +182,10 @@ export function trustedAsciiKeyEvents(char) {
   }
   const shift = modifiers === 8;
   return [
-    ...(shift ? [{ type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 }] : []),
+    ...(shift ? [{ type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 8, windowsVirtualKeyCode: 16 }] : []),
     { type: 'keyDown', key, code, text: char, unmodifiedText, modifiers, windowsVirtualKeyCode },
     { type: 'keyUp', key, code, modifiers, windowsVirtualKeyCode },
-    ...(shift ? [{ type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 }] : []),
+    ...(shift ? [{ type: 'keyUp', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 16 }] : []),
   ];
 }
 

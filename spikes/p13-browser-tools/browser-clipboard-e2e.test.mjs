@@ -68,10 +68,14 @@ test('clipboard arguments require loopback HTTPS, distinct fixture markers, and 
 test('trusted RDP keys include Win+R and clipboard chords with modifier-down/up pairing', () => {
   const winR = trustedKeyEvents('WIN+R');
   assert.deepEqual(winR.map((event) => [event.type, event.key]), [['rawKeyDown', 'Meta'], ['rawKeyDown', 'r'], ['keyUp', 'r'], ['keyUp', 'Meta']]);
+  assert.equal(winR[0].location, 1); assert.equal(winR[3].location, 1);
+  assert.equal(winR[0].modifiers, 4); assert.equal(winR[3].modifiers, 0);
   for (const chord of ['CTRL+A', 'CTRL+V', 'CTRL+C']) {
     const events = trustedKeyEvents(chord);
     assert.equal(events[0].key, 'Control'); assert.equal(events[0].type, 'rawKeyDown');
     assert.equal(events.at(-1).key, 'Control'); assert.equal(events.at(-1).type, 'keyUp');
+    assert.equal(events[0].location, 1); assert.equal(events.at(-1).location, 1);
+    assert.equal(events[0].modifiers, 2); assert.equal(events.at(-1).modifiers, 0);
   }
 });
 
@@ -81,17 +85,17 @@ test('trusted printable fixture input sends bounded keyDown/keyUp events instead
     { type: 'keyUp', key: 'n', code: 'KeyN', modifiers: 0, windowsVirtualKeyCode: 78 },
   ]);
   assert.deepEqual(trustedAsciiKeyEvents('R'), [
-    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 },
+    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 8, windowsVirtualKeyCode: 16 },
     { type: 'keyDown', key: 'R', code: 'KeyR', text: 'R', unmodifiedText: 'r', modifiers: 8, windowsVirtualKeyCode: 82 },
     { type: 'keyUp', key: 'R', code: 'KeyR', modifiers: 8, windowsVirtualKeyCode: 82 },
-    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 },
+    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 16 },
   ]);
   assert.deepEqual(trustedAsciiKeyEvents('7')[0], { type: 'keyDown', key: '7', code: 'Digit7', text: '7', unmodifiedText: '7', modifiers: 0, windowsVirtualKeyCode: 55 });
   assert.deepEqual(trustedAsciiKeyEvents('_'), [
-    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 },
+    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 8, windowsVirtualKeyCode: 16 },
     { type: 'keyDown', key: '_', code: 'Minus', text: '_', unmodifiedText: '-', modifiers: 8, windowsVirtualKeyCode: 189 },
     { type: 'keyUp', key: '_', code: 'Minus', modifiers: 8, windowsVirtualKeyCode: 189 },
-    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 },
+    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', location: 1, modifiers: 0, windowsVirtualKeyCode: 16 },
   ]);
   assert.deepEqual(trustedAsciiKeyEvents('-')[0], { type: 'keyDown', key: '-', code: 'Minus', text: '-', unmodifiedText: '-', modifiers: 0, windowsVirtualKeyCode: 189 });
   assert.equal(trustedAsciiKeyEvents('-').some((event) => event.key === 'Shift'), false);
