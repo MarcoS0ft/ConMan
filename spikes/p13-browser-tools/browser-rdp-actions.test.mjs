@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, isSlintImeInput, keyboardFocusAllowed, parseArgs, takeGatewayPassword, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
+import { actionsFrom, evaluate, isSlintImeInput, keyboardFocusAllowed, parseArgs, takeGatewayPassword, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
 
 function flow() {
   return [
@@ -184,6 +184,22 @@ test('driver readiness wait awaits asynchronous page predicates', async () => {
   const result = await waitFor(async () => ++checks >= 2, 500, 'test page state');
   assert.equal(result, true);
   assert.equal(checks, 2);
+});
+
+test('CDP evaluate awaits asynchronous page results and returns their value', async () => {
+  let request;
+  const cdp = {
+    async send(method, params) {
+      request = { method, params };
+      return params.awaitPromise
+        ? { result: { type: 'boolean', value: true } }
+        : { result: { type: 'object', subtype: 'promise', className: 'Promise' } };
+    },
+  };
+  assert.equal(await evaluate(cdp, '(async()=>true)()'), true);
+  assert.equal(request.method, 'Runtime.evaluate');
+  assert.equal(request.params.awaitPromise, true);
+  assert.equal(request.params.returnByValue, true);
 });
 
 test('gateway password handoff gives CDP a one-shot string and clears its source', () => {

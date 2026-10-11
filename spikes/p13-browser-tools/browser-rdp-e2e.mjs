@@ -230,7 +230,7 @@ export class Cdp {
 }
 
 export async function waitFor(fn, ms, label) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn(); if (v) return v; await delay(100); } throw new Error(`Timed out waiting for ${label}`); }
-export async function evaluate(cdp, expression) { const out = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, userGesture: true }); if (out.exceptionDetails) throw new Error('Page state evaluation failed'); return out.result?.value; }
+export async function evaluate(cdp, expression) { const out = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true }); if (out.exceptionDetails) throw new Error('Page state evaluation failed'); return out.result?.value; }
 export async function click(cdp, x, y, count = 1, button = 'left') {
   if (!['left', 'right'].includes(button) || (button === 'right' && count !== 1)) throw new Error('Right mouse input must be a single click');
   const buttons = button === 'right' ? 2 : 1;

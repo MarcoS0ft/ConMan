@@ -21,6 +21,7 @@ const ALLOWED_KEYS = new Set(['WIN+R', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C']);
 const ALLOWED_TEXT = new Set(['notepad', 'remote-marker']);
 const ALLOWED_WAITS = new Set(['gateway-ready', 'certificate-pending', 'challenge-accepted', 'session-connected', 'paste-admitted', 'remote-offer-acked']);
 const SCREENSHOTS = new Set(['notepad-open', 'browser-to-remote', 'remote-to-browser']);
+const KEYBOARD_FOCUS_KEYS = new Set(['WIN+R', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C', 'TEXT']);
 
 function exactKeys(value, allowed) {
   return Object.keys(value).every((key) => allowed.includes(key));
@@ -123,10 +124,10 @@ async function typeTrustedAscii(cdp, text) {
 }
 
 async function runActions(cdp, actions, observer, secrets, config, evidence) {
-  const waitCondition = (condition) => {
+  const waitCondition = async (condition) => {
     observer.assertHealthy();
     switch (condition) {
-      case 'gateway-ready': return observer.activeWs !== null;
+      case 'gateway-ready': return observer.activeWs !== null && await evaluate(cdp, `(()=>{const root=document.documentElement,c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),s=c?getComputedStyle(c):null;return root.dataset.browserState==='workspace-ready'&&!!r&&r.width>0&&r.height>0&&!c.inert&&c.getAttribute('aria-hidden')!=='true'&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0})()`);
       case 'certificate-pending': return observer.certificatePending === true;
       case 'challenge-accepted': return observer.certificateAccepted === true;
       case 'session-connected': return observer.session?.connected === true && observer.certificateAccepted === true;
@@ -136,6 +137,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
     }
   };
   const assertCanvasKeyboard = async (key) => {
+    if (typeof key !== 'string' || !KEYBOARD_FOCUS_KEYS.has(key)) throw new Error('RDP keyboard action has an unsupported focus key');
     const focus = await evaluate(cdp, focusSnapshotSource());
     if (!keyboardFocusAllowed({ key, ...focus })) throw new Error('RDP keyboard action requires the focused, visible application canvas');
     if (!evidence.focus) evidence.focus = [];
@@ -153,7 +155,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
       try { await cdp.send('Input.insertText', { text: password }); }
       finally { password = ''; secrets.gateway = ''; }
     } else if (action.type === 'key') {
-      await assertCanvasKeyboard(cdp, action.key);
+      await assertCanvasKeyboard(action.key);
       if (action.key === 'CTRL+C') evidence.checks.remoteCopyArmed = observer.armRemoteCopy();
       const events = trustedKeyEvents(action.key);
       if (events) for (const event of events) await cdp.send('Input.dispatchKeyEvent', event);
@@ -162,7 +164,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       } else throw new Error('Unsupported trusted key action');
     } else if (action.type === 'text') {
-      await assertCanvasKeyboard(cdp, 'TEXT');
+      await assertCanvasKeyboard('TEXT');
       const value = action.value === 'notepad' ? 'notepad' : action.value === 'paste-marker' ? config.pasteMarker : config.remoteMarker;
       await typeTrustedAscii(cdp, value);
     } else if (action.type === 'seed-browser-clipboard') {
