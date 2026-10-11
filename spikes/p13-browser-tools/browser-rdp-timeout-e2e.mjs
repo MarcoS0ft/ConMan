@@ -26,6 +26,23 @@ const LOG_ERROR_LABELS = [
   'network_external', 'network_missing_url', 'storage', 'appcache', 'rendering', 'security',
   'deprecation', 'worker', 'violation', 'intervention', 'recommendation', 'other', 'unknown_source',
 ];
+const AUTHENTICATED_WIRE_FAILURE_PREFIX = 'ConMan browser wire validation failed: ';
+// These are the fixed labels emitted by classifyAuthenticatedWireFailure in
+// crates/conman-web/assets/auth-protocol.mjs. Never copy console text to evidence.
+const AUTHENTICATED_WIRE_FAILURE_CODES = [
+  'rdp_surface_recovery_failed', 'transfer_record_too_large', 'transport_unavailable', 'transfer_record_invalid',
+  'terminal_stream_budget_exhausted', 'rdp_stream_budget_exhausted', 'clipboard_stream_budget_exhausted', 'transfer_rejected',
+  'rdp_surface_before_workspace', 'rdp_surface_binding_stale', 'rdp_decode_budget_exhausted', 'rdp_surface_session_invalid',
+  'rdp_surface_presentation_failed', 'terminal_surface_before_workspace', 'terminal_surface_binding_stale',
+  'terminal_decode_budget_exhausted', 'terminal_snapshot_malformed', 'terminal_surface_session_invalid',
+  'terminal_surface_presentation_failed', 'clipboard_offer_before_workspace', 'clipboard_offer_binding_stale',
+  'clipboard_offer_retention_failed', 'transfer_ack_prepare_failed', 'transfer_ack_send_failed', 'transfer_ack_failed',
+  'transfer_handoff_failed', 'clipboard_handoff_binding_missing', 'clipboard_handoff_authority_changed',
+  'transfer_authority_changed', 'workspace_transfer_permit_mismatch', 'workspace_snapshot_invalid',
+  'control_message_too_large', 'gateway_authority_changed', 'gateway_application_unavailable',
+  'gateway_control_changed_during_startup', 'workspace_not_ready', 'control_message_invalid',
+];
+const MAX_CLOSE_DIAGNOSTICS = 8;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function logErrorLabel(entry, expectedOrigin) {
@@ -51,6 +68,9 @@ export function createBrowserDiagnostics(expectedOrigin) {
   if (typeof expectedOrigin !== 'string') throw new Error('expected browser origin is required');
   const logErrorCounts = Object.fromEntries(LOG_ERROR_LABELS.map((label) => [label, 0]));
   const increment = (value) => Math.min(MAX_BROWSER_DIAGNOSTIC_COUNT, value + 1);
+  const authenticatedWireFailureCounts = Object.fromEntries([...AUTHENTICATED_WIRE_FAILURE_CODES, 'unknown'].map((code) => [code, 0]));
+  const websocketCloseFrames = { sent: 0, received: 0, malformed: 0, frames: [] };
+  let consoleErrors = 0;
   let runtimeExceptions = 0, logErrors = 0;
   return {
     onRuntimeException() { runtimeExceptions = increment(runtimeExceptions); },
@@ -60,13 +80,60 @@ export function createBrowserDiagnostics(expectedOrigin) {
       const label = logErrorLabel(entry, expectedOrigin);
       logErrorCounts[label] = increment(logErrorCounts[label]);
     },
+    onConsoleApiCalled(params = {}) {
+      if (params.type !== 'error') return;
+      consoleErrors = increment(consoleErrors);
+      const args = params.args;
+      let code = 'unknown';
+      if (Array.isArray(args) && args.length === 1 && args[0]?.type === 'string' && typeof args[0].value === 'string'
+          && args[0].value.startsWith(AUTHENTICATED_WIRE_FAILURE_PREFIX)) {
+        const candidate = args[0].value.slice(AUTHENTICATED_WIRE_FAILURE_PREFIX.length);
+        if (AUTHENTICATED_WIRE_FAILURE_CODES.includes(candidate)) code = candidate;
+      }
+      authenticatedWireFailureCounts[code] = increment(authenticatedWireFailureCounts[code]);
+    },
+    onWebSocketCloseFrame(direction, response) {
+      if (!['sent', 'received'].includes(direction) || response?.opcode !== 8) return;
+      websocketCloseFrames[direction] = increment(websocketCloseFrames[direction]);
+      const payload = response.payloadData;
+      let frame = { direction, code: null, reasonBytes: null };
+      if (typeof payload === 'string' && payload.length <= 168 && payload.length % 4 !== 1
+          && /^[A-Za-z0-9+/]*={0,2}$/.test(payload)
+          && (!payload.includes('=') || payload.length % 4 === 0)) {
+        const bytes = Buffer.from(payload, 'base64');
+        const canonical = bytes.toString('base64').replace(/=+$/, '');
+        if (canonical === payload.replace(/=+$/, '') && bytes.length <= 125 && (bytes.length === 0 || bytes.length >= 2)) {
+          frame = { direction, code: bytes.length >= 2 ? bytes.readUInt16BE(0) : null, reasonBytes: bytes.length >= 2 ? bytes.length - 2 : 0 };
+        } else websocketCloseFrames.malformed = increment(websocketCloseFrames.malformed);
+        bytes.fill(0);
+      } else websocketCloseFrames.malformed = increment(websocketCloseFrames.malformed);
+      if (websocketCloseFrames.frames.length < MAX_CLOSE_DIAGNOSTICS) websocketCloseFrames.frames.push(frame);
+    },
     get runtimeExceptions() { return runtimeExceptions; },
     get logErrors() { return logErrors; },
-    get hasErrors() { return runtimeExceptions > 0 || logErrors > 0; },
+    get hasErrors() { return runtimeExceptions > 0 || logErrors > 0 || consoleErrors > 0; },
     snapshot() {
-      return { runtimeExceptions, logErrors, logErrorCounts: { ...logErrorCounts } };
+      return { runtimeExceptions, logErrors, consoleErrors, logErrorCounts: { ...logErrorCounts },
+        authenticatedWireFailureCounts: { ...authenticatedWireFailureCounts },
+        websocketCloseFrames: { ...websocketCloseFrames, frames: websocketCloseFrames.frames.map((frame) => ({ ...frame })) } };
     },
   };
+}
+
+function closeReasonByteCount(reason) {
+  if (typeof reason !== 'string') return 0;
+  if (reason.length > 123) return 124;
+  let bytes = 0;
+  for (let index = 0; index < reason.length; index++) {
+    const code = reason.charCodeAt(index);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < reason.length
+        && reason.charCodeAt(index + 1) >= 0xdc00 && reason.charCodeAt(index + 1) <= 0xdfff) { bytes += 4; index++; }
+    else bytes += 3;
+    if (bytes > 123) return 124;
+  }
+  return bytes;
 }
 
 export function parseArgs(argv) {
@@ -280,15 +347,16 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
     const MAX=${MAX_ACK_DROPS};
     const NativeWebSocket=globalThis.WebSocket;
     const nativeSend=NativeWebSocket.prototype.send;
+    const nativeClose=NativeWebSocket.prototype.close;
     const nativeAdd=NativeWebSocket.prototype.addEventListener;
     const apiSocket=s=>s.url===((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/api/v1/ws');
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const positive=value=>/^[1-9]\\d{0,19}$/.test(String(value));
     const envelopes=data=>{if(typeof data!=='string')return [];let value;try{value=JSON.parse(data)}catch{return []}return Array.isArray(value)?value:[value]};
-    const state={socket:null,target:null,armed:new Map(),targets:new Map(),used:new Set(),drops:[],error:null,nextOriginal:null,nextWire:null,gatewayEpoch:null,leaseGeneration:null,expectedScancode:null,pendingInputs:new Set(),inputGateActive:false,inputAccepted:false};
+    const state={socket:null,target:null,armed:new Map(),targets:new Map(),used:new Set(),drops:[],closeRequests:[],error:null,nextOriginal:null,nextWire:null,gatewayEpoch:null,leaseGeneration:null,expectedScancode:null,pendingInputs:new Set(),inputGateActive:false,inputAccepted:false};
     const view=d=>d instanceof ArrayBuffer?new Uint8Array(d):ArrayBuffer.isView(d)?new Uint8Array(d.buffer,d.byteOffset,d.byteLength):null;
     const fail=(socket,message)=>{state.error=message;try{socket.close(1002,'ACK timeout injector invalid')}catch{};return undefined};
-    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:[...state.armed.values()].map(x=>({...x})),targets:state.targets.size,inputAccepted:state.inputAccepted,pendingInputs:state.pendingInputs.size,nextOriginal:state.nextOriginal,nextWire:state.nextWire});
+    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:[...state.armed.values()].map(x=>({...x})),targets:state.targets.size,inputAccepted:state.inputAccepted,pendingInputs:state.pendingInputs.size,nextOriginal:state.nextOriginal,nextWire:state.nextWire,closeRequests:state.closeRequests.map(x=>({...x}))});
     const captureMessage=event=>{
       if(state.error||typeof event.data!=='string')return;
       for(const envelope of envelopes(event.data)){
@@ -353,6 +421,24 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
       }
       const forwarded=new Uint8Array(bytes);new DataView(forwarded.buffer).setUint32(12,state.nextWire,true);
       state.nextOriginal++;state.nextWire++;return nativeSend.call(this,forwarded);
+    };
+    WebSocket.prototype.close=function(code,reason){
+      if(apiSocket(this)&&state.closeRequests.length<8){
+        let reasonBytes=0;
+        if(typeof reason==='string'){
+          if(reason.length>123)reasonBytes=124;
+          else for(let i=0;i<reason.length;i++){
+            const c=reason.charCodeAt(i);
+            if(c<=127)reasonBytes++;
+            else if(c<=2047)reasonBytes+=2;
+            else if(c>=55296&&c<=56319&&i+1<reason.length&&reason.charCodeAt(i+1)>=56320&&reason.charCodeAt(i+1)<=57343){reasonBytes+=4;i++}
+            else reasonBytes+=3;
+            if(reasonBytes>123){reasonBytes=124;break}
+          }
+        }
+        state.closeRequests.push({code:Number.isInteger(code)&&code>=0&&code<=65535?code:null,reasonBytes});
+      }
+      return nativeClose.apply(this,arguments);
     };
     Object.defineProperty(globalThis,'__conmanRdpAckTimeout',{value:Object.freeze({
       configure(sessionId,generation,scancode){if(state.target||!uuid.test(sessionId)||!/^(0|[1-9]\\d{0,19})$/.test(String(generation))||BigInt(generation)>18446744073709551615n||!Number.isInteger(scancode)||scancode<1||scancode>255||state.socket===null)return false;state.target={sessionId:sessionId.toLowerCase(),generation:String(generation)};state.expectedScancode=scancode;return true},
@@ -421,6 +507,10 @@ export function projectAckTimeoutSnapshot(snapshot) {
   const sequence = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff ? value : null;
   const drops = Array.isArray(snapshot?.drops) ? snapshot.drops.slice(0, MAX_ACK_DROPS) : [];
   const times = drops.map((drop) => Number.isFinite(drop?.at) ? drop.at : null);
+  const closeRequests = Array.isArray(snapshot?.closeRequests) ? snapshot.closeRequests.slice(0, MAX_CLOSE_DIAGNOSTICS).map((entry) => ({
+    code: Number.isInteger(entry?.code) && entry.code >= 0 && entry.code <= 65535 ? entry.code : null,
+    reasonBytes: Number.isInteger(entry?.reasonBytes) && entry.reasonBytes >= 0 && entry.reasonBytes <= 124 ? entry.reasonBytes : null,
+  })) : [];
   return {
     status: snapshot && typeof snapshot === 'object' ? 'available' : 'unavailable',
     hookError: snapshot?.error == null ? null : ACK_HOOK_ERROR_CODES.get(snapshot.error) ?? 'other',
@@ -434,6 +524,7 @@ export function projectAckTimeoutSnapshot(snapshot) {
     nextWireSequence: sequence(snapshot?.nextWire),
     dropIntervalsMs: times.slice(1).map((time, index) => time === null || times[index] === null ? null : Math.min(120_000, Math.max(0, time - times[index]))),
     notificationToAckMs: drops.map((drop) => count(drop?.notificationToAckMs)),
+    closeRequests,
   };
 }
 
@@ -588,6 +679,7 @@ async function main() {
     await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
     cdp = new Cdp(ws);
     cdp.on('Runtime.exceptionThrown', diagnostics.onRuntimeException);
+    cdp.on('Runtime.consoleAPICalled', diagnostics.onConsoleApiCalled);
     cdp.on('Log.entryAdded', diagnostics.onLogEntryAdded);
     const origin = webSocketOrigin(config.base);
     cdp.on('Network.webSocketCreated', (event) => {
@@ -602,7 +694,8 @@ async function main() {
     cdp.on('Network.webSocketClosed', (event) => { if (event.requestId === socketRequestId) transportError ??= 'API WebSocket closed during qualification'; });
     cdp.on('Network.webSocketFrameReceived', (event) => {
       if (event.requestId !== socketRequestId) return;
-      if (event.response.opcode === 1) {
+      if (event.response.opcode === 8) diagnostics.onWebSocketCloseFrame('received', event.response);
+      else if (event.response.opcode === 1) {
         const text = event.response.payloadData;
         rdp.pushText('in', text); wire.pushText('in', text);
         let parsed; try { parsed = JSON.parse(text); } catch { return; }
@@ -625,7 +718,8 @@ async function main() {
     });
     cdp.on('Network.webSocketFrameSent', (event) => {
       if (event.requestId !== socketRequestId) return;
-      if (event.response.opcode === 1) {
+      if (event.response.opcode === 8) diagnostics.onWebSocketCloseFrame('sent', event.response);
+      else if (event.response.opcode === 1) {
         rdp.pushText('out', event.response.payloadData); wire.pushText('out', event.response.payloadData);
         if (inputGate) {
           let parsed; try { parsed = JSON.parse(event.response.payloadData); } catch { return; }

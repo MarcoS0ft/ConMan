@@ -33,9 +33,9 @@ const actions = [
 function fixture() {
   const sent = [];
   class MockWebSocket {
-    constructor(url) { this.url = url; this.closed = false; this.listeners = new Map(); }
+    constructor(url) { this.url = url; this.closed = false; this.closeCalls = []; this.listeners = new Map(); }
     send(data) { if (typeof data !== 'string') sent.push(Buffer.from(data)); }
-    close() { this.closed = true; }
+    close(...args) { this.closed = true; this.closeCalls.push(args); }
     addEventListener(type, callback) { const callbacks = this.listeners.get(type) ?? []; callbacks.push(callback); this.listeners.set(type, callbacks); }
     message(data) { for (const callback of this.listeners.get('message') ?? []) callback({ data }); }
   }
@@ -286,6 +286,10 @@ test('browser diagnostic callbacks label network and runtime errors without reta
   diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'network', url: 'https://localhost:8443/favicon.ico?token=PRIVATE_QUERY', text: 'PRIVATE_TEXT' } });
   diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'network', url: 'https://localhost:8443/api/v1/ws?token=PRIVATE_QUERY', text: 'PRIVATE_TEXT' } });
   diagnostics.onLogEntryAdded({ entry: { level: 'error', source: 'javascript', url: 'https://localhost:8443/app.js', text: 'PRIVATE_TEXT' } });
+  diagnostics.onConsoleApiCalled({ type: 'error', args: [{ type: 'string', value: 'ConMan browser wire validation failed: rdp_surface_session_invalid' }] });
+  diagnostics.onConsoleApiCalled({ type: 'error', args: [{ type: 'string', value: 'ConMan browser wire validation failed: private_unknown_category PRIVATE_QUERY' }] });
+  diagnostics.onConsoleApiCalled({ type: 'error', args: [{ type: 'string', value: 'PRIVATE_CONSOLE_TEXT' }] });
+  diagnostics.onConsoleApiCalled({ type: 'warning', args: [{ type: 'string', value: 'ignored warning' }] });
 
   const evidence = diagnostics.snapshot();
   assert.equal(diagnostics.hasErrors, true, 'all browser errors remain fail-closed');
@@ -295,12 +299,49 @@ test('browser diagnostic callbacks label network and runtime errors without reta
   assert.equal(evidence.logErrorCounts.network_api, 1);
   assert.equal(evidence.logErrorCounts.javascript, 1);
   assert.equal(evidence.logErrorCounts.network_external, 0);
+  assert.equal(evidence.consoleErrors, 3);
+  assert.equal(evidence.authenticatedWireFailureCounts.rdp_surface_session_invalid, 1);
+  assert.equal(evidence.authenticatedWireFailureCounts.unknown, 2);
   assert.equal(JSON.stringify(evidence).includes('PRIVATE'), false);
+  assert.equal(JSON.stringify(evidence).includes('rdp_surface_session_invalid'), true, 'only an allowlisted fixed wire category is retained');
+  assert.equal(JSON.stringify(evidence).includes('private_unknown_category'), false);
+  assert.equal(JSON.stringify(evidence).includes('PRIVATE_QUERY'), false);
   assert.deepEqual(Object.keys(evidence.logErrorCounts).sort(), [
     'appcache', 'console_api', 'deprecation', 'intervention', 'javascript', 'network_api',
     'network_external', 'network_favicon', 'network_missing_url', 'network_same_origin_other',
     'other', 'recommendation', 'rendering', 'security', 'storage', 'unknown_source', 'violation', 'worker',
   ].sort());
+});
+
+test('WebSocket close diagnostics retain only bounded code and reason-byte counts', () => {
+  const diagnostics = createBrowserDiagnostics('https://localhost:8443');
+  const reason = 'PRIVATE_CLOSE_REASON';
+  const payload = Buffer.concat([Buffer.from([0x03, 0xf6]), Buffer.from(reason)]).toString('base64');
+  diagnostics.onWebSocketCloseFrame('received', { opcode: 8, payloadData: payload });
+  diagnostics.onWebSocketCloseFrame('sent', { opcode: 8, payloadData: 'PRIVATE_MALFORMED_CLOSE_PAYLOAD' });
+  diagnostics.onWebSocketCloseFrame('sent', { opcode: 1, payloadData: payload });
+  const evidence = diagnostics.snapshot().websocketCloseFrames;
+  assert.deepEqual(evidence, { sent: 1, received: 1, malformed: 1, frames: [
+    { direction: 'received', code: 1014, reasonBytes: Buffer.byteLength(reason) },
+    { direction: 'sent', code: null, reasonBytes: null },
+  ] });
+  assert.equal(JSON.stringify(evidence).includes(reason), false);
+  assert.equal(JSON.stringify(evidence).includes('PRIVATE_MALFORMED_CLOSE_PAYLOAD'), false);
+});
+
+test('page hook records API WebSocket close requests without changing close behavior or retaining reasons', () => {
+  const { socket, hook } = fixture();
+  const reason = 'private close reason 🔐';
+  socket.close(1002, reason);
+  const snapshot = hook.snapshot();
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot.closeRequests)), [{ code: 1002, reasonBytes: Buffer.byteLength(reason) }]);
+  assert.equal(socket.closed, true);
+  assert.deepEqual(socket.closeCalls, [[1002, reason]], 'the wrapper forwards the exact original close arguments');
+  assert.equal(JSON.stringify(snapshot).includes(reason), false);
+
+  const nonApi = new socket.constructor('ws://localhost:8765/other');
+  nonApi.close(1000, 'other private reason');
+  assert.deepEqual(JSON.parse(JSON.stringify(hook.snapshot().closeRequests)), [{ code: 1002, reasonBytes: Buffer.byteLength(reason) }]);
 });
 
 test('timeout-hook failure projection preserves sequence and deadline scalars without raw identities or text', () => {
