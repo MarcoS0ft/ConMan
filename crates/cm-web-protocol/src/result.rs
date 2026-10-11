@@ -219,6 +219,12 @@ pub enum NotificationDto {
         transfer_id: CanonicalUuid,
         kind: TransferKindDto,
     },
+    ClipboardUploadReady {
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        session_id: CanonicalUuid,
+        session_generation: DecimalU64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

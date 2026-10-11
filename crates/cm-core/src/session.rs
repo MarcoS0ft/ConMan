@@ -14,6 +14,7 @@
 //!
 //! [`SessionProvider`]: crate::session_ports::SessionProvider
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -193,7 +194,7 @@ pub enum RdpInputEvent {
 /// Session implementations validate input variants against the resolved
 /// session kind. Unsupported variants are rejected by [`Session::try_admit`]
 /// instead of being silently ignored.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SessionInput {
     /// Terminal key event.
     Key(KeyEvent),
@@ -208,6 +209,18 @@ pub enum SessionInput {
     Rdp(Vec<RdpInputEvent>),
     /// Drive the RDP clipboard channel independently from keyboard input.
     RdpClipboard(RdpClipboardCommand),
+}
+impl fmt::Debug for SessionInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Paste(_) => f.debug_tuple("Paste").field(&"[REDACTED]").finish(),
+            Self::RdpClipboard(command) => f.debug_tuple("RdpClipboard").field(command).finish(),
+            Self::Key(value) => f.debug_tuple("Key").field(value).finish(),
+            Self::Mouse(value) => f.debug_tuple("Mouse").field(value).finish(),
+            Self::Scroll(value) => f.debug_tuple("Scroll").field(value).finish(),
+            Self::Rdp(value) => f.debug_tuple("Rdp").field(value).finish(),
+        }
+    }
 }
 
 /// One ordered operation admitted to a live session.
@@ -330,21 +343,42 @@ pub struct LocalClipboardRevision(pub u64);
 pub struct RemoteClipboardRevision(pub u64);
 
 /// Clipboard content supported by the RDP bridge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClipboardSnapshot {
     Empty,
     Text(String),
     Files(Vec<PathBuf>),
 }
+impl fmt::Debug for ClipboardSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Empty"),
+            Self::Text(_) => f.debug_tuple("Text").field(&"[REDACTED]").finish(),
+            Self::Files(paths) => f.debug_tuple("Files").field(paths).finish(),
+        }
+    }
+}
 
 /// Commands sent to an RDP session's CLIPRDR driver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RdpClipboardCommand {
     SetActive(bool),
     PublishLocal {
         revision: LocalClipboardRevision,
         snapshot: ClipboardSnapshot,
     },
+}
+impl fmt::Debug for RdpClipboardCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SetActive(active) => f.debug_tuple("SetActive").field(active).finish(),
+            Self::PublishLocal { revision, snapshot } => f
+                .debug_struct("PublishLocal")
+                .field("revision", revision)
+                .field("snapshot", snapshot)
+                .finish(),
+        }
+    }
 }
 
 /// Result of advertising one local clipboard revision.
@@ -355,13 +389,28 @@ pub enum ClipboardPublishResult {
 }
 
 /// Remote clipboard content materialized by an RDP backend.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RemoteClipboardContent {
-    Text(String),
+    Text(StagedArc<String>),
     Files {
         staging_root: PathBuf,
         paths: Vec<PathBuf>,
     },
+}
+impl fmt::Debug for RemoteClipboardContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f.debug_tuple("Text").field(&"[REDACTED]").finish(),
+            Self::Files {
+                staging_root,
+                paths,
+            } => f
+                .debug_struct("Files")
+                .field("staging_root", staging_root)
+                .field("paths", paths)
+                .finish(),
+        }
+    }
 }
 
 /// Events drained by the UI from an RDP session.
@@ -503,6 +552,7 @@ pub trait Session: Send {
     fn drain_rdp_clipboard_events(&self) -> Vec<RdpClipboardEvent> {
         Vec::new()
     }
+
 }
 
 // FailedSession

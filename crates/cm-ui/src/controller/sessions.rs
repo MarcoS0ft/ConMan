@@ -4610,8 +4610,17 @@ fn tick_clipboard(st: &mut State) -> bool {
             {
                 let (write, snapshot, staging_root) = match content {
                     cm_core::RemoteClipboardContent::Text(text) => {
-                        let snapshot = cm_core::ClipboardSnapshot::Text(text.clone());
-                        (crate::clipboard::ClipboardWrite::Text(text), snapshot, None)
+                        // Remote text is staged for transport accounting, but
+                        // the native platform clipboard accepts an owned
+                        // String. Preserve the native copy boundary and drop
+                        // the transport credit after installing this event.
+                        let owned_text = (*text).clone();
+                        let snapshot = cm_core::ClipboardSnapshot::Text(owned_text.clone());
+                        (
+                            crate::clipboard::ClipboardWrite::Text(owned_text),
+                            snapshot,
+                            None,
+                        )
                     }
                     cm_core::RemoteClipboardContent::Files {
                         staging_root,

@@ -56,6 +56,9 @@ i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
 ironrdp-async = { path = "vendor/ironrdp-async" }
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
+# Encode clipboard responses into caller-owned, budgeted buffers.
+ironrdp-svc = { path = "vendor/ironrdp-svc" }
+ironrdp-session = { path = "vendor/ironrdp-session" }
 # Portable build: vendored libghostty-vt-sys whose build.rs passes
 # `-Dcpu=x86_64_v3` to zig by default (see its build.rs / the
 # ghostty-dll-cpu-portability note). A stock native build on a bleeding-edge CPU

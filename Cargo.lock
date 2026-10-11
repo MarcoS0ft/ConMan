@@ -4029,8 +4029,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-session"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "006a6a4c1da1f67b14da7e89bd9a05c9ffe8485e54320a229623d077da51f5be"
 dependencies = [
  "ironrdp-bulk",
  "ironrdp-connector",
@@ -4047,8 +4045,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-svc"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "869ce3a7664bd4e20a2991673f9f4288120c22a26fd8e37b997ebedc0512713b"
 dependencies = [
  "bitflags 2.13.0",
  "ironrdp-core",

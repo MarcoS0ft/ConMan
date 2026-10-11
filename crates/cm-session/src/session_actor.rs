@@ -12,7 +12,8 @@ use cm_core::StagedArc;
 use cm_core::application::{AppCommand, ChallengeDto, SessionId};
 use cm_core::latest::SurfaceClosed;
 use cm_core::session::{
-    AdmissionResult, FrameUpdate, Session, SessionCommand, SessionStatus, Surface,
+    AdmissionResult, FrameUpdate, RdpClipboardEvent, Session, SessionCommand, SessionStatus,
+    Surface,
 };
 use cm_core::terminal::GridSnapshot;
 
@@ -87,6 +88,10 @@ pub enum SessionActorEvent {
     RdpResizeReady {
         key: SessionKey,
     },
+    RdpClipboard {
+        key: SessionKey,
+        event: RdpClipboardEvent,
+    },
 }
 
 enum SlotState {
@@ -124,6 +129,7 @@ pub struct SessionActor {
     clock: Arc<dyn ChallengeClock>,
     next_token: u64,
     cursor: usize,
+    pending_clipboard: Option<(SessionKey, RdpClipboardEvent)>,
     reaper_tx: SyncSender<ReaperCommand>,
     reaped_rx: Receiver<SessionKey>,
     reaper_thread: Option<JoinHandle<()>>,
@@ -155,6 +161,7 @@ impl SessionActor {
             clock,
             next_token: 1,
             cursor: 0,
+            pending_clipboard: None,
             reaper_tx,
             reaped_rx,
             reaper_thread: Some(reaper_thread),
@@ -341,6 +348,40 @@ impl SessionActor {
     /// Poll fairly, returning at most one full owned surface, status change,
     /// or authentication challenge for this call.
     pub fn try_poll_event(&mut self) -> Option<SessionActorEvent> {
+        if let Some((key, event)) = self.pending_clipboard.take() {
+            let mut changed_status = None;
+            let active = if let Some(slot) = self.find_mut(key) {
+                if let SlotState::Active {
+                    session,
+                    last_status,
+                    cancellation_signalled: false,
+                    ..
+                } = &mut slot.state
+                {
+                    let status = session.status();
+                    if status == SessionStatus::ResourceLimit || status != *last_status {
+                        *last_status = status.clone();
+                        changed_status = Some(status);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if let Some(status) = changed_status {
+                let should_cancel = status == SessionStatus::ResourceLimit;
+                let event = SessionActorEvent::Status { key, status };
+                if should_cancel {
+                    let _ = self.cancel(key);
+                }
+                return Some(event);
+            }
+            if active {
+                return Some(SessionActorEvent::RdpClipboard { key, event });
+            }
+        }
         for offset in 0..MAX_SESSION_ACTOR_SLOTS {
             let index = (self.cursor + offset) % MAX_SESSION_ACTOR_SLOTS;
             let Some(slot) = self.slots[index].as_mut() else {
@@ -384,6 +425,15 @@ impl SessionActor {
                 }
                 return Some(event);
             }
+            let mut clipboard_events = session.drain_rdp_clipboard_events().into_iter();
+            if let Some(event) = clipboard_events.next() {
+                // The session mailbox has exactly two latest slots (advertise
+                // result and remote content), so at most one event can remain
+                // actor-owned after this poll.
+                self.pending_clipboard = clipboard_events.next().map(|event| (key, event));
+                self.cursor = (index + 1) % MAX_SESSION_ACTOR_SLOTS;
+                return Some(SessionActorEvent::RdpClipboard { key, event });
+            }
             let surface = match session.surface() {
                 Surface::TerminalGrid(rx) => match rx.try_recv_latest() {
                     Ok(Some(value)) => Some(SessionActorSurface::Terminal(value)),
@@ -410,6 +460,13 @@ impl SessionActor {
         let index = self
             .slot_index(key)
             .ok_or(SessionActorError::StaleGeneration)?;
+        if self
+            .pending_clipboard
+            .as_ref()
+            .is_some_and(|(pending_key, _)| *pending_key == key)
+        {
+            self.pending_clipboard = None;
+        }
         let slot = self.slots[index].as_mut().expect("index found");
         let state = std::mem::replace(&mut slot.state, SlotState::Retiring);
         match state {
@@ -538,6 +595,7 @@ impl Drop for SessionActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
@@ -545,6 +603,10 @@ mod tests {
     use cm_core::application::ChallengeId;
     use cm_core::latest::latest_channel;
     use cm_core::rdp::{CertDecision, CertInfo, CertSituation, KnownCertSource};
+    use cm_core::session::{
+        ClipboardPublishResult, LocalClipboardRevision, RdpClipboardEvent, RemoteClipboardContent,
+        RemoteClipboardRevision,
+    };
     use cm_core::session::{SessionCancelHandle, SessionCommandKind, SessionInput};
     use cm_core::ssh::{HostKeyDecision, HostKeyInfo, HostKeySituation};
     use cm_core::terminal::{Cell, CursorShape, CursorState, GridSnapshot, TerminalSize};
@@ -568,6 +630,7 @@ mod tests {
         shutdown_gate: Mutex<Option<mpsc::Receiver<()>>>,
         resize_ready: AtomicBool,
         resize_ready_event: AtomicBool,
+        clipboard_events: Mutex<VecDeque<RdpClipboardEvent>>,
     }
 
     impl FakeSession {
@@ -596,6 +659,7 @@ mod tests {
                     shutdown_gate: Mutex::new(None),
                     resize_ready: AtomicBool::new(false),
                     resize_ready_event: AtomicBool::new(false),
+                    clipboard_events: Mutex::new(VecDeque::with_capacity(2)),
                 },
                 tx,
                 stopped,
@@ -656,6 +720,10 @@ mod tests {
         fn take_rdp_resize_ready_event(&self) -> bool {
             self.resize_ready_event.swap(false, Ordering::AcqRel)
         }
+
+        fn drain_rdp_clipboard_events(&self) -> Vec<RdpClipboardEvent> {
+            self.clipboard_events.lock().unwrap().drain(..).collect()
+        }
     }
 
     fn key(id: u64, generation: u64) -> SessionKey {
@@ -684,6 +752,54 @@ mod tests {
             Some(SessionActorEvent::RdpResizeReady { key: event_key }) if event_key == session_key
         ));
         assert!(actor.try_poll_event().is_none());
+    }
+
+    #[test]
+    fn pending_clipboard_credit_is_released_on_retirement_and_not_delivered_to_replacement() {
+        let mut actor = actor();
+        let old_key = key(701, 1);
+        let reservation = actor.reserve(old_key).unwrap();
+        let (session, _, _, _, _) = FakeSession::new();
+        let staging = cm_core::StreamStagingBudget::with_limit(1024);
+        let text = String::from("staged remote clipboard");
+        let credit_bytes = std::mem::size_of::<String>() + text.capacity();
+        let credit = staging.try_reserve(credit_bytes).unwrap().commit();
+        session.clipboard_events.lock().unwrap().extend([
+            RdpClipboardEvent::LocalAdvertiseResult {
+                revision: LocalClipboardRevision(1),
+                result: ClipboardPublishResult::Advertised,
+            },
+            RdpClipboardEvent::RemoteContent {
+                revision: RemoteClipboardRevision(1),
+                content: RemoteClipboardContent::Text(StagedArc::new(text, credit)),
+            },
+        ]);
+        actor.commit(reservation, Box::new(session)).unwrap();
+
+        assert!(matches!(
+            actor.try_poll_event(),
+            Some(SessionActorEvent::RdpClipboard {
+                key: event_key,
+                event: RdpClipboardEvent::LocalAdvertiseResult { .. },
+            }) if event_key == old_key
+        ));
+        assert_eq!(staging.used_bytes(), credit_bytes);
+
+        actor.cancel(old_key).unwrap();
+        assert_eq!(
+            staging.used_bytes(),
+            0,
+            "retirement drops the pending staged payload"
+        );
+        wait_reaped(&mut actor, old_key);
+
+        let new_key = key(old_key.id.0, old_key.generation + 1);
+        let reservation = actor.reserve(new_key).unwrap();
+        let (session, _, _, _, _) = FakeSession::new();
+        actor.commit(reservation, Box::new(session)).unwrap();
+        assert!(actor.try_poll_event().is_none());
+        actor.cancel(new_key).unwrap();
+        wait_reaped(&mut actor, new_key);
     }
 
     fn actor() -> SessionActor {

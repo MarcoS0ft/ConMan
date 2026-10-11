@@ -210,11 +210,19 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
         NotificationDto::RdpResizeReady {
             session_generation, ..
         } if session_generation.0 == 0 => Err(ProtocolError::InvalidRequest),
+        NotificationDto::RemoteClipboardOfferedText {
+            session_generation,
+            revision,
+            ..
+        } if session_generation.0 == 0 || revision.0 == 0 => Err(ProtocolError::InvalidRequest),
         NotificationDto::SecretUploadReady { kind, .. }
             if *kind != crate::TransferKindDto::SecretPassword =>
         {
             Err(ProtocolError::InvalidRequest)
         }
+        NotificationDto::ClipboardUploadReady {
+            session_generation, ..
+        } if session_generation.0 == 0 => Err(ProtocolError::InvalidRequest),
         NotificationDto::ChallengeIssued { challenge } => {
             if challenge.remaining_ms == 0 || challenge.remaining_ms > MAX_CHALLENGE_TTL_MS {
                 return Err(ProtocolError::InvalidRequest);

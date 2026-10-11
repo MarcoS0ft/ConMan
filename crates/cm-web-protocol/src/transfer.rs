@@ -713,6 +713,60 @@ pub struct ValidatedCompletedTransfer {
     transfer: CompletedTransfer,
 }
 
+/// UTF-8 clipboard text moved out of WIRE2 without copying. The opaque owner
+/// keeps the completed transfer reservation and socket handoff alive until the
+/// caller has admitted the text into its next bounded owner.
+pub struct ClipboardTextPayload {
+    text: String,
+    retention: ClipboardTextRetention,
+}
+
+/// Transfer authority and allocation credit retained while clipboard text is
+/// being admitted into the next bounded owner.
+pub struct ClipboardTextRetention {
+    handoff_validity: Arc<AtomicBool>,
+    _guard: Box<dyn Send + Sync + 'static>,
+}
+
+impl ClipboardTextRetention {
+    /// Recheck transfer/socket authority immediately before Core admission.
+    #[must_use]
+    pub fn is_authority_valid(&self) -> bool {
+        self.handoff_validity.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for ClipboardTextRetention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClipboardTextRetention")
+            .field("authority_valid", &self.is_authority_valid())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClipboardTextPayload {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Moves the exact text allocation and transfer owner to the caller.
+    /// Keep the second tuple member alive until the next owner accepts `text`.
+    pub fn into_parts(self) -> (String, ClipboardTextRetention) {
+        (self.text, self.retention)
+    }
+}
+
+impl fmt::Debug for ClipboardTextPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClipboardTextPayload")
+            .field(
+                "text",
+                &format_args!("<redacted: {} bytes>", self.text.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl ValidatedCompletedTransfer {
     pub fn transfer_id(&self) -> &CanonicalUuid {
         &self.transfer.transfer_id
@@ -766,6 +820,61 @@ impl ValidatedCompletedTransfer {
             _retention: Some(retention),
         })
     }
+
+    /// Consume a validated, request-bound browser clipboard upload and move
+    /// its existing byte allocation into a UTF-8 `String` without copying.
+    /// The returned retention owner must stay alive until the next bounded
+    /// owner (normally Core ingress) accepts the string.
+    pub fn into_clipboard_text(self) -> Result<ClipboardTextPayload, TransferError> {
+        if self.transfer.context.direction != TransferDirection::BrowserToGateway
+            || self.transfer.kind != TransferKindDto::ClipboardText
+            || self.transfer.consumer != TransferConsumer::ClipboardPaste
+            || self.transfer.request_id.is_none()
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        if !self.transfer.handoff_validity.load(Ordering::Acquire) {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let source = self.transfer.bytes.as_bytes();
+        if source.len() > TransferKindDto::ClipboardText.max_total_bytes()
+            || source.contains(&0)
+            || std::str::from_utf8(source).is_err()
+        {
+            return Err(TransferError::ProtocolViolation);
+        }
+
+        let CompletedTransfer {
+            bytes,
+            _reservation,
+            _handoff,
+            handoff_validity,
+            ..
+        } = self.transfer;
+        let TransferPayload {
+            mut bytes,
+            _retention: payload_retention,
+        } = bytes;
+        let text_bytes = std::mem::take(&mut *bytes);
+        let text = String::from_utf8(text_bytes).map_err(|_| TransferError::ProtocolViolation)?;
+        Ok(ClipboardTextPayload {
+            text,
+            retention: ClipboardTextRetention {
+                handoff_validity,
+                _guard: Box::new(ClipboardHandoffRetention {
+                    _payload_retention: payload_retention,
+                    _reservation,
+                    _handoff,
+                }),
+            },
+        })
+    }
+}
+
+struct ClipboardHandoffRetention {
+    _payload_retention: Option<Box<dyn Send + Sync + 'static>>,
+    _reservation: TransferReservation,
+    _handoff: HandoffLease,
 }
 
 struct SecretHandoffRetention {
@@ -1142,6 +1251,61 @@ impl TransferRegistry {
         }
         let payload = entry.payload.as_ref().ok_or(TransferError::NotReady)?;
         Ok(inspect(payload.as_bytes(), payload.capacity()))
+    }
+
+    /// Inspect a completed remote clipboard offer before its ACK is sent.
+    /// The closure borrows registry-owned bytes so the browser can reserve its
+    /// destination first and copy only after exact socket, epoch, lease,
+    /// session, direction, consumer, deadline, and text predicates pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_clipboard_offer<T>(
+        &self,
+        socket: TransferSocketId,
+        transfer_id: &CanonicalUuid,
+        gateway_epoch: &CanonicalUuid,
+        lease_generation: u64,
+        session: &TransferSessionBinding,
+        now_ms: u64,
+        inspect: impl FnOnce(&[u8], usize) -> Result<T, TransferError>,
+    ) -> Result<T, TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if socket_state.context.endpoint != TransferEndpoint::Browser
+            || &socket_state.context.gateway_epoch != gateway_epoch
+            || socket_state.context.lease_generation != lease_generation
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let index = self
+            .find_permit(socket, transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.permit.kind != TransferKindDto::ClipboardText
+            || entry.permit.consumer != TransferConsumer::RemoteClipboardOffer
+            || entry.permit.direction != TransferDirection::GatewayToBrowser
+            || entry.permit.lease_generation != lease_generation
+            || entry.permit.session.as_ref() != Some(session)
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        if entry.state != PermitState::AckPending {
+            return Err(TransferError::NotReady);
+        }
+        if now_ms.saturating_sub(entry.created_ms) >= PERMIT_TTL_MS {
+            return Err(TransferError::Expired);
+        }
+        let payload = entry.payload.as_ref().ok_or(TransferError::NotReady)?;
+        let bytes = payload.as_bytes();
+        if bytes.len() > TransferKindDto::ClipboardText.max_total_bytes()
+            || bytes.contains(&0)
+            || std::str::from_utf8(bytes).is_err()
+        {
+            return Err(TransferError::ProtocolViolation);
+        }
+        inspect(bytes, payload.capacity())
     }
 
     pub fn open_connection(
@@ -2330,6 +2494,21 @@ mod tests {
         }
     }
 
+    fn test_clipboard_offer_permit(transfer_id: u128) -> TransferPermit {
+        TransferPermit {
+            transfer_id: test_id(transfer_id),
+            kind: TransferKindDto::ClipboardText,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::RemoteClipboardOffer,
+            request_id: None,
+            lease_generation: 1,
+            session: Some(TransferSessionBinding {
+                session_id: test_id(2),
+                generation: 1,
+            }),
+        }
+    }
+
     fn test_workspace_permit(transfer_id: u128) -> TransferPermit {
         TransferPermit {
             transfer_id: test_id(transfer_id),
@@ -2352,6 +2531,197 @@ mod tests {
             .to_vec();
         bytes.extend_from_slice(payload);
         bytes
+    }
+
+    #[test]
+    fn clipboard_completion_moves_exact_utf8_allocation_and_retains_handoff_until_drop() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let transfer_id = test_id(75);
+        let binding = TransferSessionBinding {
+            session_id: test_id(2),
+            generation: 1,
+        };
+        registry
+            .register_permit(
+                socket,
+                test_clipboard_permit(75, TransferDirection::BrowserToGateway),
+                0,
+            )
+            .unwrap();
+        let text = "clipboard 😀";
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: text.len() as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            text.as_bytes(),
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut data, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let ack = registry
+            .prepare_ack(socket, transfer_id.clone(), 2)
+            .unwrap();
+        registry.outbound_record_sent(ack, 3).unwrap();
+        let completed = registry
+            .acknowledge_received(socket, transfer_id, 4)
+            .unwrap();
+        let completed = registry
+            .validate_completed(completed, Some(&binding))
+            .unwrap();
+        let allocation = completed.as_bytes().as_ptr();
+        let retained = completed.into_clipboard_text().unwrap();
+        assert_eq!(retained.as_str(), text);
+        assert_eq!(retained.as_str().as_ptr(), allocation);
+        assert_eq!(registry.usage().pending_handoffs, 1);
+        assert!(registry.usage().reserved_transfer_bytes > 0);
+        let debug = format!("{retained:?}");
+        assert!(!debug.contains(text));
+        assert!(debug.contains("redacted"));
+
+        let (owned_text, retention) = retained.into_parts();
+        assert_eq!(owned_text, text);
+        assert_eq!(owned_text.as_ptr(), allocation);
+        assert!(retention.is_authority_valid());
+        assert_eq!(registry.usage().pending_handoffs, 1);
+        registry.close_connection(socket, 5).unwrap();
+        assert!(!retention.is_authority_valid());
+        drop(retention);
+        assert_eq!(registry.usage().pending_handoffs, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn clipboard_offer_is_inspectable_only_after_exact_authority_and_text_validation() {
+        let epoch = test_id(1);
+        let session = TransferSessionBinding {
+            session_id: test_id(2),
+            generation: 1,
+        };
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let transfer_id = test_id(76);
+        registry
+            .register_permit(socket, test_clipboard_offer_permit(76), 0)
+            .unwrap();
+        let text = "remote text 😀";
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: epoch.clone(),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: text.len() as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            text.as_bytes(),
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut data, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let copied = registry
+            .inspect_clipboard_offer(
+                socket,
+                &transfer_id,
+                &epoch,
+                1,
+                &session,
+                2,
+                |bytes, capacity| {
+                    assert_eq!(bytes, text.as_bytes());
+                    assert!(capacity >= bytes.len());
+                    let mut owned = Vec::new();
+                    owned
+                        .try_reserve_exact(bytes.len())
+                        .map_err(|_| TransferError::AllocationFailed)?;
+                    owned.extend_from_slice(bytes);
+                    Ok(owned)
+                },
+            )
+            .unwrap();
+        assert_eq!(copied, text.as_bytes());
+
+        let not_called = std::cell::Cell::new(false);
+        assert_eq!(
+            registry.inspect_clipboard_offer(
+                socket,
+                &transfer_id,
+                &epoch,
+                2,
+                &session,
+                2,
+                |_, _| {
+                    not_called.set(true);
+                    Ok(())
+                },
+            ),
+            Err(TransferError::AuthorityChanged)
+        );
+        assert!(!not_called.get());
+    }
+
+    #[test]
+    fn clipboard_offer_rejects_nul_before_inspector_can_ack_it() {
+        let epoch = test_id(1);
+        let session = TransferSessionBinding {
+            session_id: test_id(2),
+            generation: 1,
+        };
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let transfer_id = test_id(77);
+        registry
+            .register_permit(socket, test_clipboard_offer_permit(77), 0)
+            .unwrap();
+        let payload = b"bad\0text";
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: epoch.clone(),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: payload.len() as u32,
+            },
+            TransferDirection::GatewayToBrowser,
+            payload,
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::GatewayToBrowser, &mut data, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let not_called = std::cell::Cell::new(false);
+        assert_eq!(
+            registry.inspect_clipboard_offer(
+                socket,
+                &transfer_id,
+                &epoch,
+                1,
+                &session,
+                2,
+                |_, _| {
+                    not_called.set(true);
+                    Ok(())
+                },
+            ),
+            Err(TransferError::ProtocolViolation)
+        );
+        assert!(!not_called.get());
     }
 
     #[test]

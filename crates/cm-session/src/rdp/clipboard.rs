@@ -1,11 +1,12 @@
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cm_core::{
     ClipboardPublishResult, ClipboardSnapshot, LocalClipboardRevision, RdpClipboardEvent,
-    RemoteClipboardContent, RemoteClipboardRevision,
+    RemoteClipboardContent, RemoteClipboardRevision, StagedArc, StagingCredit, StreamStagingBudget,
 };
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -26,6 +27,7 @@ const MAX_TOTAL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILE_CHUNK: u32 = 1024 * 1024;
 const MAX_LOCKED_CATALOGS: usize = 100;
 const MAX_PENDING_FORMAT_REQUESTS: usize = 32;
+const STAGED_ARC_OVERHEAD_BYTES: usize = 2 * std::mem::size_of::<usize>();
 
 #[derive(Debug, Default)]
 struct EventSlots {
@@ -78,7 +80,7 @@ impl ClipboardEventMailbox {
         true
     }
 
-    fn remote_text(&self, revision: RemoteClipboardRevision, text: String) {
+    fn remote_text(&self, revision: RemoteClipboardRevision, text: StagedArc<String>) {
         if let Ok(mut slots) = self.slots.lock() {
             cleanup_replaced_remote_event(self.secure_root.as_deref(), slots.remote.take());
             slots.remote = Some(RdpClipboardEvent::RemoteContent {
@@ -213,7 +215,6 @@ enum RemoteFilePhase {
     Storing { last: bool },
 }
 
-#[derive(Debug)]
 pub(crate) enum ClipboardWork {
     InitiateCopy {
         kind: AdvertiseKind,
@@ -229,7 +230,10 @@ pub(crate) enum ClipboardWork {
         catalog: Arc<LocalFileCatalog>,
     },
     InitiatePaste(ClipboardFormatId),
-    SubmitFormatData(OwnedFormatDataResponse),
+    SubmitFormatData {
+        response: Option<OwnedFormatDataResponse>,
+        _credit: Option<StagingCredit>,
+    },
     ServeFile {
         request: FileContentsRequest,
         entry: Option<Arc<LocalFileEntry>>,
@@ -251,6 +255,62 @@ pub(crate) enum ClipboardWork {
     },
 }
 
+impl fmt::Debug for ClipboardWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InitiateCopy { kind, formats } => f
+                .debug_struct("InitiateCopy")
+                .field("kind", kind)
+                .field("format_count", &formats.len())
+                .finish(),
+            Self::PrepareFileCopy {
+                kind,
+                revision,
+                paths,
+            } => f
+                .debug_struct("PrepareFileCopy")
+                .field("kind", kind)
+                .field("revision", revision)
+                .field("path_count", &paths.len())
+                .finish(),
+            Self::InitiateFileCopy { kind, catalog } => f
+                .debug_struct("InitiateFileCopy")
+                .field("kind", kind)
+                .field("catalog", &catalog)
+                .finish(),
+            Self::InitiatePaste(format) => f.debug_tuple("InitiatePaste").field(format).finish(),
+            Self::SubmitFormatData { .. } => f.write_str("SubmitFormatData([REDACTED])"),
+            Self::ServeFile { request, entry } => f
+                .debug_struct("ServeFile")
+                .field("request", request)
+                .field("entry_present", &entry.is_some())
+                .finish(),
+            Self::PrepareRemoteFiles {
+                revision,
+                descriptors,
+                clip_data_id,
+                ..
+            } => f
+                .debug_struct("PrepareRemoteFiles")
+                .field("revision", revision)
+                .field("descriptor_count", &descriptors.len())
+                .field("clip_data_id", clip_data_id)
+                .finish(),
+            Self::RequestRemoteFile(request) => {
+                f.debug_tuple("RequestRemoteFile").field(request).finish()
+            }
+            Self::StoreRemoteChunk {
+                offset, data, last, ..
+            } => f
+                .debug_struct("StoreRemoteChunk")
+                .field("offset", offset)
+                .field("data_bytes", &data.len())
+                .field("last", last)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdvertiseKind {
     Initial,
@@ -269,6 +329,7 @@ pub(crate) struct ClipboardBackend {
     channel_disabled: bool,
     tx_disabled: bool,
     local: Option<(LocalClipboardRevision, ClipboardSnapshot)>,
+    local_text_credit: Option<StagingCredit>,
     publish_after_ready: bool,
     remote_request: Option<(RemoteClipboardRevision, ClipboardFormatId)>,
     remote_rx: RemoteRxState,
@@ -284,6 +345,7 @@ pub(crate) struct ClipboardBackend {
     pending_file_failure: Option<FileContentsRequest>,
     file_serve_disabled: bool,
     secure_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
+    stream_staging: StreamStagingBudget,
     endpoint_id: cm_core::SessionEndpointId,
     pending_remote_prepare: Option<(RemoteClipboardRevision, Vec<FileDescriptor>, Option<u32>)>,
     preparing_remote_revision: Option<RemoteClipboardRevision>,
@@ -313,6 +375,7 @@ impl ClipboardBackend {
         events: Arc<ClipboardEventMailbox>,
         secure_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
         endpoint_id: cm_core::SessionEndpointId,
+        stream_staging: StreamStagingBudget,
     ) -> Self {
         let temporary_directory = secure_root
             .as_ref()
@@ -332,6 +395,7 @@ impl ClipboardBackend {
             channel_disabled: false,
             tx_disabled: false,
             local: None,
+            local_text_credit: None,
             publish_after_ready: false,
             remote_request: None,
             remote_rx: RemoteRxState::Idle,
@@ -347,6 +411,7 @@ impl ClipboardBackend {
             pending_file_failure: None,
             file_serve_disabled: false,
             secure_root,
+            stream_staging,
             endpoint_id,
             pending_remote_prepare: None,
             preparing_remote_revision: None,
@@ -378,10 +443,12 @@ impl ClipboardBackend {
         &mut self,
         revision: LocalClipboardRevision,
         snapshot: ClipboardSnapshot,
+        credit: Option<StagingCredit>,
     ) {
         if self.channel_disabled
             || self.tx_disabled
             || !valid_snapshot(&snapshot)
+            || (matches!(snapshot, ClipboardSnapshot::Text(_)) && credit.is_none())
             || (matches!(snapshot, ClipboardSnapshot::Files(_))
                 && (!self.files_available || (self.ready && !self.file_transfer_enabled())))
         {
@@ -389,6 +456,7 @@ impl ClipboardBackend {
             return;
         }
         self.local = Some((revision, snapshot));
+        self.local_text_credit = credit;
         self.publish_after_ready = true;
     }
 
@@ -474,23 +542,32 @@ impl ClipboardBackend {
             return Some(ClipboardWork::InitiatePaste(format));
         }
         if let Some(format) = self.pending_format_requests.pop_front() {
-            let response = if format == CF_UNICODETEXT {
+            let (response, credit) = if format == CF_UNICODETEXT {
                 match self.local.as_ref().map(|(_, snapshot)| snapshot) {
-                    Some(ClipboardSnapshot::Text(text)) => encode_windows_text(text)
-                        .map(OwnedFormatDataResponse::new_data)
-                        .unwrap_or_else(OwnedFormatDataResponse::new_error),
-                    _ => OwnedFormatDataResponse::new_error(),
+                    Some(ClipboardSnapshot::Text(text)) => {
+                        match encode_windows_text_staged(text, &self.stream_staging) {
+                            Some((encoded, credit)) => {
+                                (OwnedFormatDataResponse::new_data(encoded), Some(credit))
+                            }
+                            None => (OwnedFormatDataResponse::new_error(), None),
+                        }
+                    }
+                    _ => (OwnedFormatDataResponse::new_error(), None),
                 }
             } else {
-                OwnedFormatDataResponse::new_error()
+                (OwnedFormatDataResponse::new_error(), None)
             };
-            return Some(ClipboardWork::SubmitFormatData(response));
+            return Some(ClipboardWork::SubmitFormatData {
+                response: Some(response),
+                _credit: credit,
+            });
         }
         if self.pending_format_failure {
             self.pending_format_failure = false;
-            return Some(ClipboardWork::SubmitFormatData(
-                OwnedFormatDataResponse::new_error(),
-            ));
+            return Some(ClipboardWork::SubmitFormatData {
+                response: Some(OwnedFormatDataResponse::new_error()),
+                _credit: None,
+            });
         }
         if let Some(request) = self.pending_file_requests.pop_front() {
             let entry = self.catalog_for_request(&request).and_then(|catalog| {
@@ -667,7 +744,7 @@ impl ClipboardBackend {
             | ClipboardWork::PrepareFileCopy { kind, .. }
             | ClipboardWork::InitiateFileCopy { kind, .. } => *kind,
             ClipboardWork::InitiatePaste(_)
-            | ClipboardWork::SubmitFormatData(_)
+            | ClipboardWork::SubmitFormatData { .. }
             | ClipboardWork::ServeFile { .. }
             | ClipboardWork::PrepareRemoteFiles { .. }
             | ClipboardWork::RequestRemoteFile(_)
@@ -721,7 +798,7 @@ impl ClipboardBackend {
             ClipboardWork::InitiatePaste(_) => {
                 self.remote_rx = RemoteRxState::Idle;
             }
-            ClipboardWork::SubmitFormatData(_) | ClipboardWork::ServeFile { .. } => {}
+            ClipboardWork::SubmitFormatData { .. } | ClipboardWork::ServeFile { .. } => {}
             ClipboardWork::PrepareRemoteFiles { revision, .. } => {
                 if self.preparing_remote_revision == Some(*revision) {
                     self.preparing_remote_revision = None;
@@ -969,7 +1046,7 @@ impl CliprdrBackend for ClipboardBackend {
             return;
         }
         if format == CF_UNICODETEXT
-            && let Some(text) = decode_remote_text(response.data())
+            && let Some(text) = decode_remote_text(response.data(), &self.stream_staging)
         {
             self.events.remote_text(revision, text);
         }
@@ -1355,12 +1432,28 @@ fn windows_utf16_units(text: &str) -> Option<usize> {
     Some(count)
 }
 
+#[cfg(test)]
 fn encode_windows_text(text: &str) -> Option<Vec<u8>> {
+    let units = windows_utf16_units(text)?;
+    let payload_bytes = units.checked_add(1)?.checked_mul(2)?;
+    let budget =
+        StreamStagingBudget::with_limit(std::mem::size_of::<Vec<u8>>().checked_add(payload_bytes)?);
+    encode_windows_text_staged(text, &budget).map(|(encoded, _credit)| encoded)
+}
+
+fn encode_windows_text_staged(
+    text: &str,
+    budget: &StreamStagingBudget,
+) -> Option<(Vec<u8>, StagingCredit)> {
     if !valid_text_source(text) {
         return None;
     }
     let units = windows_utf16_units(text)?;
-    let mut encoded = Vec::with_capacity(units.checked_add(1)?.checked_mul(2)?);
+    let expected_bytes = units.checked_add(1)?.checked_mul(2)?;
+    let reservation_bytes = std::mem::size_of::<Vec<u8>>().checked_add(expected_bytes)?;
+    let mut reservation = budget.try_reserve(reservation_bytes).ok()?;
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(expected_bytes).ok()?;
     let mut previous_cr = false;
     for ch in text.chars() {
         if ch == '\n' && previous_cr {
@@ -1381,10 +1474,13 @@ fn encode_windows_text(text: &str) -> Option<Vec<u8>> {
         previous_cr = ch == '\r';
     }
     encoded.extend_from_slice(&[0, 0]);
-    Some(encoded)
+    reservation
+        .reconcile(std::mem::size_of::<Vec<u8>>().checked_add(encoded.capacity())?)
+        .ok()?;
+    Some((encoded, reservation.commit()))
 }
 
-fn decode_remote_text(data: &[u8]) -> Option<String> {
+fn decode_remote_text(data: &[u8], budget: &StreamStagingBudget) -> Option<StagedArc<String>> {
     if data.len() < 2 || !data.len().is_multiple_of(2) || data.len() > MAX_TEXT_BYTES * 2 + 2 {
         return None;
     }
@@ -1398,7 +1494,12 @@ fn decode_remote_text(data: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let mut text = String::with_capacity(MAX_TEXT_BYTES);
+    let reservation_bytes = std::mem::size_of::<String>()
+        .checked_add(STAGED_ARC_OVERHEAD_BYTES)?
+        .checked_add(MAX_TEXT_BYTES)?;
+    let mut reservation = budget.try_reserve(reservation_bytes).ok()?;
+    let mut text = String::new();
+    text.try_reserve_exact(MAX_TEXT_BYTES).ok()?;
     let mut previous_cr = false;
     for decoded in std::char::decode_utf16(
         data[..terminator * 2]
@@ -1418,7 +1519,14 @@ fn decode_remote_text(data: &[u8]) -> Option<String> {
         text.push(ch);
         previous_cr = was_cr;
     }
-    Some(text)
+    reservation
+        .reconcile(
+            std::mem::size_of::<String>()
+                .checked_add(STAGED_ARC_OVERHEAD_BYTES)?
+                .checked_add(text.capacity())?,
+        )
+        .ok()?;
+    Some(StagedArc::new(text, reservation.commit()))
 }
 
 fn valid_remote_file_list(files: &[FileDescriptor]) -> bool {
@@ -1456,7 +1564,32 @@ mod tests {
     use super::*;
 
     fn text_backend(events: Arc<ClipboardEventMailbox>) -> ClipboardBackend {
-        ClipboardBackend::new(events, None, cm_core::SessionEndpointId(1))
+        ClipboardBackend::new(
+            events,
+            None,
+            cm_core::SessionEndpointId(1),
+            StreamStagingBudget::with_limit(8 * MAX_TEXT_BYTES),
+        )
+    }
+
+    fn publish_text(backend: &mut ClipboardBackend, revision: LocalClipboardRevision, value: &str) {
+        let text = value.to_owned();
+        let bytes = std::mem::size_of::<String>() + text.capacity();
+        let credit = backend
+            .stream_staging
+            .try_reserve(bytes)
+            .expect("test staging budget")
+            .commit();
+        backend.publish_local(revision, ClipboardSnapshot::Text(text), Some(credit));
+    }
+
+    fn decode_text(data: &[u8]) -> Option<StagedArc<String>> {
+        decode_remote_text(
+            data,
+            &StreamStagingBudget::with_limit(
+                2 * (MAX_TEXT_BYTES + std::mem::size_of::<String>() + STAGED_ARC_OVERHEAD_BYTES),
+            ),
+        )
     }
 
     #[test]
@@ -1467,18 +1600,19 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
         assert_eq!(
-            decode_remote_text(&bytes).as_deref(),
+            decode_text(&bytes).as_deref().map(String::as_str),
             Some("one\ntwo\nthree")
         );
-        assert!(decode_remote_text(&[1]).is_none());
+        assert!(decode_text(&[1]).is_none());
         assert_eq!(
-            decode_remote_text(
+            decode_text(
                 &"x".encode_utf16()
                     .chain([0])
                     .flat_map(u16::to_le_bytes)
                     .collect::<Vec<_>>()
             )
-            .as_deref(),
+            .as_deref()
+            .map(String::as_str),
             Some("x")
         );
         let over_limit = "x".repeat(MAX_TEXT_BYTES + 1);
@@ -1487,7 +1621,130 @@ mod tests {
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
-        assert!(decode_remote_text(&over_limit_wire).is_none());
+        assert!(decode_text(&over_limit_wire).is_none());
+    }
+
+    #[test]
+    fn remote_text_reserves_before_materializing_and_holds_exact_owner_credit() {
+        let backing = MAX_TEXT_BYTES + std::mem::size_of::<String>() + STAGED_ARC_OVERHEAD_BYTES;
+        let inline = std::mem::size_of::<cm_core::AppNotification>();
+        let budget = StreamStagingBudget::with_limit(backing + inline);
+        let bytes = "x"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let text = decode_remote_text(&bytes, &budget).expect("small text fits reservation");
+        let expected_backing =
+            std::mem::size_of::<String>() + STAGED_ARC_OVERHEAD_BYTES + text.capacity();
+        assert_eq!(text.credit().bytes(), expected_backing);
+        let text_ptr = text.as_ptr();
+        let notifications =
+            cm_core::application::NotificationBudget::with_stream_staging_budget(budget.clone());
+        let delivery = notifications
+            .prepare_staged_clipboard_text(cm_core::SessionId(1), 1, 1, text)
+            .expect("Core adopts the exact decoder credit");
+        let cm_core::AppNotification::RemoteClipboardOfferedText { text, .. } =
+            delivery.notification()
+        else {
+            panic!("clipboard offer remains a text notification");
+        };
+        assert_eq!(text.as_ptr(), text_ptr);
+        assert_eq!(budget.used_bytes(), expected_backing + inline);
+        drop(delivery);
+        assert_eq!(budget.used_bytes(), 0);
+
+        let tiny = StreamStagingBudget::with_limit(1);
+        assert!(decode_remote_text(&bytes, &tiny).is_none());
+        assert_eq!(tiny.used_bytes(), 0);
+    }
+
+    #[test]
+    fn local_text_credit_is_replaced_and_released_with_backend_snapshot() {
+        let events = Arc::new(ClipboardEventMailbox::default());
+        let mut backend = text_backend(events);
+        let budget = backend.stream_staging.clone();
+        publish_text(&mut backend, LocalClipboardRevision(1), "first");
+        let first_bytes = std::mem::size_of::<String>() + String::from("first").capacity();
+        assert_eq!(budget.used_bytes(), first_bytes);
+        publish_text(&mut backend, LocalClipboardRevision(2), "replacement");
+        assert_eq!(
+            budget.used_bytes(),
+            std::mem::size_of::<String>() + String::from("replacement").capacity()
+        );
+        drop(backend);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn encoded_format_response_credit_is_held_by_work_until_delivery_finishes() {
+        let events = Arc::new(ClipboardEventMailbox::default());
+        let mut backend = text_backend(events);
+        publish_text(
+            &mut backend,
+            LocalClipboardRevision(1),
+            "clipboard response 😀",
+        );
+        let budget = backend.stream_staging.clone();
+        let snapshot_bytes = budget.used_bytes();
+        backend.pending_format_requests.push_back(CF_UNICODETEXT);
+
+        let work = backend.take_work().expect("format response work");
+        let ClipboardWork::SubmitFormatData {
+            response: Some(response),
+            _credit: Some(credit),
+        } = &work
+        else {
+            panic!("text format response carries encoded-allocation credit");
+        };
+        assert!(credit.bytes() >= std::mem::size_of::<Vec<u8>>() + response.data().len());
+        assert_eq!(budget.used_bytes(), snapshot_bytes + credit.bytes());
+        drop(work);
+        assert_eq!(budget.used_bytes(), snapshot_bytes);
+    }
+
+    #[test]
+    fn local_text_without_admission_credit_is_rejected() {
+        let events = Arc::new(ClipboardEventMailbox::default());
+        let mut backend = text_backend(events.clone());
+        backend.publish_local(
+            LocalClipboardRevision(4),
+            ClipboardSnapshot::Text("uncredited secret".into()),
+            None,
+        );
+        assert!(backend.local.is_none());
+        assert!(matches!(
+            events.drain().as_slice(),
+            [RdpClipboardEvent::LocalAdvertiseResult {
+                result: ClipboardPublishResult::Rejected,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn clipboard_debug_redacts_text_and_serialized_responses() {
+        let marker = "clipboard-secret-marker";
+        let work = ClipboardWork::SubmitFormatData {
+            response: Some(OwnedFormatDataResponse::new_data(
+                marker.as_bytes().to_vec(),
+            )),
+            _credit: None,
+        };
+        assert!(!format!("{work:?}").contains(marker));
+
+        let budget = StreamStagingBudget::with_limit(128);
+        let text = marker.to_owned();
+        let credit = budget
+            .try_reserve(std::mem::size_of::<String>() + text.capacity())
+            .unwrap()
+            .commit();
+        let event = RdpClipboardEvent::RemoteContent {
+            revision: RemoteClipboardRevision(3),
+            content: RemoteClipboardContent::Text(StagedArc::new(text, credit)),
+        };
+        assert!(!format!("{event:?}").contains(marker));
+        assert!(!format!("{:?}", ClipboardSnapshot::Text(marker.to_owned())).contains(marker));
     }
 
     #[test]
@@ -1503,7 +1760,9 @@ mod tests {
         ));
         assert!(valid_text_source("one\r\ntwo\nthree"));
         assert_eq!(
-            decode_remote_text(&encode_windows_text("one\r\ntwo\nthree").unwrap()).as_deref(),
+            decode_text(&encode_windows_text("one\r\ntwo\nthree").unwrap())
+                .as_deref()
+                .map(String::as_str),
             Some("one\ntwo\nthree")
         );
     }
@@ -1519,10 +1778,7 @@ mod tests {
         let events = Arc::new(ClipboardEventMailbox::default());
         let mut backend = text_backend(events.clone());
         backend.ready = true;
-        backend.publish_local(
-            LocalClipboardRevision(7),
-            ClipboardSnapshot::Text("value".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(7), "value");
         let work = backend.take_work().unwrap();
         assert!(matches!(work, ClipboardWork::InitiateCopy { .. }));
         backend.work_succeeded(&work);
@@ -1541,10 +1797,7 @@ mod tests {
         let events = Arc::new(ClipboardEventMailbox::default());
         let mut backend = text_backend(events);
         backend.ready = true;
-        backend.publish_local(
-            LocalClipboardRevision(8),
-            ClipboardSnapshot::Text("value".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(8), "value");
         let work = backend.take_work().unwrap();
         assert!(backend.pending_ack.is_none());
         assert!(backend.emitting_ack.is_some());
@@ -1562,18 +1815,12 @@ mod tests {
         );
         let mut backend = text_backend(events);
         backend.ready = true;
-        backend.publish_local(
-            LocalClipboardRevision(2),
-            ClipboardSnapshot::Text("value".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(2), "value");
         let work = backend.take_work().unwrap();
         backend.work_succeeded(&work);
         backend.on_format_list_response(true);
         assert!(backend.tx_disabled);
-        backend.publish_local(
-            LocalClipboardRevision(3),
-            ClipboardSnapshot::Text("later".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(3), "later");
         assert!(backend.take_work().is_none());
     }
 
@@ -1582,10 +1829,7 @@ mod tests {
         let events = Arc::new(ClipboardEventMailbox::default());
         let mut backend = text_backend(events.clone());
         backend.ready = true;
-        backend.publish_local(
-            LocalClipboardRevision(9),
-            ClipboardSnapshot::Text("value".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(9), "value");
         let work = backend.take_work().unwrap();
         assert!(matches!(work, ClipboardWork::InitiateCopy { .. }));
         backend.work_succeeded(&work);
@@ -1606,10 +1850,7 @@ mod tests {
                 result: ClipboardPublishResult::Rejected
             }]
         ));
-        backend.publish_local(
-            LocalClipboardRevision(10),
-            ClipboardSnapshot::Text("new".into()),
-        );
+        publish_text(&mut backend, LocalClipboardRevision(10), "new");
         assert!(backend.take_work().is_none());
     }
 
@@ -1701,11 +1942,11 @@ mod tests {
         });
         assert!(matches!(
             backend.take_work(),
-            Some(ClipboardWork::SubmitFormatData(_))
+            Some(ClipboardWork::SubmitFormatData { .. })
         ));
         assert!(matches!(
             backend.take_work(),
-            Some(ClipboardWork::SubmitFormatData(_))
+            Some(ClipboardWork::SubmitFormatData { .. })
         ));
         assert!(backend.take_work().is_none());
     }
@@ -1730,13 +1971,13 @@ mod tests {
         for _ in 0..MAX_PENDING_FORMAT_REQUESTS {
             assert!(matches!(
                 backend.take_work(),
-                Some(ClipboardWork::SubmitFormatData(_))
+                Some(ClipboardWork::SubmitFormatData { .. })
             ));
         }
         assert!(backend.pending_format_failure);
         assert!(matches!(
             backend.take_work(),
-            Some(ClipboardWork::SubmitFormatData(_))
+            Some(ClipboardWork::SubmitFormatData { .. })
         ));
         assert!(!backend.pending_format_failure);
     }
@@ -1944,6 +2185,7 @@ mod tests {
                 events,
                 Some(Arc::clone(&root)),
                 cm_core::SessionEndpointId(92),
+                StreamStagingBudget::with_limit(8 * MAX_TEXT_BYTES),
             );
             backend.active = true;
             backend.preparing_remote_revision = Some(revision);
@@ -1983,8 +2225,12 @@ mod tests {
             let current = make(RemoteClipboardRevision(2)).await.unwrap();
             current.lock().unwrap().phase = RemoteFilePhase::Storing { last: true };
             let events = Arc::new(ClipboardEventMailbox::new(Some(Arc::clone(&root))));
-            let mut backend =
-                ClipboardBackend::new(events, Some(root), cm_core::SessionEndpointId(93));
+            let mut backend = ClipboardBackend::new(
+                events,
+                Some(root),
+                cm_core::SessionEndpointId(93),
+                StreamStagingBudget::with_limit(8 * MAX_TEXT_BYTES),
+            );
             backend.remote_download = Some(Arc::clone(&current));
             backend.remote_store_completed(&old, true, 1);
             assert!(

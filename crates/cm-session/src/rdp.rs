@@ -123,6 +123,62 @@ use cm_core::RdpClipboardCommand;
 mod cursor;
 use cursor::CursorMailbox;
 
+const MAX_CLIPBOARD_STAGING_BYTES: usize = std::mem::size_of::<String>() + 1024 * 1024;
+const MAX_CLIPBOARD_RESPONSE_PDU_BYTES: usize = 2 * 1024 * 1024 + 10;
+const MAX_CLIPBOARD_RESPONSE_SCRATCH_BYTES: usize = MAX_CLIPBOARD_RESPONSE_PDU_BYTES + 8;
+const MAX_CLIPBOARD_RESPONSE_FRAME_BYTES: usize =
+    MAX_CLIPBOARD_RESPONSE_PDU_BYTES + 23 * MAX_CLIPBOARD_RESPONSE_PDU_BYTES.div_ceil(1600);
+
+struct ClipboardEncodeBuffers {
+    pdu: Vec<u8>,
+    framed: Vec<u8>,
+    _credit: Option<StagingCredit>,
+}
+
+impl ClipboardEncodeBuffers {
+    fn new() -> Self {
+        Self {
+            pdu: Vec::new(),
+            framed: Vec::new(),
+            _credit: None,
+        }
+    }
+
+    fn ensure(&mut self, budget: &StreamStagingBudget) -> Result<(), String> {
+        if self._credit.is_some() {
+            return Ok(());
+        }
+        let requested = std::mem::size_of::<Vec<u8>>() * 2
+            + MAX_CLIPBOARD_RESPONSE_SCRATCH_BYTES
+            + MAX_CLIPBOARD_RESPONSE_FRAME_BYTES;
+        let mut reservation = budget
+            .try_reserve(requested)
+            .map_err(|_| "clipboard staging limit exceeded".to_owned())?;
+        let mut pdu = Vec::new();
+        let mut framed = Vec::new();
+        pdu.try_reserve_exact(MAX_CLIPBOARD_RESPONSE_SCRATCH_BYTES)
+            .map_err(|_| "clipboard scratch allocation failed".to_owned())?;
+        framed
+            .try_reserve_exact(MAX_CLIPBOARD_RESPONSE_FRAME_BYTES)
+            .map_err(|_| "clipboard output allocation failed".to_owned())?;
+        let actual = std::mem::size_of::<Vec<u8>>() * 2 + pdu.capacity() + framed.capacity();
+        reservation
+            .reconcile(actual)
+            .map_err(|_| "clipboard staging limit exceeded".to_owned())?;
+        self.pdu = pdu;
+        self.framed = framed;
+        self._credit = Some(reservation.commit());
+        Ok(())
+    }
+}
+
+impl Drop for ClipboardEncodeBuffers {
+    fn drop(&mut self) {
+        self.pdu.fill(0);
+        self.framed.fill(0);
+    }
+}
+
 mod clipboard;
 use clipboard::{ClipboardBackend, ClipboardEventMailbox, ClipboardWork};
 // the auth-input and cert-verifier *contract* types moved to
@@ -364,7 +420,7 @@ enum RdpCmd {
     Input(Vec<RdpInputEvent>),
     /// Graceful shutdown.
     Shutdown,
-    Clipboard(RdpClipboardCommand),
+    Clipboard(RdpClipboardCommand, Option<StagingCredit>),
     Admitted(AdmittedCommand),
 }
 
@@ -435,6 +491,10 @@ pub enum RdpPointerPolicy {
 impl RdpPointerPolicy {
     const fn server_pointer_enabled(self) -> bool {
         matches!(self, Self::Enabled)
+    }
+
+    const fn ironrdp_config(self) -> (bool, bool) {
+        (self.server_pointer_enabled(), false)
     }
 }
 
@@ -579,6 +639,7 @@ pub struct RdpSession {
     clipboard_events: Arc<ClipboardEventMailbox>,
     framebuffer_limits: RdpFramebufferLimits,
     display_control_readiness: Arc<DisplayControlReadiness>,
+    stream_staging: StreamStagingBudget,
 }
 
 /// Monotonic DisplayControl readiness for this one RDP session generation.
@@ -656,6 +717,7 @@ impl RdpSession {
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let clipboard_events = Arc::new(ClipboardEventMailbox::new(clipboard_root.clone()));
         let driver_clipboard_events = Arc::clone(&clipboard_events);
+        let session_stream_staging = stream_staging.clone();
 
         let driver_cfg = cfg.clone();
         let driver_target = target;
@@ -719,6 +781,7 @@ impl RdpSession {
             clipboard_events,
             framebuffer_limits,
             display_control_readiness,
+            stream_staging: session_stream_staging,
         })
     }
 }
@@ -765,11 +828,33 @@ impl Session for RdpSession {
     }
 
     fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+        let retention = match &command {
+            cm_core::SessionCommand::Input(SessionInput::RdpClipboard(
+                RdpClipboardCommand::PublishLocal {
+                    snapshot: cm_core::ClipboardSnapshot::Text(text),
+                    ..
+                },
+            )) => {
+                let Some(bytes) = std::mem::size_of::<String>().checked_add(text.capacity()) else {
+                    return cm_core::AdmissionResult::ResourceLimit {
+                        limit_bytes: MAX_CLIPBOARD_STAGING_BYTES,
+                    };
+                };
+                let Ok(reservation) = self.stream_staging.try_reserve(bytes) else {
+                    return cm_core::AdmissionResult::ResourceLimit {
+                        limit_bytes: MAX_CLIPBOARD_STAGING_BYTES,
+                    };
+                };
+                Some(reservation.commit())
+            }
+            _ => None,
+        };
         try_admit_rdp_command(
             &self.admission,
             command,
             self.framebuffer_limits,
             self.display_control_readiness.is_ready(),
+            retention,
         )
     }
 
@@ -831,6 +916,7 @@ fn try_admit_rdp_command(
     command: cm_core::SessionCommand,
     limits: RdpFramebufferLimits,
     display_control_ready: bool,
+    retention: Option<StagingCredit>,
 ) -> cm_core::AdmissionResult {
     if let cm_core::SessionCommand::ResizePixels { width, height } = &command
         && validate_resize_dimensions(*width, *height, limits).is_err()
@@ -845,7 +931,7 @@ fn try_admit_rdp_command(
             session: cm_core::SessionKind::Rdp,
         };
     }
-    admission.try_admit(command, cm_core::SessionKind::Rdp)
+    admission.try_admit_with_retention(command, cm_core::SessionKind::Rdp, retention)
 }
 
 fn validate_framebuffer_size(
@@ -1059,6 +1145,7 @@ async fn drive_inner(
     // 2. Build connector config (TLS security, CredSSP/NLA enabled —).
     // Password exposed only here, at the IronRDP boundary, then moved.
     let password = String::from_utf8_lossy(auth.password.expose()).into_owned();
+    let (enable_server_pointer, pointer_software_rendering) = ctx.pointer_policy.ironrdp_config();
     let connector_config = Config {
         desktop_size: DesktopSize {
             width: cfg.width,
@@ -1097,8 +1184,8 @@ async fn drive_inner(
         license_cache: None,
         timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo::default(),
         compression_type: None,
-        enable_server_pointer: ctx.pointer_policy.server_pointer_enabled(),
-        pointer_software_rendering: false,
+        enable_server_pointer,
+        pointer_software_rendering,
         multitransport_flags: None,
     };
 
@@ -1114,6 +1201,7 @@ async fn drive_inner(
         ctx.clipboard_events,
         ctx.clipboard_root,
         ctx.endpoint_id,
+        ctx.stream_staging.clone(),
     )));
     // DRDYNVC carrying the DisplayControl DVC - without this,
     // `ActiveStage::encode_resize` always returns `None` (the DVC is simply
@@ -1594,6 +1682,7 @@ where
     let mut image_has_content = false;
     // B9: fire-once guard so `ttff_ms` is logged exactly once.
     let mut first_frame_logged = false;
+    let mut clipboard_buffers = ClipboardEncodeBuffers::new();
     // Start with the server-confirmed desktop size, so the UI's first settled
     // geometry callback does not send a no-op DisplayControl request.
     let mut last_resize_target = (u32::from(image.width()), u32::from(image.height()));
@@ -1612,7 +1701,14 @@ where
                 {
                     backend.tick();
                 }
-                drive_clipboard_work(framed, active_stage, &mut clipboard_file_task).await?;
+                drive_clipboard_work(
+                    framed,
+                    active_stage,
+                    &mut clipboard_file_task,
+                    &mut clipboard_buffers,
+                    stream_staging,
+                )
+                .await?;
             }
             _ = clipboard_timeout_tick.tick() => {
                 let messages = active_stage
@@ -1683,9 +1779,10 @@ where
                 match cmd {
                     RdpCmd::Admitted(mut admitted) => {
                         let sequence = admitted.sequence;
+                        let retention = admitted.retention.take();
                         let operation = match admitted.command.take().expect("command is present") {
                             cm_core::SessionCommand::Input(SessionInput::Rdp(events)) => Some(RdpCmd::Input(events)),
-                            cm_core::SessionCommand::Input(SessionInput::RdpClipboard(command)) => Some(RdpCmd::Clipboard(command)),
+                            cm_core::SessionCommand::Input(SessionInput::RdpClipboard(command)) => Some(RdpCmd::Clipboard(command, retention)),
                             cm_core::SessionCommand::ResizePixels { width, height } => {
                                 handle_admitted_resize(
                                     width,
@@ -1875,6 +1972,8 @@ async fn drive_clipboard_work<S>(
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     file_task: &mut Option<ClipboardFileTask>,
+    buffers: &mut ClipboardEncodeBuffers,
+    budget: &StreamStagingBudget,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
@@ -1887,7 +1986,8 @@ where
         let mut task = file_task.take().expect("checked above");
         match task.handle.take().expect("live task").await {
             Ok(completion) => {
-                finish_clipboard_file_work(framed, active_stage, completion).await?;
+                finish_clipboard_file_work(framed, active_stage, completion, buffers, budget)
+                    .await?;
             }
             Err(error) => {
                 fail_clipboard_file_task(active_stage, &task.context);
@@ -1932,7 +2032,7 @@ where
             });
             break;
         }
-        send_clipboard_protocol_work(framed, active_stage, work, None).await?;
+        send_clipboard_protocol_work(framed, active_stage, work, None, buffers, budget).await?;
     }
     Ok(())
 }
@@ -2029,6 +2129,8 @@ async fn finish_clipboard_file_work<S>(
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     completion: ClipboardFileCompletion,
+    buffers: &mut ClipboardEncodeBuffers,
+    budget: &StreamStagingBudget,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
@@ -2053,6 +2155,8 @@ where
                 active_stage,
                 ClipboardWork::InitiateFileCopy { kind, catalog },
                 None,
+                buffers,
+                budget,
             )
             .await?;
         }
@@ -2063,8 +2167,15 @@ where
             }
         }
         ClipboardFileCompletionData::FileResponse(response) => {
-            send_clipboard_protocol_work(framed, active_stage, completion.work, Some(response))
-                .await?;
+            send_clipboard_protocol_work(
+                framed,
+                active_stage,
+                completion.work,
+                Some(response),
+                buffers,
+                budget,
+            )
+            .await?;
         }
         ClipboardFileCompletionData::RemoteDownload(Ok(download)) => {
             if let Some(backend) = clipboard_backend_mut(active_stage) {
@@ -2094,24 +2205,30 @@ async fn send_clipboard_protocol_work<S>(
     active_stage: &mut ActiveStage,
     work: ClipboardWork,
     file_response: Option<ironrdp_cliprdr::pdu::FileContentsResponse<'static>>,
+    buffers: &mut ClipboardEncodeBuffers,
+    budget: &StreamStagingBudget,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
 {
     use ironrdp_tokio::FramedWrite as _;
+    let mut work = work;
+    buffers.ensure(budget)?;
     let messages: Result<CliprdrSvcMessages<ironrdp_cliprdr::Client>, _> = {
         let client = active_stage
             .get_svc_processor_mut::<CliprdrClient>()
             .ok_or_else(|| "CLIPRDR processor unavailable".to_owned())?;
-        match &work {
+        match &mut work {
             ClipboardWork::InitiateCopy { formats, .. } => client.initiate_copy(formats),
             ClipboardWork::InitiateFileCopy { catalog, .. } => {
                 client.initiate_file_copy(catalog.descriptors())
             }
             ClipboardWork::InitiatePaste(format) => client.initiate_paste(*format),
-            ClipboardWork::SubmitFormatData(response) => {
-                client.submit_format_data(response.clone())
-            }
+            ClipboardWork::SubmitFormatData { response, .. } => client.submit_format_data(
+                response
+                    .take()
+                    .unwrap_or_else(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error),
+            ),
             ClipboardWork::ServeFile { .. } => client.submit_file_contents(
                 file_response.ok_or_else(|| "clipboard file response unavailable".to_owned())?,
             ),
@@ -2127,13 +2244,21 @@ where
     };
     match messages {
         Ok(messages) => {
-            let data = active_stage
-                .process_svc_processor_messages(messages)
+            let written = active_stage
+                .process_svc_processor_messages_into(
+                    messages,
+                    &mut buffers.pdu,
+                    &mut buffers.framed,
+                )
                 .map_err(|error| error.to_string())?;
             framed
-                .write_all(&data)
+                .write_all(&buffers.framed[..written])
                 .await
                 .map_err(|error| error.to_string())?;
+            buffers.pdu.fill(0);
+            buffers.framed[..written].fill(0);
+            buffers.pdu.clear();
+            buffers.framed.clear();
             if let Some(backend) = clipboard_backend_mut(active_stage) {
                 backend.work_succeeded(&work);
             }
@@ -2192,7 +2317,7 @@ where
             }
             Ok(CmdOutcome::Continue)
         }
-        RdpCmd::Clipboard(command) => {
+        RdpCmd::Clipboard(command, retention) => {
             if let Some(backend) = active_stage
                 .get_svc_processor_mut::<CliprdrClient>()
                 .and_then(|client| client.downcast_backend_mut::<ClipboardBackend>())
@@ -2200,7 +2325,7 @@ where
                 match command {
                     RdpClipboardCommand::SetActive(active) => backend.set_active(active),
                     RdpClipboardCommand::PublishLocal { revision, snapshot } => {
-                        backend.publish_local(revision, snapshot);
+                        backend.publish_local(revision, snapshot, retention);
                     }
                 }
             }
@@ -2583,8 +2708,8 @@ mod tests {
     fn pointer_policy_controls_ironrdp_pointer_decoding() {
         // IronRDP's FastPathProcessor::process_pointer_update returns before
         // DecodedPointer decoding/caching when enable_server_pointer is false.
-        assert!(RdpPointerPolicy::Enabled.server_pointer_enabled());
-        assert!(!RdpPointerPolicy::Disabled.server_pointer_enabled());
+        assert_eq!(RdpPointerPolicy::Disabled.ironrdp_config(), (false, false));
+        assert_eq!(RdpPointerPolicy::Enabled.ironrdp_config(), (true, false));
     }
     use cm_core::latest::latest_channel;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2825,6 +2950,7 @@ mod tests {
                 },
                 browser,
                 true,
+                None,
             ),
             cm_core::AdmissionResult::ResourceLimit {
                 limit_bytes: max_framebuffer_bytes(browser),
@@ -2839,6 +2965,7 @@ mod tests {
                 },
                 browser,
                 true,
+                None,
             ),
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         );
@@ -2853,6 +2980,7 @@ mod tests {
                 },
                 native,
                 true,
+                None,
             ),
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         );
@@ -2865,6 +2993,7 @@ mod tests {
                 },
                 native,
                 true,
+                None,
             ),
             cm_core::AdmissionResult::ResourceLimit {
                 limit_bytes: max_framebuffer_bytes(native),
@@ -2885,6 +3014,7 @@ mod tests {
                 },
                 limits,
                 false,
+                None,
             ),
             cm_core::AdmissionResult::Unavailable {
                 command: cm_core::SessionCommandKind::ResizePixels,
@@ -2903,6 +3033,7 @@ mod tests {
                 cm_core::SessionCommand::Input(cm_core::SessionInput::Rdp(Vec::new())),
                 limits,
                 false,
+                None,
             ),
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         );

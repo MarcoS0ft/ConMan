@@ -8,6 +8,7 @@ pub use snapshot::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    fmt,
     marker::PhantomData,
     num::NonZeroU64,
     rc::Rc,
@@ -92,7 +93,6 @@ pub trait Application {
     fn try_recv(&self) -> Option<AppEvent>;
 }
 
-#[derive(Debug)]
 pub enum AppCommand {
     Bootstrap,
     ListWorkspace,
@@ -166,6 +166,26 @@ pub enum AppCommand {
         challenge_id: ChallengeId,
         response: ChallengeResponse,
     },
+}
+impl fmt::Debug for AppCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClipboardPasteText {
+                session_id,
+                session_generation,
+                ..
+            } => f
+                .debug_struct("ClipboardPasteText")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("text", &"[REDACTED]")
+                .finish(),
+            _ => f
+                .debug_tuple("AppCommand")
+                .field(&"payload omitted")
+                .finish(),
+        }
+    }
 }
 impl AppCommand {
     /// Measure this command's owned capacity using the mailbox's checked policy.
@@ -729,6 +749,27 @@ impl NotificationBudget {
         )
     }
 
+    /// Adopts remote clipboard text and its exact source allocation credit.
+    /// The immutable `Arc<String>` remains charged until every receipt owner drops.
+    pub fn prepare_staged_clipboard_text(
+        &self,
+        session_id: SessionId,
+        session_generation: u64,
+        revision: u64,
+        text: StagedArc<String>,
+    ) -> Result<NotificationDelivery, NotificationError> {
+        let (text, credit) = text.into_parts();
+        self.prepare_with_source_credit(
+            AppNotification::RemoteClipboardOfferedText {
+                session_id,
+                session_generation,
+                revision,
+                text,
+            },
+            Some(credit),
+        )
+    }
+
     fn prepare_with_source_credit(
         &self,
         notification: AppNotification,
@@ -1071,7 +1112,7 @@ impl ResultClass {
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AppNotification {
     SessionChanged {
         session_id: SessionId,
@@ -1115,13 +1156,55 @@ pub enum AppNotification {
         session_id: SessionId,
         session_generation: u64,
         revision: u64,
-        text: String,
+        text: Arc<String>,
     },
     /// The session's DisplayControl channel became ready for pixel resize.
     RdpResizeReady {
         session_id: SessionId,
         session_generation: u64,
     },
+}
+impl fmt::Debug for AppNotification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RemoteClipboardOfferedText {
+                session_id,
+                session_generation,
+                revision,
+                ..
+            } => f
+                .debug_struct("RemoteClipboardOfferedText")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("revision", revision)
+                .field("text", &"[REDACTED]")
+                .finish(),
+            Self::TerminalSurface {
+                session_id,
+                session_generation,
+                ..
+            } => f
+                .debug_struct("TerminalSurface")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("surface", &"[REDACTED]")
+                .finish(),
+            Self::RdpFrame {
+                session_id,
+                session_generation,
+                ..
+            } => f
+                .debug_struct("RdpFrame")
+                .field("session_id", session_id)
+                .field("session_generation", session_generation)
+                .field("frame", &"[REDACTED]")
+                .finish(),
+            _ => f
+                .debug_tuple("AppNotification")
+                .field(&"payload omitted")
+                .finish(),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChallengeDto {
@@ -2135,7 +2218,7 @@ fn command_capacity(value: &AppCommand) -> Result<usize, SubmitError> {
             add_string(&mut n, query)?;
         }
         AppCommand::ClipboardPasteText { text, .. } => {
-            if text.len() > 1024 * 1024 {
+            if text.len() > 1024 * 1024 || text.contains('\0') {
                 return Err(SubmitError::ResourceLimit);
             }
             add_string(&mut n, text)?;
@@ -2330,10 +2413,14 @@ fn notification_cost(
     };
     match event {
         AppNotification::RemoteClipboardOfferedText { text, .. } => {
-            if text.len() > 1024 * 1024 {
+            if text.len() > 1024 * 1024 || text.contains('\0') {
                 return Err(SubmitError::ResourceLimit);
             }
-            add(text.capacity())?;
+            let allocation_bytes = size_of::<String>()
+                .checked_add(2 * size_of::<usize>())
+                .and_then(|n| n.checked_add(text.capacity()))
+                .ok_or(SubmitError::ResourceLimit)?;
+            arc = Some((Arc::as_ptr(text) as usize, allocation_bytes));
         }
         AppNotification::ChallengeIssued { challenge } => match &challenge.kind {
             ChallengeKind::SshHost {
@@ -2723,17 +2810,84 @@ mod tests {
             session_id: SessionId(31),
             session_generation: 7,
             revision,
-            text: String::with_capacity(128),
+            text: Arc::new(String::with_capacity(128)),
         };
         let (owned, allocation) = notification_cost(&notification(1)).unwrap();
-        assert!(allocation.is_none());
+        let allocation = allocation
+            .expect("clipboard text has a shared Arc allocation")
+            .1;
         let first = budget.prepare(notification(1)).unwrap();
         let second = budget.prepare(notification(2)).unwrap();
-        assert_eq!(path.used_bytes(), 2 * owned);
+        assert_eq!(path.used_bytes(), 2 * owned + 2 * allocation);
         drop(first);
-        assert_eq!(path.used_bytes(), owned);
+        assert_eq!(path.used_bytes(), owned + allocation);
         drop(second);
         assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_clipboard_text_is_adopted_without_copy_and_its_credit_follows_receipt() {
+        let value = String::from("remote clipboard 😀");
+        let text_ptr = value.as_ptr();
+        let backing = size_of::<String>() + 2 * size_of::<usize>() + value.capacity();
+        let inline = size_of::<AppNotification>();
+        let path = StreamStagingBudget::with_limit(backing + inline);
+        let budget = NotificationBudget::with_stream_staging_budget(path.clone());
+        let staged = StagedArc::new(value, path.try_reserve(backing).unwrap().commit());
+
+        let delivery = budget
+            .prepare_staged_clipboard_text(SessionId(44), 9, 2, staged)
+            .unwrap();
+        let AppNotification::RemoteClipboardOfferedText { text, .. } = delivery.notification()
+        else {
+            panic!("clipboard receipt carries clipboard text");
+        };
+        assert_eq!(text.as_ptr(), text_ptr);
+        assert_eq!(path.used_bytes(), backing + inline);
+        drop(delivery);
+        assert_eq!(path.used_bytes(), 0);
+    }
+
+    #[test]
+    fn clipboard_payloads_reject_nul_and_debug_redacts_all_text_carriers() {
+        let command = AppCommand::ClipboardPasteText {
+            session_id: SessionId(4),
+            session_generation: 2,
+            text: "private clipboard text".to_owned(),
+        };
+        assert!(!format!("{command:?}").contains("private clipboard text"));
+        assert_eq!(
+            AppCommand::ClipboardPasteText {
+                session_id: SessionId(4),
+                session_generation: 2,
+                text: "bad\0text".to_owned(),
+            }
+            .capacity_bytes(),
+            Err(SubmitError::ResourceLimit)
+        );
+        let notification = AppNotification::RemoteClipboardOfferedText {
+            session_id: SessionId(4),
+            session_generation: 2,
+            revision: 1,
+            text: Arc::new("private remote clipboard".to_owned()),
+        };
+        assert!(!format!("{notification:?}").contains("private remote clipboard"));
+        let session_input = SessionInput::Paste(b"private paste bytes".to_vec());
+        assert!(!format!("{session_input:?}").contains("private paste bytes"));
+        let rdp_input = SessionInput::RdpClipboard(crate::RdpClipboardCommand::PublishLocal {
+            revision: crate::LocalClipboardRevision(1),
+            snapshot: crate::ClipboardSnapshot::Text("private RDP clipboard".to_owned()),
+        });
+        assert!(!format!("{rdp_input:?}").contains("private RDP clipboard"));
+        assert!(matches!(
+            NotificationBudget::new().prepare(AppNotification::RemoteClipboardOfferedText {
+                session_id: SessionId(4),
+                session_generation: 2,
+                revision: 1,
+                text: Arc::new("bad\0text".to_owned()),
+            }),
+            Err(NotificationError::ResourceLimit)
+        ));
     }
 
     #[test]

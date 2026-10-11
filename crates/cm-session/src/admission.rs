@@ -2,6 +2,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
 
+use cm_core::StagingCredit;
 use cm_core::session::{AdmissionResult, SessionCommand, SessionCommandKind, SessionKind};
 
 pub(crate) const MAX_ITEMS: usize = 256;
@@ -20,6 +21,7 @@ struct Entry {
     sequence: u64,
     command: SessionCommand,
     bytes: usize,
+    retention: Option<StagingCredit>,
 }
 #[derive(Debug)]
 struct State {
@@ -50,6 +52,8 @@ pub(crate) struct AdmissionProducer(Arc<Shared>);
 pub(crate) struct AdmittedCommand {
     pub sequence: u64,
     pub command: Option<SessionCommand>,
+    /// Optional staging charge transferred with the command to its retained owner.
+    pub retention: Option<StagingCredit>,
     shared: Weak<Shared>,
     bytes: usize,
 }
@@ -89,6 +93,15 @@ impl AdmissionProducer {
         self.0.fixed_bytes
     }
     pub(crate) fn try_admit(&self, command: SessionCommand, kind: SessionKind) -> AdmissionResult {
+        self.try_admit_with_retention(command, kind, None)
+    }
+
+    pub(crate) fn try_admit_with_retention(
+        &self,
+        command: SessionCommand,
+        kind: SessionKind,
+        retention: Option<StagingCredit>,
+    ) -> AdmissionResult {
         debug_assert!(
             self.0.fixed_bytes <= MAX_FIXED_BYTES,
             "fixed envelope ledger exceeds its configured ceiling"
@@ -142,6 +155,7 @@ impl AdmissionProducer {
                 sequence,
                 command,
                 bytes,
+                retention,
             });
             self.0.ready.notify_one();
             return AdmissionResult::Accepted { sequence };
@@ -157,6 +171,7 @@ impl AdmissionProducer {
                 sequence,
                 command,
                 bytes,
+                retention,
             });
             self.0.ready.notify_one();
             return AdmissionResult::Accepted { sequence };
@@ -219,6 +234,7 @@ impl AdmissionConsumer {
         Some(AdmittedCommand {
             sequence: entry.sequence,
             command: Some(entry.command),
+            retention: entry.retention,
             shared: Arc::downgrade(&self.0),
             bytes: entry.bytes,
         })
@@ -236,6 +252,7 @@ impl AdmissionConsumer {
                     return Some(AdmittedCommand {
                         sequence: entry.sequence,
                         command: Some(entry.command),
+                        retention: entry.retention,
                         shared: Arc::downgrade(&self.0),
                         bytes: entry.bytes,
                     });
@@ -248,6 +265,7 @@ impl AdmissionConsumer {
                     return Some(AdmittedCommand {
                         sequence: entry.sequence,
                         command: Some(entry.command),
+                        retention: entry.retention,
                         shared: Arc::downgrade(&self.0),
                         bytes: entry.bytes,
                     });
@@ -501,6 +519,40 @@ mod tests {
             AdmissionResult::Closed
         );
         assert!(rx.recv().is_none());
+    }
+
+    #[test]
+    fn retention_credit_moves_to_the_admitted_owner_and_releases_on_drop() {
+        let (tx, rx) = channel();
+        let budget = cm_core::StreamStagingBudget::with_limit(128);
+        let credit = budget.try_reserve(96).unwrap().commit();
+        assert_eq!(
+            tx.try_admit_with_retention(resize(), SessionKind::Terminal, Some(credit)),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        let mut admitted = rx.recv().unwrap();
+        assert_eq!(budget.used_bytes(), 96);
+        let retained = admitted
+            .retention
+            .take()
+            .expect("retention moves with command");
+        drop(admitted);
+        assert_eq!(budget.used_bytes(), 96);
+        drop(retained);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn rejected_admission_releases_untransferred_retention() {
+        let (tx, _rx) = channel();
+        tx.close();
+        let budget = cm_core::StreamStagingBudget::with_limit(128);
+        let credit = budget.try_reserve(96).unwrap().commit();
+        assert_eq!(
+            tx.try_admit_with_retention(resize(), SessionKind::Terminal, Some(credit)),
+            AdmissionResult::Closed
+        );
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]

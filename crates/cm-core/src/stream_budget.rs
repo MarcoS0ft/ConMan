@@ -196,11 +196,27 @@ impl StagingCredit {
 /// must keep the returned credit alive for every alias of the returned `Arc`.
 /// Callers must not put independently shared allocations inside `T` or attach
 /// one credit to multiple allocations.
-#[derive(Debug)]
 pub struct StagedArc<T> {
     value: Arc<T>,
     credit: StagingCredit,
 }
+
+impl<T> std::fmt::Debug for StagedArc<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedArc")
+            .field("value", &"[REDACTED]")
+            .field("credit_bytes", &self.credit.bytes())
+            .finish()
+    }
+}
+
+impl<T: PartialEq> PartialEq for StagedArc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<T: Eq> Eq for StagedArc<T> {}
 
 impl<T> StagedArc<T> {
     pub fn new(value: T, credit: StagingCredit) -> Self {
