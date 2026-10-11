@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, createRuntimeDiagnostics, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
+import { actionsFrom, createClipboardFailureProgress, createRuntimeDiagnostics, DEVTOOLS_STARTUP_TIMEOUT_MS, fetchDevToolsVersion, MAX_DEVTOOLS_METADATA_BYTES, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode, safeClipboardFailureCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
 import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
@@ -131,6 +131,49 @@ test('runtime diagnostics retain only bounded counters and allowlisted classes',
   assert.equal(diagnostics.exceptionThrown, 4096);
   assert.equal(diagnostics.classes.other, 4096);
   assert.equal(JSON.stringify(diagnostics).includes(secret), false);
+});
+
+test('clipboard startup timeout is bounded and failure evidence never stores raw error text', () => {
+  assert.equal(DEVTOOLS_STARTUP_TIMEOUT_MS, 45_000);
+  const secret = 'secret-path-or-runtime-details';
+  assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools')), 'chromium_devtools_timeout');
+  assert.equal(safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)), 'driver_failure');
+  assert.equal(JSON.stringify({ failure: safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)) }).includes(secret), false);
+});
+
+test('clipboard failure progress identifies the fixed phase and one-based action index', () => {
+  const progress = createClipboardFailureProgress();
+  progress.setPhase('devtools_startup');
+  assert.deepEqual(progress.snapshot(), { phase: 'devtools_startup', actionIndex: null });
+  progress.beginAction(14);
+  assert.deepEqual(progress.snapshot(), { phase: 'clipboard_action', actionIndex: 15 });
+  progress.setPhase('qualification');
+  assert.deepEqual(progress.snapshot(), { phase: 'qualification', actionIndex: null });
+});
+
+test('DevTools metadata fetch is canceled at its deadline and never requests after deadline', async () => {
+  let requestedSignal;
+  const pendingFetch = (_url, options) => {
+    requestedSignal = options.signal;
+    return new Promise(() => {});
+  };
+  const started = Date.now();
+  assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', started + 40, pendingFetch), null);
+  assert.equal(requestedSignal.aborted, true);
+  assert.ok(Date.now() - started < 1000);
+
+  let called = false;
+  assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() - 1, () => { called = true; }), null);
+  assert.equal(called, false);
+});
+
+test('DevTools metadata body is bounded and accepted only as compact valid JSON', async () => {
+  const valid = new Response(JSON.stringify({ Browser: 'Chromium/1', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/x' }));
+  assert.equal((await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => valid)).Browser, 'Chromium/1');
+  const oversized = new Response('x'.repeat(MAX_DEVTOOLS_METADATA_BYTES + 1));
+  assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => oversized), null);
+  const malformed = new Response('not-json');
+  assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => malformed), null);
 });
 
 test('WebSocket close diagnostics retain numeric codes and discard close reason text', () => {

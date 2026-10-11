@@ -587,6 +587,9 @@ qualify; earlier offers remain protocol-checked, and their later-arriving DATA
 cannot satisfy the marker proof.
 Failure evidence includes bounded error counts, fixed error categories, and
 WebSocket close codes; it never stores raw exception text or close reasons.
+Clipboard startup gives isolated Chromium up to 45 seconds to expose DevTools,
+including bounded metadata reads. Failures retain a fixed phase and action
+index, with a bounded PNG only when the gateway password field is empty.
 
 Example invocation (the test markers are non-secret ASCII fixture values):
 

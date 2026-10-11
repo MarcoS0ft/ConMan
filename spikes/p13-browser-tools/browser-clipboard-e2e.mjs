@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Cdp, click, evaluate, keyboardFocusAllowed, readGatewayPassword, spkiPin, trustedAsciiKeyEvents, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
 import { createClipboardObserver } from './browser-clipboard-observer.mjs';
 import { createRdpObserver } from './browser-rdp-observer.mjs';
+import { captureFailureScreenshot } from './browser-stream-fairness-e2e.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MAX_ACTIONS = 48;
@@ -29,6 +30,8 @@ const MAX_DIAGNOSTIC_ARGS = 16;
 const MAX_CLOSE_CODES = 8;
 const MAX_CLIPBOARD_BYTES = 1024 * 1024;
 const MAX_ROUNDTRIP_LABEL = 'ascii_a_1mib';
+export const DEVTOOLS_STARTUP_TIMEOUT_MS = 45_000;
+export const MAX_DEVTOOLS_METADATA_BYTES = 16 * 1024;
 const AUTH_ACTIONS = [
   { type: 'click', purpose: 'password-field' }, { type: 'gateway-password' }, { type: 'click', purpose: 'login' },
   { type: 'wait-for', condition: 'gateway-ready' }, { type: 'wait-for', condition: 'profile-verified' },
@@ -51,6 +54,77 @@ const MAX_ROUNDTRIP_ACTIONS = [
 
 export function createRuntimeDiagnostics() {
   return { exceptionThrown: 0, consoleErrors: 0, classes: { borrow_conflict: 0, wasm_trap: 0, other: 0 }, websocketCloseCodes: [] };
+}
+
+export function safeClipboardFailureCode(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  if (message === 'Timed out waiting for isolated Chromium DevTools') return 'chromium_devtools_timeout';
+  if (message === 'Chromium exited before opening its isolated DevTools endpoint') return 'chromium_exited_before_devtools';
+  return 'driver_failure';
+}
+
+export function createClipboardFailureProgress() {
+  let phase = 'preflight';
+  let actionIndex = null;
+  return {
+    setPhase(next) { phase = next; actionIndex = null; },
+    beginAction(index) { phase = 'clipboard_action'; actionIndex = index + 1; },
+    snapshot() { return { phase, actionIndex }; },
+  };
+}
+
+function awaitAbortable(promise, signal) {
+  if (signal.aborted) return Promise.reject(new Error('devtools_metadata_timeout'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { signal.removeEventListener('abort', onAbort); reject(new Error('devtools_metadata_timeout')); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+
+export async function fetchDevToolsVersion(url, deadline, fetchImpl = fetch) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(250, remaining)));
+  let reader;
+  try {
+    if (Date.now() >= deadline) return null;
+    const response = await awaitAbortable(fetchImpl(url, { signal: controller.signal }), controller.signal);
+    if (!response?.ok) return null;
+    const contentLength = response.headers?.get?.('content-length');
+    if (contentLength !== null && contentLength !== undefined
+        && (!/^\d+$/.test(contentLength) || Number(contentLength) > MAX_DEVTOOLS_METADATA_BYTES)) return null;
+    if (!response.body?.getReader) return null;
+    reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    while (true) {
+      const part = await awaitAbortable(reader.read(), controller.signal);
+      if (part.done) break;
+      size += part.value?.byteLength ?? 0;
+      if (size > MAX_DEVTOOLS_METADATA_BYTES) return null;
+      chunks.push(Buffer.from(part.value));
+    }
+    if (Date.now() >= deadline) return null;
+    let version;
+    try { version = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); } catch { return null; }
+    if (!version || typeof version !== 'object' || Array.isArray(version)
+        || typeof version.Browser !== 'string' || version.Browser.length < 1 || version.Browser.length > 256
+        || typeof version.webSocketDebuggerUrl !== 'string' || version.webSocketDebuggerUrl.length > 2048) return null;
+    return version;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    if (reader) {
+      try { void reader.cancel().catch(() => {}); } catch {}
+      try { reader.releaseLock(); } catch {}
+    }
+  }
 }
 
 function classifyRuntimeText(value) {
@@ -210,7 +284,7 @@ export async function typeTrustedAscii(cdp, text, { waitForInputDrain, sleep = d
   }
 }
 
-async function runActions(cdp, actions, observer, rdpObserver, secrets, config, evidence) {
+async function runActions(cdp, actions, observer, rdpObserver, secrets, config, evidence, progress) {
   const sessionKey = () => observer.sessionKeyForConnection(config.connectionId);
   const sessionEvidence = () => { const key = sessionKey(); return key ? observer.sessionEvidence(key) : null; };
   const waitForInputDrain = () => waitFor(() => sessionEvidence()?.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
@@ -249,7 +323,9 @@ async function runActions(cdp, actions, observer, rdpObserver, secrets, config, 
     if (!evidence.focus) evidence.focus = [];
     if (evidence.focus.length < 24) evidence.focus.push({ key, documentFocused: focus.documentFocused, visibility: focus.visibility, canvasFocused: focus.canvasFocused });
   };
-  for (const action of actions) {
+  for (let index = 0; index < actions.length; index++) {
+    const action = actions[index];
+    progress.beginAction(index);
     if (action.type === 'click') {
       if (action.purpose === 'profile') {
         const profile = rdpObserver.profileEvidence(config.connectionId);
@@ -341,6 +417,7 @@ async function main() {
   });
   const rdpObserver = createRdpObserver({ profiles: [{ connectionId: config.connectionId, credentialId: config.credentialId, expectedHost: config.expectedHost, expectedPort: config.expectedPort }] });
   const runtimeDiagnostics = createRuntimeDiagnostics();
+  const progress = createClipboardFailureProgress();
   const evidence = { result: 'RUNNING', scenario: config.scenario, connectionId: config.connectionId, credentialId: config.credentialId, expectedEndpoint: { host: config.expectedHost, port: config.expectedPort }, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, runtimeDiagnostics, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
   browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname.replace(/^\[|\]$/g, ''))}`);
@@ -348,21 +425,25 @@ async function main() {
   let secrets = { gateway: '' };
   try {
     secrets = await readGatewayPassword();
+    progress.setPhase('devtools_startup');
     browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
-    let port = null;
-    const deadline = Date.now() + 15_000;
+    let port = null, version = null;
+    const deadline = Date.now() + DEVTOOLS_STARTUP_TIMEOUT_MS;
     while (Date.now() < deadline) {
       try {
         const line = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/, 1)[0];
-        if (/^\d{1,5}$/.test(line) && Number(line) > 0 && Number(line) <= 65535) { port = Number(line); break; }
+        if (/^\d{1,5}$/.test(line) && Number(line) > 0 && Number(line) <= 65535) {
+          const candidate = Number(line);
+          const metadata = await fetchDevToolsVersion(`http://127.0.0.1:${candidate}/json/version`, deadline);
+          if (metadata) { port = candidate; version = metadata; break; }
+        }
       } catch {}
       if (browser.exitCode !== null) throw new Error('Chromium exited before opening its isolated DevTools endpoint');
-      await delay(100);
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await delay(Math.min(100, remaining));
     }
     if (port === null) throw new Error('Timed out waiting for isolated Chromium DevTools');
-    const versionUrl = `http://127.0.0.1:${port}/json/version`;
-    await waitFor(() => fetch(versionUrl).then((response) => response.ok).catch(() => false), 5000, 'isolated Chromium DevTools');
-    const version = await (await fetch(versionUrl)).json();
+    progress.setPhase('browser_attach');
     evidence.browserVersion = version.Browser;
     browserWs = new WebSocket(version.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { browserWs.addEventListener('open', resolve, { once: true }); browserWs.addEventListener('error', reject, { once: true }); });
@@ -405,13 +486,15 @@ async function main() {
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    progress.setPhase('page_load');
     await cdp.send('Page.navigate', { url: config.base.href });
     await waitFor(() => evaluate(cdp, `(()=>{const root=document.documentElement,p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');return root.dataset.browserState==='login-required'&&!!p&&!!b&&!p.disabled&&!b.disabled&&p.offsetWidth>0&&b.offsetWidth>0})()`), 20_000, 'visible gateway login form');
     const viewport = await evaluate(cdp, '({innerWidth,innerHeight,devicePixelRatio,hasFocus:document.hasFocus(),visibility:document.visibilityState})');
     if (viewport.innerWidth !== 1280 || viewport.innerHeight !== 800 || viewport.devicePixelRatio !== 1) throw new Error('Chromium viewport must be 1280x800 at DPR 1');
     evidence.viewport = viewport;
     evidence.checks.loginFormVisible = true;
-    await runActions(cdp, actions, observer, rdpObserver, secrets, config, evidence);
+    await runActions(cdp, actions, observer, rdpObserver, secrets, config, evidence, progress);
+    progress.setPhase('qualification');
     observer.assertHealthy();
     if (rdpObserver.error) throw new Error('RDP workspace/session observer rejected qualification traffic');
     const sessionKey = observer.sessionKeyForConnection(config.connectionId);
@@ -437,7 +520,8 @@ async function main() {
     evidence.checks.queueAdmissionOnly = 'ClipboardAccepted indicates native actor admission; visible Notepad screenshot requires human review';
     evidence.result = 'PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED';
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
+    evidence.result = 'FAIL'; evidence.failure = safeClipboardFailureCode(error);
+    Object.assign(evidence, { failureProgress: progress.snapshot() });
     const sessionKey = observer.sessionKeyForConnection(config.connectionId);
     evidence.wire = (sessionKey && observer.sessionEvidence(sessionKey)) ?? observer.evidence.profiles[0] ?? observer.evidence;
     const profile = rdpObserver.profileEvidence(config.connectionId);
@@ -446,13 +530,11 @@ async function main() {
       try {
         const passwordPresent = await evaluate(cdp, `Array.from(document.querySelectorAll('input[type="password"]')).some((e)=>e.value.length>0)`);
         if (!passwordPresent) {
-          const shot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
-          const bytes = Buffer.from(shot.data, 'base64');
-          if (bytes.length > 16 * 1024 * 1024) throw new Error('failure screenshot exceeds 16 MiB');
-          await writeFile(path.join(config.outDir, 'failure.png'), bytes, { mode: 0o600, flag: 'wx' });
-          evidence.screenshots['failure.png'] = createHash('sha256').update(bytes).digest('hex');
-        }
-      } catch {}
+          const screenshot = await captureFailureScreenshot(cdp, config.outDir);
+          evidence.failureScreenshot = screenshot;
+          evidence.screenshots['failure.png'] = screenshot.sha256;
+        } else evidence.failureScreenshot = { status: 'suppressed_password_present' };
+      } catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     }
     process.exitCode = 1;
   } finally {
@@ -469,5 +551,5 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--help')) console.log(help());
-  else main().catch((error) => { console.error(String(error?.message ?? error)); process.exitCode = 1; });
+  else main().catch(() => { process.stderr.write('clipboard driver setup or qualification failed\n'); process.exitCode = 1; });
 }
