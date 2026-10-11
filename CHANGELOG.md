@@ -65,6 +65,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Prevent the browser canvas focus outline from covering the rightmost RDP
+  pixel column.
 - Disable Quick Connect's Local option when browser terminal capability is
   unavailable, including keyboard and accessibility actions.
 - Allow browser deletion of connections without inline secrets while preserving
