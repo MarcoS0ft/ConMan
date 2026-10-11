@@ -734,6 +734,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     )));
     ui.set_active_tab(0);
     ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
+    wire_quick_connect_opener(ui);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
 
@@ -1009,6 +1010,28 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_terminal_search(ui, shared);
 
     wire_challenge_callbacks(ui, shared);
+}
+
+fn wire_quick_connect_opener(ui: &AppWindow) {
+    ui.on_quick_connect({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_qc_secret(SharedString::default());
+            ui.set_qc_passphrase(SharedString::default());
+            ui.set_qc_host(SharedString::default());
+            ui.set_qc_port("22".into());
+            ui.set_qc_username(SharedString::default());
+            ui.set_qc_rdp_domain(SharedString::default());
+            ui.set_qc_rdp_resolution("1280x720".into());
+            ui.set_qc_auth_method(1);
+            ui.set_qc_local_program(SharedString::default());
+            ui.set_qc_local_args(SharedString::default());
+            ui.set_qc_local_cwd(SharedString::default());
+            ui.set_qc_kind(0);
+            ui.set_quick_connect_open(true);
+        }
+    });
 }
 
 fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
@@ -4245,6 +4268,44 @@ mod tests {
             session_failure_detail(cm_core::application::SessionFailureKind::ResourceLimit),
             "Terminal resource limit exceeded"
         );
+    }
+
+    #[test]
+    fn accepted_browser_bootstrap_opens_quick_connect_with_clean_form_state() {
+        use cm_core::application::{ApplicationControl, Capability};
+
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, _app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            let mut bootstrap = test_bootstrap_limits(4, 2);
+            bootstrap.capabilities = vec![Capability::QuickConnectPassword];
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.bootstrap = Some(bootstrap);
+        }
+        refresh_session_actions(&ui, &shared);
+        assert!(ui.get_qc_password_connect_available());
+
+        ui.set_qc_host("old.example".into());
+        ui.set_qc_port("3390".into());
+        ui.set_qc_username("old-user".into());
+        ui.set_qc_secret("stale-secret".into());
+        ui.set_qc_passphrase("stale-passphrase".into());
+        ui.set_qc_rdp_domain("OLD".into());
+        ui.set_qc_rdp_resolution("1600x900".into());
+        ui.set_qc_kind(1);
+
+        ui.invoke_quick_connect();
+
+        assert!(ui.get_quick_connect_open());
+        assert_eq!(ui.get_qc_kind(), 0);
+        assert!(ui.get_qc_host().is_empty());
+        assert_eq!(ui.get_qc_port().as_str(), "22");
+        assert!(ui.get_qc_username().is_empty());
+        assert!(ui.get_qc_secret().is_empty());
+        assert!(ui.get_qc_passphrase().is_empty());
+        assert!(ui.get_qc_rdp_domain().is_empty());
+        assert_eq!(ui.get_qc_rdp_resolution().as_str(), "1280x720");
     }
 
     #[derive(Default)]
