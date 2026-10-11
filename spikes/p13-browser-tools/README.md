@@ -678,14 +678,17 @@ It drops three exact RDP frame ACKs across the existing five-second deadlines,
 requires the exact session's `SessionFailed(timeout)` notification, then proves
 fresh SSH output and its transfer ACK before closing both exact sessions. The
 marker command splits its output across arguments so echoed input cannot satisfy
-the output check. Unrelated WIRE2 records preserve contiguous sequence numbers.
+the output check. A page capture listener correlates the designated accepted key
+and arms each exact frame before application handlers can send its ACK; the
+driver independently validates completed frames and retry timing. Unrelated
+WIRE2 records preserve contiguous sequence numbers.
 
 Run with `--base-url`, `--out-dir`, `--actions-file`, `--rdp-connection-id`,
 `--ssh-connection-id`, `--ssh-profile-name`, and `--marker`; HTTPS additionally
 requires an absolute `--tls-cert`. `--browser` selects Chromium. The owner password
 must arrive through stdin as one bounded newline-terminated line followed by EOF.
 Use a fresh private evidence directory outside the checkout and measured GUI
-coordinates. `DOWNARROW` is a trusted GUI key event used to focus the connection
+coordinates for the fixed 1280 × 800 viewport at scale 1. `DOWNARROW` is a trusted GUI key event used to focus the connection
 tree and select profile rows before Enter opens them. If the RDP profile may need
 certificate approval, optionally wait for `rdp-certificate-pending`, wait
 400–1000 ms for the prompt to settle, then accept with a trusted `click` before

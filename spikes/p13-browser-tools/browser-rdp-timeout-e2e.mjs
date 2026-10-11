@@ -20,6 +20,7 @@ const MAX_STDIN_BYTES = 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const U64_MAX = 18_446_744_073_709_551_615n;
 const MAX_BROWSER_DIAGNOSTIC_COUNT = 1_000_000;
+const RDP_KEY_SCANCODES = Object.freeze({ A: 0x1e, B: 0x30, C: 0x2e, D: 0x20, E: 0x12, F: 0x21, G: 0x22, H: 0x23, I: 0x17, J: 0x24, K: 0x25, L: 0x26, M: 0x32, N: 0x31, O: 0x18, P: 0x19, Q: 0x10, R: 0x13, S: 0x1f, T: 0x14, U: 0x16, V: 0x2f, W: 0x11, X: 0x2d, Y: 0x15, Z: 0x2c, '1': 0x02, '2': 0x03, '3': 0x04, '4': 0x05, '5': 0x06, '6': 0x07, '7': 0x08, '8': 0x09, '9': 0x0a, '0': 0x0b });
 const LOG_ERROR_LABELS = [
   'javascript', 'console_api', 'network_api', 'network_favicon', 'network_same_origin_other',
   'network_external', 'network_missing_url', 'storage', 'appcache', 'rendering', 'security',
@@ -118,12 +119,11 @@ export function splitMarkerCommand(marker) {
 }
 
 export function createInputAcceptanceGate({ sessionId, generation, key }) {
-  const keyScancodes = { A: 0x1e, B: 0x30, C: 0x2e, D: 0x20, E: 0x12, F: 0x21, G: 0x22, H: 0x23, I: 0x17, J: 0x24, K: 0x25, L: 0x26, M: 0x32, N: 0x31, O: 0x18, P: 0x19, Q: 0x10, R: 0x13, S: 0x1f, T: 0x14, U: 0x16, V: 0x2f, W: 0x11, X: 0x2d, Y: 0x15, Z: 0x2c, '1': 0x02, '2': 0x03, '3': 0x04, '4': 0x05, '5': 0x06, '6': 0x07, '7': 0x08, '8': 0x09, '9': 0x0a, '0': 0x0b };
   if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId) || !validGeneration(String(generation))
-      || typeof key !== 'string' || keyScancodes[key.toUpperCase()] === undefined) throw new Error('invalid exact RDP input identity');
+      || typeof key !== 'string' || RDP_KEY_SCANCODES[key.toUpperCase()] === undefined) throw new Error('invalid exact RDP input identity');
   const pending = new Set();
   const exactId = sessionId.toLowerCase(), exactGeneration = String(generation);
-  const expectedScancode = keyScancodes[key.toUpperCase()];
+  const expectedScancode = RDP_KEY_SCANCODES[key.toUpperCase()];
   let accepted = false, error = null;
   return {
     observeRequest(envelope) {
@@ -155,6 +155,20 @@ export function createInputAcceptanceGate({ sessionId, generation, key }) {
     get accepted() { return accepted; },
     get error() { return error; },
     get pendingCount() { return pending.size; },
+  };
+}
+
+export function createConnectedLifecycleGate() {
+  const connectedSessions = new Set();
+  return {
+    observe(sessionKey, status) {
+      if (typeof sessionKey !== 'string' || sessionKey.length < 1) throw new Error('exact session key is required');
+      if (status === 'connected') connectedSessions.add(sessionKey);
+    },
+    shouldFail(sessionKey, { status, closed = false, expectedFailure = false } = {}) {
+      return connectedSessions.has(sessionKey) && !closed && !expectedFailure && status !== 'connected';
+    },
+    hasObservedConnected(sessionKey) { return connectedSessions.has(sessionKey); },
   };
 }
 
@@ -264,16 +278,53 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
   if (maxDrops !== MAX_ACK_DROPS) throw new Error('ACK fault is frozen to exactly three retries');
   return `(()=>{
     const MAX=${MAX_ACK_DROPS};
-    const nativeSend=WebSocket.prototype.send;
+    const DEADLINE=${ACK_DEADLINE_MS};
+    const NativeWebSocket=globalThis.WebSocket;
+    const nativeSend=NativeWebSocket.prototype.send;
+    const nativeAdd=NativeWebSocket.prototype.addEventListener;
     const apiSocket=s=>s.url===((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/api/v1/ws');
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const state={socket:null,target:null,armed:null,targets:new Map(),used:new Set(),drops:[],error:null,nextOriginal:null,nextWire:null};
+    const positive=value=>/^[1-9]\\d{0,19}$/.test(String(value));
+    const envelopes=data=>{if(typeof data!=='string')return [];let value;try{value=JSON.parse(data)}catch{return []}return Array.isArray(value)?value:[value]};
+    const state={socket:null,target:null,armed:null,targets:new Map(),used:new Set(),drops:[],error:null,nextOriginal:null,nextWire:null,gatewayEpoch:null,leaseGeneration:null,expectedScancode:null,pendingInputs:new Set(),inputGateActive:false,inputAccepted:false};
     const view=d=>d instanceof ArrayBuffer?new Uint8Array(d):ArrayBuffer.isView(d)?new Uint8Array(d.buffer,d.byteOffset,d.byteLength):null;
     const fail=(socket,message)=>{state.error=message;try{socket.close(1002,'ACK timeout injector invalid')}catch{};return undefined};
-    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:state.armed?{...state.armed}:null,targets:state.targets.size});
+    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:state.armed?{...state.armed}:null,targets:state.targets.size,inputAccepted:state.inputAccepted,pendingInputs:state.pendingInputs.size});
+    const captureMessage=event=>{
+      if(state.error||typeof event.data!=='string')return;
+      for(const envelope of envelopes(event.data)){
+        if(envelope?.bootstrap){const b=envelope.bootstrap;if(!uuid.test(b.gateway_epoch??'')||!positive(b.lease_generation))return fail(state.socket,'authenticated bootstrap identity was invalid');state.gatewayEpoch=b.gateway_epoch.toLowerCase();state.leaseGeneration=String(b.lease_generation);continue}
+        if(envelope?.request_id&&state.pendingInputs.has(envelope.request_id)){
+          if(envelope.gateway_epoch!==state.gatewayEpoch||String(envelope.lease_generation)!==state.leaseGeneration||envelope.error||envelope.result?.type!=='session_input_accepted'||!positive(envelope.result.sequence))return fail(state.socket,'designated RDP input reply did not match accepted epoch, lease, and tuple');
+          state.pendingInputs.delete(envelope.request_id);state.pendingInputs.clear();state.inputAccepted=true;state.inputGateActive=false;continue;
+        }
+        const n=envelope?.notification;
+        if(n?.type!=='rdp_frame'||!state.inputAccepted||!state.target||n.session_id?.toLowerCase()!==state.target.sessionId||String(n.session_generation)!==state.target.generation)continue;
+        if(envelope.gateway_epoch?.toLowerCase()!==state.gatewayEpoch||String(envelope.lease_generation)!==state.leaseGeneration||!uuid.test(n.transfer_id??'')||!positive(n.frame_epoch)||!positive(n.frame_sequence)||(n.base_sequence!==null&&!positive(n.base_sequence)))return fail(state.socket,'selected RDP frame notification was malformed or unauthenticated');
+        const id=n.transfer_id.replaceAll('-','').toLowerCase();
+        if(state.used.has(id)||state.targets.size>=MAX||state.drops.length>=MAX)return fail(state.socket,'selected RDP frame transfer was duplicated or exceeded the exact retry bound');
+        if(state.armed)return fail(state.socket,'another selected RDP frame arrived before the prior ACK deadline');
+        const binding={id,transferId:n.transfer_id.toLowerCase(),sessionId:state.target.sessionId,generation:state.target.generation,frameEpoch:String(n.frame_epoch),frameSequence:String(n.frame_sequence),baseSequence:n.base_sequence===null?null:String(n.base_sequence),at:Date.now()};
+        state.used.add(id);state.targets.set(id,{sessionId:binding.sessionId,generation:binding.generation});state.armed=binding;
+      }
+    };
+    const wrapped=new Proxy(NativeWebSocket,{construct(target,args,newTarget){const socket=Reflect.construct(target,args,newTarget);if(apiSocket(socket)){if(state.socket&&state.socket!==socket){fail(state.socket,'API WebSocket was replaced during ACK-timeout injection');return socket}state.socket=socket;nativeAdd.call(socket,'message',captureMessage,{capture:true})}return socket}});
+    Object.defineProperty(globalThis,'WebSocket',{value:wrapped,writable:false,configurable:false});
     WebSocket.prototype.send=function(data){
       if(!apiSocket(this))return nativeSend.call(this,data);
       if(state.socket===null)state.socket=this;else if(state.socket!==this)return fail(this,'API WebSocket was replaced during ACK-timeout injection');
+      if(typeof data==='string'){
+        if(state.inputGateActive&&!state.inputAccepted){
+          for(const command of envelopes(data)){
+            if(command?.command?.type!=='session_input'||command.command.input?.type!=='rdp'||command.session_id?.toLowerCase()!==state.target?.sessionId||String(command.session_generation)!==state.target?.generation)continue;
+            const events=command.command.input.events;
+            if(!Array.isArray(events)||!events.some(event=>event?.type==='key_down'&&event.scancode===state.expectedScancode&&event.extended===false))continue;
+            if(!uuid.test(command.request_id??'')||command.gateway_epoch?.toLowerCase()!==state.gatewayEpoch||String(command.lease_generation)!==state.leaseGeneration||events.length<1||events.length>16||state.pendingInputs.size>=4||state.pendingInputs.has(command.request_id))return fail(this,'designated RDP input request was malformed or exceeded its exact bound');
+            state.pendingInputs.add(command.request_id);
+          }
+        }
+        return nativeSend.call(this,data);
+      }
       const bytes=view(data);if(!bytes)return nativeSend.call(this,data);
       if(bytes.length<60||bytes.length>262204||bytes[0]!==67||bytes[1]!==77||bytes[2]!==87||bytes[3]!==50)return fail(this,'outgoing WIRE2 record was malformed or exceeded bound');
       const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -290,15 +341,17 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
       if(isAck&&state.used.has(id)&&!target)return fail(this,'a later ACK arrived for a canceled target RDP transfer');
       if(isAck&&target){
         if(!state.armed||state.armed.id!==id||state.armed.sessionId!==target.sessionId||state.armed.generation!==target.generation||state.drops.length>=MAX)return fail(this,'target RDP ACK was stale, ambiguous, or unexpectedly repeated');
-        state.drops.push({transferId:id,sessionId:target.sessionId,generation:target.generation,at:Date.now(),originalSequence:original});
+        const elapsedMs=Date.now()-state.armed.at;
+        if(elapsedMs>DEADLINE)return fail(this,'exact RDP ACK arrived after its five-second deadline');
+        state.drops.push({transferId:state.armed.transferId,sessionId:target.sessionId,generation:target.generation,frameEpoch:state.armed.frameEpoch,frameSequence:state.armed.frameSequence,baseSequence:state.armed.baseSequence,at:Date.now(),elapsedMs,originalSequence:original});
         state.targets.delete(id);state.armed=null;state.nextOriginal++;return;
       }
       const forwarded=new Uint8Array(bytes);new DataView(forwarded.buffer).setUint32(12,state.nextWire,true);
       state.nextOriginal++;state.nextWire++;return nativeSend.call(this,forwarded);
     };
     Object.defineProperty(globalThis,'__conmanRdpAckTimeout',{value:Object.freeze({
-      configure(sessionId,generation){if(state.target||!uuid.test(sessionId)||!/^(0|[1-9]\\d{0,19})$/.test(String(generation))||BigInt(generation)>18446744073709551615n)return false;state.target={sessionId:sessionId.toLowerCase(),generation:String(generation)};return true},
-      arm(transferId,sessionId,generation){if(state.error||!state.target||!uuid.test(transferId)||sessionId.toLowerCase()!==state.target.sessionId||String(generation)!==state.target.generation||state.armed||state.drops.length>=MAX||state.targets.size>=MAX)return false;const id=transferId.replaceAll('-','').toLowerCase();if(state.used.has(id))return false;state.used.add(id);const binding={sessionId:state.target.sessionId,generation:state.target.generation};state.targets.set(id,binding);state.armed={id,...binding};return true},
+      configure(sessionId,generation,scancode){if(state.target||!uuid.test(sessionId)||!/^(0|[1-9]\\d{0,19})$/.test(String(generation))||BigInt(generation)>18446744073709551615n||!Number.isInteger(scancode)||scancode<1||scancode>255||state.socket===null)return false;state.target={sessionId:sessionId.toLowerCase(),generation:String(generation)};state.expectedScancode=scancode;return true},
+      beginInputGate(){if(!state.target||state.inputGateActive||state.inputAccepted||state.pendingInputs.size||state.error)return false;state.inputGateActive=true;return true},
       snapshot
     }),configurable:false});
   })()`;
@@ -429,7 +482,8 @@ async function main() {
   let rdp = createRdpFairnessObserver({ rdpConnectionId: config.rdpConnectionId, sshConnectionId: config.sshConnectionId });
   let wire = observeWire(); wire.profileName = config.sshProfileName;
   let target = null, tracker = null, inputGate = null, campaignStarted = false, faultError = null;
-  const targets = new Map(), armTasks = new Set();
+  const lifecycle = createConnectedLifecycleGate();
+  const targets = new Map();
   const diagnostics = createBrowserDiagnostics(config.base.origin);
   const evidence = { result: 'RUNNING', evidenceClass: 'FAULT_INJECTION', faultInjection: { type: 'three-exact-rdp-ack-drops', deadlineMs: ACK_DEADLINE_MS, droppedAckCount: 0, attempts: [] }, checks: {}, browserDiagnostics: diagnostics.snapshot(), nativeRetirementEvidence: 'coordinator review required; this driver does not claim actor retirement', startedAt: new Date().toISOString() };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profileDir}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
@@ -439,10 +493,23 @@ async function main() {
     wire.assertHealthy(); rdp.assertHealthy();
     if (wire.targetSessionKey) {
       const live = wire.sessionLiveness(wire.targetSessionKey);
-      if (!live.closed && live.status !== 'connected') throw new Error('SSH survivor left connected state before its exact close');
+      const observedConnected = wire.hasTargetConnected() || live.status === 'connected';
+      if (observedConnected) lifecycle.observe(wire.targetSessionKey, 'connected');
+      if (lifecycle.shouldFail(wire.targetSessionKey, { status: live.status, closed: live.closed })) {
+        throw new Error('SSH survivor left connected state before its exact close');
+      }
     }
-    if (rdp.rdpSession && !rdp.rdpSession.closed && !tracker?.failure && rdp.rdpSession.status !== 'connected') {
-      throw new Error('RDP target left connected state before the exact timeout notification');
+    if (rdp.rdpSession) {
+      const session = rdp.rdpSession;
+      const key = `${session.sessionId}:${session.generation}`;
+      const connected = session.connected || rdp.counts.connected.rdp > 0;
+      if (connected) lifecycle.observe(key, 'connected');
+      const expectedTimeout = tracker?.failure?.reason === 'timeout'
+        && target?.sessionId === session.sessionId.toLowerCase()
+        && String(target?.generation) === String(session.generation);
+      if (lifecycle.shouldFail(key, { status: session.connected ? 'connected' : 'disconnected', closed: session.closed, expectedFailure: expectedTimeout })) {
+        throw new Error('RDP target left connected state before the exact timeout notification');
+      }
     }
   };
   const waitHealthy = async (ms) => {
@@ -471,30 +538,13 @@ async function main() {
       if (event.requestId === socketRequestId && event.response.status !== 101) transportError = 'API WebSocket handshake was rejected';
     });
     cdp.on('Network.webSocketClosed', (event) => { if (event.requestId === socketRequestId) transportError ??= 'API WebSocket closed during qualification'; });
-    const notifyArm = (transferId, sessionId, generation) => {
+    const observeSelectedFrame = (transferId, sessionId, generation) => {
       if (typeof transferId !== 'string' || !UUID_RE.test(transferId) || typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) {
         faultError = 'invalid exact RDP frame transfer identity'; return;
       }
       const id = transferId.replaceAll('-', '').toLowerCase();
       if (targets.has(id) || targets.size >= MAX_ACK_DROPS) { faultError = 'duplicate or excess exact RDP frame transfer'; return; }
       targets.set(id, { sessionId: sessionId.toLowerCase(), generation });
-      const task = (async () => {
-        if (targets.size > 1) {
-          const before = targets.size - 1;
-          await waitFor(async () => {
-            const state = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
-            if (state?.error) throw new Error('page ACK injector failed');
-            return state?.drops?.length === before;
-          }, 1000, 'prior exact ACK drop before next RDP retry');
-          const state = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
-          const previous = state.drops.at(-1);
-          const elapsed = Date.now() - previous.at;
-          if (elapsed < ACK_DEADLINE_MS - 500 || elapsed > ACK_DEADLINE_MS + 2000) throw new Error('RDP retry did not follow its consecutive five-second ACK deadline');
-        }
-        const armed = await evaluate(cdp, `window.__conmanRdpAckTimeout.arm(${JSON.stringify(transferId)},${JSON.stringify(sessionId)},${JSON.stringify(generation)})`);
-        if (armed !== true) throw new Error('exact RDP transfer ACK arm failed');
-      })().catch((error) => { faultError = String(error?.message ?? error).slice(0, 200); });
-      armTasks.add(task); void task.finally(() => armTasks.delete(task));
     };
     cdp.on('Network.webSocketFrameReceived', (event) => {
       if (event.requestId !== socketRequestId) return;
@@ -510,7 +560,7 @@ async function main() {
             if (n?.type === 'rdp_frame' && !inputGate.allowsFrame(n)) continue;
             tracker.observe(item);
             if (tracker.error) faultError = tracker.error;
-            if (n?.type === 'rdp_frame' && inputGate.allowsFrame(n)) notifyArm(n.transfer_id, n.session_id, target.generation);
+            if (n?.type === 'rdp_frame' && inputGate.allowsFrame(n)) observeSelectedFrame(n.transfer_id, n.session_id, n.session_generation);
             if (tracker.failure && !inputGate.accepted) faultError = 'RDP timed out before trusted input acceptance';
           }
         }
@@ -543,6 +593,7 @@ async function main() {
       }
     });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Log.enable'); await cdp.send('Network.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     const script = (await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ackDropBootstrapSource() })).identifier;
     evidence.injectorScript = script;
     await cdp.send('Page.navigate', { url: config.base.href });
@@ -584,16 +635,21 @@ async function main() {
       else if (action.type === 'key') await dispatchKey(cdp, action.key);
       else if (action.type === 'wait') await waitHealthy(action.ms);
       else if (action.type === 'rdp-key') {
+        await waitFor(() => { health(); return rdp.pendingInputCount === 0; }, 5000, 'RDP input replies to drain before designated timeout key');
         const prior = rdp.counts.rdpInputAccepted;
         const session = rdp.rdpSession;
         target = { sessionId: session.sessionId.toLowerCase(), generation: session.generation };
         tracker = createTimeoutTracker(target);
         inputGate = createInputAcceptanceGate({ ...target, key: action.key });
-        const configured = await evaluate(cdp, `window.__conmanRdpAckTimeout.configure(${JSON.stringify(session.sessionId)},${JSON.stringify(session.generation)})`);
-        if (configured !== true) throw new Error('exact RDP timeout identity could not be fixed in the page injector');
+        const configured = await evaluate(cdp, `window.__conmanRdpAckTimeout.configure(${JSON.stringify(session.sessionId)},${JSON.stringify(session.generation)},${RDP_KEY_SCANCODES[action.key.toUpperCase()]})`);
+        if (configured !== true) throw new Error('exact RDP timeout identity and designated input could not be fixed in the page injector');
+        const gated = await evaluate(cdp, 'window.__conmanRdpAckTimeout.beginInputGate()');
+        if (gated !== true) throw new Error('exact RDP designated input gate could not be armed');
         campaignStarted = true;
         await dispatchRdpAsciiKey(cdp, action.key);
         await waitFor(() => { health(); return inputGate.accepted && rdp.counts.rdpInputAccepted > prior; }, 5000, 'exact RDP keyboard input acceptance');
+        const pageInput = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
+        if (pageInput?.error || pageInput?.inputAccepted !== true || pageInput.pendingInputs !== 0) throw new Error('page capture did not observe the exact designated input acceptance');
       } else if (action.type === 'ssh-marker-command') {
         await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command);
         await dispatchKey(cdp, 'ENTER');
@@ -604,13 +660,12 @@ async function main() {
           sshMarkerAckAfterTimeout = true;
         }
         if (action.condition === 'rdp-timeout-failed') {
-          await Promise.all([...armTasks]);
           evidence.timeoutScreenshot = await captureBoundedScreenshot(cdp, outDir, 'rdp-timeout.png');
           evidence.checks.visibleTimeoutEvidenceCaptured = true;
         }
       }
     }
-    await Promise.all([...armTasks]); health();
+    health();
     const finalState = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
     validateTimeoutProof({ drops: finalState.drops, frameIds: [...tracker.frames.keys()], failure: tracker.failure,
       elapsedMs: tracker.failure.at - finalState.drops[0]?.at });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import {
-  ackDropBootstrapSource, actionsFrom, createBrowserDiagnostics, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
+  ackDropBootstrapSource, actionsFrom, createBrowserDiagnostics, createConnectedLifecycleGate, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
   parseArgs, readPassword, splitMarkerCommand, validateTimeoutProof,
 } from './browser-rdp-timeout-e2e.mjs';
 
@@ -33,15 +33,55 @@ const actions = [
 function fixture() {
   const sent = [];
   class MockWebSocket {
-    constructor(url) { this.url = url; this.closed = false; }
-    send(data) { sent.push(Buffer.from(data)); }
+    constructor(url) { this.url = url; this.closed = false; this.listeners = new Map(); }
+    send(data) { if (typeof data !== 'string') sent.push(Buffer.from(data)); }
     close() { this.closed = true; }
+    addEventListener(type, callback) { const callbacks = this.listeners.get(type) ?? []; callbacks.push(callback); this.listeners.set(type, callbacks); }
+    message(data) { for (const callback of this.listeners.get('message') ?? []) callback({ data }); }
   }
   const context = { WebSocket: MockWebSocket, location: { protocol: 'http:', host: 'localhost:8765' }, URL, BigInt, Date, Uint8Array, ArrayBuffer, DataView, Object, Map, Set, String };
   vm.runInNewContext(ackDropBootstrapSource(), context);
-  const socket = new MockWebSocket('ws://localhost:8765/api/v1/ws');
+  const socket = new context.WebSocket('ws://localhost:8765/api/v1/ws');
   return { sent, socket, hook: context.__conmanRdpAckTimeout };
 }
+
+const epoch = 'cccccccc-0000-4000-8000-000000000001';
+const lease = '5';
+function sendPageMessage(socket, envelope) { socket.message(JSON.stringify(envelope)); }
+function armPageFault({ socket, hook, transferId, generation = '7' }) {
+  sendPageMessage(socket, { gateway_epoch: epoch, lease_generation: lease, notification: { type: 'rdp_frame', session_id: sessionId, session_generation: generation, transfer_id: transferId, frame_epoch: '1', frame_sequence: '2', base_sequence: null } });
+  return hook.snapshot().armed;
+}
+function acceptDesignatedInput(socket, requestId = 'bbbbbbbb-0000-4000-8000-000000000001') {
+  socket.send(JSON.stringify({ request_id: requestId, gateway_epoch: epoch, lease_generation: lease, session_id: sessionId, session_generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 0x2d, extended: false }] } } }));
+  sendPageMessage(socket, { request_id: requestId, gateway_epoch: epoch, lease_generation: lease, result: { type: 'session_input_accepted', sequence: '1' }, error: null });
+}
+
+function configurePageHook(hook, socket) {
+  sendPageMessage(socket, { bootstrap: { gateway_epoch: epoch, lease_generation: lease } });
+  assert.equal(hook.configure(sessionId, '7', 0x2d), true);
+  assert.equal(hook.beginInputGate(), true);
+  acceptDesignatedInput(socket);
+}
+
+test('connected lifecycle health allows Connecting and catches disconnect after Connected', () => {
+  const gate = createConnectedLifecycleGate();
+  const exactSession = `${sessionId}:7`;
+  gate.observe(exactSession, 'connecting');
+  assert.equal(gate.shouldFail(exactSession, { status: 'connecting' }), false);
+  gate.observe(exactSession, 'connected');
+  assert.equal(gate.hasObservedConnected(exactSession), true);
+  assert.equal(gate.shouldFail(exactSession, { status: 'disconnected' }), true);
+  assert.equal(gate.shouldFail(exactSession, { status: 'closed', closed: true }), false);
+});
+
+test('matching RDP timeout failure is allowed after Connected', () => {
+  const gate = createConnectedLifecycleGate();
+  const exactSession = `${sessionId}:7`;
+  gate.observe(exactSession, 'connected');
+  assert.equal(gate.shouldFail(exactSession, { status: 'failed', expectedFailure: true }), false);
+  assert.equal(gate.shouldFail(exactSession, { status: 'failed' }), true);
+});
 
 function record({ sequence, kind = 1, flag = 2, transferId = '00000000-0000-4000-8000-000000000000', payload = Buffer.alloc(0) }) {
   const bytes = Buffer.alloc(60 + payload.length);
@@ -100,13 +140,14 @@ test('SSH marker input splits the unique marker across trusted printf arguments'
 
 test('page hook drops only three exact armed ACKs and resequences every forwarded record contiguously', () => {
   const { sent, socket, hook } = fixture();
-  assert.equal(hook.configure(sessionId, '7'), true);
+  configurePageHook(hook, socket);
   const output = (sequence, kind, flag, id) => socket.send(record({ sequence, kind, flag, transferId: id }));
   output(0, 1, 2, ids[0]);
-  assert.equal(hook.arm(ids[0], sshId, '7'), false);
-  assert.equal(hook.arm(ids[0], sessionId, '8'), false);
   for (let index = 0; index < 3; index++) {
-    assert.equal(hook.arm(ids[index], sessionId, '7'), true);
+    let appListenerSawArmed = false;
+    if (index === 0) socket.addEventListener('message', () => { appListenerSawArmed = hook.snapshot().armed?.id === ids[index].replaceAll('-', ''); });
+    assert.equal(armPageFault({ socket, hook, transferId: ids[index] }).id, ids[index].replaceAll('-', ''));
+    if (index === 0) assert.equal(appListenerSawArmed, true, 'capture-phase injector must arm before later application message listeners');
     output(index * 2 + 1, 9, 4, ids[index]);
     if (index < 2) output(index * 2 + 2, 1, 2, ids[(index + 1) % 3]);
   }
@@ -119,7 +160,8 @@ test('page hook drops only three exact armed ACKs and resequences every forwarde
 test('pre-acceptance RDP frame ACK passes through; only later exact-session frames can arm the timeout drop', () => {
   const gate = createInputAcceptanceGate({ sessionId, generation: '7', key: 'x' });
   const { sent, socket, hook } = fixture();
-  assert.equal(hook.configure(sessionId, '7'), true);
+  sendPageMessage(socket, { bootstrap: { gateway_epoch: epoch, lease_generation: lease } });
+  assert.equal(hook.configure(sessionId, '7', 0x2d), true);
   const preAcceptance = { type: 'rdp_frame', session_id: sessionId, session_generation: '7', transfer_id: ids[0] };
   assert.equal(gate.allowsFrame(preAcceptance), false);
   socket.send(record({ sequence: 0, kind: 9, flag: 4, transferId: ids[0] }));
@@ -140,7 +182,9 @@ test('pre-acceptance RDP frame ACK passes through; only later exact-session fram
   const acceptedFrame = { ...preAcceptance, transfer_id: ids[1] };
   assert.equal(gate.allowsFrame(acceptedFrame), true);
   assert.equal(gate.allowsFrame({ ...acceptedFrame, session_generation: '8' }), false);
-  assert.equal(hook.arm(ids[1], sessionId, '7'), true);
+  assert.equal(hook.beginInputGate(), true);
+  acceptDesignatedInput(socket);
+  assert.equal(armPageFault({ socket, hook, transferId: ids[1] }).id, ids[1].replaceAll('-', ''));
   socket.send(record({ sequence: 1, kind: 9, flag: 4, transferId: ids[1] }));
   assert.equal(sent.length, 1);
   assert.equal(hook.snapshot().drops.length, 1);
@@ -148,17 +192,15 @@ test('pre-acceptance RDP frame ACK passes through; only later exact-session fram
 
 test('unrelated kind-9 ACK is preserved and duplicate/reused arm and replacement socket fail closed', () => {
   const { sent, socket, hook } = fixture();
-  assert.equal(hook.configure(sessionId, '7'), true);
+  configurePageHook(hook, socket);
   socket.send(record({ sequence: 0, kind: 9, flag: 4, transferId: ids[0] }));
   assert.equal(sent.length, 1);
   assert.equal(sent[0].readUInt32LE(12), 0);
-  assert.equal(hook.arm(ids[0], sessionId, '7'), true);
-  assert.equal(hook.arm(ids[0], sessionId, '7'), false);
+  assert.equal(armPageFault({ socket, hook, transferId: ids[0] }).id, ids[0].replaceAll('-', ''));
   socket.send(record({ sequence: 1, kind: 9, flag: 4, transferId: ids[0] }));
   socket.send(record({ sequence: 2, kind: 9, flag: 4, transferId: ids[0] }));
   assert.equal(socket.closed, true);
   assert.match(hook.snapshot().error, /canceled target/);
-  assert.equal(hook.arm(ids[0], sessionId, '7'), false);
 
   const replacement = new socket.constructor(socket.url);
   replacement.send(record({ sequence: 2 }));
