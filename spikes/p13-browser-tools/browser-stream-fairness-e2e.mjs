@@ -178,8 +178,15 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
       if (direction === 'out' && envelope.command?.type === 'session_input' && envelope.command.input?.type === 'rdp') {
         const session = sessionFor(envelope.session_id, envelope.session_generation);
         const key = `${session?.sessionId}/${session?.generation}`;
-        if (!session || session.kind !== 'rdp' || !session.connected || !UUID_RE.test(envelope.request_id ?? '') || inputs.size >= 8 || inputs.has(envelope.request_id) || !Array.isArray(envelope.command.input.events) || envelope.command.input.events.length < 1 || envelope.command.input.events.length > 16
-            || envelope.gateway_epoch?.toLowerCase() !== gatewayEpoch || String(envelope.lease_generation) !== leaseGeneration || envelope.expected_revision !== null || envelope.idempotency_id !== null) return fail('trusted RDP input did not bind to the connected configured session and authenticated command envelope');
+        if (!session || session.kind !== 'rdp' || !session.connected) return fail('trusted RDP input did not bind to a connected configured RDP session');
+        if (!UUID_RE.test(envelope.request_id ?? '')) return fail('trusted RDP input request id was invalid');
+        if (envelope.gateway_epoch?.toLowerCase() !== gatewayEpoch) return fail('trusted RDP input gateway epoch did not match the authenticated bootstrap');
+        if (String(envelope.lease_generation) !== leaseGeneration) return fail('trusted RDP input lease generation did not match the authenticated bootstrap');
+        if (envelope.expected_revision !== null) return fail('trusted RDP input expected revision must be null');
+        if (envelope.idempotency_id !== null) return fail('trusted RDP input idempotency id must be null');
+        if (inputs.has(envelope.request_id)) return fail('trusted RDP input request id is already pending');
+        if (inputs.size >= 8) return fail('RDP input correlation pending limit reached');
+        if (!Array.isArray(envelope.command.input.events) || envelope.command.input.events.length < 1 || envelope.command.input.events.length > 16) return fail('trusted RDP input event count is outside its supported bound');
         if (!envelope.command.input.events.every(validRdpEvent)) return fail('trusted RDP input contained an unsupported or malformed event');
         const keyboard = envelope.command.input.events.some((event) => event?.type === 'key_down' || event?.type === 'key_up');
         inputs.set(envelope.request_id, { sessionId: session.sessionId, generation: session.generation, key, keyboard });
@@ -207,6 +214,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
   return {
     counts,
     get error() { return error; },
+    get pendingInputCount() { return inputs.size; },
     get controlled() { return controlled; },
     get rdpSession() { return [...sessions.values()].find((session) => session.kind === 'rdp') ?? null; },
     get sshSession() { return [...sessions.values()].find((session) => session.kind === 'ssh') ?? null; },
@@ -289,7 +297,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
     },
     assertHealthy() { if (error) throw new Error(error); },
     evidence() {
-      return { counts, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
+      return { counts, pendingInputCount: inputs.size, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
     },
   };
 }
@@ -687,6 +695,7 @@ async function main() {
       }
       else if (action.type === 'rdp-key') {
         if (!rdp.rdpSession?.connected) throw new Error('designated RDP input requires the exact connected RDP session');
+        await waitFor(() => { rdp.assertHealthy(); return rdp.pendingInputCount === 0; }, 5000, 'outstanding RDP input replies to drain before designated keyboard input');
         const configured = await evaluate(cdp, `window.__conmanAckFault.configureRdpSession(${JSON.stringify(rdp.rdpSession.sessionId)},${JSON.stringify(rdp.rdpSession.generation)})`);
         const gateStarted = configured === true && await evaluate(cdp, 'window.__conmanAckFault.beginInputGate()');
         if (gateStarted !== true) throw new Error('could not start the bounded designated RDP input gate');
@@ -707,7 +716,7 @@ async function main() {
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
-    evidence.diagnostics = progress.snapshot(rdp.counts.rdpRecords);
+    evidence.diagnostics = { ...progress.snapshot(rdp.counts.rdpRecords), pendingRdpInputReplies: rdp.pendingInputCount };
     try { evidence.failureScreenshot = await captureFailureScreenshot(cdp, config.outDir); }
     catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     try { if (cdp) { const state = await evaluate(cdp, 'window.__conmanAckFault?.flush?.()'); evidence.cleanupAckFlushed = state === true; } } catch { evidence.cleanupAckFlushed = false; }

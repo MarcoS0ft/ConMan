@@ -373,17 +373,21 @@ test('valid pointer input is correlated without opening the keyboard fault gate'
     { type: 'scroll', delta: -120, vertical: true, x: 10, y: 20 },
   ];
   observer.pushText('out', JSON.stringify(pointer));
+  assert.equal(observer.pendingInputCount, 1, 'an in-flight pointer request is correlated');
   const acceptedPointer = await fixtureEnvelope('valid_replies_notifications.jsonl', (row) => row.result?.type === 'challenge_responded');
   Object.assign(acceptedPointer, { request_id: pointerRequest, gateway_epoch: EPOCH, lease_generation: '1' });
   acceptedPointer.result = { type: 'session_input_accepted', sequence: '3' };
   observer.pushText('in', JSON.stringify(acceptedPointer));
+  assert.equal(observer.pendingInputCount, 0, 'the exact pointer reply drains the pending input map');
   observer.assertHealthy();
   assert.equal(observer.counts.rdpInputSent, 0);
   assert.equal(observer.counts.rdpInputAccepted, 0);
 
   const keyRequest = '88888888-8888-4888-8888-888888888888';
   observer.pushText('out', JSON.stringify(commandEnvelope({ requestId: keyRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  assert.equal(observer.pendingInputCount, 1);
   observer.pushText('in', JSON.stringify(replyEnvelope({ requestId: keyRequest, result: { type: 'session_input_accepted', sequence: '4' } })));
+  assert.equal(observer.pendingInputCount, 0);
   observer.assertHealthy();
   assert.equal(observer.counts.rdpInputSent, 1);
   assert.equal(observer.counts.rdpInputAccepted, 1);
@@ -391,6 +395,31 @@ test('valid pointer input is correlated without opening the keyboard fault gate'
   const malformed = openedObserver();
   malformed.pushText('out', JSON.stringify(commandEnvelope({ requestId: pointerRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move', x: 10, y: 20, invented: true }] } } })));
   assert.throws(() => malformed.assertHealthy(), /unsupported or malformed event/);
+});
+
+test('pending RDP input diagnostics distinguish a duplicate request from the bounded correlation limit', () => {
+  const duplicate = openedObserver();
+  const input = (requestId) => commandEnvelope({ requestId, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move', x: 1, y: 2 }] } } });
+  const first = '77777777-7777-4777-8777-777777777777';
+  duplicate.pushText('out', JSON.stringify(input(first)));
+  duplicate.pushText('out', JSON.stringify(input(first)));
+  assert.throws(() => duplicate.assertHealthy(), /request id is already pending/);
+  assert.equal(duplicate.pendingInputCount, 1);
+
+  const bounded = openedObserver();
+  for (let index = 1; index <= 8; index++) bounded.pushText('out', JSON.stringify(input(`77777777-7777-4777-8777-${String(index).padStart(12, '0')}`)));
+  assert.equal(bounded.pendingInputCount, 8);
+  bounded.pushText('out', JSON.stringify(input('88888888-8888-4888-8888-888888888888')));
+  assert.throws(() => bounded.assertHealthy(), /pending limit reached/);
+});
+
+test('RDP input authority mismatch reports a fixed guard without exposing envelope values', () => {
+  const observer = openedObserver();
+  const command = commandEnvelope({ requestId: '77777777-7777-4777-8777-777777777777', sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'mouse_move', x: 1, y: 2 }] } } });
+  command.gateway_epoch = OTHER;
+  observer.pushText('out', JSON.stringify(command));
+  assert.throws(() => observer.assertHealthy(), (error) => error.message === 'trusted RDP input gateway epoch did not match the authenticated bootstrap');
+  assert.equal(observer.pendingInputCount, 0);
 });
 
 test('page fault wrapper one-shot match holds for bounded time while unrelated binary traffic passes', () => {
