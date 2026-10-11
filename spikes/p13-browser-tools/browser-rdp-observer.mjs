@@ -217,12 +217,14 @@ export function createRdpObserver({ profiles } = {}) {
   if (!Array.isArray(profiles) || profiles.length < 1 || profiles.length > 2) throw new Error('expected one or two RDP profiles');
   const profileStates = new Map();
   for (const profile of profiles) {
+    const expectedPort = profile?.expectedPort ?? 3389;
     if (!profile || !validId(profile.connectionId) || !validId(profile.credentialId)
       || typeof profile.expectedHost !== 'string' || !profile.expectedHost.trim()
-      || profileStates.has(profile.connectionId)) throw new Error('RDP profile identity, credential, expected host, or uniqueness invalid');
+      || !Number.isInteger(expectedPort) || expectedPort < 1 || expectedPort > 65535
+      || profileStates.has(profile.connectionId)) throw new Error('RDP profile identity, credential, expected port/host, or uniqueness invalid');
     profileStates.set(profile.connectionId, {
-      connectionId: profile.connectionId, credentialId: profile.credentialId, expectedHost: profile.expectedHost.toLowerCase(),
-      marker: null, committed: false, visible: false, usesCredential: false, unlinked: false, hostMatched: false,
+      connectionId: profile.connectionId, credentialId: profile.credentialId, expectedHost: profile.expectedHost.toLowerCase(), expectedPort,
+      marker: null, committed: false, visible: false, usesCredential: false, unlinked: false, hostMatched: false, snapshotObserved: false,
       username: null, mutationOrdinal: null,
     });
   }
@@ -329,7 +331,7 @@ export function createRdpObserver({ profiles } = {}) {
     },
     profileEvidence(connectionId) {
       const p = profileFor(connectionId);
-      return p ? { connectionId: p.connectionId, credentialId: p.credentialId, expectedHost: p.expectedHost, committed: p.committed, visible: p.visible, usesCredential: p.usesCredential, unlinked: p.unlinked, hostMatched: p.hostMatched, username: p.username } : null;
+      return p ? { connectionId: p.connectionId, credentialId: p.credentialId, expectedHost: p.expectedHost, expectedPort: p.expectedPort, committed: p.committed, visible: p.visible, usesCredential: p.usesCredential, unlinked: p.unlinked, hostMatched: p.hostMatched, snapshotObserved: p.snapshotObserved, username: p.username } : null;
     },
     counts,
     get error() { return error; },
@@ -474,7 +476,7 @@ export function createRdpObserver({ profiles } = {}) {
           const operation = envelope.command.operation, c = operation.value;
           const configured = profileFor(c?.id) ?? (c?.id === '0' ? [...profileStates.values()].find((candidate) => candidate.marker !== null && candidate.marker === c?.name) ?? null : null);
           if (configured && c.name === configured.marker && c.kind === 'rdp' && c.settings?.type === 'rdp') {
-            const hostMatched = c.settings.value?.port === 3389 && String(c.settings.value?.host).toLowerCase() === configured.expectedHost;
+            const hostMatched = c.settings.value?.port === configured.expectedPort && String(c.settings.value?.host).toLowerCase() === configured.expectedHost;
             const source = c.credential_source;
             const usesCredential = source?.kind === 'object' && source.value === configured.credentialId;
             const keepsSecret = operation.secret_intent?.type === 'keep';
@@ -571,9 +573,10 @@ export function createRdpObserver({ profiles } = {}) {
             try {
               const decoded = new TextDecoder('utf-8', { fatal: true }).decode(data), snap = JSON.parse(decoded), conns = snap?.workspace?.connections;
               if (Array.isArray(conns)) for (const configured of profileStates.values()) {
+                configured.snapshotObserved = true;
                 if (configured.mutationOrdinal !== null && part.startedOrdinal <= configured.mutationOrdinal) continue;
                 const row = conns.find((c) => c?.id === configured.connectionId && c.kind === 'rdp'
-                  && c.settings?.type === 'rdp' && c.settings.value?.port === 3389
+                  && c.settings?.type === 'rdp' && c.settings.value?.port === configured.expectedPort
                   && String(c.settings.value?.host).toLowerCase() === configured.expectedHost);
                 if (!row) continue;
                 configured.visible = true;

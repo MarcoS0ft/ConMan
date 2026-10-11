@@ -8,6 +8,8 @@ test('observer requires one or two explicit unique RDP profiles', () => {
   assert.throws(() => createRdpObserver({ profiles: [] }), /one or two RDP profiles/);
   assert.throws(() => createRdpObserver({ profiles: [{ connectionId: '0', credentialId: '74', expectedHost: 'host' }] }), /profile identity/);
   assert.throws(() => createRdpObserver({ profiles: [{ connectionId: '73', credentialId: '74', expectedHost: 'host' }, { connectionId: '73', credentialId: '75', expectedHost: 'other' }] }), /uniqueness/);
+  assert.throws(() => createRdpObserver({ profiles: [{ connectionId: '73', credentialId: '74', expectedHost: '127.0.0.1', expectedPort: 0 }] }), /expected port/);
+  assert.throws(() => createRdpObserver({ profiles: [{ connectionId: '73', credentialId: '74', expectedHost: '127.0.0.1', expectedPort: 65536 }] }), /expected port/);
 });
 
 const epoch = '11111111-1111-4111-8111-111111111111';
@@ -86,6 +88,42 @@ function prepareObserver({ capabilities = ['rdp', 'rdp_resize'] } = {}) {
   observer.pushText('in', textRecord(replyEnvelope({ requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' }, rdp_resize_ready: false } } })));
   return observer;
 }
+
+function preparePreseededObserver({ expectedPort, snapshotPort }) {
+  const observer = createRdpObserver({ profiles: [{ connectionId, credentialId, expectedHost: '127.0.0.1', expectedPort }] });
+  observer.socketCreated('ws1', 'ws://localhost/api/v1/ws', 'ws://localhost');
+  observer.socketHandshake('ws1', 101);
+  observer.pushText('out', textRecord({ ticket: 'a'.repeat(64), build_id: 'fixture-build-id', schema: 1 }));
+  observer.pushText('in', textRecord({ bootstrap: { build_id: 'fixture-build-id', schema: 1, gateway_epoch: gatewayEpoch, lease_generation: '1', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp'], sessions: [] } }));
+  const snapshot = Buffer.from(JSON.stringify({ workspace: { connections: [{ id: connectionId, name: 'Redirect fixture', kind: 'rdp', settings: { type: 'rdp', value: { host: '127.0.0.1', port: snapshotPort } }, credential_source: { kind: 'object', value: credentialId } }], credentials: [{ id: credentialId, kind: 'password', username: 'fixture' }] } }));
+  observer.pushBinary('in', record({ kind: 7, sequence: 1, id: '55555555-5555-4555-8555-555555555555', body: snapshot }));
+  return observer;
+}
+
+test('preseeded redirect profile binds exact ephemeral port before opening its exact session', () => {
+  const port = 45671;
+  const observer = preparePreseededObserver({ expectedPort: port, snapshotPort: port });
+  const profile = observer.profileEvidence(connectionId);
+  assert.equal(profile.visible, true);
+  assert.equal(profile.hostMatched, true);
+  assert.equal(profile.expectedPort, port);
+  assert.equal(profile.usesCredential, true);
+
+  const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId, command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { rows: 24, cols: 80 } } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' }, rdp_resize_ready: false } } })));
+  assert.equal(observer.error, null);
+  assert.deepEqual(observer.sessionKeyForConnection(connectionId), `${sessionId}/1`);
+});
+
+test('preseeded redirect profile rejects a stale port and cannot bind an open reply', () => {
+  const observer = preparePreseededObserver({ expectedPort: 45671, snapshotPort: 3389 });
+  assert.equal(observer.profileEvidence(connectionId).visible, false);
+  const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId, command: { type: 'open_session', target: { type: 'saved', connection_id: connectionId }, size: { rows: 24, cols: 80 } } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId, result: { type: 'session_opened', value: { id: sessionId, generation: '1', kind: 'rdp', status: { type: 'connecting' }, rdp_resize_ready: false } } })));
+  assert.equal(observer.sessionKeyForConnection(connectionId), null);
+});
 test('bootstrap readiness rejects unknown or duplicate capabilities and incomplete session DTOs', () => {
   for (const bootstrap of [
     { capabilities: ['rdp', 'unknown_capability'] },
