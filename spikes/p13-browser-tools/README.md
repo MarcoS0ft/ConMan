@@ -846,7 +846,7 @@ call initialization again when importing the already-loaded module.
 The same module exports `browser_rdp_geometry_diagnostic_enable(enabled)` and
 `browser_rdp_geometry_diagnostic()`. The diagnostic defaults off; enable it
 after the authenticated runtime exists. Its fixed scalar record contains the
-active session ID/generation, surface CSS coordinates and dimensions, DPR,
+active wire session UUID/generation, surface CSS coordinates and dimensions, DPR,
 and the latest acknowledged frame epoch/sequence/dimensions. It returns
 `undefined` when disabled or when geometry, authority, transport or frame
 identity is unavailable. Invalid geometry and session/control transitions

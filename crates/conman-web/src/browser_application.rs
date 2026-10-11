@@ -2009,7 +2009,7 @@ impl BrowserApplication {
                             return None;
                         }
                         Some(RdpGeometryDiagnostic {
-                            session_id: sample.session_id.0.to_string(),
+                            session_id: wire_id.0.to_string(),
                             generation: sample.generation.to_string(),
                             css_x: sample.css_x,
                             css_y: sample.css_y,
@@ -6611,7 +6611,7 @@ mod tests {
         );
         assert!(fixture.app.rdp_geometry_diagnostic().is_none());
 
-        install_test_rdp_baseline(&fixture, wire_id);
+        install_test_rdp_baseline(&fixture, wire_id.clone());
         fixture.app.observe_rdp_surface_geometry(
             cm_core::SessionId(7),
             4,
@@ -6627,7 +6627,8 @@ mod tests {
             .app
             .rdp_geometry_diagnostic()
             .expect("opted-in sample paired with current presented baseline");
-        assert_eq!(diagnostic.session_id, "7");
+        assert_eq!(diagnostic.session_id, wire_id.0.to_string());
+        assert_ne!(diagnostic.session_id, "7");
         assert_eq!(diagnostic.generation, "4");
         assert_eq!(diagnostic.css_x, 12.5);
         assert_eq!(diagnostic.css_y, 30.25);
