@@ -28,6 +28,143 @@ const MAX_FILE_CHUNK: u32 = 1024 * 1024;
 const MAX_LOCKED_CATALOGS: usize = 100;
 const MAX_PENDING_FORMAT_REQUESTS: usize = 32;
 const STAGED_ARC_OVERHEAD_BYTES: usize = 2 * std::mem::size_of::<usize>();
+const DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_DIAGNOSTIC_SUMMARIES: u8 = 12;
+
+/// Release-safe clipboard path counters. This deliberately records only
+/// protocol stages and booleans; it must never grow into a payload logger.
+#[derive(Debug)]
+struct ClipboardDiagnostics {
+    enabled: bool,
+    started: Instant,
+    last_summary: Instant,
+    summaries: u8,
+    final_emitted: bool,
+    format_lists: u64,
+    unicode_text_offers: u64,
+    last_offer_had_unicode_text: bool,
+    monitor_ready: u64,
+    set_active_true: u64,
+    set_active_false: u64,
+    backend_active: bool,
+    backend_ready: bool,
+    channel_disabled: bool,
+    tx_disabled: bool,
+    local_credit_present: u64,
+    local_credit_missing: u64,
+    local_advertised: u64,
+    local_rejected: u64,
+    work_queued: u64,
+    work_sent: u64,
+    local_format_list_ack_ok: u64,
+    local_format_list_ack_error: u64,
+    remote_data_responses: u64,
+    remote_text_decode_ok: u64,
+    remote_text_decode_rejected: u64,
+}
+
+impl ClipboardDiagnostics {
+    fn new() -> Self {
+        Self::with_enabled(
+            std::env::var_os("CONMAN_RDP_CLIPBOARD_DIAGNOSTICS").is_some_and(|value| value == "1"),
+        )
+    }
+
+    fn with_enabled(enabled: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            enabled,
+            started: now,
+            last_summary: now,
+            summaries: 0,
+            final_emitted: false,
+            format_lists: 0,
+            unicode_text_offers: 0,
+            last_offer_had_unicode_text: false,
+            monitor_ready: 0,
+            set_active_true: 0,
+            set_active_false: 0,
+            backend_active: false,
+            backend_ready: false,
+            channel_disabled: false,
+            tx_disabled: false,
+            local_credit_present: 0,
+            local_credit_missing: 0,
+            local_advertised: 0,
+            local_rejected: 0,
+            work_queued: 0,
+            work_sent: 0,
+            local_format_list_ack_ok: 0,
+            local_format_list_ack_error: 0,
+            remote_data_responses: 0,
+            remote_text_decode_ok: 0,
+            remote_text_decode_rejected: 0,
+        }
+    }
+
+    fn tick(&mut self) {
+        if self.periodic_due() {
+            self.emit("periodic");
+        }
+    }
+
+    fn periodic_due(&mut self) -> bool {
+        if !self.enabled
+            || self.summaries >= MAX_DIAGNOSTIC_SUMMARIES
+            || self.last_summary.elapsed() < DIAGNOSTIC_INTERVAL
+        {
+            return false;
+        }
+        self.summaries += 1;
+        self.last_summary = Instant::now();
+        true
+    }
+
+    fn emit_final(&mut self) {
+        if self.final_due() {
+            self.emit("final");
+        }
+    }
+
+    fn final_due(&mut self) -> bool {
+        if !self.enabled || self.final_emitted {
+            return false;
+        }
+        self.final_emitted = true;
+        true
+    }
+
+    fn emit(&self, kind: &'static str) {
+        use std::io::Write as _;
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "conman_rdp_clipboard_diagnostics summary={kind} elapsed_secs={} format_lists={} unicode_text_offers={} last_offer_had_unicode_text={} monitor_ready={} set_active_true={} set_active_false={} backend_active={} backend_ready={} channel_disabled={} tx_disabled={} local_credit_present={} local_credit_missing={} local_advertised={} local_rejected={} work_queued={} work_sent={} local_format_list_ack_ok={} local_format_list_ack_error={} remote_data_responses={} remote_text_decode_ok={} remote_text_decode_rejected={}",
+            self.started.elapsed().as_secs(),
+            self.format_lists,
+            self.unicode_text_offers,
+            self.last_offer_had_unicode_text,
+            self.monitor_ready,
+            self.set_active_true,
+            self.set_active_false,
+            self.backend_active,
+            self.backend_ready,
+            self.channel_disabled,
+            self.tx_disabled,
+            self.local_credit_present,
+            self.local_credit_missing,
+            self.local_advertised,
+            self.local_rejected,
+            self.work_queued,
+            self.work_sent,
+            self.local_format_list_ack_ok,
+            self.local_format_list_ack_error,
+            self.remote_data_responses,
+            self.remote_text_decode_ok,
+            self.remote_text_decode_rejected,
+        );
+    }
+}
 
 #[derive(Debug, Default)]
 struct EventSlots {
@@ -352,6 +489,7 @@ pub(crate) struct ClipboardBackend {
     remote_download: Option<Arc<Mutex<RemoteDownload>>>,
     pending_remote_store: Option<(u64, Vec<u8>, bool)>,
     next_stream_id: u32,
+    diagnostics: ClipboardDiagnostics,
 }
 
 #[derive(Debug)]
@@ -371,6 +509,13 @@ enum RemoteRxState {
 }
 
 impl ClipboardBackend {
+    fn refresh_diagnostic_state(&mut self) {
+        self.diagnostics.backend_active = self.active;
+        self.diagnostics.backend_ready = self.ready;
+        self.diagnostics.channel_disabled = self.channel_disabled;
+        self.diagnostics.tx_disabled = self.tx_disabled;
+    }
+
     pub(crate) fn new(
         events: Arc<ClipboardEventMailbox>,
         secure_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
@@ -418,10 +563,16 @@ impl ClipboardBackend {
             remote_download: None,
             pending_remote_store: None,
             next_stream_id: 1,
+            diagnostics: ClipboardDiagnostics::new(),
         }
     }
 
     pub(crate) fn set_active(&mut self, active: bool) {
+        if active {
+            self.diagnostics.set_active_true = self.diagnostics.set_active_true.saturating_add(1);
+        } else {
+            self.diagnostics.set_active_false = self.diagnostics.set_active_false.saturating_add(1);
+        }
         self.active = active;
         if !active {
             self.remote_request = None;
@@ -445,6 +596,15 @@ impl ClipboardBackend {
         snapshot: ClipboardSnapshot,
         credit: Option<StagingCredit>,
     ) {
+        if matches!(snapshot, ClipboardSnapshot::Text(_)) {
+            if credit.is_some() {
+                self.diagnostics.local_credit_present =
+                    self.diagnostics.local_credit_present.saturating_add(1);
+            } else {
+                self.diagnostics.local_credit_missing =
+                    self.diagnostics.local_credit_missing.saturating_add(1);
+            }
+        }
         if self.channel_disabled
             || self.tx_disabled
             || !valid_snapshot(&snapshot)
@@ -461,6 +621,15 @@ impl ClipboardBackend {
     }
 
     pub(crate) fn take_work(&mut self) -> Option<ClipboardWork> {
+        let work = self.take_work_inner();
+        if work.is_some() {
+            self.diagnostics.work_queued = self.diagnostics.work_queued.saturating_add(1);
+        }
+        self.diagnostics.tick();
+        work
+    }
+
+    fn take_work_inner(&mut self) -> Option<ClipboardWork> {
         self.tick();
         if self.pending_ack.is_none()
             && self.emitting_ack.is_none()
@@ -739,6 +908,7 @@ impl ClipboardBackend {
     }
 
     pub(crate) fn work_succeeded(&mut self, work: &ClipboardWork) {
+        self.diagnostics.work_sent = self.diagnostics.work_sent.saturating_add(1);
         let kind = match work {
             ClipboardWork::InitiateCopy { kind, .. }
             | ClipboardWork::PrepareFileCopy { kind, .. }
@@ -827,6 +997,8 @@ impl ClipboardBackend {
     }
 
     pub(crate) fn tick(&mut self) {
+        self.refresh_diagnostic_state();
+        self.diagnostics.tick();
         if self
             .pending_ack
             .as_ref()
@@ -891,6 +1063,15 @@ impl ClipboardBackend {
         revision: LocalClipboardRevision,
         result: ClipboardPublishResult,
     ) {
+        match result {
+            ClipboardPublishResult::Advertised => {
+                self.diagnostics.local_advertised =
+                    self.diagnostics.local_advertised.saturating_add(1);
+            }
+            ClipboardPublishResult::Rejected => {
+                self.diagnostics.local_rejected = self.diagnostics.local_rejected.saturating_add(1);
+            }
+        }
         if !self.events.advertise_result(revision, result) {
             // A FormatListResponse has no wire correlation. Losing a result
             // would let the controller advance while this backend still owns
@@ -898,6 +1079,13 @@ impl ClipboardBackend {
             self.tx_disabled = true;
             self.publish_after_ready = false;
         }
+    }
+}
+
+impl Drop for ClipboardBackend {
+    fn drop(&mut self) {
+        self.refresh_diagnostic_state();
+        self.diagnostics.emit_final();
     }
 }
 
@@ -920,6 +1108,7 @@ impl CliprdrBackend for ClipboardBackend {
 
     fn on_ready(&mut self) {
         self.ready = true;
+        self.diagnostics.monitor_ready = self.diagnostics.monitor_ready.saturating_add(1);
     }
 
     fn on_request_format_list(&mut self) {
@@ -929,6 +1118,15 @@ impl CliprdrBackend for ClipboardBackend {
     }
 
     fn on_format_list_response(&mut self, ok: bool) {
+        if ok {
+            self.diagnostics.local_format_list_ack_ok =
+                self.diagnostics.local_format_list_ack_ok.saturating_add(1);
+        } else {
+            self.diagnostics.local_format_list_ack_error = self
+                .diagnostics
+                .local_format_list_ack_error
+                .saturating_add(1);
+        }
         let Some((kind, attempt, _)) = self.pending_ack.take() else {
             return;
         };
@@ -958,6 +1156,15 @@ impl CliprdrBackend for ClipboardBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let has_unicode_text = available_formats
+            .iter()
+            .any(|format| format.id == CF_UNICODETEXT);
+        self.diagnostics.format_lists = self.diagnostics.format_lists.saturating_add(1);
+        self.diagnostics.last_offer_had_unicode_text = has_unicode_text;
+        if has_unicode_text {
+            self.diagnostics.unicode_text_offers =
+                self.diagnostics.unicode_text_offers.saturating_add(1);
+        }
         let revision = RemoteClipboardRevision(self.next_remote_revision);
         let Some(next) = self.next_remote_revision.checked_add(1) else {
             self.remote_request = None;
@@ -973,10 +1180,7 @@ impl CliprdrBackend for ClipboardBackend {
                     .then_some((revision, format.id))
             })
         });
-        let text_offer = available_formats
-            .iter()
-            .any(|format| format.id == CF_UNICODETEXT)
-            .then_some((revision, CF_UNICODETEXT));
+        let text_offer = has_unicode_text.then_some((revision, CF_UNICODETEXT));
         let offer = file_offer.flatten().or(text_offer);
         self.remote_download = None;
         self.pending_remote_prepare = None;
@@ -1021,6 +1225,8 @@ impl CliprdrBackend for ClipboardBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        self.diagnostics.remote_data_responses =
+            self.diagnostics.remote_data_responses.saturating_add(1);
         let state = std::mem::replace(&mut self.remote_rx, RemoteRxState::Idle);
         let (revision, format) = match state {
             RemoteRxState::Awaiting {
@@ -1043,12 +1249,23 @@ impl CliprdrBackend for ClipboardBackend {
             }
         };
         if response.is_error() {
+            self.diagnostics.remote_text_decode_rejected = self
+                .diagnostics
+                .remote_text_decode_rejected
+                .saturating_add(1);
             return;
         }
-        if format == CF_UNICODETEXT
-            && let Some(text) = decode_remote_text(response.data(), &self.stream_staging)
-        {
-            self.events.remote_text(revision, text);
+        if format == CF_UNICODETEXT {
+            if let Some(text) = decode_remote_text(response.data(), &self.stream_staging) {
+                self.diagnostics.remote_text_decode_ok =
+                    self.diagnostics.remote_text_decode_ok.saturating_add(1);
+                self.events.remote_text(revision, text);
+            } else {
+                self.diagnostics.remote_text_decode_rejected = self
+                    .diagnostics
+                    .remote_text_decode_rejected
+                    .saturating_add(1);
+            }
         }
     }
 
@@ -1562,6 +1779,38 @@ fn valid_remote_file_list(files: &[FileDescriptor]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_are_opt_in_and_periodic_summaries_are_capped() {
+        let mut disabled = ClipboardDiagnostics::with_enabled(false);
+        disabled.last_summary = Instant::now() - DIAGNOSTIC_INTERVAL;
+        for _ in 0..MAX_DIAGNOSTIC_SUMMARIES + 2 {
+            assert!(!disabled.periodic_due());
+        }
+        assert_eq!(disabled.summaries, 0);
+
+        let mut enabled = ClipboardDiagnostics::with_enabled(true);
+        for _ in 0..MAX_DIAGNOSTIC_SUMMARIES + 2 {
+            enabled.last_summary = Instant::now() - DIAGNOSTIC_INTERVAL;
+            let expected = enabled.summaries < MAX_DIAGNOSTIC_SUMMARIES;
+            assert_eq!(enabled.periodic_due(), expected);
+        }
+        assert_eq!(enabled.summaries, MAX_DIAGNOSTIC_SUMMARIES);
+        enabled.last_summary = Instant::now() - DIAGNOSTIC_INTERVAL;
+        assert!(!enabled.periodic_due());
+    }
+
+    #[test]
+    fn diagnostics_final_summary_is_emitted_at_most_once() {
+        let mut disabled = ClipboardDiagnostics::with_enabled(false);
+        assert!(!disabled.final_due());
+        assert!(!disabled.final_emitted);
+
+        let mut enabled = ClipboardDiagnostics::with_enabled(true);
+        assert!(enabled.final_due());
+        assert!(!enabled.final_due());
+        assert!(enabled.final_emitted);
+    }
 
     fn text_backend(events: Arc<ClipboardEventMailbox>) -> ClipboardBackend {
         ClipboardBackend::new(

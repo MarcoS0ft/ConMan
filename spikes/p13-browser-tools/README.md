@@ -614,3 +614,11 @@ full `ClipboardText` assembly, browser ACK, trusted UI action, and exact
 clipboard readback. The captured Notepad screenshots still require
 visual review; the script reports `PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED` so
 queue admission is not presented as visible remote paste.
+
+For native clipboard diagnosis, set `CONMAN_RDP_CLIPBOARD_DIAGNOSTICS=1` on the
+headless gateway process. The disabled-by-default release diagnostic writes
+fixed protocol counters and state booleans to stderr every five seconds, capped
+at twelve periodic summaries and one final summary per RDP session. It records
+no clipboard contents, byte counts, hashes, destinations or session identifiers.
+These counters describe protocol stages and do not establish visible clipboard
+delivery. Keep diagnostic stderr with the task-owned qualification evidence.
