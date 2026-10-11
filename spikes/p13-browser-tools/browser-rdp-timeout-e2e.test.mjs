@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { PassThrough } from 'node:stream';
 import {
   ackDropBootstrapSource, actionsFrom, createBrowserDiagnostics, createConnectedLifecycleGate, createInputAcceptanceGate, createTimeoutTracker, dispatchKey, isLoopbackHost,
-  parseArgs, readPassword, splitMarkerCommand, validateTimeoutProof,
+  parseArgs, projectAckTimeoutSnapshot, readPassword, splitMarkerCommand, validateTimeoutProof,
 } from './browser-rdp-timeout-e2e.mjs';
 
 const sessionId = '01234567-89ab-cdef-0123-456789abcdef';
@@ -48,9 +48,9 @@ function fixture() {
 const epoch = 'cccccccc-0000-4000-8000-000000000001';
 const lease = '5';
 function sendPageMessage(socket, envelope) { socket.message(JSON.stringify(envelope)); }
-function armPageFault({ socket, hook, transferId, generation = '7' }) {
-  sendPageMessage(socket, { gateway_epoch: epoch, lease_generation: lease, notification: { type: 'rdp_frame', session_id: sessionId, session_generation: generation, transfer_id: transferId, frame_epoch: '1', frame_sequence: '2', base_sequence: null } });
-  return hook.snapshot().armed;
+function armPageFault({ socket, hook, transferId, generation = '7', frameEpoch = '1', frameSequence = '2', baseSequence = null }) {
+  sendPageMessage(socket, { gateway_epoch: epoch, lease_generation: lease, notification: { type: 'rdp_frame', session_id: sessionId, session_generation: generation, transfer_id: transferId, frame_epoch: frameEpoch, frame_sequence: frameSequence, base_sequence: baseSequence } });
+  return hook.snapshot().armed.find((candidate) => candidate.id === transferId.replaceAll('-', ''));
 }
 function acceptDesignatedInput(socket, requestId = 'bbbbbbbb-0000-4000-8000-000000000001') {
   socket.send(JSON.stringify({ request_id: requestId, gateway_epoch: epoch, lease_generation: lease, session_id: sessionId, session_generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 0x2d, extended: false }] } } }));
@@ -138,19 +138,24 @@ test('SSH marker input splits the unique marker across trusted printf arguments'
   assert.throws(() => splitMarkerCommand('bad marker'), /trusted ASCII/);
 });
 
-test('page hook drops only three exact armed ACKs and resequences every forwarded record contiguously', () => {
+test('page hook selects one candidate per deadline and preserves concurrent frames while resequencing forwarded records', () => {
   const { sent, socket, hook } = fixture();
   configurePageHook(hook, socket);
   const output = (sequence, kind, flag, id) => socket.send(record({ sequence, kind, flag, transferId: id }));
   output(0, 1, 2, ids[0]);
-  for (let index = 0; index < 3; index++) {
-    let appListenerSawArmed = false;
-    if (index === 0) socket.addEventListener('message', () => { appListenerSawArmed = hook.snapshot().armed?.id === ids[index].replaceAll('-', ''); });
-    assert.equal(armPageFault({ socket, hook, transferId: ids[index] }).id, ids[index].replaceAll('-', ''));
-    if (index === 0) assert.equal(appListenerSawArmed, true, 'capture-phase injector must arm before later application message listeners');
-    output(index * 2 + 1, 9, 4, ids[index]);
-    if (index < 2) output(index * 2 + 2, 1, 2, ids[(index + 1) % 3]);
-  }
+  let appListenerSawArmed = false;
+  socket.addEventListener('message', () => { appListenerSawArmed ||= hook.snapshot().armed.some((candidate) => candidate.id === ids[0].replaceAll('-', '')); });
+  assert.equal(armPageFault({ socket, hook, transferId: ids[0], frameSequence: '2', baseSequence: '1' }).id, ids[0].replaceAll('-', ''));
+  assert.equal(armPageFault({ socket, hook, transferId: ids[1], frameSequence: '3', baseSequence: '2' }), undefined,
+    'a concurrent retained frame must not consume another deadline attempt');
+  assert.equal(appListenerSawArmed, true, 'capture-phase injector must arm before later application message listeners');
+  output(1, 9, 4, ids[0]);
+  output(2, 1, 2, ids[1]);
+  assert.equal(armPageFault({ socket, hook, transferId: ids[1], frameEpoch: '2', frameSequence: '3' }).id, ids[1].replaceAll('-', ''));
+  output(3, 9, 4, ids[1]);
+  output(4, 1, 2, ids[2]);
+  assert.equal(armPageFault({ socket, hook, transferId: ids[2], frameEpoch: '3', frameSequence: '4' }).id, ids[2].replaceAll('-', ''));
+  output(5, 9, 4, ids[2]);
   assert.equal(sent.length, 3);
   assert.deepEqual(sent.map((bytes) => bytes.readUInt32LE(12)), [0, 1, 2]);
   assert.equal(hook.snapshot().drops.length, 3);
@@ -238,11 +243,24 @@ test('timeout tracker accepts exact SessionFailed timeout and rejects other term
 });
 
 test('proof requires three distinct frame IDs and all three five-second ACK deadlines', () => {
-  const drops = ids.map((transferId, index) => ({ transferId: transferId.replaceAll('-', ''), at: 1000 + index * 5000 }));
+  const drops = ids.map((transferId, index) => ({ transferId, sessionId, generation: '7', frameEpoch: String(index + 2),
+    frameSequence: String(index + 3), baseSequence: index === 0 ? '2' : null, at: 1000 + index * 5000 }));
+  const frames = new Map(drops.map((drop) => [drop.transferId, { sessionId, generation: '7', epoch: drop.frameEpoch,
+    sequence: drop.frameSequence, base: drop.baseSequence }]));
   const failure = { type: 'session_failed', reason: 'timeout', at: 16000 };
-  assert.equal(validateTimeoutProof({ drops, frameIds: ids, failure, elapsedMs: failure.at - drops[0].at }), true);
-  assert.throws(() => validateTimeoutProof({ drops, frameIds: ids, failure, elapsedMs: 9000 }), /three distinct/);
-  assert.throws(() => validateTimeoutProof({ drops: [drops[0], drops[0], drops[2]], frameIds: ids, failure, elapsedMs: 15000 }), /three distinct/);
+  assert.equal(validateTimeoutProof({ drops, frames, failure, elapsedMs: failure.at - drops[0].at }), true);
+  for (const finalIntervalMs of [4500, 7000]) {
+    const boundedFailure = { ...failure, at: drops.at(-1).at + finalIntervalMs };
+    assert.equal(validateTimeoutProof({ drops, frames, failure: boundedFailure, elapsedMs: boundedFailure.at - drops[0].at }), true);
+  }
+  const earlyFinalDrops = drops.map((drop, index) => ({ ...drop, at: index * 7000 }));
+  const prematureFailure = { ...failure, at: 14500 };
+  assert.throws(() => validateTimeoutProof({ drops: earlyFinalDrops, frames, failure: prematureFailure, elapsedMs: prematureFailure.at - earlyFinalDrops[0].at }), /third five-second/);
+  assert.throws(() => validateTimeoutProof({ drops, frames, failure, elapsedMs: failure.at - drops[0].at - 1 }), /third five-second/);
+  assert.throws(() => validateTimeoutProof({ drops, frames, failure, elapsedMs: 9000 }), /three distinct/);
+  assert.throws(() => validateTimeoutProof({ drops: [drops[0], drops[0], drops[2]], frames, failure, elapsedMs: 15000 }), /three distinct/);
+  const badRetry = drops.map((drop) => ({ ...drop })); badRetry[1].baseSequence = '3';
+  assert.throws(() => validateTimeoutProof({ drops: badRetry, frames, failure, elapsedMs: 15000 }), /exact observed frame tuple/);
 });
 
 test('password stdin is bounded, single-line, and rejects EOF or trailing bytes', async () => {
@@ -283,4 +301,30 @@ test('browser diagnostic callbacks label network and runtime errors without reta
     'network_external', 'network_favicon', 'network_missing_url', 'network_same_origin_other',
     'other', 'recommendation', 'rendering', 'security', 'storage', 'unknown_source', 'violation', 'worker',
   ].sort());
+});
+
+test('timeout-hook failure projection preserves sequence and deadline scalars without raw identities or text', () => {
+  const evidence = projectAckTimeoutSnapshot({
+    error: 'outgoing WIRE2 sequence was discontinuous or exhausted',
+    inputAccepted: true,
+    pendingInputs: 0,
+    targets: 2,
+    armed: [{ transferId: ids[0] }, { transferId: ids[1] }],
+    drops: [
+      { transferId: ids[0], at: 1000, originalSequence: 8, notificationToAckMs: 14 },
+      { transferId: ids[1], at: 6000, originalSequence: 19, notificationToAckMs: 22 },
+    ],
+    nextOriginal: 20,
+    nextWire: 18,
+  });
+  assert.equal(evidence.hookError, 'wire_sequence_invalid');
+  assert.equal(evidence.inputAccepted, true);
+  assert.equal(evidence.armedCount, 2);
+  assert.deepEqual(evidence.dropOriginalSequences, [8, 19]);
+  assert.deepEqual(evidence.dropIntervalsMs, [5000]);
+  assert.deepEqual(evidence.notificationToAckMs, [14, 22]);
+  assert.equal(evidence.nextOriginalSequence, 20);
+  assert.equal(evidence.nextWireSequence, 18);
+  assert.equal(JSON.stringify(evidence).includes(ids[0]), false);
+  assert.equal(JSON.stringify(evidence).includes('outgoing WIRE2'), false);
 });

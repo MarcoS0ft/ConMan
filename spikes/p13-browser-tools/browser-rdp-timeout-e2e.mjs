@@ -10,12 +10,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Cdp, click, evaluate, spkiPin, waitFor } from './browser-rdp-e2e.mjs';
 import { createRdpFairnessObserver, stopProcess } from './browser-stream-fairness-e2e.mjs';
-import { decodeRdpRecord } from './browser-rdp-observer.mjs';
 import { dispatchTrustedAscii, observeWire, webSocketOrigin } from './browser-ssh-e2e.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MAX_ACK_DROPS = 3;
 const ACK_DEADLINE_MS = 5000;
+const MAX_OBSERVED_TARGET_FRAMES = 64;
 const MAX_STDIN_BYTES = 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const U64_MAX = 18_446_744_073_709_551_615n;
@@ -250,7 +250,7 @@ export function createTimeoutTracker(target) {
             unexpectedStatus = 'invalid target RDP frame notification'; continue;
           }
           const transfer = notification.transfer_id.toLowerCase();
-          if (frames.has(transfer) || frames.size >= MAX_ACK_DROPS) { unexpectedStatus = 'duplicate or excess target frame identity'; continue; }
+          if (frames.has(transfer) || frames.size >= MAX_OBSERVED_TARGET_FRAMES) { unexpectedStatus = 'duplicate or excess target frame identity'; continue; }
           frames.set(transfer, { sessionId: id, generation, epoch: String(notification.frame_epoch), sequence: String(notification.frame_sequence), base: notification.base_sequence === null ? null : String(notification.base_sequence) });
         } else if (notification.type === 'session_failed') {
           if (!isTarget || notification.reason !== 'timeout' || failure) unexpectedStatus = 'session failure was not the one exact target timeout';
@@ -278,7 +278,6 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
   if (maxDrops !== MAX_ACK_DROPS) throw new Error('ACK fault is frozen to exactly three retries');
   return `(()=>{
     const MAX=${MAX_ACK_DROPS};
-    const DEADLINE=${ACK_DEADLINE_MS};
     const NativeWebSocket=globalThis.WebSocket;
     const nativeSend=NativeWebSocket.prototype.send;
     const nativeAdd=NativeWebSocket.prototype.addEventListener;
@@ -286,10 +285,10 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const positive=value=>/^[1-9]\\d{0,19}$/.test(String(value));
     const envelopes=data=>{if(typeof data!=='string')return [];let value;try{value=JSON.parse(data)}catch{return []}return Array.isArray(value)?value:[value]};
-    const state={socket:null,target:null,armed:null,targets:new Map(),used:new Set(),drops:[],error:null,nextOriginal:null,nextWire:null,gatewayEpoch:null,leaseGeneration:null,expectedScancode:null,pendingInputs:new Set(),inputGateActive:false,inputAccepted:false};
+    const state={socket:null,target:null,armed:new Map(),targets:new Map(),used:new Set(),drops:[],error:null,nextOriginal:null,nextWire:null,gatewayEpoch:null,leaseGeneration:null,expectedScancode:null,pendingInputs:new Set(),inputGateActive:false,inputAccepted:false};
     const view=d=>d instanceof ArrayBuffer?new Uint8Array(d):ArrayBuffer.isView(d)?new Uint8Array(d.buffer,d.byteOffset,d.byteLength):null;
     const fail=(socket,message)=>{state.error=message;try{socket.close(1002,'ACK timeout injector invalid')}catch{};return undefined};
-    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:state.armed?{...state.armed}:null,targets:state.targets.size,inputAccepted:state.inputAccepted,pendingInputs:state.pendingInputs.size});
+    const snapshot=()=>({drops:state.drops.map(x=>({...x})),error:state.error,armed:[...state.armed.values()].map(x=>({...x})),targets:state.targets.size,inputAccepted:state.inputAccepted,pendingInputs:state.pendingInputs.size,nextOriginal:state.nextOriginal,nextWire:state.nextWire});
     const captureMessage=event=>{
       if(state.error||typeof event.data!=='string')return;
       for(const envelope of envelopes(event.data)){
@@ -302,10 +301,16 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
         if(n?.type!=='rdp_frame'||!state.inputAccepted||!state.target||n.session_id?.toLowerCase()!==state.target.sessionId||String(n.session_generation)!==state.target.generation)continue;
         if(envelope.gateway_epoch?.toLowerCase()!==state.gatewayEpoch||String(envelope.lease_generation)!==state.leaseGeneration||!uuid.test(n.transfer_id??'')||!positive(n.frame_epoch)||!positive(n.frame_sequence)||(n.base_sequence!==null&&!positive(n.base_sequence)))return fail(state.socket,'selected RDP frame notification was malformed or unauthenticated');
         const id=n.transfer_id.replaceAll('-','').toLowerCase();
-        if(state.used.has(id)||state.targets.size>=MAX||state.drops.length>=MAX)return fail(state.socket,'selected RDP frame transfer was duplicated or exceeded the exact retry bound');
-        if(state.armed)return fail(state.socket,'another selected RDP frame arrived before the prior ACK deadline');
+        if(state.used.has(id))return fail(state.socket,'selected RDP frame transfer was duplicated or exceeded the exact retry bound');
+        // Select one frame at a time. Complete/retained frames can coexist
+        // with an ACK-pending candidate, but they are ordinary traffic and
+        // must not consume one of the three deadline attempts.
+        if(state.armed.size>0)continue;
+        const previous=state.drops.at(-1);
+        if(previous&&(n.base_sequence!==null||BigInt(n.frame_epoch)<=BigInt(previous.frameEpoch)||BigInt(n.frame_sequence)<=BigInt(previous.frameSequence)))continue;
+        if(state.used.size>=MAX||state.drops.length>=MAX)return fail(state.socket,'selected RDP frame transfer was duplicated or exceeded the exact retry bound');
         const binding={id,transferId:n.transfer_id.toLowerCase(),sessionId:state.target.sessionId,generation:state.target.generation,frameEpoch:String(n.frame_epoch),frameSequence:String(n.frame_sequence),baseSequence:n.base_sequence===null?null:String(n.base_sequence),at:Date.now()};
-        state.used.add(id);state.targets.set(id,{sessionId:binding.sessionId,generation:binding.generation});state.armed=binding;
+        state.used.add(id);state.targets.set(id,{sessionId:binding.sessionId,generation:binding.generation});state.armed.set(id,binding);
       }
     };
     const wrapped=new Proxy(NativeWebSocket,{construct(target,args,newTarget){const socket=Reflect.construct(target,args,newTarget);if(apiSocket(socket)){if(state.socket&&state.socket!==socket){fail(state.socket,'API WebSocket was replaced during ACK-timeout injection');return socket}state.socket=socket;nativeAdd.call(socket,'message',captureMessage,{capture:true})}return socket}});
@@ -340,11 +345,11 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
       const target=state.targets.get(id);
       if(isAck&&state.used.has(id)&&!target)return fail(this,'a later ACK arrived for a canceled target RDP transfer');
       if(isAck&&target){
-        if(!state.armed||state.armed.id!==id||state.armed.sessionId!==target.sessionId||state.armed.generation!==target.generation||state.drops.length>=MAX)return fail(this,'target RDP ACK was stale, ambiguous, or unexpectedly repeated');
-        const elapsedMs=Date.now()-state.armed.at;
-        if(elapsedMs>DEADLINE)return fail(this,'exact RDP ACK arrived after its five-second deadline');
-        state.drops.push({transferId:state.armed.transferId,sessionId:target.sessionId,generation:target.generation,frameEpoch:state.armed.frameEpoch,frameSequence:state.armed.frameSequence,baseSequence:state.armed.baseSequence,at:Date.now(),elapsedMs,originalSequence:original});
-        state.targets.delete(id);state.armed=null;state.nextOriginal++;return;
+        const armed=state.armed.get(id);
+        if(!armed||armed.sessionId!==target.sessionId||armed.generation!==target.generation||state.drops.length>=MAX)return fail(this,'target RDP ACK was stale, ambiguous, or unexpectedly repeated');
+        const acknowledgedAt=Date.now();
+        state.drops.push({transferId:armed.transferId,sessionId:target.sessionId,generation:target.generation,frameEpoch:armed.frameEpoch,frameSequence:armed.frameSequence,baseSequence:armed.baseSequence,at:acknowledgedAt,notificationToAckMs:acknowledgedAt-armed.at,originalSequence:original});
+        state.targets.delete(id);state.armed.delete(id);state.nextOriginal++;return;
       }
       const forwarded=new Uint8Array(bytes);new DataView(forwarded.buffer).setUint32(12,state.nextWire,true);
       state.nextOriginal++;state.nextWire++;return nativeSend.call(this,forwarded);
@@ -357,21 +362,79 @@ export function ackDropBootstrapSource(maxDrops = MAX_ACK_DROPS) {
   })()`;
 }
 
-export function validateTimeoutProof({ drops, frameIds, failure, elapsedMs }) {
+export function validateTimeoutProof({ drops, frames, failure, elapsedMs }) {
   const canonicalId = (value) => String(value).replaceAll('-', '').toLowerCase();
   if (!Array.isArray(drops) || drops.length !== MAX_ACK_DROPS || new Set(drops.map((drop) => canonicalId(drop.transferId))).size !== MAX_ACK_DROPS
-      || !Array.isArray(frameIds) || frameIds.length !== MAX_ACK_DROPS || new Set(frameIds.map(canonicalId)).size !== MAX_ACK_DROPS
-      || frameIds.some((id) => !drops.some((drop) => canonicalId(drop.transferId) === canonicalId(id)))
+      || !(frames instanceof Map) || frames.size < MAX_ACK_DROPS || frames.size > MAX_OBSERVED_TARGET_FRAMES
       || !failure || failure.type !== 'session_failed' || failure.reason !== 'timeout'
+      || !Number.isFinite(failure.at)
       || !Number.isFinite(elapsedMs) || elapsedMs < ACK_DEADLINE_MS * MAX_ACK_DROPS - 500 || elapsedMs > 22_500) {
     throw new Error('three distinct five-second RDP ACK deadlines and exact Timeout SessionFailed were not proven');
+  }
+  const firstDrop = drops[0];
+  if (!UUID_RE.test(firstDrop?.sessionId ?? '') || !validGeneration(String(firstDrop?.generation))) throw new Error('RDP ACK drops lacked an exact session generation');
+  for (let index = 0; index < drops.length; index++) {
+    const drop = drops[index], frame = frames.get(drop.transferId);
+    if (!validGeneration(String(drop.frameEpoch)) || BigInt(drop.frameEpoch) === 0n
+        || !validGeneration(String(drop.frameSequence)) || BigInt(drop.frameSequence) === 0n
+        || (drop.baseSequence !== null && (!validGeneration(String(drop.baseSequence)) || BigInt(drop.baseSequence) === 0n))
+        || !frame || drop.sessionId !== frame.sessionId || String(drop.generation) !== String(frame.generation)
+        || drop.frameEpoch !== String(frame.epoch) || drop.frameSequence !== String(frame.sequence)
+        || drop.baseSequence !== frame.base || drop.sessionId !== firstDrop.sessionId || String(drop.generation) !== String(firstDrop.generation)) {
+      throw new Error('RDP ACK drop did not match its exact observed frame tuple');
+    }
+    if (index > 0 && (drop.baseSequence !== null || BigInt(drop.frameEpoch) <= BigInt(drops[index - 1].frameEpoch)
+        || BigInt(drop.frameSequence) <= BigInt(drops[index - 1].frameSequence))) {
+      throw new Error('RDP ACK retries were not advancing keyframes');
+    }
   }
   const times = drops.map((drop) => drop.at);
   if (times.some((time, index) => !Number.isFinite(time) || index > 0
       && (time - times[index - 1] < ACK_DEADLINE_MS - 500 || time - times[index - 1] > ACK_DEADLINE_MS + 2000))) {
     throw new Error('RDP ACK drops did not span three consecutive five-second deadlines');
   }
+  const finalIntervalMs = failure.at - times.at(-1);
+  if (finalIntervalMs < ACK_DEADLINE_MS - 500 || finalIntervalMs > ACK_DEADLINE_MS + 2000
+      || elapsedMs !== failure.at - times[0]) {
+    throw new Error('exact Timeout SessionFailed did not follow the third five-second ACK deadline');
+  }
   return true;
+}
+
+const ACK_HOOK_ERROR_CODES = new Map([
+  ['authenticated bootstrap identity was invalid', 'bootstrap_invalid'],
+  ['designated RDP input reply did not match accepted epoch, lease, and tuple', 'input_reply_mismatch'],
+  ['selected RDP frame notification was malformed or unauthenticated', 'frame_notification_invalid'],
+  ['selected RDP frame transfer was duplicated or exceeded the exact retry bound', 'frame_transfer_duplicate_or_excess'],
+  ['API WebSocket was replaced during ACK-timeout injection', 'socket_replaced'],
+  ['outgoing WIRE2 record was malformed or exceeded bound', 'wire_record_invalid'],
+  ['outgoing WIRE2 record header was inconsistent', 'wire_header_invalid'],
+  ['outgoing WIRE2 chunk record was malformed', 'wire_chunk_invalid'],
+  ['outgoing WIRE2 control record carried an invalid payload', 'wire_control_invalid'],
+  ['outgoing WIRE2 sequence was discontinuous or exhausted', 'wire_sequence_invalid'],
+  ['a later ACK arrived for a canceled target RDP transfer', 'target_ack_repeated'],
+  ['target RDP ACK was stale, ambiguous, or unexpectedly repeated', 'target_ack_mismatch'],
+]);
+
+export function projectAckTimeoutSnapshot(snapshot) {
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 1_000_000) : null;
+  const sequence = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff ? value : null;
+  const drops = Array.isArray(snapshot?.drops) ? snapshot.drops.slice(0, MAX_ACK_DROPS) : [];
+  const times = drops.map((drop) => Number.isFinite(drop?.at) ? drop.at : null);
+  return {
+    status: snapshot && typeof snapshot === 'object' ? 'available' : 'unavailable',
+    hookError: snapshot?.error == null ? null : ACK_HOOK_ERROR_CODES.get(snapshot.error) ?? 'other',
+    inputAccepted: snapshot?.inputAccepted === true,
+    pendingInputCount: count(snapshot?.pendingInputs),
+    targetCount: count(snapshot?.targets),
+    armedCount: Array.isArray(snapshot?.armed) ? Math.min(snapshot.armed.length, MAX_ACK_DROPS) : 0,
+    droppedAckCount: drops.length,
+    dropOriginalSequences: drops.map((drop) => sequence(drop?.originalSequence)),
+    nextOriginalSequence: sequence(snapshot?.nextOriginal),
+    nextWireSequence: sequence(snapshot?.nextWire),
+    dropIntervalsMs: times.slice(1).map((time, index) => time === null || times[index] === null ? null : Math.min(120_000, Math.max(0, time - times[index]))),
+    notificationToAckMs: drops.map((drop) => count(drop?.notificationToAckMs)),
+  };
 }
 
 export async function readPassword(stream = process.stdin) {
@@ -483,7 +546,6 @@ async function main() {
   let wire = observeWire(); wire.profileName = config.sshProfileName;
   let target = null, tracker = null, inputGate = null, campaignStarted = false, faultError = null;
   const lifecycle = createConnectedLifecycleGate();
-  const targets = new Map();
   const diagnostics = createBrowserDiagnostics(config.base.origin);
   const evidence = { result: 'RUNNING', evidenceClass: 'FAULT_INJECTION', faultInjection: { type: 'three-exact-rdp-ack-drops', deadlineMs: ACK_DEADLINE_MS, droppedAckCount: 0, attempts: [] }, checks: {}, browserDiagnostics: diagnostics.snapshot(), nativeRetirementEvidence: 'coordinator review required; this driver does not claim actor retirement', startedAt: new Date().toISOString() };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profileDir}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
@@ -538,14 +600,6 @@ async function main() {
       if (event.requestId === socketRequestId && event.response.status !== 101) transportError = 'API WebSocket handshake was rejected';
     });
     cdp.on('Network.webSocketClosed', (event) => { if (event.requestId === socketRequestId) transportError ??= 'API WebSocket closed during qualification'; });
-    const observeSelectedFrame = (transferId, sessionId, generation) => {
-      if (typeof transferId !== 'string' || !UUID_RE.test(transferId) || typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) {
-        faultError = 'invalid exact RDP frame transfer identity'; return;
-      }
-      const id = transferId.replaceAll('-', '').toLowerCase();
-      if (targets.has(id) || targets.size >= MAX_ACK_DROPS) { faultError = 'duplicate or excess exact RDP frame transfer'; return; }
-      targets.set(id, { sessionId: sessionId.toLowerCase(), generation });
-    };
     cdp.on('Network.webSocketFrameReceived', (event) => {
       if (event.requestId !== socketRequestId) return;
       if (event.response.opcode === 1) {
@@ -560,7 +614,6 @@ async function main() {
             if (n?.type === 'rdp_frame' && !inputGate.allowsFrame(n)) continue;
             tracker.observe(item);
             if (tracker.error) faultError = tracker.error;
-            if (n?.type === 'rdp_frame' && inputGate.allowsFrame(n)) observeSelectedFrame(n.transfer_id, n.session_id, n.session_generation);
             if (tracker.failure && !inputGate.accepted) faultError = 'RDP timed out before trusted input acceptance';
           }
         }
@@ -583,11 +636,6 @@ async function main() {
       else if (event.response.opcode === 2) {
         const bytes = Buffer.from(event.response.payloadData, 'base64');
         try {
-          const record = decodeRdpRecord(bytes);
-            if (record?.kind === 9 && record.flag === 4) {
-            const transferId = record.transferId.replaceAll('-', '').toLowerCase();
-            if (targets.has(transferId)) faultError = 'target RDP ACK escaped before its exact page-side drop';
-          }
           rdp.pushBinary('out', bytes); wire.push('out', event.response.payloadData, config.marker);
         } finally { bytes.fill(0); }
       }
@@ -619,10 +667,11 @@ async function main() {
         if (state?.error) throw new Error('page ACK injector failed');
         if (rdp.rdpSession?.closed) throw new Error('RDP session closed before exact Timeout SessionFailed notification');
         const drops = state.drops;
-        validateTimeoutProof({ drops, frameIds: [...tracker.frames.keys()], failure: tracker.failure,
+        validateTimeoutProof({ drops, frames: tracker.frames, failure: tracker.failure,
           elapsedMs: tracker.failure.at - drops[0]?.at });
         if (drops.some((drop) => drop.sessionId !== target.sessionId.toLowerCase() || drop.generation !== target.generation)) throw new Error('ACK drop escaped the exact RDP session generation');
-        evidence.faultInjection = { ...evidence.faultInjection, droppedAckCount: drops.length, attempts: drops, timeoutNotification: tracker.failure };
+        evidence.faultInjection = { ...evidence.faultInjection, droppedAckCount: drops.length, attempts: drops,
+          injectorDiagnostics: projectAckTimeoutSnapshot(state), timeoutNotification: tracker.failure };
         return true;
       },
       'ssh-marker-acked': () => wire.hasTargetMarkerAck(),
@@ -667,8 +716,9 @@ async function main() {
     }
     health();
     const finalState = await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()');
-    validateTimeoutProof({ drops: finalState.drops, frameIds: [...tracker.frames.keys()], failure: tracker.failure,
+    validateTimeoutProof({ drops: finalState.drops, frames: tracker.frames, failure: tracker.failure,
       elapsedMs: tracker.failure.at - finalState.drops[0]?.at });
+    evidence.faultInjection.injectorDiagnostics = projectAckTimeoutSnapshot(finalState);
     evidence.browserDiagnostics = diagnostics.snapshot();
     evidence.rdp = rdp.evidence();
     evidence.ssh = { counts: wire.counts, lifecycle: wire.lifecycleEvidence() };
@@ -683,6 +733,8 @@ async function main() {
     evidence.result = 'RUN_COMPLETE_AWAITING_NATIVE_RETIREMENT_REVIEW';
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240); evidence.browserDiagnostics = diagnostics.snapshot();
+    try { evidence.faultInjection.injectorDiagnostics = projectAckTimeoutSnapshot(await evaluate(cdp, 'window.__conmanRdpAckTimeout.snapshot()')); }
+    catch { evidence.faultInjection.injectorDiagnostics = projectAckTimeoutSnapshot(null); }
     try { if (cdp) evidence.failureScreenshot = await captureBoundedScreenshot(cdp, outDir, 'failure.png'); } catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     evidence.rdp = rdp.evidence(); evidence.ssh = { counts: wire.counts, lifecycle: wire.lifecycleEvidence() };
     process.exitCode = 1;

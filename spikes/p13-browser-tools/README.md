@@ -683,8 +683,11 @@ marker command uses trusted ASCII input paced at 70 ms per character and splits
 its output across arguments so echoed input cannot satisfy
 the output check. A page capture listener correlates the designated accepted key
 and arms each exact frame before application handlers can send its ACK; the
-driver independently validates completed frames and retry timing. Unrelated
-WIRE2 records preserve contiguous sequence numbers.
+driver independently validates completed frames and retry timing. Bounded transfer
+bindings retain each exact frame tuple; retries must be advancing keyframes with
+matching session generations. Failure evidence records fixed hook-error labels and
+bounded sequence, drop-count, and timing scalars. Unrelated WIRE2 records preserve
+contiguous sequence numbers.
 
 Run with `--base-url`, `--out-dir`, `--actions-file`, `--rdp-connection-id`,
 `--ssh-connection-id`, `--ssh-profile-name`, and `--marker`; HTTPS additionally
