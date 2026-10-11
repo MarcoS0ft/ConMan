@@ -72,6 +72,10 @@ pub trait RdpGeometryObserver {
 
     /// Invalidate geometry when the active surface changes or is removed.
     fn invalidated(&self);
+
+    /// Retire geometry for one exact session generation. Other visible
+    /// surfaces may still have valid geometry and must remain observable.
+    fn retired(&self, session_id: SessionId, generation: u64);
 }
 
 /// Exact generation-scoped session identity used by the browser clipboard

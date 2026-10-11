@@ -776,23 +776,31 @@ fn complete_secret_upload(
 
 #[test]
 fn secret_upload_consumers_move_zeroizing_bytes_and_keep_exact_retention() {
-    for (index, consumer) in [
-        TransferConsumer::SecretPassword,
-        TransferConsumer::QuickConnectSshPassword,
-        TransferConsumer::QuickConnectRdpPassword,
+    for (index, (kind, consumer)) in [
+        (
+            TransferKindDto::SecretPassword,
+            TransferConsumer::SecretPassword,
+        ),
+        (
+            TransferKindDto::SecretPassword,
+            TransferConsumer::QuickConnectSshPassword,
+        ),
+        (
+            TransferKindDto::SecretPassword,
+            TransferConsumer::QuickConnectRdpPassword,
+        ),
+        (
+            TransferKindDto::SecretSshKey,
+            TransferConsumer::SecretSshKey,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let transfer_id = 12 + index as u128;
         let (mut registry, socket) = registry();
-        let (completed, secret_frame) = complete_secret_upload(
-            &mut registry,
-            socket,
-            transfer_id,
-            TransferKindDto::SecretPassword,
-            consumer,
-        );
+        let (completed, secret_frame) =
+            complete_secret_upload(&mut registry, socket, transfer_id, kind, consumer);
         assert!(secret_frame.iter().all(|byte| *byte == 0));
         assert_eq!(completed.as_bytes(), b"pw");
         let allocation = completed.as_bytes().as_ptr();
@@ -814,16 +822,21 @@ fn secret_upload_consumers_move_zeroizing_bytes_and_keep_exact_retention() {
     }
 
     let (mut registry, socket) = registry();
-    let (wrong_kind, _) = complete_secret_upload(
-        &mut registry,
-        socket,
-        20,
-        TransferKindDto::SecretSshKey,
-        TransferConsumer::SecretSshKey,
-    );
     assert_eq!(
-        wrong_kind.into_secret_payload().unwrap_err(),
-        cm_web_protocol::TransferError::InvalidPermit
+        registry.register_permit(
+            socket,
+            TransferPermit {
+                transfer_id: uuid(20),
+                kind: TransferKindDto::SecretSshKey,
+                direction: TransferDirection::BrowserToGateway,
+                consumer: TransferConsumer::SecretPassword,
+                request_id: Some(uuid(100_020)),
+                lease_generation: 1,
+                session: None,
+            },
+            0,
+        ),
+        Err(cm_web_protocol::TransferError::InvalidPermit)
     );
 }
 

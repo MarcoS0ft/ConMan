@@ -430,7 +430,7 @@ impl cm_ui::BrowserImportExportPort for BrowserImportExportAdapter {
 
 type RdpGeometry = (cm_core::SessionId, u64, f32, f32, f32, f32);
 struct BrowserRdpGeometryObserver {
-    latest: Rc<RefCell<Option<RdpGeometry>>>,
+    latest: Rc<RefCell<HashMap<(cm_core::SessionId, u64), RdpGeometry>>>,
     callback: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
     application: Rc<BrowserApplication>,
 }
@@ -444,19 +444,28 @@ impl cm_ui::RdpGeometryObserver for BrowserRdpGeometryObserver {
         width: f32,
         height: f32,
     ) {
-        *self.latest.borrow_mut() = Some((session_id, generation, x, y, width, height));
+        let geometry = (session_id, generation, x, y, width, height);
+        self.latest
+            .borrow_mut()
+            .insert((session_id, generation), geometry);
         schedule_rdp_resize_frame(self.callback.as_ref());
     }
 
     fn invalidated(&self) {
-        *self.latest.borrow_mut() = None;
+        // A surface switch or authority transition is global UI state, not a
+        // retirement signal for every still-attached split-pane surface.
+        self.application.invalidate_rdp_geometry_diagnostic();
+    }
+
+    fn retired(&self, session_id: cm_core::SessionId, generation: u64) {
+        self.latest.borrow_mut().remove(&(session_id, generation));
         self.application.invalidate_rdp_geometry_diagnostic();
     }
 }
 
 impl BrowserRdpGeometryObserver {
     fn request_sample(&self) {
-        if self.latest.borrow().is_some() {
+        if !self.latest.borrow().is_empty() {
             schedule_rdp_resize_frame(self.callback.as_ref());
         }
     }
@@ -1064,7 +1073,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     runtime.socket,
                     runtime.stream_budget.clone(),
                 );
-                let latest_geometry = Rc::new(RefCell::new(None));
+                let latest_geometry = Rc::new(RefCell::new(HashMap::new()));
                 let resize_pending = Rc::new(Cell::new(false));
                 let pending_signal = resize_pending.clone();
                 let resize_callback =
@@ -1127,9 +1136,9 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                     let dpr = window_device_pixel_ratio();
                     if resize_pending.replace(false) || sampled_dpr_tick.get() != dpr {
                         sampled_dpr_tick.set(dpr);
-                        if let Some((session_id, generation, x, y, width, height)) =
-                            *latest_geometry.borrow()
-                        {
+                        let geometries: Vec<_> =
+                            latest_geometry.borrow().values().copied().collect();
+                        for (session_id, generation, x, y, width, height) in geometries {
                             resize_app.observe_rdp_surface_geometry(
                                 session_id,
                                 generation,

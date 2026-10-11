@@ -771,16 +771,6 @@ impl SecretCoordinator {
             .map(|value| (value.reference, value.metadata_committed))
     }
 
-    pub(crate) fn mark_degraded(&self, id: CredentialId, metadata_committed: bool) {
-        self.mark_degraded_reference(
-            SecretRefId::Credential {
-                id,
-                purpose: CredentialPurpose::Password,
-            },
-            metadata_committed,
-        );
-    }
-
     pub(crate) fn mark_degraded_reference(&self, reference: SecretRefId, metadata_committed: bool) {
         self.registry.set(Some(DegradedReference {
             reference,
@@ -929,6 +919,9 @@ fn is_supported_journal_reference(reference: SecretRefId) -> bool {
         SecretRefId::Credential {
             purpose: CredentialPurpose::Password,
             ..
+        } | SecretRefId::Credential {
+            purpose: CredentialPurpose::SshKey,
+            ..
         } | SecretRefId::Connection {
             purpose: CredentialPurpose::Password,
             ..
@@ -957,6 +950,7 @@ fn parse_target(target: &str) -> Option<SecretRefId> {
     let id = parts.next()?.parse::<i64>().ok()?;
     let purpose = match parts.next()? {
         "password" => CredentialPurpose::Password,
+        "ssh-key" => CredentialPurpose::SshKey,
         _ => return None,
     };
     if parts.next().is_some() || id <= 0 {

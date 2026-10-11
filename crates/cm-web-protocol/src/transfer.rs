@@ -861,16 +861,24 @@ impl ValidatedCompletedTransfer {
         self.transfer.bytes.as_bytes()
     }
 
-    /// Consume a validated, request-bound password upload and move its bytes,
+    /// Consume a validated, request-bound secret upload and move its bytes,
     /// reservation, and socket handoff lease across the Core boundary.
     pub fn into_secret_payload(self) -> Result<TransferPayload, TransferError> {
         if self.transfer.context.direction != TransferDirection::BrowserToGateway
-            || self.transfer.kind != TransferKindDto::SecretPassword
             || !matches!(
-                self.transfer.consumer,
-                TransferConsumer::SecretPassword
-                    | TransferConsumer::QuickConnectSshPassword
-                    | TransferConsumer::QuickConnectRdpPassword
+                (self.transfer.kind, self.transfer.consumer),
+                (
+                    TransferKindDto::SecretPassword,
+                    TransferConsumer::SecretPassword
+                        | TransferConsumer::QuickConnectSshPassword
+                        | TransferConsumer::QuickConnectRdpPassword
+                ) | (
+                    TransferKindDto::SecretSshKey,
+                    TransferConsumer::SecretSshKey
+                ) | (
+                    TransferKindDto::SecretSshPassphrase,
+                    TransferConsumer::SecretSshPassphrase
+                )
             )
             || self.transfer.request_id.is_none()
         {

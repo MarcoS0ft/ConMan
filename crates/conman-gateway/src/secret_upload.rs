@@ -1,4 +1,4 @@
-//! Gateway-local state for the two-stage saved-password mutation.
+//! Gateway-local state for the two-stage saved credential-secret mutation.
 //!
 //! The JSON command contains metadata and a transfer ID only. Its bridge
 //! reservation is acquired before `SecretUploadReady` is written; the secret
@@ -97,6 +97,8 @@ pub(crate) fn can_admit_pending(current: usize) -> bool {
 pub(crate) struct PendingSecretUpload {
     pub(crate) envelope: CommandEnvelope,
     pub(crate) transfer_id: CanonicalUuid,
+    pub(crate) kind: TransferKindDto,
+    pub(crate) consumer: TransferConsumer,
     pub(crate) lease_generation: u64,
     pub(crate) expires_at: Instant,
     pub(crate) reservation: MutationReservation,
@@ -104,7 +106,7 @@ pub(crate) struct PendingSecretUpload {
 
 impl fmt::Debug for PendingSecretUpload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PendingSecretUpload([password payload and request redacted])")
+        f.write_str("PendingSecretUpload([secret payload and request redacted])")
     }
 }
 
@@ -115,10 +117,12 @@ impl PendingSecretUpload {
         now: Instant,
         reservation: MutationReservation,
     ) -> Option<Self> {
-        let transfer_id = password_transfer_id(&envelope)?;
+        let (transfer_id, kind, consumer) = credential_secret_transfer(&envelope)?;
         Some(Self {
             envelope,
             transfer_id,
+            kind,
+            consumer,
             lease_generation,
             expires_at: now + std::time::Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
             reservation,
@@ -128,9 +132,9 @@ impl PendingSecretUpload {
     pub(crate) fn permit(&self) -> TransferPermit {
         TransferPermit {
             transfer_id: self.transfer_id.clone(),
-            kind: TransferKindDto::SecretPassword,
+            kind: self.kind,
             direction: TransferDirection::BrowserToGateway,
-            consumer: TransferConsumer::SecretPassword,
+            consumer: self.consumer,
             request_id: Some(self.envelope.request_id.clone()),
             lease_generation: self.lease_generation,
             session: None,
@@ -142,9 +146,16 @@ impl PendingSecretUpload {
     }
 }
 
-/// Return the only transfer shape admitted by this lane: a saved Password
-/// credential upsert replacing its password and clearing unused key fields.
+/// Test helper for the saved Password credential transfer lane.
+#[cfg(test)]
 pub(crate) fn password_transfer_id(envelope: &CommandEnvelope) -> Option<CanonicalUuid> {
+    let (transfer_id, kind, _) = credential_secret_transfer(envelope)?;
+    (kind == TransferKindDto::SecretPassword).then_some(transfer_id)
+}
+
+pub(crate) fn credential_secret_transfer(
+    envelope: &CommandEnvelope,
+) -> Option<(CanonicalUuid, TransferKindDto, TransferConsumer)> {
     if envelope.validate().is_err() {
         return None;
     }
@@ -158,15 +169,34 @@ pub(crate) fn password_transfer_id(envelope: &CommandEnvelope) -> Option<Canonic
     else {
         return None;
     };
-    if value.kind != CredentialKindDto::Password
-        || !matches!(&secret_intent.ssh_key, SecretChangeDto::Clear {})
-        || !matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Clear {})
-    {
-        return None;
-    }
-    match &secret_intent.password {
-        SecretChangeDto::Replace { transfer_id } => Some(transfer_id.clone()),
-        SecretChangeDto::Keep {} | SecretChangeDto::Clear {} => None,
+    match value.kind {
+        CredentialKindDto::Password
+            if matches!(&secret_intent.ssh_key, SecretChangeDto::Clear {})
+                && matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Clear {}) =>
+        {
+            match &secret_intent.password {
+                SecretChangeDto::Replace { transfer_id } => Some((
+                    transfer_id.clone(),
+                    TransferKindDto::SecretPassword,
+                    TransferConsumer::SecretPassword,
+                )),
+                _ => None,
+            }
+        }
+        CredentialKindDto::SshKey
+            if matches!(&secret_intent.password, SecretChangeDto::Clear {})
+                && matches!(&secret_intent.ssh_passphrase, SecretChangeDto::Clear {}) =>
+        {
+            match &secret_intent.ssh_key {
+                SecretChangeDto::Replace { transfer_id } => Some((
+                    transfer_id.clone(),
+                    TransferKindDto::SecretSshKey,
+                    TransferConsumer::SecretSshKey,
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -242,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn only_saved_password_replace_is_admitted() {
+    fn only_exact_saved_password_or_unencrypted_key_replace_is_admitted() {
         let valid = envelope(
             CredentialKindDto::Password,
             SecretChangeDto::Replace { transfer_id: id(9) },
@@ -289,11 +319,27 @@ mod tests {
 
         let ssh_credential = envelope(
             CredentialKindDto::SshKey,
-            SecretChangeDto::Replace { transfer_id: id(9) },
             SecretChangeDto::Clear {},
+            SecretChangeDto::Replace { transfer_id: id(9) },
             SecretChangeDto::Clear {},
         );
         assert_eq!(password_transfer_id(&ssh_credential), None);
+        assert_eq!(
+            credential_secret_transfer(&ssh_credential),
+            Some((
+                id(9),
+                TransferKindDto::SecretSshKey,
+                TransferConsumer::SecretSshKey
+            ))
+        );
+
+        let wrong_key_purpose = envelope(
+            CredentialKindDto::SshKey,
+            SecretChangeDto::Clear {},
+            SecretChangeDto::Replace { transfer_id: id(9) },
+            SecretChangeDto::Keep {},
+        );
+        assert_eq!(credential_secret_transfer(&wrong_key_purpose), None);
     }
 
     #[test]

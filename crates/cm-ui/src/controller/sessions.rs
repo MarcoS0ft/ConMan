@@ -1074,7 +1074,11 @@ fn wire_pointer(ctx: &Ctx) {
                 // fallback matching the earlier behavior).
                 match tab.session.surface() {
                     Surface::TerminalGrid(_) => {
-                        let (row, col) = tab.renderer.cell_at(x * base_scale, y * base_scale);
+                        let (row, col) = if surface_w > 0.0 && surface_h > 0.0 {
+                            tab.renderer.cell_at_surface(x, y, surface_w, surface_h)
+                        } else {
+                            tab.renderer.cell_at(x * base_scale, y * base_scale)
+                        };
                         let snap = tab.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
                         match tab.sel.route_pointer(
@@ -1205,7 +1209,12 @@ fn wire_pointer(ctx: &Ctx) {
                 let ep = &mut tab.extra_panes[ep_idx];
                 match ep.session.surface() {
                     Surface::TerminalGrid(_) => {
-                        let (row, col) = ep.renderer.cell_at(x * ep.scale, y * ep.scale);
+                        let (row, col) = if ep.surface_w > 0.0 && ep.surface_h > 0.0 {
+                            ep.renderer
+                                .cell_at_surface(x, y, ep.surface_w, ep.surface_h)
+                        } else {
+                            ep.renderer.cell_at(x * ep.scale, y * ep.scale)
+                        };
                         let snap = ep.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
                         match ep.sel.route_pointer(

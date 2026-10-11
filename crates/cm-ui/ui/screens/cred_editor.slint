@@ -92,7 +92,7 @@ export component CredEditor inherits Rectangle {
         }
 
         // ── Kind ──────────────────────────────────────────────────────
-        if !root.shared-browser-mode : VerticalLayout {
+        if root.form.id == "" && (!root.shared-browser-mode || (root.saved-credentials-supported && root.secret-mutations-supported)) : VerticalLayout {
             spacing: Theme.space-2;
             Text {
                 text: "Type";
@@ -102,9 +102,25 @@ export component CredEditor inherits Rectangle {
                 font-weight: 600;
             }
             SegmentedControl {
-                options: ["Password", "SSH Key", "SSH Key+PP"];
+                options: root.shared-browser-mode ? ["Password", "SSH Key"] : ["Password", "SSH Key", "SSH Key+PP"];
                 selected <=> root.form.kind;
                 changed(_) => { root.form-edited(); }
+            }
+        }
+        if root.form.id != "" : VerticalLayout {
+            spacing: Theme.space-2;
+            Text {
+                text: "Type";
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-sm;
+                font-family: Theme.font-family;
+                font-weight: 600;
+            }
+            Text {
+                text: root.form.kind == 0 ? "Password" : (root.form.kind == 1 ? "SSH Key" : "SSH Key+PP");
+                color: Theme.color-text;
+                font-size: Theme.font-base;
+                font-family: Theme.font-family;
             }
         }
 
@@ -131,6 +147,21 @@ export component CredEditor inherits Rectangle {
             toggled => { root.form-edited(); }
         }
 
+        if root.shared-browser-mode && root.form.kind == 1 && root.secret-mutations-supported : cred-key-field := FormField {
+            label: "Private SSH Key (PEM)";
+            placeholder: "Paste the private key contents";
+            password: true;
+            multiline: true;
+            text <=> root.form.secret;
+            edited(_) => { root.form.clear-secret = false; root.form-edited(); }
+        }
+
+        if root.shared-browser-mode && root.form.kind == 1 && root.secret-mutations-supported && root.form.id != "" : CheckBox {
+            text: "Clear saved SSH key";
+            checked <=> root.form.clear-secret;
+            toggled => { root.form-edited(); }
+        }
+
         if root.shared-browser-mode && !root.secret-mutations-supported : Text {
             text: root.form.id == ""
                 ? "Password changes are unavailable in this browser."
@@ -141,8 +172,16 @@ export component CredEditor inherits Rectangle {
             wrap: word-wrap;
         }
 
-        if root.shared-browser-mode && !root.secret-mutations-supported && root.form.kind != 0 : Text {
-            text: "Secret changes for SSH credentials are unavailable here. Credential details can still be updated.";
+        if root.shared-browser-mode && root.form.kind == 1 && !root.secret-mutations-supported : Text {
+            text: "SSH key changes are unavailable here. Credential details can still be updated.";
+            color: Theme.color-text-secondary;
+            font-size: Theme.font-sm;
+            font-family: Theme.font-family;
+            wrap: word-wrap;
+        }
+
+        if root.shared-browser-mode && root.form.kind == 2 : Text {
+            text: "SSH key passphrases are not available in this browser editor. Credential details can still be updated.";
             color: Theme.color-text-secondary;
             font-size: Theme.font-sm;
             font-family: Theme.font-family;
@@ -206,7 +245,8 @@ export component CredEditor inherits Rectangle {
                 text: root.save-pending ? "Saving…" : "Save";
                 enabled: root.form.name != "" && !root.save-pending && !root.mutation-blocked
                     && (!root.shared-browser-mode || (root.form.id != ""
-                        || (root.saved-credentials-supported && root.secret-store-supported && root.form.secret != "")));
+                        || (root.saved-credentials-supported && root.secret-store-supported
+                            && (root.form.kind == 0 || root.form.kind == 1) && root.form.secret != "")));
                 clicked => { root.save(); }
             }
         }

@@ -1531,37 +1531,62 @@ fn credential_secret_intent(
         if id.get() == 0 && !saved_credentials {
             return Err("Saved credentials are unavailable in this browser.");
         }
-        if id.get() == 0 && kind != CredentialKind::Password {
-            return Err("The browser credential editor only creates password credentials.");
-        }
-        if id.get() == 0 && (!secret_store || secret.is_empty()) {
-            return Err(if secret_store {
-                "Enter a password to create this credential."
-            } else {
-                "Password storage is unavailable in this browser."
-            });
-        }
-        let wants_secret_change = clear_secret || !secret.is_empty();
-        if wants_secret_change
-            && (!saved_credentials || !secret_store || kind != CredentialKind::Password)
-        {
-            return Err("Password changes are unavailable for this credential.");
-        }
-        if !saved_credentials || !secret_store || kind != CredentialKind::Password {
-            return Ok(keep());
-        }
-        let password = if clear_secret {
-            SecretChange::Clear
-        } else if secret.is_empty() {
-            SecretChange::Keep
-        } else {
-            SecretChange::Replace(cm_core::Secret::from_string(secret))
+        return match kind {
+            CredentialKind::Password => {
+                if id.get() == 0 && (!secret_store || secret.is_empty()) {
+                    return Err(if secret_store {
+                        "Enter a password to create this credential."
+                    } else {
+                        "Password storage is unavailable in this browser."
+                    });
+                }
+                let wants_secret_change = clear_secret || !secret.is_empty();
+                if wants_secret_change && (!saved_credentials || !secret_store) {
+                    return Err("Password changes are unavailable for this credential.");
+                }
+                if !saved_credentials || !secret_store {
+                    return Ok(keep());
+                }
+                let password = if clear_secret {
+                    SecretChange::Clear
+                } else if secret.is_empty() {
+                    SecretChange::Keep
+                } else {
+                    SecretChange::Replace(cm_core::Secret::from_string(secret))
+                };
+                Ok(CredentialSecretIntent {
+                    password,
+                    ssh_key: SecretChange::Clear,
+                    ssh_passphrase: SecretChange::Clear,
+                })
+            }
+            CredentialKind::SshKey => {
+                if id.get() == 0 && secret.is_empty() {
+                    return Err("Paste a private SSH key to create this credential.");
+                }
+                let wants_secret_change = clear_secret || !secret.is_empty();
+                if wants_secret_change && (!saved_credentials || !secret_store) {
+                    return Err("SSH key changes are unavailable for this credential.");
+                }
+                if !saved_credentials || !secret_store {
+                    return Ok(keep());
+                }
+                Ok(CredentialSecretIntent {
+                    password: SecretChange::Clear,
+                    ssh_key: if clear_secret {
+                        SecretChange::Clear
+                    } else if secret.is_empty() {
+                        SecretChange::Keep
+                    } else {
+                        SecretChange::Replace(cm_core::Secret::from_string(secret))
+                    },
+                    ssh_passphrase: SecretChange::Clear,
+                })
+            }
+            CredentialKind::SshKeyWithPassphrase => {
+                Err("Browser SSH key passphrase storage is not available yet.")
+            }
         };
-        return Ok(CredentialSecretIntent {
-            password,
-            ssh_key: SecretChange::Clear,
-            ssh_passphrase: SecretChange::Clear,
-        });
     }
     let change = |value: String| {
         if value.is_empty() {
@@ -2048,6 +2073,59 @@ mod tests {
         assert!(matches!(created.password, SecretChange::Replace(_)));
         assert!(matches!(created.ssh_key, SecretChange::Clear));
         assert!(matches!(created.ssh_passphrase, SecretChange::Clear));
+
+        let ssh_key = credential_secret_intent(
+            CredentialId::UNSAVED,
+            CredentialKind::SshKey,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: false,
+                password: "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----\n".into(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(ssh_key.password, SecretChange::Clear));
+        assert!(matches!(ssh_key.ssh_key, SecretChange::Replace(_)));
+        assert!(matches!(ssh_key.ssh_passphrase, SecretChange::Clear));
+
+        let key_clear = credential_secret_intent(
+            existing,
+            CredentialKind::SshKey,
+            CredentialSecretCapabilities {
+                browser_mode: true,
+                saved_credentials: true,
+                secret_store: true,
+            },
+            CredentialSecretInput {
+                clear_secret: true,
+                password: String::new(),
+                passphrase: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(key_clear.ssh_key, SecretChange::Clear));
+        assert!(
+            credential_secret_intent(
+                existing,
+                CredentialKind::SshKeyWithPassphrase,
+                CredentialSecretCapabilities {
+                    browser_mode: true,
+                    saved_credentials: true,
+                    secret_store: true,
+                },
+                CredentialSecretInput {
+                    clear_secret: false,
+                    password: "key".into(),
+                    passphrase: String::new(),
+                },
+            )
+            .is_err()
+        );
 
         let cleared = credential_secret_intent(
             existing,

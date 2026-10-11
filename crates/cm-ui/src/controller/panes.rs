@@ -469,6 +469,8 @@ fn build_pane_cells(
         };
         out.push(crate::PaneCell {
             pane: rect.pane as i32,
+            session_id: String::new().into(),
+            session_generation: String::new().into(),
             x: rect.x,
             y: rect.y,
             w: rect.w,

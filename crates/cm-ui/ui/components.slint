@@ -444,6 +444,7 @@ export component FormField {
   in property <string> label;
   in property <string> placeholder;
   in property <bool>   password: false;
+  in property <bool>   multiline: false;
   // connection editor's Username field in Reference/Object mode, where the
   // username actually used comes from the bound credential, not this
   // connection. Only wired for the non-password (`LineEdit`) variant; no
@@ -499,11 +500,11 @@ export component FormField {
       edited(t) => { root.edited(t); }
     }
     if root.password : edit-secure := Rectangle {
-      height: Theme.control-height;
+      height: root.multiline ? 160px : Theme.control-height;
       background: Theme.color-card;
       border-radius: Theme.radius-sm;
       border-width: 1px;
-      border-color: secure-input.has-focus ? Theme.color-accent : Theme.color-stroke;
+      border-color: Theme.color-stroke;
       clip: true;
 
       // The accessible surface for this field lives HERE, on the wrapping
@@ -517,7 +518,7 @@ export component FormField {
       accessible-placeholder-text: root.placeholder;
       accessible-read-only: false;
 
-      HorizontalLayout {
+      if !root.multiline : HorizontalLayout {
         padding-left: Theme.space-3;
         padding-right: Theme.space-3;
 
@@ -546,6 +547,33 @@ export component FormField {
           accepted => { root.accepted(self.text); }
           edited => { root.edited(self.text); }
         }
+      }
+      if root.multiline : TextInput {
+        x: Theme.space-3;
+        y: Theme.space-3;
+        width: parent.width - Theme.space-3 * 2;
+        height: parent.height - Theme.space-3 * 2;
+        text <=> root.text;
+        input-type: InputType.password;
+        single-line: false;
+        wrap: word-wrap;
+        font-size: Theme.font-base;
+        font-family: Theme.font-family;
+        color: Theme.color-text;
+        accessible-role: none;
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+      }
+      if root.multiline && root.text == "" : Text {
+        x: Theme.space-3;
+        y: Theme.space-3;
+        width: parent.width - Theme.space-3 * 2;
+        text: root.placeholder;
+        color: Theme.color-text-secondary;
+        font-size: Theme.font-base;
+        font-family: Theme.font-family;
+        wrap: word-wrap;
+        accessible-role: none;
       }
     }
   }

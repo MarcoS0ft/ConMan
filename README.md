@@ -12,8 +12,8 @@ preferences remain in an editable `conman.ini` file.
 
 Native terminal search reads retained history in bounded pages and reports stale,
 expired or limited results with an explicit retry. Copy All uses a separate
-bounded terminal export. Browser history search remains disabled while its
-integration and live qualification are completed.
+bounded terminal export. Browser history search is enabled for SSH and Telnet;
+packaged live qualification remains pending.
 
 ## Project status
 
@@ -65,8 +65,9 @@ input afterward, initial pane sizing, and fresh reopen.
 Browser RDP text clipboard uses explicit Paste text and Copy offered text
 actions with a 1 MiB UTF-8 limit. Chromium passed a bidirectional round trip
 with visible Windows Notepad delivery and exact browser clipboard readback
-using origin clipboard permissions and paced fixture input. SSH-key credential editing
-is not supported in the browser. Chromium qualification passed the saved
+using origin clipboard permissions and paced fixture input. Browser credential
+editing supports unencrypted SSH keys; packaged live qualification remains pending.
+Passphrase-protected key editing remains unavailable. Chromium qualification passed the saved
 password workflow, including an RDP connection using the created credential.
 The browser supports additive ConMan JSON imports up to 16 MiB, with a bounded
 preview and an explicit commit, followed by a refreshed workspace, plus

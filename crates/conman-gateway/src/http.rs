@@ -1309,7 +1309,8 @@ async fn websocket_session(
                             Ok(TransferProgress::AcceptedChunk { .. }) => {
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, kind)) = parsed else { break; };
                                 let accepted = match kind {
-                                    TransferKindDto::SecretPassword => secret_uploads.contains_key(&transfer_id) || quick_connect_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::SecretPassword => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind) || quick_connect_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::SecretSshKey => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind),
                                     TransferKindDto::Import => pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     TransferKindDto::ClipboardText => pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     _ => false,
@@ -1322,7 +1323,7 @@ async fn websocket_session(
                             Ok(TransferProgress::AckRequired) => {
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, kind)) = parsed else { break; };
                                 let handled = match kind {
-                                    TransferKindDto::SecretPassword => {
+                                    TransferKindDto::SecretPassword | TransferKindDto::SecretSshKey => {
                                         if quick_connect_uploads.contains_key(&transfer_id) {
                                             handle_quick_connect_upload_data(
                                                 &mut socket, &state, &authority, &authenticated_socket,
@@ -2151,7 +2152,7 @@ async fn handle_command_text(
         )
         .await;
     }
-    if crate::secret_upload::password_transfer_id(&envelope).is_some() {
+    if crate::secret_upload::credential_secret_transfer(&envelope).is_some() {
         return start_secret_upload(
             socket,
             state,
@@ -3321,7 +3322,8 @@ async fn start_secret_upload(
         )
         .await;
     }
-    let Some(transfer_id) = crate::secret_upload::password_transfer_id(&envelope) else {
+    let Some((transfer_id, kind, _)) = crate::secret_upload::credential_secret_transfer(&envelope)
+    else {
         return send_wire_reply(
             socket,
             &request_id,
@@ -3503,6 +3505,7 @@ async fn start_secret_upload(
     let ready = crate::wire_mapping::map_secret_upload_ready(
         pending_upload.envelope.request_id.clone(),
         transfer_id.clone(),
+        kind,
     );
     let Some(notification) = ready else {
         return false;
@@ -3706,9 +3709,11 @@ async fn start_quick_connect_upload(
         )
         .await;
     }
-    let Some(notification) =
-        crate::wire_mapping::map_secret_upload_ready(request_id.clone(), transfer_id.clone())
-    else {
+    let Some(notification) = crate::wire_mapping::map_secret_upload_ready(
+        request_id.clone(),
+        transfer_id.clone(),
+        TransferKindDto::SecretPassword,
+    ) else {
         let _ = state
             .bridge
             .cancel_reserved_quick_connect(owner_key, reservation_id)
@@ -3990,8 +3995,8 @@ async fn handle_secret_upload_data(
     };
     if validated.transfer_id() != &transfer_id
         || validated.request_id() != Some(&request_id)
-        || validated.kind() != TransferKindDto::SecretPassword
-        || validated.consumer() != TransferConsumer::SecretPassword
+        || validated.kind() != upload.kind
+        || validated.consumer() != upload.consumer
     {
         return send_wire_reply(
             socket,
@@ -4041,7 +4046,7 @@ async fn handle_secret_upload_data(
         .await;
     }
     let (lease_generation, control_state) = authority.current_context();
-    let mapped = match crate::wire_mapping::map_secret_password_command(
+    let mapped = match crate::wire_mapping::map_credential_secret_upload_command(
         upload.envelope,
         crate::wire_mapping::CommandContext {
             expected_epoch: state.gateway_epoch.clone(),
@@ -7058,9 +7063,15 @@ mod authority_tests {
             rdp_resize_ready: false,
             kind,
         };
-        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::LocalTerminal)));
-        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::Ssh)));
-        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::Telnet)));
+        assert!(terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::LocalTerminal
+        )));
+        assert!(terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::Ssh
+        )));
+        assert!(terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::Telnet
+        )));
         assert!(!terminal_search_allowed(&resolved(
             cm_core::ConnectionKind::Rdp
         )));

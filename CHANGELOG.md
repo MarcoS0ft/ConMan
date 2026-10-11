@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Browser saved-session split placement, per-pane RDP geometry and unencrypted
+  SSH-key credential creation, replacement and clearing. Packaged live verification
+  remains pending; passphrase-protected key editing remains unavailable.
 - Bounded terminal-history search with revision-bound pages, cancellation and
   explicit retry after stale, expired or limited results. Native Copy All uses
   a separate bounded export. Browser search is enabled for SSH and Telnet
@@ -74,7 +77,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   Password credential creation, replacement, clearing, and deletion through
   the headless gateway's operating-system credential store. Linux requires
   durable private state and an available, unlocked Secret Service provider.
-  SSH-key credential editing remains unavailable. Chromium qualification passed password creation, replacement,
+  Unencrypted SSH-key credential editing is implemented with live verification
+  pending; passphrase-protected key editing remains unavailable. Chromium qualification passed password creation, replacement,
   clearing and deletion, including an RDP connection using the created credential.
 - Browser RDP pixel resize from the active pane's size and display scale, gated
   by DisplayControl readiness and bounded to 1920 × 1080. Resize acceptance
@@ -88,6 +92,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Forward asynchronous gateway commands and completions so browser terminal
+  search reaches the native history service.
+- Map terminal selection against the displayed surface size and retain separate
+  RDP geometry for each split-pane session.
 - Dismiss completed browser control-request notifications and wire toast timer
   and dismiss-button callbacks.
 - Hide unsupported Inline credential entry in browser connection profiles;

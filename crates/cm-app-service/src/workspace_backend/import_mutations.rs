@@ -1928,7 +1928,13 @@ mod tests {
             Uuid::new_v4(),
         )
         .unwrap();
-        main.mark_degraded(single_id, false);
+        main.mark_degraded_reference(
+            cm_core::application::SecretRefId::Credential {
+                id: single_id,
+                purpose: cm_core::CredentialPurpose::Password,
+            },
+            false,
+        );
 
         let main_path = workspace.private_dir().join("pending-secrets.json");
         let main_recovery_path = workspace

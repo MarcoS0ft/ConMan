@@ -221,7 +221,12 @@ pub fn validate_notification(value: &NotificationDto) -> Result<(), ProtocolErro
             ..
         } if session_generation.0 == 0 || revision.0 == 0 => Err(ProtocolError::InvalidRequest),
         NotificationDto::SecretUploadReady { kind, .. }
-            if *kind != crate::TransferKindDto::SecretPassword =>
+            if !matches!(
+                kind,
+                crate::TransferKindDto::SecretPassword
+                    | crate::TransferKindDto::SecretSshKey
+                    | crate::TransferKindDto::SecretSshPassphrase
+            ) =>
         {
             Err(ProtocolError::InvalidRequest)
         }

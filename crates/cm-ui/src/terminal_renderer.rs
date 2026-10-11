@@ -445,6 +445,34 @@ impl TerminalRenderer {
         )
     }
 
+    /// Map a point in the displayed terminal surface (Slint logical pixels)
+    /// to the rendered grid. The frame is scaled to fill its current surface,
+    /// so using physical cell metrics directly misidentifies rows whenever
+    /// the surface and intrinsic image dimensions differ.
+    #[must_use]
+    pub fn cell_at_surface(
+        &self,
+        x: f32,
+        y: f32,
+        surface_width: f32,
+        surface_height: f32,
+    ) -> (u16, u16) {
+        let cols = self.last_size.cols;
+        let rows = self.last_size.rows;
+        if cols == 0
+            || rows == 0
+            || !surface_width.is_finite()
+            || !surface_height.is_finite()
+            || surface_width <= 0.0
+            || surface_height <= 0.0
+        {
+            return (0, 0);
+        }
+        let col = ((x.max(0.0) / surface_width) * f32::from(cols)).floor() as u16;
+        let row = ((y.max(0.0) / surface_height) * f32::from(rows)).floor() as u16;
+        (row.min(rows - 1), col.min(cols - 1))
+    }
+
     /// Swap the color theme in place for a future user-selected terminal scheme.
     ///
     /// No cache invalidation is needed: the glyph cache holds only grayscale coverage
@@ -1339,6 +1367,24 @@ mod tests {
         // Out-of-bounds clamps to the last row/col.
         assert_eq!(r.cell_at(1_000_000.0, 1_000_000.0), (5, 7));
         assert_eq!(r.cell_at(-50.0, -50.0), (0, 0));
+    }
+
+    #[test]
+    fn cell_at_surface_tracks_the_displayed_frame_scale() {
+        let mut renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let _ = renderer.render(&snap(
+            size.rows,
+            size.cols,
+            vec![Cell::default(); size.cell_count()],
+            blank_cursor(),
+        ));
+
+        // The 720x432 intrinsic frame is stretched to a 976x734 CSS surface.
+        // Map a point through the displayed dimensions so it lands at the same
+        // grid location regardless of the renderer's physical cell metrics.
+        assert_eq!(renderer.cell_at_surface(4.0, 382.0, 976.0, 734.0), (12, 0));
+        assert_eq!(renderer.cell_at_surface(2.0, 191.0, 488.0, 367.0), (12, 0));
     }
 
     #[test]

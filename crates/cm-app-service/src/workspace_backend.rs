@@ -253,12 +253,17 @@ enum CoordinatedFailure {
     },
 }
 
-fn coordinate_password_upsert(
+fn coordinate_credential_secret_upsert(
     repository: &SqliteRepository,
     coordinator: &secret_mutations::SecretCoordinator,
     value: Credential,
+    purpose: CredentialPurpose,
     change: cm_core::application::SecretChange,
 ) -> Result<(cm_core::CredentialId, bool), CoordinatedFailure> {
+    let reference = cm_core::application::SecretRefId::Credential {
+        id: value.id,
+        purpose,
+    };
     let creating = value.id.is_unsaved();
     let mut tx = repository
         .begin_secret_mutation()
@@ -270,7 +275,7 @@ fn coordinate_password_upsert(
             Err(_) => {
                 let rolled_back = tx.rollback().is_ok();
                 if !rolled_back {
-                    coordinator.mark_degraded(value.id, true);
+                    coordinator.mark_degraded_reference(reference, true);
                     return Err(CoordinatedFailure::Partial {
                         id: value.id,
                         metadata_committed: true,
@@ -280,12 +285,9 @@ fn coordinate_password_upsert(
                 return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
             }
         };
-        if current
-            .as_ref()
-            .is_none_or(|credential| credential.kind != CredentialKind::Password)
-        {
+        let Some(current) = current else {
             if tx.rollback().is_err() {
-                coordinator.mark_degraded(value.id, true);
+                coordinator.mark_degraded_reference(reference, true);
                 return Err(CoordinatedFailure::Partial {
                     id: value.id,
                     metadata_committed: true,
@@ -293,8 +295,37 @@ fn coordinate_password_upsert(
                 });
             }
             return Err(CoordinatedFailure::Ordinary(AppError::NotFound));
+        };
+        // This transaction changes one secret purpose only. Converting an
+        // existing credential kind could leave other purpose references
+        // behind, so type changes must use a separate multi-purpose contract.
+        if current.kind != value.kind {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded_reference(reference, true);
+                return Err(CoordinatedFailure::Partial {
+                    id: value.id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(AppError::Validation {
+                field: AppField::Credential,
+            }));
         }
-        metadata_unchanged = current.as_ref() == Some(&value);
+        if !credential_kind_supports(current.kind, purpose) {
+            if tx.rollback().is_err() {
+                coordinator.mark_degraded_reference(reference, true);
+                return Err(CoordinatedFailure::Partial {
+                    id: value.id,
+                    metadata_committed: true,
+                    changed: true,
+                });
+            }
+            return Err(CoordinatedFailure::Ordinary(AppError::Validation {
+                field: AppField::Credential,
+            }));
+        }
+        metadata_unchanged = current == value;
     }
     let id = match tx.upsert_credential(&value) {
         Ok(id) => id,
@@ -302,7 +333,7 @@ fn coordinate_password_upsert(
             let rollback = tx.rollback();
             if rollback.is_err() {
                 if !creating {
-                    coordinator.mark_degraded(value.id, true);
+                    coordinator.mark_degraded_reference(reference, true);
                     return Err(CoordinatedFailure::Partial {
                         id: value.id,
                         metadata_committed: true,
@@ -314,10 +345,11 @@ fn coordinate_password_upsert(
             return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
         }
     };
-    run_password_transaction(
+    run_credential_secret_transaction(
         coordinator,
         tx,
         id,
+        purpose,
         change,
         PasswordTransactionOptions {
             delete_metadata: false,
@@ -334,6 +366,10 @@ fn coordinate_password_delete(
     coordinator: &secret_mutations::SecretCoordinator,
     id: cm_core::CredentialId,
 ) -> Result<(), CoordinatedFailure> {
+    let reference = cm_core::application::SecretRefId::Credential {
+        id,
+        purpose: CredentialPurpose::Password,
+    };
     let mut tx = repository
         .begin_secret_mutation()
         .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
@@ -342,7 +378,7 @@ fn coordinate_password_delete(
         Err(_) => {
             let rolled_back = tx.rollback().is_ok();
             if !rolled_back {
-                coordinator.mark_degraded(id, true);
+                coordinator.mark_degraded_reference(reference, true);
                 return Err(CoordinatedFailure::Partial {
                     id,
                     metadata_committed: true,
@@ -357,7 +393,7 @@ fn coordinate_password_delete(
         .is_none_or(|credential| credential.kind != CredentialKind::Password)
     {
         if tx.rollback().is_err() {
-            coordinator.mark_degraded(id, true);
+            coordinator.mark_degraded_reference(reference, true);
             return Err(CoordinatedFailure::Partial {
                 id,
                 metadata_committed: true,
@@ -369,7 +405,7 @@ fn coordinate_password_delete(
     if let Err(error) = tx.delete_credential(id) {
         let rollback = tx.rollback();
         if rollback.is_err() {
-            coordinator.mark_degraded(id, true);
+            coordinator.mark_degraded_reference(reference, true);
             return Err(CoordinatedFailure::Partial {
                 id,
                 metadata_committed: true,
@@ -378,10 +414,11 @@ fn coordinate_password_delete(
         }
         return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
     }
-    run_password_transaction(
+    run_credential_secret_transaction(
         coordinator,
         tx,
         id,
+        CredentialPurpose::Password,
         cm_core::application::SecretChange::Clear,
         PasswordTransactionOptions {
             delete_metadata: true,
@@ -652,10 +689,11 @@ fn coordinate_unresolved_cleanup(
     let tx = repository
         .begin_secret_mutation()
         .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
-    run_password_transaction(
+    run_credential_secret_transaction(
         coordinator,
         tx,
         id,
+        CredentialPurpose::Password,
         cm_core::application::SecretChange::Clear,
         PasswordTransactionOptions {
             delete_metadata: false,
@@ -674,10 +712,11 @@ struct PasswordTransactionOptions {
     recovery_operation: Option<secret_mutations::Operation>,
 }
 
-fn run_password_transaction(
+fn run_credential_secret_transaction(
     coordinator: &secret_mutations::SecretCoordinator,
     tx: Box<dyn SecretMutationTransaction + '_>,
     id: cm_core::CredentialId,
+    purpose: CredentialPurpose,
     change: cm_core::application::SecretChange,
     options: PasswordTransactionOptions,
 ) -> Result<bool, CoordinatedFailure> {
@@ -688,11 +727,8 @@ fn run_password_transaction(
         metadata_unchanged,
         recovery_operation,
     } = options;
-    let reference = cm_core::application::SecretRefId::Credential {
-        id,
-        purpose: CredentialPurpose::Password,
-    };
-    let key = cm_core::CredentialRef::new(id, CredentialPurpose::Password);
+    let reference = cm_core::application::SecretRefId::Credential { id, purpose };
+    let key = cm_core::CredentialRef::new(id, purpose);
     let unresolved = coordinator.degraded_reference();
     let expected_operation = recovery_operation.unwrap_or({
         if creating {
@@ -757,7 +793,7 @@ fn run_password_transaction(
         _ => {
             let rollback = tx.rollback();
             if rollback.is_err() {
-                coordinator.mark_degraded(id, true);
+                coordinator.mark_degraded_reference(reference, true);
                 return Err(CoordinatedFailure::Partial {
                     id,
                     metadata_committed: true,
@@ -779,7 +815,7 @@ fn run_password_transaction(
     if matches!(&change, SecretChange::Replace(secret) if secret.expose().len() > secret_mutations::MAX_SECRET_BYTES)
     {
         if tx.rollback().is_err() {
-            coordinator.mark_degraded(id, true);
+            coordinator.mark_degraded_reference(reference, true);
             return Err(CoordinatedFailure::Partial {
                 id,
                 metadata_committed: true,
@@ -806,7 +842,7 @@ fn run_password_transaction(
         };
         if same_secret && !reconciling {
             if tx.rollback().is_err() {
-                coordinator.mark_degraded(id, true);
+                coordinator.mark_degraded_reference(reference, true);
                 return Err(CoordinatedFailure::Partial {
                     id,
                     metadata_committed: true,
@@ -835,7 +871,7 @@ fn run_password_transaction(
     {
         let rollback = tx.rollback();
         let metadata_committed = rollback.is_err();
-        coordinator.mark_degraded(id, metadata_committed);
+        coordinator.mark_degraded_reference(reference, metadata_committed);
         return Err(CoordinatedFailure::Partial {
             id,
             metadata_committed,
@@ -863,7 +899,7 @@ fn run_password_transaction(
         } else {
             true
         };
-        coordinator.mark_degraded(id, metadata_committed);
+        coordinator.mark_degraded_reference(reference, metadata_committed);
         return Err(CoordinatedFailure::Partial {
             id,
             metadata_committed,
@@ -877,7 +913,7 @@ fn run_password_transaction(
             return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
         }
         let metadata_committed = !rolled_back;
-        coordinator.mark_degraded(id, metadata_committed);
+        coordinator.mark_degraded_reference(reference, metadata_committed);
         return Err(CoordinatedFailure::Partial {
             id,
             metadata_committed,
@@ -895,7 +931,7 @@ fn run_password_transaction(
             // succeeded; only the prior unresolved record can contribute a
             // committed hint during reconciliation.
             let metadata_committed = unresolved.is_some_and(|(_, committed)| committed);
-            coordinator.mark_degraded(id, metadata_committed);
+            coordinator.mark_degraded_reference(reference, metadata_committed);
             return Err(CoordinatedFailure::Partial {
                 id,
                 metadata_committed,
@@ -903,7 +939,7 @@ fn run_password_transaction(
             });
         }
         Err(SecretCommitError::Unknown) => {
-            coordinator.mark_degraded(id, true);
+            coordinator.mark_degraded_reference(reference, true);
             return Err(CoordinatedFailure::Partial {
                 id,
                 metadata_committed: true,
@@ -912,7 +948,7 @@ fn run_password_transaction(
         }
     }
     if !reconciling && coordinator.keychain_changed_for(reference, true).is_err() {
-        coordinator.mark_degraded(id, true);
+        coordinator.mark_degraded_reference(reference, true);
         return Err(CoordinatedFailure::Partial {
             id,
             metadata_committed: true,
@@ -920,7 +956,7 @@ fn run_password_transaction(
         });
     }
     if coordinator.clear_journal().is_err() {
-        coordinator.mark_degraded(id, true);
+        coordinator.mark_degraded_reference(reference, true);
         return Err(CoordinatedFailure::Partial {
             id,
             metadata_committed: true,
@@ -3160,35 +3196,72 @@ impl WorkspaceCommandBackend {
             Some(_) => false,
         };
         if !metadata_only {
-            if value.kind != CredentialKind::Password {
-                return Err(unavailable(Capability::SecretStore));
+            let purpose = match value.kind {
+                CredentialKind::Password => CredentialPurpose::Password,
+                CredentialKind::SshKey => CredentialPurpose::SshKey,
+                CredentialKind::SshKeyWithPassphrase => {
+                    return Err(unavailable(Capability::SecretStore));
+                }
+            };
+            if self
+                .secret_coordinator
+                .as_ref()
+                .and_then(|coordinator| coordinator.degraded_reference())
+                .is_some_and(|(reference, _)| {
+                    reference
+                        == (cm_core::application::SecretRefId::Credential {
+                            id: value.id,
+                            purpose,
+                        })
+                })
+            {
+                return Err(partial_for_degraded(
+                    self.secret_coordinator
+                        .as_ref()
+                        .expect("coordinator checked"),
+                    self.revision,
+                ));
+            }
+            if value.kind == CredentialKind::Password
+                && self
+                    .secret_coordinator
+                    .as_ref()
+                    .and_then(|coordinator| coordinator.degraded_credential_password())
+                    .is_some_and(|(id, _)| id != value.id)
+            {
+                return Err(partial_for_degraded(
+                    self.secret_coordinator
+                        .as_ref()
+                        .expect("coordinator checked"),
+                    self.revision,
+                ));
             }
             let Some(coordinator) = self.secret_coordinator.clone() else {
                 return Err(unavailable(Capability::SecretStore));
             };
             if coordinator
-                .degraded_credential_password()
-                .is_some_and(|(id, _)| id != value.id)
-            {
-                return Err(partial_for_degraded(&coordinator, self.revision));
-            }
-            if coordinator
                 .unresolved_operation()
                 .is_some_and(|(id, operation)| {
                     id == (cm_core::application::SecretRefId::Credential {
                         id: value.id,
-                        purpose: CredentialPurpose::Password,
+                        purpose,
                     }) && operation == secret_mutations::Operation::Create
                 })
             {
                 return Err(partial_for_degraded(&coordinator, self.revision));
             }
             self.ensure_revision_room()?;
-            return match coordinate_password_upsert(
+            let change = match purpose {
+                CredentialPurpose::Password => secret_intent.password,
+                CredentialPurpose::SshKey => secret_intent.ssh_key,
+                CredentialPurpose::SshPassphrase => unreachable!("unsupported credential kind"),
+            };
+            return match coordinate_credential_secret_upsert(
                 &self.repository,
                 &coordinator,
                 value,
-                secret_intent.password,
+                purpose,
+                change,
             ) {
                 Ok((id, changed)) => {
                     if changed {
@@ -3205,11 +3278,15 @@ impl WorkspaceCommandBackend {
                     if changed {
                         self.bump_revision();
                     }
-                    Err(partial_reconcile_error(
-                        id,
-                        metadata_committed,
-                        self.revision,
-                    ))
+                    Err(if purpose == CredentialPurpose::Password {
+                        partial_reconcile_error(id, metadata_committed, self.revision)
+                    } else {
+                        partial_reconcile_error_reference(
+                            cm_core::application::SecretRefId::Credential { id, purpose },
+                            metadata_committed,
+                            self.revision,
+                        )
+                    })
                 }
                 Err(CoordinatedFailure::PartialReference {
                     reference,
@@ -3548,6 +3625,11 @@ fn validate_credential_intent(
             field: AppField::Credential,
         });
     }
+    if value.kind == CredentialKind::SshKey && previous_kind.is_none() && !is_replace(key) {
+        return Err(AppError::Validation {
+            field: AppField::Credential,
+        });
+    }
     if let Some(previous_kind) = previous_kind
         && previous_kind != value.kind
         && ((credential_kind_supports(previous_kind, cm_core::CredentialPurpose::Password)
@@ -3734,6 +3816,7 @@ mod tests {
 
     struct TestCredentialStore {
         password: std::sync::Mutex<Option<Vec<u8>>>,
+        ssh_key: std::sync::Mutex<Option<Vec<u8>>>,
         password_purpose_requested: Option<Arc<AtomicBool>>,
     }
 
@@ -3815,11 +3898,15 @@ mod tests {
             key: &cm_core::CredentialRef,
             secret: &cm_core::Secret,
         ) -> Result<(), cm_core::CredentialError> {
-            if key.purpose_str() == Some(CredentialPurpose::Password.as_str()) {
-                *self.password.lock().map_err(|_| {
-                    cm_core::CredentialError::Backend("test store poisoned".into())
-                })? = Some(secret.expose().to_vec());
-            }
+            let slot = match key.purpose_str() {
+                Some(purpose) if purpose == CredentialPurpose::Password.as_str() => &self.password,
+                Some(purpose) if purpose == CredentialPurpose::SshKey.as_str() => &self.ssh_key,
+                _ => return Err(cm_core::CredentialError::NotFound),
+            };
+            *slot
+                .lock()
+                .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))? =
+                Some(secret.expose().to_vec());
             Ok(())
         }
 
@@ -3838,12 +3925,25 @@ mod tests {
                     .as_ref()
                     .map(|password| cm_core::Secret::new(password.clone())));
             }
+            if key.purpose_str() == Some(CredentialPurpose::SshKey.as_str()) {
+                return Ok(self
+                    .ssh_key
+                    .lock()
+                    .map_err(|_| cm_core::CredentialError::Backend("test store poisoned".into()))?
+                    .as_ref()
+                    .map(|key| cm_core::Secret::new(key.clone())));
+            }
             Ok(None)
         }
 
         fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
             if key.purpose_str() == Some(CredentialPurpose::Password.as_str()) {
                 *self.password.lock().map_err(|_| {
+                    cm_core::CredentialError::Backend("test store poisoned".into())
+                })? = None;
+            }
+            if key.purpose_str() == Some(CredentialPurpose::SshKey.as_str()) {
+                *self.ssh_key.lock().map_err(|_| {
                     cm_core::CredentialError::Backend("test store poisoned".into())
                 })? = None;
             }
@@ -4338,6 +4438,7 @@ mod tests {
             session_provider: test_session_provider(calls, false),
             credentials: Arc::new(TestCredentialStore {
                 password: std::sync::Mutex::new(None),
+                ssh_key: std::sync::Mutex::new(None),
                 password_purpose_requested: None,
             }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer { deny }),
@@ -4446,6 +4547,7 @@ mod tests {
             }),
             credentials: Arc::new(TestCredentialStore {
                 password: std::sync::Mutex::new(password),
+                ssh_key: std::sync::Mutex::new(None),
                 password_purpose_requested: Some(Arc::clone(&password_purpose_requested)),
             }),
             destination_authorizer: Arc::new(TestDestinationAuthorizer {
@@ -8168,6 +8270,192 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn credential_secret_transaction_rejects_kind_conversion_that_would_leave_another_purpose() {
+        let (backend, path, _) = backend();
+        let id = backend
+            .repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "encrypted SSH key".to_owned(),
+                kind: CredentialKind::SshKeyWithPassphrase,
+                folder_id: None,
+                username: Some("deploy".to_owned()),
+            })
+            .unwrap();
+        let coordinator = backend
+            .secret_coordinator
+            .as_ref()
+            .expect("test backend has a secret coordinator");
+
+        let result = coordinate_credential_secret_upsert(
+            &backend.repository,
+            coordinator,
+            Credential {
+                id,
+                name: "converted key".to_owned(),
+                kind: CredentialKind::SshKey,
+                folder_id: None,
+                username: Some("deploy".to_owned()),
+            },
+            CredentialPurpose::SshKey,
+            SecretChange::Replace(cm_core::Secret::new(b"replacement key".to_vec())),
+        );
+        assert!(matches!(
+            result,
+            Err(CoordinatedFailure::Ordinary(AppError::Validation {
+                field: AppField::Credential
+            }))
+        ));
+        let current = backend.repository.list_credentials().unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].kind, CredentialKind::SshKeyWithPassphrase);
+        assert_eq!(current[0].name, "encrypted SSH key");
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ssh_key_credential_secret_is_created_replaced_and_cleared_by_exact_purpose() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(4);
+        let key_bytes = b"-----BEGIN PRIVATE KEY-----\nkey-one\n-----END PRIVATE KEY-----\n";
+        let id = match mutate(
+            &mut backend,
+            ids[0],
+            0,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id: CredentialId::UNSAVED,
+                    name: "browser SSH key".to_owned(),
+                    kind: CredentialKind::SshKey,
+                    folder_id: None,
+                    username: Some("deploy".to_owned()),
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Clear,
+                    ssh_key: SecretChange::Replace(cm_core::Secret::new(key_bytes.to_vec())),
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        )
+        .unwrap()
+        {
+            AppResult::MutationCommitted {
+                result: MutationResult::CredentialId(id),
+                revision: WorkspaceRevision(1),
+            } => id,
+            other => panic!("unexpected SSH credential result: {other:?}"),
+        };
+        let key_ref = cm_core::CredentialRef::new(id, CredentialPurpose::SshKey);
+        assert_eq!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .expect("credential store coordinator")
+                .raw_store()
+                .get(&key_ref)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            key_bytes
+        );
+        assert!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .expect("credential store coordinator")
+                .raw_store()
+                .get(&cm_core::CredentialRef::new(
+                    id,
+                    CredentialPurpose::Password
+                ))
+                .unwrap()
+                .is_none()
+        );
+
+        let replacement = b"-----BEGIN PRIVATE KEY-----\nkey-two\n-----END PRIVATE KEY-----\n";
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                ids[1],
+                1,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "browser SSH key renamed".to_owned(),
+                        kind: CredentialKind::SshKey,
+                        folder_id: None,
+                        username: Some("deploy".to_owned()),
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Clear,
+                        ssh_key: SecretChange::Replace(cm_core::Secret::new(
+                            replacement.to_vec(),
+                        )),
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(2),
+                result: MutationResult::CredentialId(found),
+            } if found == id
+        ));
+        assert_eq!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .expect("credential store coordinator")
+                .raw_store()
+                .get(&key_ref)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            replacement
+        );
+
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                ids[2],
+                2,
+                WorkspaceMutation::UpsertCredential {
+                    value: Credential {
+                        id,
+                        name: "browser SSH key renamed".to_owned(),
+                        kind: CredentialKind::SshKey,
+                        folder_id: None,
+                        username: Some("deploy".to_owned()),
+                    },
+                    secret_intent: CredentialSecretIntent {
+                        password: SecretChange::Clear,
+                        ssh_key: SecretChange::Clear,
+                        ssh_passphrase: SecretChange::Clear,
+                    },
+                },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(3),
+                result: MutationResult::CredentialId(found),
+            } if found == id
+        ));
+        assert!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .expect("credential store coordinator")
+                .raw_store()
+                .get(&key_ref)
+                .unwrap()
+                .is_none()
+        );
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn uncertain_store_failure_compensates_or_keeps_durable_degraded_record() {
         for (fail_through, expect_partial) in [(1, false), (2, true)] {
             let config_path = config_path();
@@ -8491,7 +8779,13 @@ mod tests {
                 secret_mutations::SecretCoordinator::operation_id(),
             )
             .unwrap();
-        coordinator.mark_degraded(id, false);
+        coordinator.mark_degraded_reference(
+            cm_core::application::SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
+            false,
+        );
         let expected = &[cm_core::application::SecretRefId::Credential {
             id,
             purpose: CredentialPurpose::Password,
@@ -8538,7 +8832,13 @@ mod tests {
             br#"{"version":1,"entry":null}"#,
         )
         .expect("clear durable main marker for fail-closed check");
-        coordinator.mark_degraded(id, false);
+        coordinator.mark_degraded_reference(
+            cm_core::application::SecretRefId::Credential {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
+            false,
+        );
         assert_eq!(backend.bootstrap(), Err(AppError::PersistenceFailed));
         assert_eq!(
             backend.execute(
@@ -8624,7 +8924,13 @@ mod tests {
                         secret_mutations::SecretCoordinator::operation_id(),
                     )
                     .unwrap();
-                coordinator.mark_degraded(id, false);
+                coordinator.mark_degraded_reference(
+                    cm_core::application::SecretRefId::Credential {
+                        id,
+                        purpose: CredentialPurpose::Password,
+                    },
+                    false,
+                );
             }
             let mut dependencies = test_dependencies(false, Arc::new(AtomicUsize::new(0)));
             dependencies.credentials = prepared.guarded_store();
@@ -10210,6 +10516,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let credential_store = Arc::new(TestCredentialStore {
             password: std::sync::Mutex::new(None),
+            ssh_key: std::sync::Mutex::new(None),
             password_purpose_requested: None,
         });
         let mut dependencies = test_dependencies(false, Arc::clone(&calls));
@@ -10259,6 +10566,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let credential_store = Arc::new(TestCredentialStore {
             password: std::sync::Mutex::new(None),
+            ssh_key: std::sync::Mutex::new(None),
             password_purpose_requested: None,
         });
         let mut dependencies = test_dependencies(true, Arc::clone(&calls));

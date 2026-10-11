@@ -64,6 +64,8 @@ export struct RemoteCursor {
 
 export struct PaneCell {
     pane: int,
+    session-id: string,
+    session-generation: string,
     x: float,
     y: float,
     w: float,
@@ -1591,6 +1593,9 @@ component CredTreeRow inherits Rectangle {
 // terminal/RDP callback forwarding, unified under one set of names.
 component PaneSlot inherits Rectangle {
     in property <image>  frame;
+    in property <string> session-id;
+    in property <string> session-generation;
+    in property <int> geometry-refresh: 0;
     in property <bool>   is-focused;
     in property <int>    pane-index;
     in property <bool>   is-rdp;
@@ -1611,6 +1616,7 @@ component PaneSlot inherits Rectangle {
     callback scroll(length, length);                        // terminal panes
     callback rdp-scroll(length, length, length, length, length, length); // RDP panes
     callback resized(length, length);
+    callback geometry-changed(string, string, length, length, length, length);
     // Scrollback viewport state for this pane's overlay scrollbar, mirrored
     // from the pane's latest `GridSnapshot` via `PaneCell` (see its doc
     // comment). `scrub` carries a 0..1 buffer fraction (0 = oldest/top).
@@ -1662,6 +1668,9 @@ component PaneSlot inherits Rectangle {
             frame: root.frame;
             cursor: root.cursor;
             focus-request: root.is-focused ? root.focus-request : 0;
+            session-id: root.session-id;
+            session-generation: root.session-generation;
+            geometry-refresh: root.geometry-refresh;
             key-down(t, s, m) => { root.key-down(t, s, m); }
             key-up(t, s, m)   => { root.key-up(t, s, m); }
             release-keys => { root.rdp-release-keys(); }
@@ -1671,6 +1680,9 @@ component PaneSlot inherits Rectangle {
             }
             rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
             resized(w, h) => { root.resized(w, h); }
+            geometry-changed(id, generation, x, y, w, h) => {
+                root.geometry-changed(id, generation, x, y, w, h);
+            }
         }
 
         // Overlay scrollbar for terminal panes. Declared after the surfaces
@@ -3350,6 +3362,9 @@ export component AppWindow inherits Window {
                         width: cell.w * parent.width;
                         height: cell.h * parent.height;
                         frame: cell.frame;
+                        session-id: cell.session-id;
+                        session-generation: cell.session-generation;
+                        geometry-refresh: root.rdp-geometry-refresh;
                         is-rdp: cell.is-rdp;
                         cursor: cell.cursor;
                         is-focused: root.active-pane == cell.pane;
@@ -3374,6 +3389,9 @@ export component AppWindow inherits Window {
                         rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
                         rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
                         resized(w, h) => { root.pane-resized(cell.pane, w, h); }
+                        geometry-changed(id, generation, x, y, w, h) => {
+                            root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
+                        }
                         pane-disconnect(i) => { root.pane-disconnect(i); }
                     }
                 }

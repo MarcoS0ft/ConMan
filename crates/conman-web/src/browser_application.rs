@@ -717,11 +717,13 @@ struct PendingSecretUpload {
     lease_generation: u64,
     created_ms: u64,
     purpose: SecretUploadPurpose,
+    kind: TransferKindDto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretUploadPurpose {
     CredentialMutation,
+    CredentialSshKeyMutation,
     QuickConnect,
 }
 
@@ -4060,13 +4062,13 @@ impl BrowserApplication {
         let now_ms = self.transport.now_ms();
         let upload = {
             let mut shared = self.shared.borrow_mut();
-            let current = kind == TransferKindDto::SecretPassword
-                && self.transport.ready()
+            let current = self.transport.ready()
                 && shared
                     .secret_uploads
                     .get(&request_id)
                     .is_some_and(|pending| {
                         pending.transfer_id == transfer_id
+                            && pending.kind == kind
                             && pending.gateway_epoch == gateway_epoch
                             && pending.lease_generation == lease_generation
                             && shared.gateway_epoch == gateway_epoch
@@ -4096,11 +4098,17 @@ impl BrowserApplication {
         };
         let (bytes, retention) = upload.secret.into_transfer_parts();
         let payload = cm_web_protocol::TransferPayload::from_secret_parts(bytes, retention);
+        let consumer = match upload.purpose {
+            SecretUploadPurpose::CredentialSshKeyMutation => TransferConsumer::SecretSshKey,
+            SecretUploadPurpose::CredentialMutation | SecretUploadPurpose::QuickConnect => {
+                TransferConsumer::SecretPassword
+            }
+        };
         let outbound_permit = TransferPermit {
             transfer_id: transfer_id.clone(),
             kind,
             direction: TransferDirection::BrowserToGateway,
-            consumer: TransferConsumer::SecretPassword,
+            consumer,
             request_id: Some(request_id),
             lease_generation,
             session: None,
@@ -4544,14 +4552,16 @@ impl BrowserApplication {
             None
         };
         let secret_transfer_id = if command_requires_secret_upload(&command) {
-            if command_replaces_password(&command) && !secret_store_available {
-                self.finish_request(
-                    id,
-                    Err(AppError::CapabilityUnavailable {
-                        capability: Capability::SecretStore,
-                    }),
-                );
-                return;
+            if command_replaces_password(&command) || command_replaces_ssh_key(&command) {
+                if !secret_store_available {
+                    self.finish_request(
+                        id,
+                        Err(AppError::CapabilityUnavailable {
+                            capability: Capability::SecretStore,
+                        }),
+                    );
+                    return;
+                }
             }
             match self.transport.random_uuid() {
                 Some(value) => Some(value),
@@ -4681,9 +4691,15 @@ impl BrowserApplication {
                     created_ms: self.transport.now_ms(),
                     purpose: if is_quick_connect {
                         SecretUploadPurpose::QuickConnect
+                    } else if secret_upload_kind(&envelope.command)
+                        == Some(TransferKindDto::SecretSshKey)
+                    {
+                        SecretUploadPurpose::CredentialSshKeyMutation
                     } else {
                         SecretUploadPurpose::CredentialMutation
                     },
+                    kind: secret_upload_kind(&envelope.command)
+                        .unwrap_or(TransferKindDto::SecretPassword),
                 },
             );
         }
@@ -5698,15 +5714,21 @@ fn mutation_to_wire(
             value,
             secret_intent,
         } => {
-            if matches!(&secret_intent.password, cm_core::SecretChange::Replace(_))
-                && value.kind != cm_core::CredentialKind::Password
+            if (matches!(&secret_intent.password, cm_core::SecretChange::Replace(_))
+                && value.kind != cm_core::CredentialKind::Password)
+                || (matches!(&secret_intent.ssh_key, cm_core::SecretChange::Replace(_))
+                    && value.kind != cm_core::CredentialKind::SshKey)
+                || matches!(
+                    &secret_intent.ssh_passphrase,
+                    cm_core::SecretChange::Replace(_)
+                )
             {
                 return Err(AppError::CapabilityUnavailable {
                     capability: Capability::SecretStore,
                 });
             }
             let (secret_intent, owner) =
-                credential_secret_to_wire(secret_intent, secret_transfer_id.clone())?;
+                credential_secret_to_wire(value.kind, secret_intent, secret_transfer_id.clone())?;
             secret_owner = owner;
             WorkspaceMutationDto::UpsertCredential {
                 value: CredentialDto {
@@ -5784,8 +5806,28 @@ fn command_replaces_password(command: &AppCommand) -> bool {
     )
 }
 
+fn command_replaces_ssh_key(command: &AppCommand) -> bool {
+    matches!(
+        command,
+        AppCommand::Mutate {
+            operation: WorkspaceMutation::UpsertCredential {
+                value: cm_core::Credential {
+                    kind: cm_core::CredentialKind::SshKey,
+                    ..
+                },
+                secret_intent: cm_core::CredentialSecretIntent {
+                    ssh_key: cm_core::SecretChange::Replace(_),
+                    ..
+                },
+            },
+            ..
+        }
+    )
+}
+
 fn command_requires_secret_upload(command: &AppCommand) -> bool {
     command_replaces_password(command)
+        || command_replaces_ssh_key(command)
         || matches!(
             command,
             AppCommand::OpenSession {
@@ -5795,42 +5837,113 @@ fn command_requires_secret_upload(command: &AppCommand) -> bool {
         )
 }
 
+fn secret_upload_kind(command: &CommandDto) -> Option<TransferKindDto> {
+    match command {
+        CommandDto::Mutate {
+            operation:
+                WorkspaceMutationDto::UpsertCredential {
+                    value,
+                    secret_intent,
+                },
+        } if value.kind == cm_web_protocol::CredentialKindDto::SshKey
+            && matches!(&secret_intent.ssh_key, SecretChangeDto::Replace { .. }) =>
+        {
+            Some(TransferKindDto::SecretSshKey)
+        }
+        CommandDto::Mutate {
+            operation:
+                WorkspaceMutationDto::UpsertCredential {
+                    secret_intent:
+                        CredentialSecretIntentDto {
+                            password: SecretChangeDto::Replace { .. },
+                            ..
+                        },
+                    ..
+                },
+        }
+        | CommandDto::OpenSession {
+            target:
+                cm_web_protocol::SessionTargetDto::QuickConnect {
+                    auth: cm_web_protocol::QuickConnectAuthDto::SshPassword { .. },
+                    ..
+                },
+            ..
+        } => Some(TransferKindDto::SecretPassword),
+        _ => None,
+    }
+}
+
 fn credential_secret_to_wire(
+    kind: cm_core::CredentialKind,
     intent: cm_core::CredentialSecretIntent,
     transfer_id: Option<CanonicalUuid>,
 ) -> Result<(CredentialSecretIntentDto, Option<cm_core::Secret>), AppError> {
-    let (password, owner) = match intent.password {
-        cm_core::SecretChange::Keep => (SecretChangeDto::Keep {}, None),
-        cm_core::SecretChange::Clear => (SecretChangeDto::Clear {}, None),
+    let (password, ssh_key, ssh_passphrase, owner) = match kind {
+        cm_core::CredentialKind::Password => {
+            let (password, owner) = transfer_secret_change(intent.password, transfer_id)?;
+            (
+                password,
+                simple_secret_change(intent.ssh_key)?,
+                simple_secret_change(intent.ssh_passphrase)?,
+                owner,
+            )
+        }
+        cm_core::CredentialKind::SshKey => {
+            let (ssh_key, owner) = transfer_secret_change(intent.ssh_key, transfer_id)?;
+            (
+                simple_secret_change(intent.password)?,
+                ssh_key,
+                simple_secret_change(intent.ssh_passphrase)?,
+                owner,
+            )
+        }
+        cm_core::CredentialKind::SshKeyWithPassphrase => {
+            return Err(AppError::CapabilityUnavailable {
+                capability: Capability::SecretStore,
+            });
+        }
+    };
+    Ok((
+        CredentialSecretIntentDto {
+            password,
+            ssh_key,
+            ssh_passphrase,
+        },
+        owner,
+    ))
+}
+
+fn simple_secret_change(value: cm_core::SecretChange) -> Result<SecretChangeDto, AppError> {
+    match value {
+        cm_core::SecretChange::Keep => Ok(SecretChangeDto::Keep {}),
+        cm_core::SecretChange::Clear => Ok(SecretChangeDto::Clear {}),
+        cm_core::SecretChange::Replace(_) => Err(AppError::CapabilityUnavailable {
+            capability: Capability::SecretStore,
+        }),
+    }
+}
+
+fn transfer_secret_change(
+    value: cm_core::SecretChange,
+    transfer_id: Option<CanonicalUuid>,
+) -> Result<(SecretChangeDto, Option<cm_core::Secret>), AppError> {
+    match value {
+        cm_core::SecretChange::Keep => Ok((SecretChangeDto::Keep {}, None)),
+        cm_core::SecretChange::Clear => Ok((SecretChangeDto::Clear {}, None)),
         cm_core::SecretChange::Replace(secret) => {
             if secret.expose().len() > 64 * 1024 {
                 return Err(AppError::ResourceLimit);
             }
-            (
+            Ok((
                 SecretChangeDto::Replace {
                     transfer_id: transfer_id.ok_or(AppError::CapabilityUnavailable {
                         capability: Capability::SecretStore,
                     })?,
                 },
                 Some(secret),
-            )
+            ))
         }
-    };
-    let convert = |value| match value {
-        cm_core::SecretChange::Keep => Ok(SecretChangeDto::Keep {}),
-        cm_core::SecretChange::Clear => Ok(SecretChangeDto::Clear {}),
-        cm_core::SecretChange::Replace(_) => Err(AppError::CapabilityUnavailable {
-            capability: Capability::SecretStore,
-        }),
-    };
-    Ok((
-        CredentialSecretIntentDto {
-            password,
-            ssh_key: convert(intent.ssh_key)?,
-            ssh_passphrase: convert(intent.ssh_passphrase)?,
-        },
-        owner,
-    ))
+    }
 }
 
 fn mutation_result(source: MutationResultDto) -> Result<MutationResult, WireAdapterError> {

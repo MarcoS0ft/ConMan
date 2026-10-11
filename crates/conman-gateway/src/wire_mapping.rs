@@ -283,23 +283,23 @@ pub(crate) fn map_import_commit_command(
     })
 }
 
-/// Map the one authorized secret-upload shape after its request-bound WIRE2
-/// payload has been validated and moved into a zeroizing Core owner.
-pub(crate) fn map_secret_password_command(
+/// Map an exact, request-bound saved credential-secret upload after WIRE2
+/// validation has moved its bytes into a zeroizing Core owner.
+pub(crate) fn map_credential_secret_upload_command(
     envelope: CommandEnvelope,
     context: CommandContext,
-    password: cm_core::Secret,
+    secret: cm_core::Secret,
 ) -> Result<MappedCommand, MappingError> {
-    if crate::secret_upload::password_transfer_id(&envelope).is_none() {
+    if crate::secret_upload::credential_secret_transfer(&envelope).is_none() {
         return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
     }
-    map_command_inner(envelope, context, Some(password))
+    map_command_inner(envelope, context, Some(secret))
 }
 
 fn map_command_inner(
     envelope: CommandEnvelope,
     context: CommandContext,
-    mut uploaded_password: Option<cm_core::Secret>,
+    mut uploaded_secret: Option<cm_core::Secret>,
 ) -> Result<MappedCommand, MappingError> {
     envelope.validate().map_err(MappingError::Protocol)?;
     validate_command_authority(
@@ -336,7 +336,7 @@ fn map_command_inner(
                 expected_revision: expected_revision
                     .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?,
             },
-            operation: map_mutation(operation, uploaded_password.take())?,
+            operation: map_mutation(operation, uploaded_secret.take())?,
         },
         CommandDto::ImportPreview { .. } => {
             return Err(unavailable(Capability::Import));
@@ -610,7 +610,7 @@ fn map_rdp_mouse_button(button: cm_web_protocol::RdpMouseButtonDto) -> CoreRdpMo
 
 fn map_mutation(
     value: cm_web_protocol::WorkspaceMutationDto,
-    uploaded_password: Option<cm_core::Secret>,
+    uploaded_secret: Option<cm_core::Secret>,
 ) -> Result<WorkspaceMutation, MappingError> {
     use cm_web_protocol::WorkspaceMutationDto as W;
     Ok(match value {
@@ -662,10 +662,13 @@ fn map_mutation(
         W::UpsertCredential {
             value,
             secret_intent,
-        } => WorkspaceMutation::UpsertCredential {
-            value: map_credential(value),
-            secret_intent: map_credential_secret_intent(secret_intent, uploaded_password)?,
-        },
+        } => {
+            let kind = value.kind;
+            WorkspaceMutation::UpsertCredential {
+                value: map_credential(value),
+                secret_intent: map_credential_secret_intent(secret_intent, kind, uploaded_secret)?,
+            }
+        }
         W::DeleteCredential { id } => WorkspaceMutation::DeleteCredential {
             id: CredentialId::new(id.0),
         },
@@ -828,11 +831,19 @@ fn map_secret_change(
 
 fn map_credential_secret_intent(
     value: CredentialSecretIntentDto,
-    uploaded_password: Option<cm_core::Secret>,
+    kind: CredentialKindDto,
+    uploaded_secret: Option<cm_core::Secret>,
 ) -> Result<CredentialSecretIntent, MappingError> {
+    let (password_upload, key_upload) = match kind {
+        CredentialKindDto::Password => (uploaded_secret, None),
+        CredentialKindDto::SshKey => (None, uploaded_secret),
+        CredentialKindDto::SshKeyWithPassphrase => {
+            return Err(unavailable(Capability::SecretStore));
+        }
+    };
     Ok(CredentialSecretIntent {
-        password: map_secret_change(value.password, uploaded_password)?,
-        ssh_key: map_secret_change(value.ssh_key, None)?,
+        password: map_secret_change(value.password, password_upload)?,
+        ssh_key: map_secret_change(value.ssh_key, key_upload)?,
         ssh_passphrase: map_secret_change(value.ssh_passphrase, None)?,
     })
 }
@@ -1329,11 +1340,12 @@ pub(crate) fn map_notification(
 pub(crate) fn map_secret_upload_ready(
     request_id: CanonicalUuid,
     transfer_id: CanonicalUuid,
+    kind: cm_web_protocol::TransferKindDto,
 ) -> Option<cm_web_protocol::NotificationDto> {
     let notification = cm_web_protocol::NotificationDto::SecretUploadReady {
         request_id,
         transfer_id,
-        kind: cm_web_protocol::TransferKindDto::SecretPassword,
+        kind,
     };
     cm_web_protocol::validate_notification(&notification)
         .ok()
@@ -1901,8 +1913,12 @@ mod tests {
 
     #[test]
     fn secret_upload_ready_contains_only_request_transfer_and_purpose() {
-        let notification = map_secret_upload_ready(uuid(2), uuid(3))
-            .expect("the bounded readiness notification is valid");
+        let notification = map_secret_upload_ready(
+            uuid(2),
+            uuid(3),
+            cm_web_protocol::TransferKindDto::SecretPassword,
+        )
+        .expect("the bounded readiness notification is valid");
         let encoded = serde_json::to_value(&notification).expect("notification serializes");
         assert_eq!(
             notification,
@@ -2102,7 +2118,7 @@ mod tests {
                 },
             },
         };
-        let mapped = map_secret_password_command(
+        let mapped = map_credential_secret_upload_command(
             wire_envelope,
             context(ControlStateDto::ControlledByThisBrowser),
             cm_core::Secret::new(b"private-password".to_vec()),
@@ -2129,6 +2145,56 @@ mod tests {
     }
 
     #[test]
+    fn validated_saved_ssh_key_upload_moves_only_into_ssh_key_purpose() {
+        let request_id = uuid(22);
+        let transfer_id = uuid(44);
+        let wire_envelope = CommandEnvelope {
+            request_id: request_id.clone(),
+            gateway_epoch: uuid(1),
+            lease_generation: DecimalU64(9),
+            session_id: RequiredNullable(None),
+            session_generation: RequiredNullable(None),
+            expected_revision: RequiredNullable(Some(DecimalU64(4))),
+            idempotency_id: RequiredNullable(Some(uuid(3))),
+            command: CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertCredential {
+                    value: CredentialDto {
+                        id: DecimalI64(5),
+                        name: "saved SSH key".to_owned(),
+                        kind: CredentialKindDto::SshKey,
+                        folder_id: RequiredNullable(None),
+                        username: RequiredNullable(Some("deploy".to_owned())),
+                    },
+                    secret_intent: CredentialSecretIntentDto {
+                        password: SecretChangeDto::Clear {},
+                        ssh_key: SecretChangeDto::Replace { transfer_id },
+                        ssh_passphrase: SecretChangeDto::Clear {},
+                    },
+                },
+            },
+        };
+        let mapped = map_credential_secret_upload_command(
+            wire_envelope,
+            context(ControlStateDto::ControlledByThisBrowser),
+            cm_core::Secret::new(b"private-key-pem".to_vec()),
+        )
+        .expect("exact SSH key upload shape maps after transfer validation");
+        assert_eq!(mapped.envelope.request_id, request_id);
+        let AppCommand::Mutate { operation, .. } = mapped.command else {
+            panic!("saved SSH key upload must become a mutation");
+        };
+        let WorkspaceMutation::UpsertCredential { secret_intent, .. } = operation else {
+            panic!("saved SSH key upload must upsert its credential");
+        };
+        assert!(matches!(secret_intent.password, SecretChange::Clear));
+        let SecretChange::Replace(secret) = secret_intent.ssh_key else {
+            panic!("uploaded bytes must move into SSH key purpose");
+        };
+        assert_eq!(secret.expose(), b"private-key-pem");
+        assert!(matches!(secret_intent.ssh_passphrase, SecretChange::Clear));
+    }
+
+    #[test]
     fn password_upload_mapper_rejects_inline_key_and_unrequested_shapes() {
         let invalid = envelope(CommandDto::Mutate {
             operation: cm_web_protocol::WorkspaceMutationDto::UpsertGroup {
@@ -2142,7 +2208,7 @@ mod tests {
             },
         });
         assert!(matches!(
-            map_secret_password_command(
+            map_credential_secret_upload_command(
                 invalid,
                 context(ControlStateDto::ControlledByThisBrowser),
                 cm_core::Secret::new(b"secret".to_vec()),
