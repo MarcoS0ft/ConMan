@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createClipboardObserver } from './browser-clipboard-observer.mjs';
+import { createClipboardObserver, safeClipboardObserverErrorCode } from './browser-clipboard-observer.mjs';
 
 const EPOCH = '11111111-1111-4111-8111-111111111111';
 const SESSION = '22222222-2222-4222-8222-222222222222';
@@ -536,4 +536,17 @@ test('clipboard observer requires authenticated same-origin WIRE2 and TextClipbo
   noCapability.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); noCapability.socketHandshake('ws1', 101); noCapability.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
   noCapability.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
   assert.equal(noCapability.activeWs, null);
+});
+
+test('observer evidence keeps secret-bearing unknown input out of the pre-registered profile report', () => {
+  const secret = 'fixture-secret-observer-input-91';
+  const value = observer();
+  value.pushBinary(secret, Buffer.from(secret));
+  assert.match(value.error, /direction invalid/);
+  assert.equal(value.evidence.profiles.length, 1);
+  assert.equal(value.evidence.observerError, 'clipboard_wire_observer_rejected');
+  assert.equal(JSON.stringify(value.evidence).includes(secret), false);
+  assert.equal(safeClipboardObserverErrorCode(secret), 'clipboard_observer_rejected');
+  assert.equal(safeClipboardObserverErrorCode(null), null);
+  assert.equal(JSON.stringify({ observerError: safeClipboardObserverErrorCode(secret) }).includes(secret), false);
 });

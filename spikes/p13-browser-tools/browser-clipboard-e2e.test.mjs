@@ -149,8 +149,13 @@ test('clipboard startup timeout is bounded and failure evidence never stores raw
   const secret = 'secret-path-or-runtime-details';
   assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'port_file_wait' }), 'chromium_devtools_port_timeout');
   assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'metadata_wait' }), 'chromium_devtools_metadata_timeout');
+  assert.equal(safeClipboardFailureCode(new Error('remote clipboard offer session/revision identity invalid')), 'remote_offer_identity_invalid');
+  assert.equal(safeClipboardFailureCode(new Error('clipboard WIRE2 record malformed')), 'clipboard_wire_observer_rejected');
+  assert.equal(safeClipboardFailureCode(new Error(`remote clipboard offer invalid ${secret}`)), 'driver_failure');
+  assert.equal(safeClipboardFailureCode(new Error('rdp_observer_rejected:rdp_input_request_invalid')), 'rdp_input_request_invalid');
   assert.equal(safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)), 'driver_failure');
   assert.equal(JSON.stringify({ failure: safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)) }).includes(secret), false);
+  assert.equal(JSON.stringify({ failure: safeClipboardFailureCode(new Error(`remote clipboard offer invalid ${secret}`)) }).includes(secret), false);
 });
 
 test('clipboard failure progress identifies the fixed phase and one-based action index', () => {

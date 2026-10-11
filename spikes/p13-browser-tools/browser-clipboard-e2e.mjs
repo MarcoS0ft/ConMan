@@ -81,7 +81,73 @@ export function safeClipboardFailureCode(error, progress = {}) {
     return progress.devtoolsStage === 'metadata_wait' ? 'chromium_devtools_metadata_timeout' : 'chromium_devtools_port_timeout';
   }
   if (message === 'Chromium exited before opening its isolated DevTools endpoint') return 'chromium_exited_before_devtools';
-  return 'driver_failure';
+  return SAFE_FAILURE_MESSAGES.get(message) ?? 'driver_failure';
+}
+
+const SAFE_FAILURE_MESSAGES = new Map([
+  ['remote clipboard offer session/revision identity invalid', 'remote_offer_identity_invalid'],
+  ['remote clipboard offer revision or bound invalid', 'remote_offer_revision_invalid'],
+  ['remote clipboard download DATA has no preceding offer', 'remote_data_without_offer'],
+  ['remote clipboard ACK preceded complete DATA or was duplicated', 'remote_ack_invalid'],
+  ['clipboard WIRE2 envelope invalid', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 direction invalid', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 bootstrap invalid for a fresh per-session qualification', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 record arrived without authenticated socket', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 record malformed', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 gateway epoch mismatch', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 socket closed during qualification', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 binary record arrived without the current authenticated socket', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 binary record gateway epoch changed', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 in record sequence invalid', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 out record sequence invalid', 'clipboard_wire_observer_rejected'],
+  ['clipboard observer WebSocket bound or identity invalid', 'clipboard_observer_rejected'],
+  ['clipboard observer WebSocket handshake invalid', 'clipboard_observer_rejected'],
+  ['clipboard transfer chunk identity invalid', 'clipboard_observer_rejected'],
+  ['clipboard payload bound exceeded', 'clipboard_observer_rejected'],
+  ['clipboard transfer byte total mismatch', 'clipboard_observer_rejected'],
+  ['clipboard payload contains NUL', 'clipboard_observer_rejected'],
+  ['clipboard upload did not match its non-secret fixture marker', 'clipboard_observer_rejected'],
+  ['armed remote clipboard offer did not match its non-secret fixture marker', 'remote_clipboard_observer_rejected'],
+  ['clipboard fixture RDP open request did not target one exact configured saved profile', 'clipboard_observer_rejected'],
+  ['clipboard fixture session-open result did not bind one fresh configured RDP generation', 'clipboard_observer_rejected'],
+  ['session state notification epoch or identity invalid', 'clipboard_observer_rejected'],
+  ['session state notification bound exceeded', 'clipboard_observer_rejected'],
+  ['stale RDP session generation notification', 'clipboard_observer_rejected'],
+  ['closed RDP session generation became connected again', 'clipboard_observer_rejected'],
+  ['RDP input request bound or identity invalid', 'rdp_input_request_invalid'],
+  ['RDP frame notification belongs to an unopened or closed session', 'rdp_frame_session_invalid'],
+  ['RDP notification fields invalid', 'rdp_frame_notification_invalid'],
+  ['RDP frame sequence did not advance', 'rdp_frame_sequence_invalid'],
+  ['RDP delta notification does not name the last acknowledged base', 'rdp_frame_base_invalid'],
+  ['RDP transfer notification identity changed', 'rdp_transfer_identity_invalid'],
+  ['RDP chunk metadata or uniqueness invalid', 'rdp_transfer_chunk_invalid'],
+  ['CMRF payload invalid', 'rdp_frame_payload_invalid'],
+  ['CMRF header disagrees with RDP notification/session', 'rdp_frame_binding_invalid'],
+  ['RDP transfer observer bound exceeded', 'rdp_transfer_bound_exceeded'],
+  ['RDP transfer byte bound exceeded', 'rdp_transfer_byte_bound_exceeded'],
+  ['RDP transfer byte total mismatch', 'rdp_transfer_byte_total_mismatch'],
+  ['rdp_observer_rejected:rdp_input_request_invalid', 'rdp_input_request_invalid'],
+  ['rdp_observer_rejected:rdp_frame_protocol_rejected', 'rdp_frame_protocol_rejected'],
+  ['rdp_observer_rejected:rdp_transfer_protocol_rejected', 'rdp_transfer_protocol_rejected'],
+  ['rdp_observer_rejected:rdp_session_protocol_rejected', 'rdp_session_protocol_rejected'],
+  ['rdp_observer_rejected:rdp_observer_protocol_rejected', 'rdp_observer_protocol_rejected'],
+]);
+
+const SAFE_RDP_FRAME_FAILURE_CODES = new Set([
+  'rdp_frame_session_invalid', 'rdp_frame_notification_invalid', 'rdp_frame_sequence_invalid',
+  'rdp_frame_base_invalid', 'rdp_frame_payload_invalid', 'rdp_frame_binding_invalid',
+]);
+const SAFE_RDP_TRANSFER_FAILURE_CODES = new Set([
+  'rdp_transfer_identity_invalid', 'rdp_transfer_chunk_invalid', 'rdp_transfer_bound_exceeded',
+  'rdp_transfer_byte_bound_exceeded', 'rdp_transfer_byte_total_mismatch',
+]);
+
+function safeRdpObserverFailureCode(message) {
+  const code = SAFE_FAILURE_MESSAGES.get(message);
+  if (code === 'rdp_input_request_invalid') return code;
+  if (SAFE_RDP_FRAME_FAILURE_CODES.has(code)) return 'rdp_frame_protocol_rejected';
+  if (SAFE_RDP_TRANSFER_FAILURE_CODES.has(code)) return 'rdp_transfer_protocol_rejected';
+  return 'rdp_observer_protocol_rejected';
 }
 
 export function createClipboardFailureProgress() {
@@ -336,7 +402,7 @@ async function runActions(cdp, actions, observer, rdpObserver, secrets, config, 
   const waitForInputDrain = () => waitFor(() => sessionEvidence()?.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
   const waitCondition = async (condition) => {
     observer.assertHealthy();
-    if (rdpObserver.error) throw new Error('RDP workspace/session observer rejected qualification traffic');
+    if (rdpObserver.error) throw new Error(`rdp_observer_rejected:${safeRdpObserverFailureCode(rdpObserver.error)}`);
     const current = sessionEvidence();
     switch (condition) {
       case 'gateway-ready': {

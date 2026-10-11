@@ -25,7 +25,26 @@ const WIRE_ERROR_CODES = new Set([
   'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping',
   'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error',
 ]);
+const SAFE_OBSERVER_ERROR_CODES = new Map([
+  ['clipboard WIRE2 direction invalid', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 record malformed', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 envelope invalid', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 bootstrap invalid for a fresh per-session qualification', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 record arrived without authenticated socket', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 gateway epoch mismatch', 'clipboard_wire_observer_rejected'],
+  ['clipboard WIRE2 socket closed during qualification', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 in record sequence invalid', 'clipboard_wire_observer_rejected'],
+  ['WIRE2 out record sequence invalid', 'clipboard_wire_observer_rejected'],
+  ['remote clipboard offer session/revision identity invalid', 'remote_offer_identity_invalid'],
+  ['remote clipboard offer revision or bound invalid', 'remote_offer_revision_invalid'],
+  ['remote clipboard download DATA has no preceding offer', 'remote_data_without_offer'],
+  ['remote clipboard ACK preceded complete DATA or was duplicated', 'remote_ack_invalid'],
+]);
 const boundedIncrement = (value) => Math.min(MAX_INPUT_DIAGNOSTIC_COUNT, value + 1);
+export function safeClipboardObserverErrorCode(reason) {
+  if (reason === null) return null;
+  return SAFE_OBSERVER_ERROR_CODES.get(reason) ?? 'clipboard_observer_rejected';
+}
 function uuidBytes(bytes) {
   const hex = Buffer.from(bytes).toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
@@ -173,7 +192,7 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
       return state?.sessionKey && !state.closed && !state.closeAcknowledged && sessions.get(state.sessionKey) === state ? state.sessionKey : null;
     },
     sessionEvidence(sessionKey) { const state = sessions.get(sessionKey); return state ? basicSessionEvidence(state) : null; },
-    get evidence() { return { epoch, leaseGeneration: lease, controlState, profiles: [...configured.values()].map((state) => basicSessionEvidence(state)), observerError: error }; },
+    get evidence() { return { epoch, leaseGeneration: lease, controlState, profiles: [...configured.values()].map((state) => basicSessionEvidence(state)), observerError: safeClipboardObserverErrorCode(error) }; },
     armPaste(sessionKey) {
       if (error) throw new Error(error);
       const state = liveSession(sessionKey); if (!authenticated || !state || controlState !== 'controlled_by_this_browser' || [...requests.values()].some((request) => request.state === state && !request.acked)) throw new Error('clipboard paste cannot be armed for a live controlled session');
