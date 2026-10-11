@@ -1667,10 +1667,22 @@ impl WorkspaceCommandBackend {
                 local_settings_intent,
             } => self.upsert_connection(&snapshot, value, secret_intent, local_settings_intent),
             WorkspaceMutation::DeleteConnection { id } => {
-                if !snapshot.connections.iter().any(|value| value.id == id) {
+                let Some(connection) = snapshot.connections.iter().find(|value| value.id == id)
+                else {
                     return Err(AppError::NotFound);
+                };
+                if matches!(
+                    connection.credential_source.as_ref(),
+                    Some(CredentialSource::Inline { .. })
+                ) {
+                    return Err(unavailable(Capability::SecretStore));
                 }
-                Err(unavailable(Capability::SecretStore))
+                self.ensure_revision_room()?;
+                self.repository
+                    .delete_connection(id)
+                    .map_err(map_repository_error)?;
+                self.bump_revision();
+                Ok((MutationResult::Deleted, true))
             }
             WorkspaceMutation::MoveConnection { id, group_id, sort } => {
                 if !snapshot.connections.iter().any(|value| value.id == id) {
@@ -5780,7 +5792,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_guards_and_recursive_group_guard_never_write_connection_rows() {
+    fn agent_connection_delete_commits_while_recursive_group_delete_stays_guarded() {
         let (mut backend, path, _) = backend();
         let now = request_ids(5);
         let group_id = backend
@@ -5791,9 +5803,18 @@ mod tests {
             .repository
             .upsert_group(&new_group("child", Some(group_id)))
             .unwrap();
+        let mut agent_connection = new_connection("agent node", Some(child_id));
+        let ConnectionSettings::Ssh(settings) = &mut agent_connection.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
         let connection_id = backend
             .repository
-            .upsert_connection(&new_connection("node", Some(child_id)))
+            .upsert_connection(&agent_connection)
+            .unwrap();
+        let guarded_connection_id = backend
+            .repository
+            .upsert_connection(&new_connection("remaining node", Some(child_id)))
             .unwrap();
         let credential_id = backend
             .repository
@@ -5812,15 +5833,6 @@ mod tests {
                 now[0],
                 0,
                 WorkspaceMutation::DeleteConnection { id: connection_id },
-            ),
-            Err(unavailable(Capability::SecretStore))
-        );
-        assert_eq!(
-            mutate(
-                &mut backend,
-                now[1],
-                0,
-                WorkspaceMutation::DeleteCredential { id: credential_id },
             )
             .unwrap(),
             AppResult::MutationCommitted {
@@ -5831,8 +5843,21 @@ mod tests {
         assert_eq!(
             mutate(
                 &mut backend,
-                now[2],
+                now[1],
                 1,
+                WorkspaceMutation::DeleteCredential { id: credential_id },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(2),
+                result: MutationResult::Deleted,
+            }
+        );
+        assert_eq!(
+            mutate(
+                &mut backend,
+                now[2],
+                2,
                 WorkspaceMutation::DeleteGroup { id: group_id },
             ),
             Err(unavailable(Capability::SecretStore))
@@ -5840,13 +5865,14 @@ mod tests {
         let snapshot = backend
             .repository
             .load_workspace_snapshot(
-                WorkspaceRevision(1),
+                WorkspaceRevision(2),
                 WorkspaceResultOverhead::Workspace {
                     recovery_required: &[],
                 },
             )
             .unwrap();
         assert_eq!(snapshot.connections.len(), 1);
+        assert_eq!(snapshot.connections[0].id, guarded_connection_id);
         assert_eq!(snapshot.groups.len(), 2);
         assert!(snapshot.credentials.is_empty());
 
@@ -5854,7 +5880,7 @@ mod tests {
             mutate(
                 &mut backend,
                 now[3],
-                1,
+                2,
                 WorkspaceMutation::DeleteGroup {
                     id: GroupId::new(999)
                 },
@@ -5865,6 +5891,140 @@ mod tests {
             query(&mut backend, now[4]),
             MutationOutcome::Unknown { .. }
         ));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn agent_prompt_and_object_connections_delete_without_secret_store_capability() {
+        let (mut backend, path, _) = backend();
+        let raw_store = Arc::clone(&backend.dependencies.credentials);
+        let credential_id = backend
+            .repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "kept credential".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: Some("user".to_owned()),
+            })
+            .unwrap();
+        let credential_key =
+            cm_core::CredentialRef::new(credential_id, CredentialPurpose::Password);
+        raw_store
+            .store(
+                &credential_key,
+                &cm_core::Secret::new(b"unrelated-object-secret".to_vec()),
+            )
+            .unwrap();
+        backend.secret_access = secret_mutations::PreparedCredentialAccess::unavailable_for_test(
+            Arc::clone(&raw_store),
+        );
+        backend.secret_coordinator = None;
+
+        let mut agent = new_connection("agent", None);
+        let ConnectionSettings::Ssh(settings) = &mut agent.settings else {
+            unreachable!()
+        };
+        settings.auth_method = SshAuthMethod::Agent;
+        let agent_id = backend.repository.upsert_connection(&agent).unwrap();
+
+        let prompt = Connection {
+            credential_source: Some(CredentialSource::Prompt),
+            ..new_connection("prompt", None)
+        };
+        let prompt_id = backend.repository.upsert_connection(&prompt).unwrap();
+
+        let object = Connection {
+            credential_source: Some(CredentialSource::Object(credential_id)),
+            ..new_connection("object", None)
+        };
+        let object_id = backend.repository.upsert_connection(&object).unwrap();
+
+        let requests = request_ids(3);
+        for (index, (request_id, connection_id)) in requests
+            .into_iter()
+            .zip([agent_id, prompt_id, object_id])
+            .enumerate()
+        {
+            assert_eq!(
+                mutate(
+                    &mut backend,
+                    request_id,
+                    index as u64,
+                    WorkspaceMutation::DeleteConnection { id: connection_id },
+                )
+                .unwrap(),
+                AppResult::MutationCommitted {
+                    revision: WorkspaceRevision(index as u64 + 1),
+                    result: MutationResult::Deleted,
+                }
+            );
+            assert!(
+                backend
+                    .repository
+                    .get_connection(connection_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        assert!(
+            backend
+                .repository
+                .get_credential(credential_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            raw_store.get(&credential_key).unwrap().unwrap().expose(),
+            b"unrelated-object-secret"
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(3));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn deleting_inline_connection_remains_fail_closed_and_preserves_its_secret() {
+        let (mut backend, path, _) = backend();
+        let target_id = backend
+            .repository
+            .upsert_connection(&Connection {
+                credential_source: Some(CredentialSource::Inline {
+                    username: "inline-user".to_owned(),
+                    domain: None,
+                    has_secret: true,
+                }),
+                ..new_connection("inline", None)
+            })
+            .unwrap();
+        let target = cm_core::CredentialRef::for_connection(target_id, CredentialPurpose::Password);
+        let raw_store = Arc::clone(&backend.dependencies.credentials);
+        raw_store
+            .store(&target, &cm_core::Secret::new(b"inline-secret".to_vec()))
+            .unwrap();
+        let request_id = request_ids(1)[0];
+
+        assert_eq!(
+            mutate(
+                &mut backend,
+                request_id,
+                0,
+                WorkspaceMutation::DeleteConnection { id: target_id },
+            ),
+            Err(unavailable(Capability::SecretStore))
+        );
+        assert!(
+            backend
+                .repository
+                .get_connection(target_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(0));
+        assert_eq!(
+            raw_store.get(&target).unwrap().unwrap().expose(),
+            b"inline-secret"
+        );
         remove_config(&path);
     }
 

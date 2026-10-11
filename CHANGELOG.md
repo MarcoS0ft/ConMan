@@ -65,6 +65,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Allow browser deletion of connections without inline secrets while preserving
+  reusable credentials and their stored secrets.
 - Refresh the browser workspace after a confirmed import so newly imported
   connections and groups appear without reloading the application.
 - Defer initial RDP resize requests until the first desktop bitmap, retaining
