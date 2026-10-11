@@ -9,11 +9,13 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
+use crate::json_io::ImportStats;
+use crate::repository::{AtomicImportRepository, ImportDatabaseCommitError, ImportTransaction};
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
     CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
     CredentialSource, Group, GroupId, ImportCounts, ImportFormat, ImportWarningDto, LocalSettings,
-    RdpSettings, Secret, SshAuthMethod, SshSettings, TelnetSettings,
+    RdpSettings, RepositoryError, Secret, SecretRefId, SshAuthMethod, SshSettings, TelnetSettings,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -24,6 +26,8 @@ const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 4096;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
+const MAX_IMPORT_SECRET_TARGETS: usize = MAX_ITEMS * 2;
+const MAX_RECONCILIATION_REFS: usize = 32;
 const PREFLIGHT_FIXED_OVERHEAD: usize = 64 * 1024;
 
 // Import rows can contain sensitive metadata and owned secrets; intentionally
@@ -62,6 +66,55 @@ pub struct PreparedImportSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportDatabaseOutcome {
+    Committed,
+    NotCommitted,
+    Unknown,
+}
+
+#[derive(Debug)]
+pub struct ImportDegraded {
+    pub affected: Box<[SecretRefId]>,
+    pub affected_total: u32,
+    pub affected_truncated: bool,
+    pub database_outcome: ImportDatabaseOutcome,
+}
+
+#[derive(Debug)]
+pub enum ImportSecretResolution {
+    Clean,
+    NeedsReconcile(ImportDegraded),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportSecretStageError {
+    JournalUnavailable,
+    StoreFailed,
+}
+
+pub trait ImportSecretCoordinator {
+    fn begin(&mut self, targets: &[CredentialRef]) -> Result<(), ImportSecretStageError>;
+    fn store(
+        &mut self,
+        target: CredentialRef,
+        secret: Secret,
+    ) -> Result<(), ImportSecretStageError>;
+    fn resolve_database_outcome(
+        &mut self,
+        outcome: ImportDatabaseOutcome,
+    ) -> ImportSecretResolution;
+}
+
+#[derive(Debug)]
+pub enum PreparedImportCommitError {
+    Persistence,
+    DatabaseOutcomeUnknown,
+    SecretStoreUnavailable,
+    SecretStage(ImportSecretStageError),
+    PartialRequiresReconcile(ImportDegraded),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPrepareError {
     TooLarge,
     Invalid,
@@ -76,6 +129,420 @@ impl PreparedImport {
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
+}
+
+struct StagedImportSecret {
+    target: CredentialRef,
+    affected: SecretRefId,
+    value: Secret,
+}
+
+/// Commits a validated import and its secrets as one coordinated operation.
+/// Secret data never enters repository methods or a loggable error.
+pub fn commit_prepared_import(
+    prepared: PreparedImport,
+    repo: &dyn AtomicImportRepository,
+    mut secret_coordinator: Option<&mut dyn ImportSecretCoordinator>,
+) -> Result<ImportStats, PreparedImportCommitError> {
+    let contains_secrets =
+        !prepared.credential_secrets.is_empty() || !prepared.connection_secrets.is_empty();
+    if contains_secrets && secret_coordinator.is_none() {
+        return Err(PreparedImportCommitError::SecretStoreUnavailable);
+    }
+
+    let PreparedImport {
+        folders,
+        credentials,
+        groups,
+        connections,
+        credential_secrets,
+        connection_secrets,
+        summary,
+        ..
+    } = prepared;
+    let mut transaction = repo
+        .begin_import()
+        .map_err(|_| PreparedImportCommitError::Persistence)?;
+    let remapped = match insert_remapped_rows(
+        &folders,
+        &credentials,
+        &groups,
+        &connections,
+        transaction.as_mut(),
+    ) {
+        Ok(remapped) => remapped,
+        Err(_) => {
+            return match transaction.rollback() {
+                Ok(()) => Err(PreparedImportCommitError::Persistence),
+                Err(_) => Err(PreparedImportCommitError::DatabaseOutcomeUnknown),
+            };
+        }
+    };
+    let staged_secrets = match build_staged_secrets(
+        credential_secrets,
+        connection_secrets,
+        &remapped.credential_ids,
+        &remapped.connection_ids,
+    ) {
+        Ok(staged) => staged,
+        Err(_) => {
+            return match transaction.rollback() {
+                Ok(()) => Err(PreparedImportCommitError::Persistence),
+                Err(_) => Err(PreparedImportCommitError::DatabaseOutcomeUnknown),
+            };
+        }
+    };
+    let staged_secret_count = staged_secrets.len();
+    let affected_refs: Vec<_> = staged_secrets.iter().map(|row| row.affected).collect();
+
+    if contains_secrets {
+        let coordinator = secret_coordinator
+            .as_deref_mut()
+            .expect("checked for secret-bearing import");
+        let target_refs: Vec<_> = staged_secrets
+            .iter()
+            .map(|staged| staged.target.clone())
+            .collect();
+        if let Err(error) = coordinator.begin(&target_refs) {
+            return resolve_stage_failure(transaction, coordinator, &staged_secrets, error);
+        }
+        for staged in staged_secrets {
+            if let Err(error) = coordinator.store(staged.target, staged.value) {
+                return resolve_stage_failure_from_store_error(
+                    transaction,
+                    coordinator,
+                    &affected_refs,
+                    error,
+                );
+            }
+        }
+    }
+
+    match transaction.commit() {
+        Ok(()) => {
+            if contains_secrets {
+                match secret_coordinator
+                    .as_deref_mut()
+                    .expect("checked for secret-bearing import")
+                    .resolve_database_outcome(ImportDatabaseOutcome::Committed)
+                {
+                    ImportSecretResolution::Clean => {}
+                    ImportSecretResolution::NeedsReconcile(degraded) => {
+                        return Err(partial_reconcile_error(
+                            degraded,
+                            ImportDatabaseOutcome::Committed,
+                            &affected_refs,
+                        ));
+                    }
+                }
+            }
+            Ok(ImportStats {
+                credential_folders_imported: summary.counts.credential_folders as usize,
+                credentials_imported: summary.counts.credentials as usize,
+                groups_imported: summary.counts.groups as usize,
+                connections_imported: summary.counts.connections as usize,
+                secrets_imported: staged_secret_count,
+            })
+        }
+        Err(ImportDatabaseCommitError::NotCommitted(_)) => {
+            if contains_secrets {
+                match secret_coordinator
+                    .as_deref_mut()
+                    .expect("checked for secret-bearing import")
+                    .resolve_database_outcome(ImportDatabaseOutcome::NotCommitted)
+                {
+                    ImportSecretResolution::Clean => Err(PreparedImportCommitError::Persistence),
+                    ImportSecretResolution::NeedsReconcile(degraded) => {
+                        Err(partial_reconcile_error(
+                            degraded,
+                            ImportDatabaseOutcome::NotCommitted,
+                            &affected_refs,
+                        ))
+                    }
+                }
+            } else {
+                Err(PreparedImportCommitError::Persistence)
+            }
+        }
+        Err(ImportDatabaseCommitError::Unknown) => {
+            if contains_secrets {
+                match secret_coordinator
+                    .expect("checked for secret-bearing import")
+                    .resolve_database_outcome(ImportDatabaseOutcome::Unknown)
+                {
+                    ImportSecretResolution::NeedsReconcile(degraded) => {
+                        Err(partial_reconcile_error(
+                            degraded,
+                            ImportDatabaseOutcome::Unknown,
+                            &affected_refs,
+                        ))
+                    }
+                    ImportSecretResolution::Clean => {
+                        Err(PreparedImportCommitError::DatabaseOutcomeUnknown)
+                    }
+                }
+            } else {
+                Err(PreparedImportCommitError::DatabaseOutcomeUnknown)
+            }
+        }
+    }
+}
+
+fn resolve_stage_failure(
+    transaction: Box<dyn ImportTransaction + '_>,
+    coordinator: &mut dyn ImportSecretCoordinator,
+    staged: &[StagedImportSecret],
+    error: ImportSecretStageError,
+) -> Result<ImportStats, PreparedImportCommitError> {
+    let affected: Vec<_> = staged.iter().map(|row| row.affected).collect();
+    resolve_stage_failure_from_store_error(transaction, coordinator, &affected, error)
+}
+
+fn resolve_stage_failure_from_store_error(
+    transaction: Box<dyn ImportTransaction + '_>,
+    coordinator: &mut dyn ImportSecretCoordinator,
+    affected: &[SecretRefId],
+    error: ImportSecretStageError,
+) -> Result<ImportStats, PreparedImportCommitError> {
+    let outcome = if transaction.rollback().is_ok() {
+        ImportDatabaseOutcome::NotCommitted
+    } else {
+        ImportDatabaseOutcome::Unknown
+    };
+    match coordinator.resolve_database_outcome(outcome) {
+        ImportSecretResolution::Clean if outcome != ImportDatabaseOutcome::Unknown => {
+            Err(PreparedImportCommitError::SecretStage(error))
+        }
+        ImportSecretResolution::Clean => Err(PreparedImportCommitError::DatabaseOutcomeUnknown),
+        ImportSecretResolution::NeedsReconcile(degraded) => {
+            Err(partial_reconcile_error(degraded, outcome, affected))
+        }
+    }
+}
+
+fn partial_reconcile_error(
+    mut degraded: ImportDegraded,
+    database_outcome: ImportDatabaseOutcome,
+    requested: &[SecretRefId],
+) -> PreparedImportCommitError {
+    let requested_set: HashSet<_> = requested.iter().copied().collect();
+    let reported_len = degraded.affected.len();
+    let affected_total = degraded.affected_total as usize;
+    if requested_set.len() > MAX_IMPORT_SECRET_TARGETS
+        || reported_len > MAX_RECONCILIATION_REFS
+        || reported_len > requested_set.len()
+        || affected_total < reported_len
+        || affected_total > requested_set.len()
+        || (database_outcome == ImportDatabaseOutcome::Unknown
+            && affected_total != requested_set.len())
+    {
+        return PreparedImportCommitError::DatabaseOutcomeUnknown;
+    }
+    let mut reported_set = HashSet::with_capacity(reported_len);
+    if degraded
+        .affected
+        .iter()
+        .any(|reference| !requested_set.contains(reference) || !reported_set.insert(*reference))
+    {
+        return PreparedImportCommitError::DatabaseOutcomeUnknown;
+    }
+    degraded.database_outcome = database_outcome;
+    degraded.affected_truncated = reported_len < affected_total;
+    PreparedImportCommitError::PartialRequiresReconcile(degraded)
+}
+
+struct RemappedImportIds {
+    credential_ids: HashMap<CredentialId, CredentialId>,
+    connection_ids: HashMap<ConnectionId, ConnectionId>,
+}
+
+fn insert_remapped_rows(
+    folders: &[CredentialFolder],
+    credentials: &[Credential],
+    groups: &[Group],
+    connections: &[Connection],
+    transaction: &mut dyn ImportTransaction,
+) -> Result<RemappedImportIds, RepositoryError> {
+    let mut folder_ids = HashMap::with_capacity(folders.len());
+    while folder_ids.len() < folders.len() {
+        let before = folder_ids.len();
+        for row in folders {
+            if folder_ids.contains_key(&row.id) {
+                continue;
+            }
+            let parent_id = match row.parent_id {
+                Some(parent) => match folder_ids.get(&parent) {
+                    Some(mapped) => Some(*mapped),
+                    None => continue,
+                },
+                None => None,
+            };
+            let id = transaction.insert_credential_folder(&CredentialFolder {
+                id: CredentialFolderId::UNSAVED,
+                parent_id,
+                name: row.name.clone(),
+                sort: row.sort,
+            })?;
+            folder_ids.insert(row.id, id);
+        }
+        if folder_ids.len() == before {
+            return Err(invalid_remap_error());
+        }
+    }
+
+    let mut credential_ids = HashMap::with_capacity(credentials.len());
+    for row in credentials {
+        let folder_id = row
+            .folder_id
+            .map(|id| folder_ids.get(&id).copied().ok_or_else(invalid_remap_error))
+            .transpose()?;
+        let id = transaction.insert_credential(&Credential {
+            id: CredentialId::UNSAVED,
+            name: row.name.clone(),
+            kind: row.kind,
+            folder_id,
+            username: row.username.clone(),
+        })?;
+        credential_ids.insert(row.id, id);
+    }
+
+    let mut group_ids = HashMap::with_capacity(groups.len());
+    while group_ids.len() < groups.len() {
+        let before = group_ids.len();
+        for row in groups {
+            if group_ids.contains_key(&row.id) {
+                continue;
+            }
+            let parent_id = match row.parent_id {
+                Some(parent) => match group_ids.get(&parent) {
+                    Some(mapped) => Some(*mapped),
+                    None => continue,
+                },
+                None => None,
+            };
+            let default_credential = row
+                .default_credential
+                .map(|id| {
+                    credential_ids
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(invalid_remap_error)
+                })
+                .transpose()?;
+            let id = transaction.insert_group(&Group {
+                id: GroupId::UNSAVED,
+                parent_id,
+                name: row.name.clone(),
+                sort: row.sort,
+                default_credential,
+            })?;
+            group_ids.insert(row.id, id);
+        }
+        if group_ids.len() == before {
+            return Err(invalid_remap_error());
+        }
+    }
+
+    let mut connection_ids = HashMap::with_capacity(connections.len());
+    for row in connections {
+        let group_id = row
+            .group_id
+            .map(|id| group_ids.get(&id).copied().ok_or_else(invalid_remap_error))
+            .transpose()?;
+        let credential_source = match &row.credential_source {
+            Some(CredentialSource::Object(old_id)) => Some(CredentialSource::Object(
+                credential_ids
+                    .get(old_id)
+                    .copied()
+                    .ok_or_else(invalid_remap_error)?,
+            )),
+            other => other.clone(),
+        };
+        let settings = remap_connection_settings(&row.settings, &credential_ids)?;
+        let connection = Connection::new(
+            ConnectionId::UNSAVED,
+            group_id,
+            row.name.clone(),
+            row.kind,
+            settings,
+            credential_source,
+            row.sort,
+            row.created_at,
+            row.updated_at,
+        )
+        .map_err(|_| invalid_remap_error())?;
+        let id = transaction.insert_connection(&connection)?;
+        connection_ids.insert(row.id, id);
+    }
+
+    Ok(RemappedImportIds {
+        credential_ids,
+        connection_ids,
+    })
+}
+
+fn remap_connection_settings(
+    settings: &ConnectionSettings,
+    credential_ids: &HashMap<CredentialId, CredentialId>,
+) -> Result<ConnectionSettings, RepositoryError> {
+    let ConnectionSettings::Ssh(ssh) = settings else {
+        return Ok(settings.clone());
+    };
+    let mut ssh = ssh.clone();
+    if let SshAuthMethod::PublicKey { key_ref } = &ssh.auth_method {
+        let old_id = parse_credential_ref(key_ref.account(), key_ref.service())
+            .map_err(|_| invalid_remap_error())?;
+        let new_id = credential_ids
+            .get(&old_id)
+            .copied()
+            .ok_or_else(invalid_remap_error)?;
+        ssh.auth_method = SshAuthMethod::PublicKey {
+            key_ref: CredentialRef::new(new_id, CredentialPurpose::SshKey),
+        };
+    }
+    Ok(ConnectionSettings::Ssh(ssh))
+}
+
+fn build_staged_secrets(
+    credential_secrets: Vec<PreparedCredentialSecret>,
+    connection_secrets: Vec<PreparedConnectionSecret>,
+    credential_ids: &HashMap<CredentialId, CredentialId>,
+    connection_ids: &HashMap<ConnectionId, ConnectionId>,
+) -> Result<Vec<StagedImportSecret>, RepositoryError> {
+    let mut staged = Vec::with_capacity(credential_secrets.len() + connection_secrets.len());
+    for row in credential_secrets {
+        let id = credential_ids
+            .get(&row.credential_id)
+            .copied()
+            .ok_or_else(invalid_remap_error)?;
+        staged.push(StagedImportSecret {
+            target: CredentialRef::new(id, row.purpose),
+            affected: SecretRefId::Credential {
+                id,
+                purpose: row.purpose,
+            },
+            value: row.value,
+        });
+    }
+    for row in connection_secrets {
+        let id = connection_ids
+            .get(&row.connection_id)
+            .copied()
+            .ok_or_else(invalid_remap_error)?;
+        staged.push(StagedImportSecret {
+            target: CredentialRef::for_connection(id, CredentialPurpose::Password),
+            affected: SecretRefId::Connection {
+                id,
+                purpose: CredentialPurpose::Password,
+            },
+            value: row.value,
+        });
+    }
+    Ok(staged)
+}
+
+fn invalid_remap_error() -> RepositoryError {
+    RepositoryError::Backend("invalid prepared import reference".to_owned())
 }
 
 pub fn prepare_import(
@@ -310,7 +777,15 @@ fn validate_references_and_cycles(
         }) = &c.settings
         {
             let id = parse_credential_ref(key_ref.account(), key_ref.service())?;
-            if !credential_ids.contains(&id.get()) {
+            if !credential_ids.contains(&id.get())
+                || !credentials.iter().any(|credential| {
+                    credential.id == id
+                        && matches!(
+                            credential.kind,
+                            CredentialKind::SshKey | CredentialKind::SshKeyWithPassphrase
+                        )
+                })
+            {
                 return Err(ImportPrepareError::Invalid);
             }
         }
@@ -1112,6 +1587,8 @@ fn parse_u16_hex(bytes: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cm_core::ConnectionRepository;
+    use std::sync::{Arc, Mutex};
 
     fn empty() -> String {
         r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_owned()
@@ -1124,6 +1601,256 @@ mod tests {
     }
     fn with_credentials_and_secrets() -> String {
         r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[{"id":1,"name":"object","kind":"password","folder_id":null,"username":"u"}],"groups":[],"connections":[{"id":2,"group_id":null,"name":"inline","kind":"rdp","settings":{"rdp":{"host":"localhost","port":3389,"domain":null,"username":null,"width":1280,"height":720,"color_depth":32}},"credential_source":{"kind":"inline","value":{"username":"u","domain":null,"has_secret":true}},"sort":0,"created_at":0,"updated_at":0}],"credential_secrets":[{"credential_id":1,"purpose":"password","secret_hex":"70617373"}],"connection_secrets":[{"connection_id":2,"purpose":"password","secret_hex":"6869"}]}"#.to_owned()
+    }
+
+    fn topology_import() -> String {
+        r#"{"conman_export_version":1,"exported_at":0,"credential_folders":[{"id":11,"parent_id":10,"name":"child-folder","sort":1},{"id":10,"parent_id":null,"name":"root-folder","sort":0}],"credentials":[{"id":30,"name":"ssh-key","kind":"ssh-key","folder_id":11,"username":"ssh-user"}],"groups":[{"id":51,"parent_id":50,"name":"child-group","sort":1,"default_credential":30},{"id":50,"parent_id":null,"name":"root-group","sort":0,"default_credential":null}],"connections":[{"id":70,"group_id":51,"name":"ssh","kind":"ssh","settings":{"ssh":{"host":"localhost","port":22,"username":"ssh-user","auth_method":{"method":"public_key","key_ref":{"service":"conman","account":"cred:30:ssh-key"}}}},"credential_source":{"kind":"object","value":30},"sort":0,"created_at":0,"updated_at":0}]}"#.to_owned()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RepoFault {
+        None,
+        ConnectionInsert,
+        UnknownRollback,
+        UnknownCommit,
+    }
+
+    struct TestRepository {
+        inner: crate::repository::SqliteRepository,
+        fault: RepoFault,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TestRepository {
+        fn new(fault: RepoFault) -> Self {
+            Self {
+                inner: crate::repository::SqliteRepository::open_in_memory()
+                    .expect("open test database"),
+                fault,
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl AtomicImportRepository for TestRepository {
+        fn begin_import(&self) -> Result<Box<dyn ImportTransaction + '_>, RepositoryError> {
+            self.events.lock().expect("event lock").push("begin_db");
+            Ok(Box::new(TestTransaction {
+                inner: Some(self.inner.begin_import()?),
+                fault: self.fault,
+                events: Arc::clone(&self.events),
+            }))
+        }
+    }
+
+    struct TestTransaction<'a> {
+        inner: Option<Box<dyn ImportTransaction + 'a>>,
+        fault: RepoFault,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ImportTransaction for TestTransaction<'_> {
+        fn insert_credential_folder(
+            &mut self,
+            value: &CredentialFolder,
+        ) -> Result<CredentialFolderId, RepositoryError> {
+            self.events
+                .lock()
+                .expect("event lock")
+                .push("insert_folder");
+            self.inner
+                .as_mut()
+                .expect("transaction active")
+                .insert_credential_folder(value)
+        }
+
+        fn insert_credential(
+            &mut self,
+            value: &Credential,
+        ) -> Result<CredentialId, RepositoryError> {
+            self.events
+                .lock()
+                .expect("event lock")
+                .push("insert_credential");
+            self.inner
+                .as_mut()
+                .expect("transaction active")
+                .insert_credential(value)
+        }
+
+        fn insert_group(&mut self, value: &Group) -> Result<GroupId, RepositoryError> {
+            self.events.lock().expect("event lock").push("insert_group");
+            self.inner
+                .as_mut()
+                .expect("transaction active")
+                .insert_group(value)
+        }
+
+        fn insert_connection(
+            &mut self,
+            value: &Connection,
+        ) -> Result<ConnectionId, RepositoryError> {
+            self.events
+                .lock()
+                .expect("event lock")
+                .push("insert_connection");
+            if self.fault == RepoFault::ConnectionInsert {
+                return Err(RepositoryError::Backend(
+                    "injected insert failure".to_owned(),
+                ));
+            }
+            self.inner
+                .as_mut()
+                .expect("transaction active")
+                .insert_connection(value)
+        }
+
+        fn rollback(mut self: Box<Self>) -> Result<(), RepositoryError> {
+            self.events.lock().expect("event lock").push("rollback");
+            let result = self.inner.take().expect("transaction active").rollback();
+            if self.fault == RepoFault::UnknownRollback {
+                return Err(RepositoryError::Backend(
+                    "injected unknown rollback".to_owned(),
+                ));
+            }
+            result
+        }
+
+        fn commit(mut self: Box<Self>) -> Result<(), ImportDatabaseCommitError> {
+            self.events.lock().expect("event lock").push("commit");
+            let result = self.inner.take().expect("transaction active").commit();
+            if self.fault == RepoFault::UnknownCommit && result.is_ok() {
+                return Err(ImportDatabaseCommitError::Unknown);
+            }
+            result
+        }
+    }
+
+    struct TestCoordinator {
+        fail_begin: bool,
+        fail_store_at: Option<usize>,
+        needs_reconcile: bool,
+        invalid_reconcile_refs: bool,
+        incomplete_unknown_refs: bool,
+        targets: Vec<CredentialRef>,
+        affected: Vec<SecretRefId>,
+        stores: usize,
+        resolved: Vec<ImportDatabaseOutcome>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TestCoordinator {
+        fn new(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                fail_begin: false,
+                fail_store_at: None,
+                needs_reconcile: false,
+                invalid_reconcile_refs: false,
+                incomplete_unknown_refs: false,
+                targets: Vec::new(),
+                affected: Vec::new(),
+                stores: 0,
+                resolved: Vec::new(),
+                events,
+            }
+        }
+
+        fn target_identity(target: &CredentialRef) -> Option<SecretRefId> {
+            let mut parts = target.account().split(':');
+            let kind = parts.next()?;
+            let id = parts.next()?.parse::<i64>().ok()?;
+            let purpose = match parts.next()? {
+                "password" => CredentialPurpose::Password,
+                "ssh-key" => CredentialPurpose::SshKey,
+                "ssh-passphrase" => CredentialPurpose::SshPassphrase,
+                _ => return None,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            match kind {
+                "cred" => Some(SecretRefId::Credential {
+                    id: CredentialId::new(id),
+                    purpose,
+                }),
+                "conn" => Some(SecretRefId::Connection {
+                    id: ConnectionId::new(id),
+                    purpose,
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    impl ImportSecretCoordinator for TestCoordinator {
+        fn begin(&mut self, targets: &[CredentialRef]) -> Result<(), ImportSecretStageError> {
+            self.events
+                .lock()
+                .expect("event lock")
+                .push("journal_begin");
+            self.targets = targets.to_vec();
+            self.affected = targets.iter().filter_map(Self::target_identity).collect();
+            if self.fail_begin {
+                Err(ImportSecretStageError::JournalUnavailable)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn store(
+            &mut self,
+            target: CredentialRef,
+            secret: Secret,
+        ) -> Result<(), ImportSecretStageError> {
+            self.events.lock().expect("event lock").push("secret_store");
+            let allowed = self.targets.iter().any(|known| known == &target);
+            let nonempty = !secret.expose().is_empty();
+            let call = self.stores;
+            self.stores += 1;
+            if !allowed || !nonempty || self.fail_store_at == Some(call) {
+                Err(ImportSecretStageError::StoreFailed)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn resolve_database_outcome(
+            &mut self,
+            outcome: ImportDatabaseOutcome,
+        ) -> ImportSecretResolution {
+            self.events
+                .lock()
+                .expect("event lock")
+                .push("journal_resolve");
+            self.resolved.push(outcome);
+            if self.needs_reconcile {
+                let affected = if self.invalid_reconcile_refs {
+                    vec![SecretRefId::Credential {
+                        id: CredentialId::new(i64::MAX),
+                        purpose: CredentialPurpose::Password,
+                    }]
+                } else if self.incomplete_unknown_refs && outcome == ImportDatabaseOutcome::Unknown
+                {
+                    self.affected.iter().take(1).copied().collect()
+                } else {
+                    self.affected.clone()
+                };
+                let affected_total =
+                    if self.incomplete_unknown_refs && outcome == ImportDatabaseOutcome::Unknown {
+                        affected.len() as u32
+                    } else {
+                        self.affected.len() as u32
+                    };
+                ImportSecretResolution::NeedsReconcile(ImportDegraded {
+                    affected: affected.into_boxed_slice(),
+                    affected_total,
+                    affected_truncated: false,
+                    database_outcome: outcome,
+                })
+            } else {
+                ImportSecretResolution::Clean
+            }
+        }
     }
 
     #[test]
@@ -1159,6 +1886,283 @@ mod tests {
         assert!(parse_credential_ref("cred:1:ssh-key", "conman").is_ok());
         assert!(parse_credential_ref("cred:+1:ssh-key", "conman").is_err());
         assert!(parse_credential_ref("cred:01:ssh-key", "conman").is_err());
+    }
+
+    #[test]
+    fn public_key_auth_requires_a_key_credential_and_inline_secret_requires_password() {
+        let wrong_credential_kind =
+            topology_import().replace("\"kind\":\"ssh-key\"", "\"kind\":\"password\"");
+        invalid(parse(wrong_credential_kind));
+
+        let wrong_inline_key_purpose = with_credentials_and_secrets().replace(
+            "\"connection_secrets\":[{\"connection_id\":2,\"purpose\":\"password\"",
+            "\"connection_secrets\":[{\"connection_id\":2,\"purpose\":\"ssh-key\"",
+        );
+        invalid(parse(wrong_inline_key_purpose));
+        let wrong_inline_passphrase_purpose = with_credentials_and_secrets().replace(
+            "\"connection_secrets\":[{\"connection_id\":2,\"purpose\":\"password\"",
+            "\"connection_secrets\":[{\"connection_id\":2,\"purpose\":\"ssh-passphrase\"",
+        );
+        invalid(parse(wrong_inline_passphrase_purpose));
+    }
+
+    #[test]
+    fn commit_remaps_all_topology_and_ssh_key_references() {
+        let repo = TestRepository::new(RepoFault::None);
+        let prepared = parse(topology_import()).expect("prepare topology import");
+        let stats = commit_prepared_import(prepared, &repo, None).expect("commit import");
+        assert_eq!(stats.credential_folders_imported, 2);
+        assert_eq!(stats.credentials_imported, 1);
+        assert_eq!(stats.groups_imported, 2);
+        assert_eq!(stats.connections_imported, 1);
+
+        let folders = repo.inner.list_credential_folders().expect("read folders");
+        let root_folder = folders
+            .iter()
+            .find(|row| row.name == "root-folder")
+            .expect("root folder inserted");
+        let child_folder = folders
+            .iter()
+            .find(|row| row.name == "child-folder")
+            .expect("child folder inserted");
+        assert_ne!(root_folder.id, CredentialFolderId::new(10));
+        assert_eq!(child_folder.parent_id, Some(root_folder.id));
+
+        let credentials = repo.inner.list_credentials().expect("read credentials");
+        let credential = &credentials[0];
+        assert_ne!(credential.id, CredentialId::new(30));
+        assert_eq!(credential.folder_id, Some(child_folder.id));
+
+        let groups = repo.inner.list_groups().expect("read groups");
+        let root_group = groups
+            .iter()
+            .find(|row| row.name == "root-group")
+            .expect("root group inserted");
+        let child_group = groups
+            .iter()
+            .find(|row| row.name == "child-group")
+            .expect("child group inserted");
+        assert_eq!(child_group.parent_id, Some(root_group.id));
+        assert_eq!(child_group.default_credential, Some(credential.id));
+
+        let connections = repo.inner.list_connections().expect("read connections");
+        let connection = &connections[0];
+        assert_eq!(connection.group_id, Some(child_group.id));
+        assert_eq!(
+            connection.credential_source,
+            Some(CredentialSource::Object(credential.id))
+        );
+        let ConnectionSettings::Ssh(settings) = &connection.settings else {
+            panic!("expected SSH settings");
+        };
+        let SshAuthMethod::PublicKey { key_ref } = &settings.auth_method else {
+            panic!("expected public-key auth");
+        };
+        assert_eq!(
+            key_ref.account(),
+            format!("cred:{}:ssh-key", credential.id.get())
+        );
+    }
+
+    #[test]
+    fn secret_import_journals_all_fresh_targets_before_stores_and_commit() {
+        let repo = TestRepository::new(RepoFault::None);
+        let mut coordinator = TestCoordinator::new(Arc::clone(&repo.events));
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        let stats = commit_prepared_import(prepared, &repo, Some(&mut coordinator))
+            .expect("commit secret import");
+        assert_eq!(stats.secrets_imported, 2);
+        assert_eq!(coordinator.targets.len(), 2);
+        assert_eq!(coordinator.stores, 2);
+        assert_eq!(coordinator.resolved, [ImportDatabaseOutcome::Committed]);
+        assert!(
+            coordinator
+                .targets
+                .iter()
+                .any(|target| target.account() == "cred:1:password")
+        );
+        assert!(
+            coordinator
+                .targets
+                .iter()
+                .any(|target| target.account() == "conn:1:password")
+        );
+
+        let events = repo.events.lock().expect("event lock").clone();
+        let begin = events
+            .iter()
+            .position(|event| *event == "journal_begin")
+            .unwrap();
+        let first_store = events
+            .iter()
+            .position(|event| *event == "secret_store")
+            .unwrap();
+        let commit = events.iter().position(|event| *event == "commit").unwrap();
+        let resolve = events
+            .iter()
+            .position(|event| *event == "journal_resolve")
+            .unwrap();
+        assert!(events[..begin].contains(&"insert_connection"));
+        assert!(begin < first_store && first_store < commit && commit < resolve);
+    }
+
+    #[test]
+    fn missing_coordinator_fails_before_database_writes() {
+        let repo = TestRepository::new(RepoFault::None);
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        assert!(matches!(
+            commit_prepared_import(prepared, &repo, None),
+            Err(PreparedImportCommitError::SecretStoreUnavailable)
+        ));
+        assert!(
+            repo.inner
+                .list_credentials()
+                .expect("read credentials")
+                .is_empty()
+        );
+        assert!(
+            repo.inner
+                .list_connections()
+                .expect("read connections")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stage_failure_explicitly_rolls_back_before_clean_resolution() {
+        let repo = TestRepository::new(RepoFault::None);
+        let mut coordinator = TestCoordinator::new(Arc::clone(&repo.events));
+        coordinator.fail_store_at = Some(0);
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        assert!(matches!(
+            commit_prepared_import(prepared, &repo, Some(&mut coordinator)),
+            Err(PreparedImportCommitError::SecretStage(
+                ImportSecretStageError::StoreFailed
+            ))
+        ));
+        assert_eq!(coordinator.resolved, [ImportDatabaseOutcome::NotCommitted]);
+        let events = repo.events.lock().expect("event lock").clone();
+        let rollback = events
+            .iter()
+            .position(|event| *event == "rollback")
+            .unwrap();
+        let resolve = events
+            .iter()
+            .position(|event| *event == "journal_resolve")
+            .unwrap();
+        assert!(rollback < resolve);
+        assert!(
+            repo.inner
+                .list_credentials()
+                .expect("read credentials")
+                .is_empty()
+        );
+        assert!(
+            repo.inner
+                .list_connections()
+                .expect("read connections")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unknown_rollback_and_commit_fail_closed_with_database_outcome() {
+        let rollback_repo = TestRepository::new(RepoFault::UnknownRollback);
+        let mut rollback_coordinator = TestCoordinator::new(Arc::clone(&rollback_repo.events));
+        rollback_coordinator.fail_store_at = Some(0);
+        rollback_coordinator.needs_reconcile = true;
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        let error =
+            commit_prepared_import(prepared, &rollback_repo, Some(&mut rollback_coordinator))
+                .expect_err("unknown rollback must fail closed");
+        assert!(matches!(
+            error,
+            PreparedImportCommitError::PartialRequiresReconcile(ImportDegraded {
+                database_outcome: ImportDatabaseOutcome::Unknown,
+                ..
+            })
+        ));
+        assert_eq!(
+            rollback_coordinator.resolved,
+            [ImportDatabaseOutcome::Unknown]
+        );
+
+        let commit_repo = TestRepository::new(RepoFault::UnknownCommit);
+        let mut commit_coordinator = TestCoordinator::new(Arc::clone(&commit_repo.events));
+        commit_coordinator.needs_reconcile = true;
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        let error = commit_prepared_import(prepared, &commit_repo, Some(&mut commit_coordinator))
+            .expect_err("unknown commit must fail closed");
+        assert!(matches!(
+            error,
+            PreparedImportCommitError::PartialRequiresReconcile(ImportDegraded {
+                database_outcome: ImportDatabaseOutcome::Unknown,
+                ..
+            })
+        ));
+        assert_eq!(
+            commit_coordinator.resolved,
+            [ImportDatabaseOutcome::Unknown]
+        );
+        assert_eq!(
+            commit_repo
+                .inner
+                .list_connections()
+                .expect("read connections")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn coordinator_degraded_refs_must_match_requested_targets() {
+        let repo = TestRepository::new(RepoFault::None);
+        let mut coordinator = TestCoordinator::new(Arc::clone(&repo.events));
+        coordinator.fail_store_at = Some(0);
+        coordinator.needs_reconcile = true;
+        coordinator.invalid_reconcile_refs = true;
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        assert!(matches!(
+            commit_prepared_import(prepared, &repo, Some(&mut coordinator)),
+            Err(PreparedImportCommitError::DatabaseOutcomeUnknown)
+        ));
+
+        let repo = TestRepository::new(RepoFault::UnknownCommit);
+        let mut coordinator = TestCoordinator::new(Arc::clone(&repo.events));
+        coordinator.needs_reconcile = true;
+        coordinator.incomplete_unknown_refs = true;
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        assert!(matches!(
+            commit_prepared_import(prepared, &repo, Some(&mut coordinator)),
+            Err(PreparedImportCommitError::DatabaseOutcomeUnknown)
+        ));
+    }
+
+    #[test]
+    fn row_insert_failure_rolls_back_before_any_journal_or_store() {
+        let repo = TestRepository::new(RepoFault::ConnectionInsert);
+        let mut coordinator = TestCoordinator::new(Arc::clone(&repo.events));
+        let prepared = parse(with_credentials_and_secrets()).expect("prepare secret import");
+        assert!(matches!(
+            commit_prepared_import(prepared, &repo, Some(&mut coordinator)),
+            Err(PreparedImportCommitError::Persistence)
+        ));
+        let events = repo.events.lock().expect("event lock").clone();
+        assert!(events.contains(&"rollback"));
+        assert!(!events.contains(&"journal_begin"));
+        assert!(!events.contains(&"secret_store"));
+        assert!(
+            repo.inner
+                .list_credentials()
+                .expect("read credentials")
+                .is_empty()
+        );
+        assert!(
+            repo.inner
+                .list_connections()
+                .expect("read connections")
+                .is_empty()
+        );
     }
 
     #[test]

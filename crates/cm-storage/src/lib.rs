@@ -34,7 +34,9 @@ pub use json_io::{
     import, import_from_json,
 };
 pub use prepared_import::{
-    ImportPrepareError, PreparedImport, PreparedImportSummary, prepare_import,
+    ImportDatabaseOutcome, ImportDegraded, ImportPrepareError, ImportSecretCoordinator,
+    ImportSecretResolution, ImportSecretStageError, PreparedImport, PreparedImportCommitError,
+    PreparedImportSummary, commit_prepared_import, prepare_import,
 };
 pub use repository::{
     AtomicImportRepository, ImportDatabaseCommitError, ImportTransaction, SqliteRepository,
