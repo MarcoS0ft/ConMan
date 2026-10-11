@@ -908,3 +908,25 @@ errors afterward. The result is
 Review the frozen pre-run RSS ceilings/growth criteria, both staging ledgers,
 actual gateway retirement summaries and foreground screenshots separately.
 The harness does not establish browser compatibility or high-rate throughput.
+
+## Browser import and export
+
+Use Import to select a ConMan JSON file, review its profile counts, warnings,
+and whether it contains secrets, then choose Commit import. Imports are
+additive and limited to 16 MiB; other native import formats are unavailable in
+the browser. Cancel discards the preview. Workspace changes or preview expiry
+require a new preview before committing.
+
+Use Export, then Download, for a JSON file without passwords or private keys.
+The browser does not download automatically. A secret-free export is not a
+credential backup.
+
+Secret-bearing imports require an available gateway credential store and
+durable recovery state. If the gateway cannot confirm a commit, the browser
+queries its outcome rather than replaying the import. If recovery is required,
+refresh the workspace and replace, clear, or delete the affected credentials;
+unresolved references remain unavailable to sessions. On restart the gateway
+retains those guards rather than guessing whether the import committed.
+
+Component tests and native/WebAssembly compilation pass. Live Chromium
+import/export qualification remains pending; browser compatibility is deferred.

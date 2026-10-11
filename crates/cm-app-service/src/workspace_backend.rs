@@ -1535,6 +1535,8 @@ impl WorkspaceCommandBackend {
             Capability::Rdp,
             Capability::RdpResize,
             Capability::TextClipboard,
+            Capability::Import,
+            Capability::Export,
         ];
         if secret_mutations_available {
             capabilities.push(Capability::SecretStore);
@@ -1565,7 +1567,7 @@ impl WorkspaceCommandBackend {
                 } else {
                     cm_session::MAX_TERMINAL_HISTORY_BYTES_PER_PANE as u64
                 },
-                max_import_bytes: 0,
+                max_import_bytes: 16 * 1024 * 1024,
                 max_clipboard_bytes: 1_048_576,
                 max_secret_bytes: if secret_mutations_available {
                     secret_mutations::MAX_SECRET_BYTES as u32
@@ -4101,6 +4103,8 @@ mod tests {
                 Capability::Rdp,
                 Capability::RdpResize,
                 Capability::TextClipboard,
+                Capability::Import,
+                Capability::Export,
                 Capability::SecretStore,
                 Capability::SavedCredentials,
             ]
@@ -4166,6 +4170,8 @@ mod tests {
                 Capability::Rdp,
                 Capability::RdpResize,
                 Capability::TextClipboard,
+                Capability::Import,
+                Capability::Export,
             ]
         );
         assert_eq!(bootstrap.limits.max_secret_bytes, 0);
@@ -6875,9 +6881,9 @@ mod tests {
         let AppResult::Bootstrap(bootstrap) = bootstrap else {
             panic!("expected bootstrap result");
         };
-        assert!(!bootstrap.capabilities.contains(&Capability::Import));
-        assert!(!bootstrap.capabilities.contains(&Capability::Export));
-        assert_eq!(bootstrap.limits.max_import_bytes, 0);
+        assert!(bootstrap.capabilities.contains(&Capability::Import));
+        assert!(bootstrap.capabilities.contains(&Capability::Export));
+        assert_eq!(bootstrap.limits.max_import_bytes, 16 * 1024 * 1024);
 
         let payload = br#"{"conman_export_version":1,"exported_at":0,"credential_folders":[],"credentials":[],"groups":[],"connections":[]}"#.to_vec();
         let preview = backend
