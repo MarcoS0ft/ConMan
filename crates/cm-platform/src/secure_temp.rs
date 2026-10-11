@@ -840,39 +840,55 @@ fn remove_inspected_process_root(
                 let leaf = CString::new(leaf).map_err(|_| SecureTempError::UnsafeComponent)?;
                 // SAFETY: this is one previously inspected leaf under the
                 // retained child handle; unlinkat never follows it.
-                if unsafe { libc::unlinkat(child.directory.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+                unlink_inspected_entry_allow_missing(child.directory.as_raw_fd(), &leaf, 0)?;
             }
             let child_name =
                 CString::new(child.name).map_err(|_| SecureTempError::UnsafeComponent)?;
             // SAFETY: child is the inspected empty directory below level.
-            if unsafe {
-                libc::unlinkat(
-                    level.directory.as_raw_fd(),
-                    child_name.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            unlink_inspected_entry_allow_missing(
+                level.directory.as_raw_fd(),
+                &child_name,
+                libc::AT_REMOVEDIR,
+            )?;
         }
         let level_name = CString::new(level.name).map_err(|_| SecureTempError::UnsafeComponent)?;
-        let process = open_existing_private_child(base, process_name)?;
+        let process = match open_existing_private_child(base, process_name) {
+            Ok(process) => process,
+            Err(SecureTempError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Another bootstrap removed this inspected root after our
+                // scan. The retained base handle and flat component make this
+                // an exact absence check; unsafe or inaccessible entries
+                // still fail closed.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         // SAFETY: level is the inspected empty directory below process.
-        if unsafe { libc::unlinkat(process.as_raw_fd(), level_name.as_ptr(), libc::AT_REMOVEDIR) }
-            != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        unlink_inspected_entry_allow_missing(process.as_raw_fd(), &level_name, libc::AT_REMOVEDIR)?;
     }
     let process_name = CString::new(process_name).map_err(|_| SecureTempError::UnsafeComponent)?;
     // SAFETY: the validated process root is now empty.
-    if unsafe { libc::unlinkat(base.as_raw_fd(), process_name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    unlink_inspected_entry_allow_missing(base.as_raw_fd(), &process_name, libc::AT_REMOVEDIR)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn unlink_inspected_entry_allow_missing(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> Result<(), SecureTempError> {
+    // SAFETY: caller supplies a retained directory descriptor and a flat,
+    // previously inspected component. unlinkat never follows the leaf.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(error.into())
+    }
 }
 
 #[cfg(unix)]
@@ -1699,6 +1715,97 @@ mod tests {
         cleanup_stale_process_roots_unix(&base).unwrap();
         assert!(!temporary.path().join("conman/cliprdr/123-1-0").exists());
         assert!(temporary.path().join("conman/cliprdr/unknown").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspected_stale_root_removal_tolerates_concurrent_unlink() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root_fd = open_directory_nofollow(temporary.path()).unwrap();
+        // SAFETY: helper returned one newly-owned descriptor.
+        let root = unsafe { std::fs::File::from_raw_fd(root_fd) };
+        let conman = open_or_create_private_child(&root, "conman").unwrap();
+        let base = open_or_create_private_child(&conman, "cliprdr").unwrap();
+        let process = create_new_private_child(&base, "123-1-0").unwrap();
+        let endpoint = create_new_private_child(&process, "7").unwrap();
+        let _revision = create_new_private_child(&endpoint, "9").unwrap();
+        std::fs::write(
+            temporary
+                .path()
+                .join("conman/cliprdr/123-1-0/7/9/0.partial"),
+            b"synthetic",
+        )
+        .unwrap();
+
+        let old = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(STALE_PROCESS_AGE.as_secs() + 60) as libc::time_t;
+        let times = [
+            libc::timespec {
+                tv_sec: old,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: old,
+                tv_nsec: 0,
+            },
+        ];
+        // SAFETY: process is a live fd and times contains two initialized entries.
+        assert_eq!(
+            unsafe { libc::futimens(process.as_raw_fd(), times.as_ptr()) },
+            0
+        );
+
+        let mut first_budget = STARTUP_ENTRY_BUDGET;
+        let first = inspect_stale_process_root(&process, &mut first_budget)
+            .unwrap()
+            .expect("stale tree is safe");
+        let mut second_budget = STARTUP_ENTRY_BUDGET;
+        let second = inspect_stale_process_root(&process, &mut second_budget)
+            .unwrap()
+            .expect("same stale tree is safe");
+
+        remove_inspected_process_root(&base, "123-1-0", first).unwrap();
+        // The second bootstrap already inspected the exact old tree. Its
+        // retained descriptors remain valid, but every corresponding name
+        // has disappeared by the time it starts unlinking.
+        remove_inspected_process_root(&base, "123-1-0", second).unwrap();
+        assert!(!temporary.path().join("conman/cliprdr/123-1-0").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_root_removal_still_rejects_entries_added_after_inspection() {
+        use std::os::fd::FromRawFd as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root_fd = open_directory_nofollow(temporary.path()).unwrap();
+        // SAFETY: helper returned one newly-owned descriptor.
+        let root = unsafe { std::fs::File::from_raw_fd(root_fd) };
+        let conman = open_or_create_private_child(&root, "conman").unwrap();
+        let base = open_or_create_private_child(&conman, "cliprdr").unwrap();
+        let process = create_new_private_child(&base, "123-1-0").unwrap();
+        let mut budget = STARTUP_ENTRY_BUDGET;
+        let inspected = inspect_stale_process_root(&process, &mut budget)
+            .unwrap()
+            .expect("empty tree is safe");
+        let _unexpected = create_new_private_child(&process, "unexpected").unwrap();
+
+        assert!(matches!(
+            remove_inspected_process_root(&base, "123-1-0", inspected),
+            Err(SecureTempError::Io(error))
+                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+        ));
+        assert!(
+            temporary
+                .path()
+                .join("conman/cliprdr/123-1-0/unexpected")
+                .is_dir()
+        );
     }
 
     #[cfg(unix)]

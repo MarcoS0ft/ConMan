@@ -73,6 +73,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Keep RDP clipboard staging available when concurrent sessions remove the same
+  inspected stale temporary directory during startup.
+
 - Delete saved connections with inline passwords through a typed recovery
   journal, preserving exact connection-secret ownership across interrupted
   deletion and retry. Service tests cover restart and journal-write failures;
