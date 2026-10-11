@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, parseArgs } from './browser-clipboard-e2e.mjs';
+import { actionsFrom, createRuntimeDiagnostics, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode } from './browser-clipboard-e2e.mjs';
 import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
@@ -63,6 +63,35 @@ test('clipboard arguments require loopback HTTPS, distinct fixture markers, and 
   assert.throws(() => parseArgs(args.map((value) => value === 'https://localhost:19443/' ? 'http://localhost:19443/' : value)), /HTTPS loopback/);
   const sameMarkers = args.map((value) => value === 'REMOTE_TO_BROWSER_01' ? 'BROWSER_TO_REMOTE_01' : value);
   assert.throws(() => parseArgs(sameMarkers), /must differ/);
+});
+
+test('runtime diagnostics retain only bounded counters and allowlisted classes', () => {
+  const diagnostics = createRuntimeDiagnostics();
+  const secret = 'fixture-secret-value-42';
+  recordRuntimeDiagnostic(diagnostics, 'exceptionThrown', [`${secret}: BorrowMutError already borrowed`]);
+  recordRuntimeDiagnostic(diagnostics, 'exceptionThrown', [`${secret}: unreachable executed in wasm`]);
+  recordRuntimeDiagnostic(diagnostics, 'consoleErrors', [`${secret}: generic runtime failure`]);
+  assert.deepEqual(diagnostics, {
+    exceptionThrown: 2,
+    consoleErrors: 1,
+    classes: { borrow_conflict: 1, wasm_trap: 1, other: 1 },
+    websocketCloseCodes: [],
+  });
+  assert.equal(JSON.stringify(diagnostics).includes(secret), false);
+  for (let i = 0; i < 5000; i++) recordRuntimeDiagnostic(diagnostics, 'exceptionThrown', `${secret} generic error`);
+  assert.equal(diagnostics.exceptionThrown, 4096);
+  assert.equal(diagnostics.classes.other, 4096);
+  assert.equal(JSON.stringify(diagnostics).includes(secret), false);
+});
+
+test('WebSocket close diagnostics retain numeric codes and discard close reason text', () => {
+  const diagnostics = createRuntimeDiagnostics();
+  const reason = 'private-close-reason';
+  const payload = Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from(reason)]).toString('base64');
+  recordWebSocketCloseCode(diagnostics, { opcode: 8, payloadData: payload });
+  recordWebSocketCloseCode(diagnostics, { opcode: 1, payloadData: payload });
+  assert.deepEqual(diagnostics.websocketCloseCodes, [1000]);
+  assert.equal(JSON.stringify(diagnostics).includes(reason), false);
 });
 
 test('trusted RDP keys include Win+R and clipboard chords with modifier-down/up pairing', () => {

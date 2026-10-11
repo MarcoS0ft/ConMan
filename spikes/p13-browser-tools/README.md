@@ -574,6 +574,8 @@ Immediately before trusted Ctrl+C, the observer arms the remote-copy proof.
 Only the first exact-session clipboard offer notified after that point can
 qualify; earlier offers remain protocol-checked, and their later-arriving DATA
 cannot satisfy the marker proof.
+Failure evidence includes bounded error counts, fixed error categories, and
+WebSocket close codes; it never stores raw exception text or close reasons.
 
 Example invocation (the test markers are non-secret ASCII fixture values):
 

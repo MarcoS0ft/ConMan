@@ -22,6 +22,44 @@ const ALLOWED_TEXT = new Set(['notepad', 'remote-marker']);
 const ALLOWED_WAITS = new Set(['gateway-ready', 'certificate-pending', 'challenge-accepted', 'session-connected', 'paste-admitted', 'remote-offer-acked']);
 const SCREENSHOTS = new Set(['notepad-open', 'browser-to-remote', 'remote-to-browser']);
 const KEYBOARD_FOCUS_KEYS = new Set(['WIN+R', 'ENTER', 'CTRL+A', 'CTRL+V', 'CTRL+C', 'TEXT']);
+const MAX_DIAGNOSTIC_COUNT = 4096;
+const MAX_DIAGNOSTIC_TEXT = 2048;
+const MAX_DIAGNOSTIC_ARGS = 16;
+const MAX_CLOSE_CODES = 8;
+
+export function createRuntimeDiagnostics() {
+  return { exceptionThrown: 0, consoleErrors: 0, classes: { borrow_conflict: 0, wasm_trap: 0, other: 0 }, websocketCloseCodes: [] };
+}
+
+function classifyRuntimeText(value) {
+  if (typeof value !== 'string') return 'other';
+  const sample = value.slice(0, MAX_DIAGNOSTIC_TEXT);
+  if (/already borrowed|BorrowMutError|BorrowError/i.test(sample)) return 'borrow_conflict';
+  if (/wasm.{0,32}trap|trap.{0,32}wasm|unreachable(?: executed)?|out of bounds memory access/i.test(sample)) return 'wasm_trap';
+  return 'other';
+}
+
+export function recordRuntimeDiagnostic(diagnostics, kind, values) {
+  if (!['exceptionThrown', 'consoleErrors'].includes(kind)) return;
+  diagnostics[kind] = Math.min(MAX_DIAGNOSTIC_COUNT, diagnostics[kind] + 1);
+  const strings = Array.isArray(values) ? values.slice(0, MAX_DIAGNOSTIC_ARGS) : [values];
+  let classification = 'other';
+  for (const value of strings) {
+    const candidate = classifyRuntimeText(value);
+    if (candidate === 'borrow_conflict') { classification = candidate; break; }
+    if (candidate === 'wasm_trap') classification = candidate;
+  }
+  diagnostics.classes[classification] = Math.min(MAX_DIAGNOSTIC_COUNT, diagnostics.classes[classification] + 1);
+}
+
+export function recordWebSocketCloseCode(diagnostics, response) {
+  if (response?.opcode !== 8 || diagnostics.websocketCloseCodes.length >= MAX_CLOSE_CODES) return;
+  const payload = response.payloadData;
+  if (typeof payload !== 'string' || payload.length < 4 || payload.length > 172 || !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return;
+  const bytes = Buffer.from(payload, 'base64');
+  if (bytes.length < 2 || bytes.length > 125) return;
+  diagnostics.websocketCloseCodes.push(bytes.readUInt16BE(0));
+}
 
 function exactKeys(value, allowed) {
   return Object.keys(value).every((key) => allowed.includes(key));
@@ -215,7 +253,8 @@ async function main() {
   if (!path.relative(ROOT, realTemp).startsWith('..')) throw new Error('browser profile must be outside the source tree');
   const profile = await mkdtemp(path.join(realTemp, 'conman-clipboard-browser-'));
   const observer = createClipboardObserver({ expectedPasteText: config.pasteMarker, expectedRemoteText: config.remoteMarker, connectionId: config.connectionId });
-  const evidence = { result: 'RUNNING', connectionId: config.connectionId, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
+  const runtimeDiagnostics = createRuntimeDiagnostics();
+  const evidence = { result: 'RUNNING', connectionId: config.connectionId, baseOrigin: config.base.origin, browserVersion: null, viewport: null, checks: {}, screenshots: {}, wire: null, runtimeDiagnostics, startedAt: new Date().toISOString(), screenshotVisualReviewRequired: false };
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--remote-allow-origins=*', 'about:blank'];
   browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname.replace(/^\[|\]$/g, ''))}`);
   let browser, pageWs, browserWs, cdp, browserCdp, wireRequestId = null;
@@ -247,12 +286,21 @@ async function main() {
     pageWs = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { pageWs.addEventListener('open', resolve, { once: true }); pageWs.addEventListener('error', reject, { once: true }); });
     cdp = new Cdp(pageWs);
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      const details = params?.exceptionDetails;
+      recordRuntimeDiagnostic(runtimeDiagnostics, 'exceptionThrown', [details?.text, details?.exception?.description, details?.exception?.value]);
+    });
+    cdp.on('Runtime.consoleAPICalled', (params) => {
+      if (params?.type !== 'error') return;
+      const args = Array.isArray(params.args) ? params.args.slice(0, MAX_DIAGNOSTIC_ARGS).flatMap((arg) => [arg?.description, typeof arg?.value === 'string' ? arg.value : undefined]) : [];
+      recordRuntimeDiagnostic(runtimeDiagnostics, 'consoleErrors', args);
+    });
     const socketOrigin = config.base.origin.replace(/^https:/, 'wss:');
     cdp.on('Network.webSocketCreated', (params) => { if (observer.socketCreated(params.requestId, params.url, socketOrigin)) wireRequestId = params.requestId; });
     cdp.on('Network.webSocketHandshakeResponseReceived', (params) => { if (params.requestId === wireRequestId) observer.socketHandshake(params.requestId, params.response.status); });
     cdp.on('Network.webSocketClosed', (params) => { if (params.requestId === wireRequestId) observer.socketClosed(params.requestId); });
-    cdp.on('Network.webSocketFrameReceived', (params) => { if (params.requestId !== wireRequestId) return; if (params.response.opcode === 1) observer.pushText('in', params.response.payloadData); else if (params.response.opcode === 2) observer.pushBinary('in', Buffer.from(params.response.payloadData, 'base64')); });
-    cdp.on('Network.webSocketFrameSent', (params) => { if (params.requestId !== wireRequestId) return; if (params.response.opcode === 1) observer.pushText('out', params.response.payloadData); else if (params.response.opcode === 2) observer.pushBinary('out', Buffer.from(params.response.payloadData, 'base64')); });
+    cdp.on('Network.webSocketFrameReceived', (params) => { if (params.requestId !== wireRequestId) return; if (params.response.opcode === 8) recordWebSocketCloseCode(runtimeDiagnostics, params.response); else if (params.response.opcode === 1) observer.pushText('in', params.response.payloadData); else if (params.response.opcode === 2) observer.pushBinary('in', Buffer.from(params.response.payloadData, 'base64')); });
+    cdp.on('Network.webSocketFrameSent', (params) => { if (params.requestId !== wireRequestId) return; if (params.response.opcode === 8) recordWebSocketCloseCode(runtimeDiagnostics, params.response); else if (params.response.opcode === 1) observer.pushText('out', params.response.payloadData); else if (params.response.opcode === 2) observer.pushBinary('out', Buffer.from(params.response.payloadData, 'base64')); });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
