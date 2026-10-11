@@ -56,9 +56,11 @@ export function createRuntimeDiagnostics() {
   return { exceptionThrown: 0, consoleErrors: 0, classes: { borrow_conflict: 0, wasm_trap: 0, other: 0 }, websocketCloseCodes: [] };
 }
 
-export function safeClipboardFailureCode(error) {
+export function safeClipboardFailureCode(error, progress = {}) {
   const message = typeof error?.message === 'string' ? error.message : '';
-  if (message === 'Timed out waiting for isolated Chromium DevTools') return 'chromium_devtools_timeout';
+  if (message === 'Timed out waiting for isolated Chromium DevTools') {
+    return progress.devtoolsStage === 'metadata_wait' ? 'chromium_devtools_metadata_timeout' : 'chromium_devtools_port_timeout';
+  }
   if (message === 'Chromium exited before opening its isolated DevTools endpoint') return 'chromium_exited_before_devtools';
   return 'driver_failure';
 }
@@ -66,11 +68,30 @@ export function safeClipboardFailureCode(error) {
 export function createClipboardFailureProgress() {
   let phase = 'preflight';
   let actionIndex = null;
+  let devtoolsStage = null;
   return {
-    setPhase(next) { phase = next; actionIndex = null; },
+    setPhase(next) { phase = next; actionIndex = null; devtoolsStage = null; },
+    setDevtoolsStage(next) {
+      if (!['port_file_wait', 'metadata_wait'].includes(next)) throw new Error('invalid startup progress stage');
+      phase = 'devtools_startup'; actionIndex = null; devtoolsStage = next;
+    },
     beginAction(index) { phase = 'clipboard_action'; actionIndex = index + 1; },
-    snapshot() { return { phase, actionIndex }; },
+    snapshot() { return devtoolsStage ? { phase, actionIndex, devtoolsStage } : { phase, actionIndex }; },
   };
+}
+
+export function parseDevToolsPortFile(text) {
+  if (typeof text !== 'string' || text.length === 0 || text.length > 4096) return null;
+  const newline = text.indexOf('\n');
+  let firstLine = newline < 0 ? text : text.slice(0, newline);
+  if (firstLine.endsWith('\r')) firstLine = firstLine.slice(0, -1);
+  if (firstLine.length < 1 || firstLine.length > 5) return null;
+  for (let i = 0; i < firstLine.length; i++) {
+    const code = firstLine.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+  }
+  const port = Number(firstLine);
+  return port > 0 && port <= 65535 ? port : null;
 }
 
 function awaitAbortable(promise, signal) {
@@ -428,12 +449,14 @@ async function main() {
     progress.setPhase('devtools_startup');
     browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
     let port = null, version = null;
+    progress.setDevtoolsStage('port_file_wait');
     const deadline = Date.now() + DEVTOOLS_STARTUP_TIMEOUT_MS;
     while (Date.now() < deadline) {
+      progress.setDevtoolsStage('port_file_wait');
       try {
-        const line = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/, 1)[0];
-        if (/^\d{1,5}$/.test(line) && Number(line) > 0 && Number(line) <= 65535) {
-          const candidate = Number(line);
+        const candidate = parseDevToolsPortFile(await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8'));
+        if (candidate !== null) {
+          progress.setDevtoolsStage('metadata_wait');
           const metadata = await fetchDevToolsVersion(`http://127.0.0.1:${candidate}/json/version`, deadline);
           if (metadata) { port = candidate; version = metadata; break; }
         }
@@ -520,8 +543,9 @@ async function main() {
     evidence.checks.queueAdmissionOnly = 'ClipboardAccepted indicates native actor admission; visible Notepad screenshot requires human review';
     evidence.result = 'PASS_AUTOMATED_VISUAL_REVIEW_REQUIRED';
   } catch (error) {
-    evidence.result = 'FAIL'; evidence.failure = safeClipboardFailureCode(error);
-    Object.assign(evidence, { failureProgress: progress.snapshot() });
+    const failureProgress = progress.snapshot();
+    evidence.result = 'FAIL'; evidence.failure = safeClipboardFailureCode(error, failureProgress);
+    Object.assign(evidence, { failureProgress });
     const sessionKey = observer.sessionKeyForConnection(config.connectionId);
     evidence.wire = (sessionKey && observer.sessionEvidence(sessionKey)) ?? observer.evidence.profiles[0] ?? observer.evidence;
     const profile = rdpObserver.profileEvidence(config.connectionId);

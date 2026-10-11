@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, createClipboardFailureProgress, createRuntimeDiagnostics, DEVTOOLS_STARTUP_TIMEOUT_MS, fetchDevToolsVersion, MAX_DEVTOOLS_METADATA_BYTES, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode, safeClipboardFailureCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
+import { actionsFrom, createClipboardFailureProgress, createRuntimeDiagnostics, DEVTOOLS_STARTUP_TIMEOUT_MS, fetchDevToolsVersion, MAX_DEVTOOLS_METADATA_BYTES, parseArgs, parseDevToolsPortFile, recordRuntimeDiagnostic, recordWebSocketCloseCode, safeClipboardFailureCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
 import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
@@ -136,7 +136,8 @@ test('runtime diagnostics retain only bounded counters and allowlisted classes',
 test('clipboard startup timeout is bounded and failure evidence never stores raw error text', () => {
   assert.equal(DEVTOOLS_STARTUP_TIMEOUT_MS, 45_000);
   const secret = 'secret-path-or-runtime-details';
-  assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools')), 'chromium_devtools_timeout');
+  assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'port_file_wait' }), 'chromium_devtools_port_timeout');
+  assert.equal(safeClipboardFailureCode(new Error('Timed out waiting for isolated Chromium DevTools'), { devtoolsStage: 'metadata_wait' }), 'chromium_devtools_metadata_timeout');
   assert.equal(safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)), 'driver_failure');
   assert.equal(JSON.stringify({ failure: safeClipboardFailureCode(new Error(`arbitrary failure ${secret}`)) }).includes(secret), false);
 });
@@ -145,6 +146,13 @@ test('clipboard failure progress identifies the fixed phase and one-based action
   const progress = createClipboardFailureProgress();
   progress.setPhase('devtools_startup');
   assert.deepEqual(progress.snapshot(), { phase: 'devtools_startup', actionIndex: null });
+  progress.setDevtoolsStage('metadata_wait');
+  assert.deepEqual(progress.snapshot(), { phase: 'devtools_startup', actionIndex: null, devtoolsStage: 'metadata_wait' });
+  progress.setDevtoolsStage('port_file_wait');
+  assert.deepEqual(progress.snapshot(), { phase: 'devtools_startup', actionIndex: null, devtoolsStage: 'port_file_wait' });
+  progress.setDevtoolsStage('metadata_wait');
+  progress.setPhase('browser_attach');
+  assert.deepEqual(progress.snapshot(), { phase: 'browser_attach', actionIndex: null });
   progress.beginAction(14);
   assert.deepEqual(progress.snapshot(), { phase: 'clipboard_action', actionIndex: 15 });
   progress.setPhase('qualification');
@@ -174,6 +182,16 @@ test('DevTools metadata body is bounded and accepted only as compact valid JSON'
   assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => oversized), null);
   const malformed = new Response('not-json');
   assert.equal(await fetchDevToolsVersion('http://127.0.0.1:1234/json/version', Date.now() + 1000, async () => malformed), null);
+});
+
+test('DevToolsActivePort parser accepts Chromium two-line output and rejects invalid ports', () => {
+  assert.equal(parseDevToolsPortFile('12345\n/devtools/browser/1a2b3c\n'), 12345);
+  assert.equal(parseDevToolsPortFile('65535\r\n/devtools/browser/1a2b3c\r\n'), 65535);
+  for (const invalid of ['', '0\n/devtools/browser/x\n', '65536\n/devtools/browser/x\n',
+    '123456\n/devtools/browser/x\n', '12x45\n/devtools/browser/x\n', ' 12345\n/devtools/browser/x\n',
+    `${'9'.repeat(4097)}\n/devtools/browser/x\n`, null]) {
+    assert.equal(parseDevToolsPortFile(invalid), null);
+  }
 });
 
 test('WebSocket close diagnostics retain numeric codes and discard close reason text', () => {
