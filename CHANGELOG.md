@@ -23,8 +23,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   after reload and sign-in, before opening a fresh saved session.
 - Browser RDP session support through the headless gateway, with certificate
   decisions, bounded keyframe and delta delivery, and keyboard and pointer input.
-  Profiles use a saved password credential and dimensions up to
-  1920 × 1080. The browser UI now supports bounded saved
+  Up to two RDP sessions share the eight-session limit, with independent resize
+  and clipboard state, a per-session 1920 × 1080 maximum and a combined
+  4,147,200-pixel budget. Concurrent live qualification remains pending.
+  Profiles use a saved password credential. The browser UI now supports bounded saved
   Password credential creation, replacement, clearing, and deletion through
   the headless gateway's operating-system credential store. Linux requires
   durable private state and an available, unlocked Secret Service provider.
