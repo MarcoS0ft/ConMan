@@ -28,6 +28,7 @@ pub enum StreamStagingBudgetError {
 struct Ledger {
     limit_bytes: usize,
     used_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
 }
 
 /// A nonblocking, shared byte budget for one selected terminal stream path.
@@ -54,6 +55,7 @@ impl StreamStagingBudget {
         Self(Arc::new(Ledger {
             limit_bytes,
             used_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
         }))
     }
 
@@ -63,6 +65,11 @@ impl StreamStagingBudget {
 
     pub fn used_bytes(&self) -> usize {
         self.0.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Highest simultaneous byte charge observed by this shared ledger.
+    pub fn peak_bytes(&self) -> usize {
+        self.0.peak_bytes.load(Ordering::Acquire)
     }
 
     /// Atomically reserves bytes without waiting for other owners.
@@ -90,7 +97,10 @@ impl StreamStagingBudget {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.0.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                    return Ok(());
+                }
                 Err(actual) => used = actual,
             }
         }
@@ -332,5 +342,66 @@ mod tests {
         assert_eq!(budget.used_bytes(), 4);
         drop(alias);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn peak_tracks_successful_growth_and_never_falls_on_shrink_or_drop() {
+        let budget = StreamStagingBudget::with_limit(12);
+        assert_eq!(budget.peak_bytes(), 0);
+        let mut reservation = budget.try_reserve(7).unwrap();
+        assert_eq!(budget.peak_bytes(), 7);
+
+        reservation.try_resize(3).unwrap();
+        assert_eq!(budget.used_bytes(), 3);
+        assert_eq!(budget.peak_bytes(), 7);
+
+        reservation.try_resize(10).unwrap();
+        assert_eq!(budget.used_bytes(), 10);
+        assert_eq!(budget.peak_bytes(), 10);
+
+        assert_eq!(
+            reservation.try_resize(13),
+            Err(StreamStagingBudgetError::BudgetExceeded)
+        );
+        assert_eq!(reservation.bytes(), 10);
+        assert_eq!(budget.used_bytes(), 10);
+        assert_eq!(budget.peak_bytes(), 10);
+
+        drop(reservation);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.peak_bytes(), 10);
+    }
+
+    #[test]
+    fn peak_records_concurrent_overlap_and_stays_within_limit() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let budget = StreamStagingBudget::with_limit(16);
+        let acquired = Arc::new(Barrier::new(5));
+        let release = Arc::new(Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let budget = budget.clone();
+            let acquired = Arc::clone(&acquired);
+            let release = Arc::clone(&release);
+            workers.push(thread::spawn(move || {
+                let reservation = budget.try_reserve(4).unwrap();
+                acquired.wait();
+                release.wait();
+                drop(reservation);
+            }));
+        }
+
+        acquired.wait();
+        assert_eq!(budget.used_bytes(), 16);
+        assert_eq!(budget.peak_bytes(), 16);
+        assert!(budget.peak_bytes() <= budget.limit_bytes());
+        release.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.peak_bytes(), 16);
     }
 }
