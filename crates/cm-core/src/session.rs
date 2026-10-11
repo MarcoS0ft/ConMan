@@ -22,7 +22,10 @@ use std::path::PathBuf;
 
 use crate::StagedArc;
 use crate::latest::LatestReceiver;
-use crate::terminal::{GridSnapshot, KeyEvent, MouseEvent};
+use crate::terminal::{
+    GridSnapshot, KeyEvent, MouseEvent, TerminalBufferExportReply, TerminalSearchOperation,
+    TerminalSearchReply,
+};
 
 // Shared types
 
@@ -546,14 +549,18 @@ pub trait Session: Send {
 
     // ── addition ────────────────────────────────────────────────────────
 
-    /// Request the full retained buffer as plain-text lines (search) be sent
-    /// to `reply`, asynchronously — the caller polls `reply` rather than
-    /// blocking on it (the read can be expensive for large scrollback; see
-    /// `cm_core::terminal::TerminalEngine::buffer_text`). Terminal sessions
-    /// forward this to their engine-owner thread; RDP and other non-terminal
-    /// sessions inherit this default no-op (the reply sender is simply
-    /// dropped, so the caller's receiver just never resolves).
-    fn request_search_text(&self, _reply: Sender<Vec<String>>) {}
+    /// Submit one bounded native-owner terminal-search operation. Terminal
+    /// implementations forward it to their engine owner; nonterminal sessions
+    /// answer explicitly with `TerminalSearchError::NotTerminal`.
+    fn search_terminal(
+        &self,
+        operation: TerminalSearchOperation,
+        reply: Sender<TerminalSearchReply>,
+    );
+
+    /// Export the current retained terminal text as one bounded, revision-bound
+    /// result. Nonterminal sessions answer explicitly with `NotTerminal`.
+    fn request_terminal_buffer_export(&self, reply: Sender<TerminalBufferExportReply>);
 
     /// Drain clipboard events. Non-RDP sessions have no clipboard channel.
     fn drain_rdp_clipboard_events(&self) -> Vec<RdpClipboardEvent> {
@@ -626,5 +633,33 @@ impl Session for FailedSession {
             command: kind,
             session: SessionKind::Failed,
         }
+    }
+
+    fn search_terminal(
+        &self,
+        operation: TerminalSearchOperation,
+        reply: Sender<TerminalSearchReply>,
+    ) {
+        let response = match operation {
+            TerminalSearchOperation::Start {
+                search_id, from, ..
+            }
+            | TerminalSearchOperation::Continue { search_id, from } => {
+                TerminalSearchReply::Result {
+                    search_id,
+                    owner_content_revision: from.owner_content_revision,
+                    outcome: crate::terminal::TerminalSearchOutcome::NotTerminal,
+                }
+            }
+            TerminalSearchOperation::Cancel { search_id } => TerminalSearchReply::Rejected {
+                search_id,
+                outcome: crate::terminal::TerminalSearchOutcome::NotTerminal,
+            },
+        };
+        let _ = reply.send(response);
+    }
+
+    fn request_terminal_buffer_export(&self, reply: Sender<TerminalBufferExportReply>) {
+        let _ = reply.send(TerminalBufferExportReply::NotTerminal);
     }
 }

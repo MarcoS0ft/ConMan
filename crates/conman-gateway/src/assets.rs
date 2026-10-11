@@ -121,7 +121,7 @@ impl VerifiedPackage {
         Self {
             manifest: AssetManifestDto {
                 build_id: build_id.clone(),
-                schema: 1,
+                schema: cm_web_protocol::SCHEMA_VERSION,
                 asset_hashes: Vec::new(),
             },
             build_id,
@@ -245,7 +245,7 @@ impl VerifiedPackage {
         let manifest: AssetManifestDto =
             serde_json::from_slice(&public_bytes).map_err(|_| PackageError::Invalid)?;
         if manifest.build_id != index.build_id
-            || manifest.schema != 1
+            || manifest.schema != cm_web_protocol::SCHEMA_VERSION
             || manifest
                 .asset_hashes
                 .iter()
@@ -516,7 +516,7 @@ mod tests {
                 self.0.join(PUBLIC_PATH),
                 serde_json::to_vec(&serde_json::json!({
                     "build_id": build_id,
-                    "schema": 1,
+                    "schema": cm_web_protocol::SCHEMA_VERSION,
                     "asset_hashes": digests,
                 }))
                 .unwrap(),

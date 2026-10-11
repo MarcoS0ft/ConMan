@@ -7,13 +7,19 @@
 //! how a resize is applied to the transport; that is captured by [`Transport`].
 
 use cm_core::latest::LatestSender;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 #[cfg(test)]
 use cm_core::terminal::KeyEvent;
-use cm_core::terminal::{GridSnapshot, Key, TerminalEngine, TerminalSize};
+use cm_core::terminal::{
+    BufferVisitStop, GridSnapshot, Key, RetainedBufferInfo, TerminalContentRevision,
+    TerminalEngine, TerminalSearchCursor, TerminalSearchDirection, TerminalSearchId,
+    TerminalSearchMatch, TerminalSearchOperation, TerminalSearchOutcome, TerminalSearchReply,
+    TerminalSize,
+};
 use cm_core::{StagedArc, StreamStagingBudget, TerminalOptions};
 
 use crate::admission::{AdmissionConsumer, AdmittedCommand};
@@ -68,10 +74,15 @@ pub(crate) enum Msg {
     /// delayed until the next PTY byte.
     #[cfg(test)]
     SetScroll(u32),
-    /// Request the full retained buffer as plain-text lines (search).
-    /// The owner loop replies on `reply` rather than blocking the sender —
-    /// see `TerminalEngine::buffer_text`'s "can be expensive" note.
-    QueryBuffer(Sender<Vec<String>>),
+    /// Submit one bounded search operation; the engine owner returns an owned
+    /// typed outcome and retains only fixed per-query state.
+    SearchTerminal {
+        operation: TerminalSearchOperation,
+        reply: Sender<TerminalSearchReply>,
+    },
+    ExportTerminalBuffer {
+        reply: Sender<cm_core::TerminalBufferExportReply>,
+    },
     Shutdown,
     Admitted(AdmittedCommand),
 }
@@ -206,12 +217,16 @@ fn staged_snapshot(
 /// priority-ordered source backed by bounded admission and remote-byte lanes;
 /// the plain receiver adapter remains for isolated owner-loop tests.
 pub(crate) trait ControlSource {
-    fn recv_msg(&self) -> Result<Msg, ()>;
+    fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()>;
 }
 
 impl ControlSource for Receiver<Msg> {
-    fn recv_msg(&self) -> Result<Msg, ()> {
-        self.recv().map_err(|_| ())
+    fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()> {
+        match self.recv_timeout(timeout) {
+            Ok(message) => Ok(Some(message)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+        }
     }
 }
 
@@ -223,7 +238,8 @@ pub(crate) struct AdmissionControlSource<'a> {
 }
 
 impl ControlSource for AdmissionControlSource<'_> {
-    fn recv_msg(&self) -> Result<Msg, ()> {
+    fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()> {
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             if self
                 .shutdown
@@ -232,37 +248,939 @@ impl ControlSource for AdmissionControlSource<'_> {
                 return Err(());
             }
             if let Some(command) = self.admission.recv_timeout(std::time::Duration::ZERO) {
-                return Ok(Msg::Admitted(command));
+                return Ok(Some(Msg::Admitted(command)));
             }
             let mut deferred_control = None;
             match self.controls.try_recv() {
-                Ok(Msg::Shutdown) => return Ok(Msg::Shutdown),
+                Ok(Msg::Shutdown) => return Ok(Some(Msg::Shutdown)),
                 Ok(message) => deferred_control = Some(message),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
             if let Some(bytes) = self.remote.try_recv() {
-                return Ok(Msg::Bytes(bytes));
+                return Ok(Some(Msg::Bytes(bytes)));
             }
             if self.remote.is_finished() {
                 return Err(());
             }
             if let Some(message) = deferred_control {
-                return Ok(message);
+                return Ok(Some(message));
             }
-            if let Some(command) = self
-                .admission
-                .recv_timeout(std::time::Duration::from_millis(1))
-            {
-                return Ok(Msg::Admitted(command));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
             }
-            if let Some(bytes) = self
-                .remote
-                .recv_timeout(std::time::Duration::from_millis(1))
-            {
-                return Ok(Msg::Bytes(bytes));
+            let wait = remaining.min(std::time::Duration::from_millis(1));
+            if let Some(command) = self.admission.recv_timeout(wait) {
+                return Ok(Some(Msg::Admitted(command)));
+            }
+            if let Some(bytes) = self.remote.recv_timeout(wait) {
+                return Ok(Some(Msg::Bytes(bytes)));
             }
         }
+    }
+}
+
+const SEARCH_QUERY_BYTES: usize = 4 * 1024;
+const SEARCH_NORMALIZED_BYTES: usize = 16 * 1024;
+const SEARCH_PAGE_MATCHES: usize = 200;
+const SEARCH_TOTAL_MATCHES: usize = 5_000;
+const SEARCH_SLICE_ROWS: usize = 256;
+const SEARCH_SLICE_CELLS: usize = 65_535;
+const SEARCH_SLICE_BYTES: u32 = 1024 * 1024;
+const SEARCH_SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(20);
+const SEARCH_STREAM_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_SOURCE_CELL_BYTES: u32 = 64;
+const OWNER_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(16);
+const EXPORT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const EXPORT_MAX_ROW_PENDING_BYTES: usize = u16::MAX as usize * MAX_SOURCE_CELL_BYTES as usize;
+
+#[derive(Clone, Copy)]
+struct SliceLimits {
+    rows: usize,
+    cells: usize,
+    bytes: u32,
+    time: std::time::Duration,
+}
+
+const OWNER_SLICE_LIMITS: SliceLimits = SliceLimits {
+    rows: SEARCH_SLICE_ROWS,
+    cells: SEARCH_SLICE_CELLS,
+    bytes: SEARCH_SLICE_BYTES,
+    time: SEARCH_SLICE_TIME,
+};
+
+struct SearchContext {
+    id: TerminalSearchId,
+    revision: TerminalContentRevision,
+    _original_query: Box<str>,
+    query_chars: Vec<char>,
+    direction: TerminalSearchDirection,
+    deadline: Instant,
+    total_matches: usize,
+    candidate: TerminalSearchCursor,
+    candidate_scan_column: u16,
+    query_scalar_offset: usize,
+    last_matched_column: u16,
+    boundary_line: Option<u64>,
+    boundary_scan_column: u16,
+    last_nonblank_column: Option<u16>,
+    boundary_ready: bool,
+}
+
+enum SearchSlot {
+    Active(SearchContext),
+    Expired { id: TerminalSearchId },
+    Failed { id: TerminalSearchId },
+    Complete { id: TerminalSearchId },
+}
+
+#[derive(Default)]
+struct TerminalSearchState {
+    slot: Option<SearchSlot>,
+}
+
+struct SearchSliceBudget {
+    started: Instant,
+    limits: SliceLimits,
+    rows: usize,
+    cells: usize,
+    bytes: u32,
+    last_row: Option<u32>,
+}
+
+impl SearchSliceBudget {
+    fn new(started: Instant, limits: SliceLimits) -> Self {
+        Self {
+            started,
+            limits,
+            rows: 0,
+            cells: 0,
+            bytes: 0,
+            last_row: None,
+        }
+    }
+
+    fn enter_row(&mut self, row: u32) -> bool {
+        if self.last_row != Some(row) {
+            if self.rows >= self.limits.rows {
+                return false;
+            }
+            self.rows += 1;
+            self.last_row = Some(row);
+        }
+        true
+    }
+
+    fn remaining_cells(&self) -> u16 {
+        u16::try_from(self.limits.cells.saturating_sub(self.cells)).unwrap_or(u16::MAX)
+    }
+
+    fn remaining_bytes_for_visit(&self) -> Option<u32> {
+        let left = self.limits.bytes.saturating_sub(self.bytes);
+        (left >= MAX_SOURCE_CELL_BYTES).then_some(left - MAX_SOURCE_CELL_BYTES)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.cells >= self.limits.cells
+            || self.bytes >= self.limits.bytes
+            || self.started.elapsed() >= self.limits.time
+    }
+
+    fn account(&mut self, visit: &cm_core::terminal::BufferRowVisit) {
+        self.cells = self.cells.saturating_add(usize::from(visit.visited_cells));
+        self.bytes = self.bytes.saturating_add(visit.grapheme_utf8_bytes);
+    }
+}
+
+impl TerminalSearchState {
+    fn next_timeout(&self) -> std::time::Duration {
+        match &self.slot {
+            Some(SearchSlot::Active(context)) => context
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(OWNER_IDLE_POLL),
+            _ => OWNER_IDLE_POLL,
+        }
+    }
+
+    fn expire_due(&mut self, now: Instant) {
+        let expired =
+            matches!(&self.slot, Some(SearchSlot::Active(context)) if context.deadline <= now);
+        if expired && let Some(SearchSlot::Active(context)) = self.slot.take() {
+            self.slot = Some(SearchSlot::Expired { id: context.id });
+        }
+    }
+
+    fn process(
+        &mut self,
+        engine: &LibghosttyEngine,
+        operation: TerminalSearchOperation,
+    ) -> TerminalSearchReply {
+        let invocation_started = Instant::now();
+        self.expire_due(Instant::now());
+        if let TerminalSearchOperation::Cancel { search_id } = &operation {
+            if matches!(&self.slot, Some(SearchSlot::Active(context)) if context.id == *search_id)
+                || matches!(&self.slot, Some(SearchSlot::Expired { id } | SearchSlot::Failed { id } | SearchSlot::Complete { id }) if id == search_id)
+            {
+                self.slot = None;
+            }
+            return TerminalSearchReply::Cancelled {
+                search_id: *search_id,
+            };
+        }
+
+        match operation {
+            TerminalSearchOperation::Start {
+                search_id,
+                query,
+                direction,
+                from,
+            } => {
+                if matches!(&self.slot, Some(SearchSlot::Active(context)) if context.id == search_id)
+                    || matches!(&self.slot, Some(SearchSlot::Expired { id } | SearchSlot::Failed { id } | SearchSlot::Complete { id }) if *id == search_id)
+                {
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::InvalidStream,
+                    );
+                }
+                self.slot = None;
+                let info = match engine.retained_buffer_info() {
+                    Ok(info) => info,
+                    Err(_) => {
+                        self.slot = Some(SearchSlot::Failed { id: search_id });
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::ResourceLimit,
+                        );
+                    }
+                };
+                if from.owner_content_revision != info.content_revision {
+                    self.slot = Some(SearchSlot::Failed { id: search_id });
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::StaleSurface {
+                            current_owner_content_revision: info.content_revision,
+                        },
+                    );
+                }
+                if query.is_empty() || query.len() > SEARCH_QUERY_BYTES || !valid_cursor(from, info)
+                {
+                    self.slot = Some(SearchSlot::Failed { id: search_id });
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::InvalidStream,
+                    );
+                }
+                // Retain only the bounded query bytes, not excess String
+                // capacity supplied by an internal caller.
+                let original_query = query.into_boxed_str();
+                let mut normalized =
+                    String::with_capacity(original_query.len().min(SEARCH_NORMALIZED_BYTES));
+                for scalar in original_query.chars() {
+                    for lower in scalar.to_lowercase() {
+                        if normalized
+                            .len()
+                            .checked_add(lower.len_utf8())
+                            .is_none_or(|n| n > SEARCH_NORMALIZED_BYTES)
+                        {
+                            self.slot = Some(SearchSlot::Failed { id: search_id });
+                            return result(
+                                search_id,
+                                from.owner_content_revision,
+                                TerminalSearchOutcome::ResourceLimit,
+                            );
+                        }
+                        normalized.push(lower);
+                    }
+                }
+                let query_chars: Vec<char> = normalized.chars().collect();
+                let Some(deadline) = invocation_started.checked_add(SEARCH_STREAM_TTL) else {
+                    self.slot = Some(SearchSlot::Failed { id: search_id });
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::ResourceLimit,
+                    );
+                };
+                let mut context = SearchContext {
+                    id: search_id,
+                    revision: info.content_revision,
+                    _original_query: original_query,
+                    query_chars,
+                    direction,
+                    deadline,
+                    total_matches: 0,
+                    candidate: from,
+                    candidate_scan_column: from.column,
+                    query_scalar_offset: 0,
+                    last_matched_column: from.column,
+                    boundary_line: None,
+                    boundary_scan_column: 0,
+                    last_nonblank_column: None,
+                    boundary_ready: false,
+                };
+                let (outcome, complete, expired, failed) =
+                    scan_terminal_slice(engine, info, &mut context, invocation_started);
+                self.store_after_slice(context, complete, expired, failed);
+                result(search_id, from.owner_content_revision, outcome)
+            }
+            TerminalSearchOperation::Continue { search_id, from } => {
+                match &self.slot {
+                    Some(SearchSlot::Expired { id }) if *id == search_id => {
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::SearchExpired,
+                        );
+                    }
+                    Some(SearchSlot::Failed { id } | SearchSlot::Complete { id })
+                        if *id == search_id =>
+                    {
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::InvalidStream,
+                        );
+                    }
+                    Some(SearchSlot::Active(context)) if context.id != search_id => {
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::InvalidStream,
+                        );
+                    }
+                    Some(SearchSlot::Active(_)) => {}
+                    _ => {
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::InvalidStream,
+                        );
+                    }
+                }
+                let info = match engine.retained_buffer_info() {
+                    Ok(info) => info,
+                    Err(_) => {
+                        if let Some(SearchSlot::Active(context)) = self.slot.take() {
+                            self.slot = Some(SearchSlot::Failed { id: context.id });
+                        }
+                        return result(
+                            search_id,
+                            from.owner_content_revision,
+                            TerminalSearchOutcome::ResourceLimit,
+                        );
+                    }
+                };
+                let Some(SearchSlot::Active(mut context)) = self.slot.take() else {
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::InvalidStream,
+                    );
+                };
+                if context.revision != info.content_revision {
+                    let current = info.content_revision;
+                    self.slot = Some(SearchSlot::Complete { id: context.id });
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::StaleSurface {
+                            current_owner_content_revision: current,
+                        },
+                    );
+                }
+                if from != context.candidate {
+                    self.slot = Some(SearchSlot::Active(context));
+                    return result(
+                        search_id,
+                        from.owner_content_revision,
+                        TerminalSearchOutcome::InvalidStream,
+                    );
+                }
+                let (outcome, complete, expired, failed) =
+                    scan_terminal_slice(engine, info, &mut context, invocation_started);
+                self.store_after_slice(context, complete, expired, failed);
+                result(search_id, from.owner_content_revision, outcome)
+            }
+            TerminalSearchOperation::Cancel { .. } => unreachable!(),
+        }
+    }
+
+    fn store_after_slice(
+        &mut self,
+        context: SearchContext,
+        complete: bool,
+        expired: bool,
+        failed: bool,
+    ) {
+        self.slot = if expired {
+            Some(SearchSlot::Expired { id: context.id })
+        } else if failed {
+            Some(SearchSlot::Failed { id: context.id })
+        } else if complete {
+            Some(SearchSlot::Complete { id: context.id })
+        } else {
+            Some(SearchSlot::Active(context))
+        };
+    }
+}
+
+fn result(
+    search_id: TerminalSearchId,
+    owner_content_revision: TerminalContentRevision,
+    outcome: TerminalSearchOutcome,
+) -> TerminalSearchReply {
+    TerminalSearchReply::Result {
+        search_id,
+        owner_content_revision,
+        outcome,
+    }
+}
+
+fn valid_cursor(cursor: TerminalSearchCursor, info: RetainedBufferInfo) -> bool {
+    cursor.absolute_line < u64::from(info.row_count) && cursor.column < info.column_count
+}
+
+fn scan_terminal_slice(
+    engine: &LibghosttyEngine,
+    info: RetainedBufferInfo,
+    context: &mut SearchContext,
+    started: Instant,
+) -> (TerminalSearchOutcome, bool, bool, bool) {
+    let mut budget = SearchSliceBudget::new(started, OWNER_SLICE_LIMITS);
+    let mut matches = Vec::with_capacity(SEARCH_PAGE_MATCHES);
+    loop {
+        if Instant::now() >= context.deadline {
+            return (TerminalSearchOutcome::SearchExpired, false, true, false);
+        }
+        if started.elapsed() >= SEARCH_SLICE_TIME
+            || budget.exhausted()
+            || matches.len() >= SEARCH_PAGE_MATCHES
+        {
+            break;
+        }
+        if context.candidate.absolute_line >= u64::from(info.row_count) {
+            return page_outcome(matches, None, false, true);
+        }
+        let row = context.candidate.absolute_line as u32;
+        if context.boundary_line != Some(context.candidate.absolute_line) {
+            context.boundary_line = Some(context.candidate.absolute_line);
+            context.boundary_scan_column = 0;
+            context.last_nonblank_column = None;
+            context.boundary_ready = false;
+        }
+
+        if !context.boundary_ready {
+            if !budget.enter_row(row) || !search_visit_capacity(&budget) {
+                break;
+            }
+            let mut time_stop = false;
+            let visit = match engine.visit_retained_row(
+                row,
+                context.boundary_scan_column,
+                budget.remaining_cells(),
+                budget.remaining_bytes_for_visit().unwrap_or(0),
+                &mut |column, cell| {
+                    if !matches!(
+                        cell.width,
+                        cm_core::terminal::TerminalCellWidth::SpacerTail
+                            | cm_core::terminal::TerminalCellWidth::SpacerHead
+                    ) && cell.grapheme.iter().any(|ch| !ch.is_whitespace())
+                    {
+                        context.last_nonblank_column = Some(column);
+                    }
+                    if started.elapsed() >= SEARCH_SLICE_TIME {
+                        time_stop = true;
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                },
+            ) {
+                Ok(visit) => visit,
+                Err(_) => return (TerminalSearchOutcome::ResourceLimit, false, false, true),
+            };
+            budget.account(&visit);
+            context.boundary_scan_column = visit.next_column;
+            if visit.stop == BufferVisitStop::RowComplete || visit.next_column == info.column_count
+            {
+                context.boundary_ready = true;
+            }
+            if time_stop {
+                break;
+            }
+            if !context.boundary_ready {
+                break;
+            }
+            if context.last_nonblank_column.is_none() {
+                if !advance_to_adjacent_row(context, info) {
+                    return page_outcome(matches, None, false, true);
+                }
+                continue;
+            }
+        }
+
+        let last_nonblank = context.last_nonblank_column.expect("boundary established");
+        if context.candidate.column > last_nonblank {
+            if !advance_to_adjacent_row(context, info) {
+                return page_outcome(matches, None, false, true);
+            }
+            continue;
+        }
+        if !budget.enter_row(row) || !search_visit_capacity(&budget) {
+            break;
+        }
+        if context.candidate_scan_column >= info.column_count {
+            context.query_scalar_offset = 0;
+            if !advance_candidate(context, info) {
+                return page_outcome(matches, None, false, true);
+            }
+            continue;
+        }
+        let mut mismatch = false;
+        let mut matched = false;
+        let mut time_stop = false;
+        let mut resource_failure = false;
+        let start_column = context.candidate_scan_column;
+        let visit = match engine.visit_retained_row(
+            row,
+            start_column,
+            budget.remaining_cells(),
+            budget.remaining_bytes_for_visit().unwrap_or(0),
+            &mut |column, cell| {
+                if column > last_nonblank {
+                    mismatch = true;
+                    return ControlFlow::Break(());
+                }
+                if cell
+                    .grapheme
+                    .iter()
+                    .map(|ch| ch.to_lowercase().map(char::len_utf8).sum::<usize>())
+                    .sum::<usize>()
+                    > SEARCH_NORMALIZED_BYTES
+                {
+                    resource_failure = true;
+                    return ControlFlow::Break(());
+                }
+                if matches!(
+                    cell.width,
+                    cm_core::terminal::TerminalCellWidth::SpacerTail
+                        | cm_core::terminal::TerminalCellWidth::SpacerHead
+                ) {
+                    if context.query_scalar_offset == 0 && column == context.candidate.column {
+                        mismatch = true;
+                        return ControlFlow::Break(());
+                    }
+                    context.candidate_scan_column = column.saturating_add(1);
+                    if started.elapsed() >= SEARCH_SLICE_TIME {
+                        time_stop = true;
+                        return ControlFlow::Break(());
+                    }
+                    return ControlFlow::Continue(());
+                }
+                let mut compared = false;
+                let mut compare_scalar = |folded: char| {
+                    compared = true;
+                    if context.query_chars.get(context.query_scalar_offset) != Some(&folded) {
+                        mismatch = true;
+                        return false;
+                    }
+                    context.query_scalar_offset += 1;
+                    context.last_matched_column =
+                        if cell.width == cm_core::terminal::TerminalCellWidth::Wide {
+                            column
+                                .saturating_add(1)
+                                .min(info.column_count.saturating_sub(1))
+                        } else {
+                            column
+                        };
+                    if context.query_scalar_offset == context.query_chars.len() {
+                        matched = true;
+                        return false;
+                    }
+                    true
+                };
+                if cell.grapheme.is_empty() {
+                    if !compare_scalar(' ') {
+                        return ControlFlow::Break(());
+                    }
+                } else {
+                    for source_scalar in cell.grapheme {
+                        for folded in source_scalar.to_lowercase() {
+                            if !compare_scalar(folded) {
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                }
+                if !compared {
+                    mismatch = true;
+                    return ControlFlow::Break(());
+                }
+                context.candidate_scan_column = column.saturating_add(1);
+                if started.elapsed() >= SEARCH_SLICE_TIME {
+                    time_stop = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        ) {
+            Ok(visit) => visit,
+            Err(_) => return (TerminalSearchOutcome::ResourceLimit, false, false, true),
+        };
+        budget.account(&visit);
+        if resource_failure {
+            return (TerminalSearchOutcome::ResourceLimit, false, false, true);
+        }
+        if matched {
+            if context.total_matches >= SEARCH_TOTAL_MATCHES {
+                return page_outcome(matches, None, true, true);
+            }
+            matches.push(TerminalSearchMatch {
+                absolute_line: context.candidate.absolute_line,
+                start_column: context.candidate.column,
+                end_column: context.last_matched_column,
+            });
+            context.total_matches += 1;
+            if !advance_candidate(context, info) {
+                return page_outcome(matches, None, false, true);
+            }
+            continue;
+        }
+        if mismatch
+            || visit.stop == BufferVisitStop::RowComplete
+            || visit.next_column == info.column_count
+        {
+            context.query_scalar_offset = 0;
+            context.candidate_scan_column = context.candidate.column;
+            if !advance_candidate(context, info) {
+                return page_outcome(matches, None, false, true);
+            }
+            continue;
+        }
+        if time_stop
+            || visit.stop == BufferVisitStop::CellLimit
+            || visit.stop == BufferVisitStop::ByteLimit
+            || budget.exhausted()
+        {
+            context.candidate_scan_column = visit.next_column;
+            break;
+        }
+        context.candidate_scan_column = visit.next_column;
+        break;
+    }
+    let next_cursor = Some(context.candidate);
+    page_outcome(matches, next_cursor, false, false)
+}
+
+fn search_visit_capacity(budget: &SearchSliceBudget) -> bool {
+    budget.remaining_cells() > 0 && budget.remaining_bytes_for_visit().is_some()
+}
+
+fn page_outcome(
+    matches: Vec<TerminalSearchMatch>,
+    next_cursor: Option<TerminalSearchCursor>,
+    truncated: bool,
+    complete: bool,
+) -> (TerminalSearchOutcome, bool, bool, bool) {
+    let outcome = TerminalSearchOutcome::Page {
+        matches,
+        next_cursor,
+        truncated,
+    };
+    (outcome, complete, false, false)
+}
+
+fn advance_candidate(context: &mut SearchContext, info: RetainedBufferInfo) -> bool {
+    context.query_scalar_offset = 0;
+    match context.direction {
+        TerminalSearchDirection::Forward => {
+            if context.candidate.column + 1 < info.column_count {
+                context.candidate.column += 1;
+            } else if context.candidate.absolute_line + 1 < u64::from(info.row_count) {
+                context.candidate.absolute_line += 1;
+                context.candidate.column = 0;
+            } else {
+                return false;
+            }
+        }
+        TerminalSearchDirection::Backward => {
+            if context.candidate.column > 0 {
+                context.candidate.column -= 1;
+            } else if context.candidate.absolute_line > 0 {
+                context.candidate.absolute_line -= 1;
+                context.candidate.column = info.column_count.saturating_sub(1);
+            } else {
+                return false;
+            }
+        }
+    }
+    context.last_matched_column = context.candidate.column;
+    context.candidate_scan_column = context.candidate.column;
+    true
+}
+
+fn advance_to_adjacent_row(context: &mut SearchContext, info: RetainedBufferInfo) -> bool {
+    context.query_scalar_offset = 0;
+    context.boundary_line = None;
+    context.boundary_scan_column = 0;
+    context.last_nonblank_column = None;
+    context.boundary_ready = false;
+    match context.direction {
+        TerminalSearchDirection::Forward => {
+            let next_line = context.candidate.absolute_line.saturating_add(1);
+            if next_line >= u64::from(info.row_count) {
+                return false;
+            }
+            context.candidate.absolute_line = next_line;
+            context.candidate.column = 0;
+        }
+        TerminalSearchDirection::Backward => {
+            if context.candidate.absolute_line == 0 {
+                return false;
+            }
+            context.candidate.absolute_line -= 1;
+            context.candidate.column = info.column_count.saturating_sub(1);
+        }
+    }
+    context.candidate_scan_column = context.candidate.column;
+    context.last_matched_column = context.candidate.column;
+    true
+}
+
+struct TerminalBufferExportJob {
+    reply: Sender<cm_core::TerminalBufferExportReply>,
+    revision: TerminalContentRevision,
+    started: Instant,
+    row: u32,
+    column: u16,
+    text: String,
+    pending_whitespace: String,
+}
+
+impl TerminalBufferExportJob {
+    fn new(
+        reply: Sender<cm_core::TerminalBufferExportReply>,
+        revision: TerminalContentRevision,
+    ) -> Self {
+        Self {
+            reply,
+            revision,
+            started: Instant::now(),
+            row: 0,
+            column: 0,
+            text: String::new(),
+            pending_whitespace: String::new(),
+        }
+    }
+
+    fn reserve_text(&mut self, additional: usize) -> bool {
+        let Some(new_len) = self.text.len().checked_add(additional) else {
+            return false;
+        };
+        if new_len > EXPORT_MAX_BYTES {
+            return false;
+        }
+        if self.text.capacity() < new_len
+            && (self
+                .text
+                .try_reserve_exact(new_len - self.text.len())
+                .is_err()
+                || self.text.capacity() > EXPORT_MAX_BYTES)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn append_text(&mut self, text: &str) -> bool {
+        if !self.reserve_text(text.len()) {
+            return false;
+        }
+        self.text.push_str(text);
+        true
+    }
+
+    fn append_pending_whitespace(&mut self, scalar: char) -> bool {
+        let Some(new_len) = self.pending_whitespace.len().checked_add(scalar.len_utf8()) else {
+            return false;
+        };
+        if new_len > EXPORT_MAX_ROW_PENDING_BYTES {
+            return false;
+        }
+        if self.pending_whitespace.capacity() < new_len
+            && (self
+                .pending_whitespace
+                .try_reserve_exact(new_len - self.pending_whitespace.len())
+                .is_err()
+                || self.pending_whitespace.capacity() > EXPORT_MAX_ROW_PENDING_BYTES)
+        {
+            return false;
+        }
+        self.pending_whitespace.push(scalar);
+        true
+    }
+
+    fn flush_pending_whitespace(&mut self) -> bool {
+        if !self.reserve_text(self.pending_whitespace.len()) {
+            return false;
+        }
+        self.text.push_str(&self.pending_whitespace);
+        self.pending_whitespace.clear();
+        true
+    }
+
+    fn finish(self, reply: cm_core::TerminalBufferExportReply) {
+        let _ = self.reply.send(reply);
+    }
+
+    fn complete(self) {
+        let _ = self
+            .reply
+            .send(cm_core::TerminalBufferExportReply::Complete {
+                owner_content_revision: self.revision,
+                text: self.text,
+            });
+    }
+}
+
+enum ExportProgress {
+    Pending,
+    Complete,
+    Stale(TerminalContentRevision),
+    ResourceLimit,
+}
+
+fn owner_wait_timeout(
+    search: &TerminalSearchState,
+    export: Option<&TerminalBufferExportJob>,
+) -> std::time::Duration {
+    export.map_or(search.next_timeout(), |job| {
+        let remaining = job
+            .started
+            .checked_add(SEARCH_STREAM_TTL)
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
+        search.next_timeout().min(remaining).min(OWNER_IDLE_POLL)
+    })
+}
+
+/// Advance one export slice without holding the owner against input/output.
+/// The owner holds at most one job, and all non-pending outcomes release it.
+fn advance_buffer_export(
+    engine: &LibghosttyEngine,
+    job: &mut TerminalBufferExportJob,
+) -> ExportProgress {
+    advance_buffer_export_with_limits(engine, job, OWNER_SLICE_LIMITS)
+}
+
+fn advance_buffer_export_with_limits(
+    engine: &LibghosttyEngine,
+    job: &mut TerminalBufferExportJob,
+    limits: SliceLimits,
+) -> ExportProgress {
+    let slice_started = Instant::now();
+    if job.started.elapsed() >= SEARCH_STREAM_TTL {
+        return ExportProgress::ResourceLimit;
+    }
+    let info = match engine.retained_buffer_info() {
+        Ok(info) => info,
+        Err(_) => return ExportProgress::ResourceLimit,
+    };
+    if info.content_revision != job.revision {
+        return ExportProgress::Stale(info.content_revision);
+    }
+
+    let mut budget = SearchSliceBudget::new(slice_started, limits);
+    while !budget.exhausted() && job.started.elapsed() < SEARCH_STREAM_TTL {
+        if job.row >= info.row_count {
+            while job.text.ends_with('\n') {
+                job.text.pop();
+            }
+            return ExportProgress::Complete;
+        }
+        if !budget.enter_row(job.row) || !search_visit_capacity(&budget) {
+            break;
+        }
+        let mut resource_failure = false;
+        let visit = match engine.visit_retained_row(
+            job.row,
+            job.column,
+            budget.remaining_cells(),
+            budget.remaining_bytes_for_visit().unwrap_or(0),
+            &mut |column, cell| {
+                if !matches!(
+                    cell.width,
+                    cm_core::terminal::TerminalCellWidth::SpacerHead
+                        | cm_core::terminal::TerminalCellWidth::SpacerTail
+                ) {
+                    if cell.grapheme.is_empty()
+                        && cell.width == cm_core::terminal::TerminalCellWidth::Narrow
+                        && !job.append_pending_whitespace(' ')
+                    {
+                        resource_failure = true;
+                        return ControlFlow::Break(());
+                    }
+                    for scalar in cell.grapheme {
+                        if scalar.is_whitespace() {
+                            if !job.append_pending_whitespace(*scalar) {
+                                resource_failure = true;
+                                return ControlFlow::Break(());
+                            }
+                        } else {
+                            let mut encoded = [0; 4];
+                            let scalar_text = scalar.encode_utf8(&mut encoded);
+                            if !job.flush_pending_whitespace() || !job.append_text(scalar_text) {
+                                resource_failure = true;
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                }
+                job.column = column.saturating_add(1);
+                if budget.started.elapsed() >= SEARCH_SLICE_TIME
+                    || job.started.elapsed() >= SEARCH_STREAM_TTL
+                {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        ) {
+            Ok(visit) => visit,
+            Err(_) => return ExportProgress::ResourceLimit,
+        };
+        budget.account(&visit);
+        if resource_failure {
+            return ExportProgress::ResourceLimit;
+        }
+        job.column = visit.next_column;
+        if visit.stop == BufferVisitStop::RowComplete || visit.next_column == info.column_count {
+            // Unflushed whitespace is row suffix, matching trim_end without
+            // building a temporary String for the complete row.
+            job.pending_whitespace.clear();
+            job.row += 1;
+            job.column = 0;
+            if job.row < info.row_count && !job.append_text("\n") {
+                return ExportProgress::ResourceLimit;
+            }
+            continue;
+        }
+        if budget.exhausted() || job.started.elapsed() >= SEARCH_STREAM_TTL {
+            break;
+        }
+        // VisitorStopped is used for the time check; CellLimit and ByteLimit
+        // also preserve the first unvisited column for the next slice.
+        break;
+    }
+    if job.started.elapsed() >= SEARCH_STREAM_TTL {
+        ExportProgress::ResourceLimit
+    } else {
+        ExportProgress::Pending
     }
 }
 
@@ -299,6 +1217,8 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
     // doc comment / the port memo) because this loop is the only place that
     // cheaply knows `scrollback_len` at the moment new bytes are fed.
     let mut scroll = ScrollState::Tail;
+    let mut terminal_search = TerminalSearchState::default();
+    let mut terminal_buffer_export: Option<TerminalBufferExportJob> = None;
 
     macro_rules! publish_snapshot {
         ($offset:expr) => {{
@@ -312,14 +1232,53 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
         }};
     }
 
-    while let Ok(msg) = control_rx.recv_msg() {
+    loop {
+        terminal_search.expire_due(Instant::now());
+        let export_progress = terminal_buffer_export
+            .as_mut()
+            .map(|job| advance_buffer_export(&engine, job));
+        match export_progress {
+            Some(ExportProgress::Pending) | None => {}
+            Some(ExportProgress::Complete) => {
+                if let Some(job) = terminal_buffer_export.take() {
+                    job.complete();
+                }
+            }
+            Some(ExportProgress::Stale(current_revision)) => {
+                if let Some(job) = terminal_buffer_export.take() {
+                    job.finish(cm_core::TerminalBufferExportReply::StaleSurface {
+                        current_revision,
+                    });
+                }
+            }
+            Some(ExportProgress::ResourceLimit) => {
+                if let Some(job) = terminal_buffer_export.take() {
+                    job.finish(cm_core::TerminalBufferExportReply::ResourceLimit);
+                }
+            }
+        }
+        let msg = match control_rx.recv_msg_timeout(owner_wait_timeout(
+            &terminal_search,
+            terminal_buffer_export.as_ref(),
+        )) {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                terminal_search.expire_due(Instant::now());
+                continue;
+            }
+            Err(()) => break,
+        };
+        terminal_search.expire_due(Instant::now());
         match msg {
             Msg::Bytes(bytes) => {
                 if !logged_feed {
                     timing(start, &format!("owner: first feed ({} bytes)", bytes.len()));
                     logged_feed = true;
                 }
-                engine.feed(&bytes);
+                if engine.feed(&bytes).is_err() {
+                    transport.resource_limit_exceeded();
+                    break;
+                }
                 // Forward any replies the engine produced to host queries (e.g. the
                 // DSR cursor-position report). ConPTY blocks ~3 s at startup waiting
                 // for these (B7); remote shells benefit from the same prompt reply.
@@ -381,7 +1340,10 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
             #[cfg(test)]
             Msg::Resize(new_size) => {
                 transport.resize(new_size);
-                engine.resize(new_size);
+                if engine.resize(new_size).is_err() {
+                    transport.resource_limit_exceeded();
+                    break;
+                }
                 // A pinned pre-resize scroll position has no well-defined
                 // meaning against a reflowed grid (same rationale cm-ui uses
                 // to clear a selection on resize) — snap back to the tail.
@@ -394,8 +1356,23 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 let offset = scroll.effective_offset(engine.scrollback_len());
                 publish_snapshot!(offset);
             }
-            Msg::QueryBuffer(reply) => {
-                let _ = reply.send(engine.buffer_text());
+            Msg::SearchTerminal { operation, reply } => {
+                let response = terminal_search.process(&engine, operation);
+                let _ = reply.send(response);
+            }
+            Msg::ExportTerminalBuffer { reply } => {
+                if let Some(previous) = terminal_buffer_export.take() {
+                    previous.finish(cm_core::TerminalBufferExportReply::ResourceLimit);
+                }
+                match engine.retained_buffer_info() {
+                    Ok(info) => {
+                        terminal_buffer_export =
+                            Some(TerminalBufferExportJob::new(reply, info.content_revision));
+                    }
+                    Err(_) => {
+                        let _ = reply.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+                    }
+                }
             }
             Msg::Shutdown => break,
             Msg::Admitted(admitted) => {
@@ -436,7 +1413,10 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                             rows: *rows,
                         };
                         transport.resize(new_size);
-                        engine.resize(new_size);
+                        if engine.resize(new_size).is_err() {
+                            transport.resource_limit_exceeded();
+                            break;
+                        }
                         scroll = ScrollState::Tail;
                         publish_snapshot!(0);
                     }
@@ -446,7 +1426,10 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                             rows: u16::try_from(height / 16).unwrap_or(u16::MAX).max(1),
                         };
                         transport.resize(new_size);
-                        engine.resize(new_size);
+                        if engine.resize(new_size).is_err() {
+                            transport.resource_limit_exceeded();
+                            break;
+                        }
                         scroll = ScrollState::Tail;
                         publish_snapshot!(0);
                     }
@@ -511,6 +1494,7 @@ mod tests {
         let mut cells = Vec::with_capacity(cell_capacity);
         cells.push(cell);
         GridSnapshot {
+            owner_content_revision: TerminalContentRevision::new(std::num::NonZeroU64::MIN),
             size: TerminalSize { rows: 1, cols: 1 },
             cells,
             cursor: CursorState {
@@ -939,7 +1923,363 @@ mod tests {
         assert_eq!(out, b"\r");
     }
 
-    // ──: Msg::SetScroll / Msg::QueryBuffer via a fresh engine-owner ────
+    fn search_result(reply: TerminalSearchReply) -> (TerminalSearchId, Vec<TerminalSearchMatch>) {
+        match reply {
+            TerminalSearchReply::Result {
+                search_id,
+                outcome: TerminalSearchOutcome::Page { matches, .. },
+                ..
+            } => (search_id, matches),
+            other => panic!("expected a search page, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_matches_overlap_and_backward_results_follow_candidate_order() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 4, cols: 10 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine.feed(b"banana").expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+
+        let id = TerminalSearchId([3; 16]);
+        let mut forward = TerminalSearchState::default();
+        let (_, matches) = search_result(forward.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: id,
+                query: "ana".to_owned(),
+                direction: TerminalSearchDirection::Forward,
+                from: TerminalSearchCursor {
+                    absolute_line: 0,
+                    column: 0,
+                    owner_content_revision: revision,
+                },
+            },
+        ));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| (matched.start_column, matched.end_column))
+                .collect::<Vec<_>>(),
+            [(1, 3), (3, 5)]
+        );
+
+        let mut backward = TerminalSearchState::default();
+        let (_, matches) = search_result(backward.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: TerminalSearchId([4; 16]),
+                query: "a".to_owned(),
+                direction: TerminalSearchDirection::Backward,
+                from: TerminalSearchCursor {
+                    absolute_line: 0,
+                    column: 5,
+                    owner_content_revision: revision,
+                },
+            },
+        ));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| matched.start_column)
+                .collect::<Vec<_>>(),
+            [5, 3, 1]
+        );
+    }
+
+    #[test]
+    fn search_skips_blank_rows_in_both_directions() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 3, cols: 12 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine.feed(b"\r\nneedle").expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+
+        let mut forward = TerminalSearchState::default();
+        let (_, matches) = search_result(forward.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: TerminalSearchId([6; 16]),
+                query: "needle".to_owned(),
+                direction: TerminalSearchDirection::Forward,
+                from: TerminalSearchCursor {
+                    absolute_line: 0,
+                    column: 0,
+                    owner_content_revision: revision,
+                },
+            },
+        ));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| (matched.absolute_line, matched.start_column))
+                .collect::<Vec<_>>(),
+            [(1, 0)]
+        );
+
+        let mut backward = TerminalSearchState::default();
+        let (_, matches) = search_result(backward.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: TerminalSearchId([7; 16]),
+                query: "missing".to_owned(),
+                direction: TerminalSearchDirection::Backward,
+                from: TerminalSearchCursor {
+                    absolute_line: 1,
+                    column: 11,
+                    owner_content_revision: revision,
+                },
+            },
+        ));
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn search_skips_wide_spacer_without_losing_display_columns() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 1, cols: 8 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine.feed("中x".as_bytes()).expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let cursor = |column| TerminalSearchCursor {
+            absolute_line: 0,
+            column,
+            owner_content_revision: revision,
+        };
+
+        let mut combined = TerminalSearchState::default();
+        let (_, matches) = search_result(combined.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: TerminalSearchId([8; 16]),
+                query: "中x".to_owned(),
+                direction: TerminalSearchDirection::Forward,
+                from: cursor(0),
+            },
+        ));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| (matched.start_column, matched.end_column))
+                .collect::<Vec<_>>(),
+            [(0, 2)]
+        );
+
+        let mut following_narrow = TerminalSearchState::default();
+        let (_, matches) = search_result(following_narrow.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id: TerminalSearchId([9; 16]),
+                query: "x".to_owned(),
+                direction: TerminalSearchDirection::Forward,
+                from: cursor(0),
+            },
+        ));
+        assert_eq!(
+            matches
+                .iter()
+                .map(|matched| (matched.start_column, matched.end_column))
+                .collect::<Vec<_>>(),
+            [(2, 2)]
+        );
+    }
+
+    #[test]
+    fn search_continuation_rejects_changed_content_revision() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 1, cols: 400 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine.feed(&vec![b'a'; 300]).expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let search_id = TerminalSearchId([5; 16]);
+        let cursor = TerminalSearchCursor {
+            absolute_line: 0,
+            column: 0,
+            owner_content_revision: revision,
+        };
+        let mut state = TerminalSearchState::default();
+        let (actual_id, page) = search_result(state.process(
+            &engine,
+            TerminalSearchOperation::Start {
+                search_id,
+                query: "a".to_owned(),
+                direction: TerminalSearchDirection::Forward,
+                from: cursor,
+            },
+        ));
+        assert_eq!(actual_id, search_id);
+        assert_eq!(page.len(), SEARCH_PAGE_MATCHES);
+        let next_cursor = match state.slot.as_ref() {
+            Some(SearchSlot::Active(context)) => context.candidate,
+            _ => panic!("expected active continuation state"),
+        };
+
+        engine.feed(b"x").expect("revision has room");
+        let current_revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let reply = state.process(
+            &engine,
+            TerminalSearchOperation::Continue {
+                search_id,
+                from: next_cursor,
+            },
+        );
+        assert!(matches!(
+            reply,
+            TerminalSearchReply::Result {
+                search_id: id,
+                outcome: TerminalSearchOutcome::StaleSurface {
+                    current_owner_content_revision,
+                },
+                ..
+            } if id == search_id && current_owner_content_revision == current_revision
+        ));
+    }
+
+    #[test]
+    fn retained_text_export_trims_row_suffix_and_skips_wide_spacers() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 4, cols: 10 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine
+            .feed("one  \r\n中".as_bytes())
+            .expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let mut job = TerminalBufferExportJob::new(reply_tx, revision);
+        let progress = advance_buffer_export(&engine, &mut job);
+        assert!(matches!(progress, ExportProgress::Complete));
+        job.complete();
+        assert_eq!(
+            reply_rx.try_recv().expect("export reply"),
+            cm_core::TerminalBufferExportReply::Complete {
+                owner_content_revision: revision,
+                text: "one\n中".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn retained_text_export_returns_stale_without_partial_text() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 4, cols: 10 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let mut job = TerminalBufferExportJob::new(reply_tx, revision);
+        job.text = "partial text must never be returned".to_owned();
+        engine.feed(b"changed").expect("revision has room");
+        let current_revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        assert!(matches!(
+            advance_buffer_export(&engine, &mut job),
+            ExportProgress::Stale(found) if found == current_revision
+        ));
+        job.finish(cm_core::TerminalBufferExportReply::StaleSurface { current_revision });
+        assert_eq!(
+            reply_rx.try_recv().expect("stale reply"),
+            cm_core::TerminalBufferExportReply::StaleSurface { current_revision }
+        );
+    }
+
+    #[test]
+    fn retained_text_export_checks_utf8_limit_before_appending() {
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        let revision = TerminalContentRevision::new(std::num::NonZeroU64::MIN);
+        let mut job = TerminalBufferExportJob::new(reply_tx, revision);
+        assert!(job.append_text(&"x".repeat(EXPORT_MAX_BYTES)));
+        assert!(!job.append_text("y"));
+        assert_eq!(job.text.len(), EXPORT_MAX_BYTES);
+    }
+
+    #[test]
+    fn retained_text_export_advances_across_bounded_slices() {
+        let mut engine = LibghosttyEngine::new(
+            TerminalSize { rows: 1, cols: 10 },
+            TerminalOptions::default(),
+        )
+        .expect("engine init");
+        engine.feed(b"abcdefghij").expect("revision has room");
+        let revision = engine
+            .retained_buffer_info()
+            .expect("retained window")
+            .content_revision;
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        let mut job = TerminalBufferExportJob::new(reply_tx, revision);
+        let limits = SliceLimits {
+            rows: 1,
+            cells: 2,
+            bytes: 1024,
+            time: std::time::Duration::from_secs(1),
+        };
+
+        assert!(matches!(
+            advance_buffer_export_with_limits(&engine, &mut job, limits),
+            ExportProgress::Pending
+        ));
+        let mut progress = ExportProgress::Pending;
+        for _ in 0..8 {
+            progress = advance_buffer_export_with_limits(&engine, &mut job, limits);
+            if matches!(progress, ExportProgress::Complete) {
+                break;
+            }
+            assert!(matches!(progress, ExportProgress::Pending));
+        }
+        assert!(matches!(progress, ExportProgress::Complete));
+        assert_eq!(job.text, "abcdefghij");
+    }
+
+    #[test]
+    fn export_wait_timeout_is_bounded_and_reaches_hard_deadline() {
+        let search = TerminalSearchState::default();
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        let revision = TerminalContentRevision::new(std::num::NonZeroU64::MIN);
+        let job = TerminalBufferExportJob::new(reply_tx, revision);
+        let timeout = owner_wait_timeout(&search, Some(&job));
+        assert!(!timeout.is_zero());
+        assert!(timeout <= OWNER_IDLE_POLL);
+
+        let mut expired = job;
+        expired.started = Instant::now() - SEARCH_STREAM_TTL;
+        assert!(owner_wait_timeout(&search, Some(&expired)).is_zero());
+    }
+
+    // ──: Msg::SetScroll and bounded search via a fresh engine-owner ────
 
     /// Like `drive`, but on a caller-chosen `rows x cols` grid (small, so
     /// scrollback fills quickly) and returns the final pending snapshot.
@@ -1084,27 +2424,5 @@ mod tests {
         msgs.push(Msg::Resize(TerminalSize { rows: 4, cols: 10 }));
         let snaps = drive_snapshots(4, 10, msgs);
         assert_eq!(snaps.last().unwrap().scroll_offset, 0);
-    }
-
-    #[test]
-    fn query_buffer_replies_with_the_full_text_oldest_first() {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let mut msgs: Vec<Msg> = (0..5)
-            .map(|i| Msg::Bytes(format!("L{i}\r\n").into_bytes()))
-            .collect();
-        msgs.push(Msg::QueryBuffer(reply_tx));
-        let _ = drive_snapshots(4, 10, msgs);
-        let lines = reply_rx.try_recv().expect("buffer reply");
-        assert_eq!(lines[0], "L0");
-        assert!(lines.iter().any(|l| l == "L4"));
-    }
-
-    #[test]
-    fn query_buffer_on_empty_terminal_replies_without_blocking() {
-        // Empty-input edge case: no bytes fed at all.
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let _ = drive_snapshots(4, 10, vec![Msg::QueryBuffer(reply_tx)]);
-        let lines = reply_rx.try_recv().expect("buffer reply");
-        assert_eq!(lines.len(), 4);
     }
 }

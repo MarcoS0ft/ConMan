@@ -65,10 +65,18 @@ pub enum CommandDto {
     SetViewport {
         offset: u32,
     },
-    SearchTerminal {
+    StartTerminalSearch {
+        search_id: CanonicalUuid,
         query: String,
         direction: SearchDirectionDto,
         from: SearchCursorDto,
+    },
+    ContinueTerminalSearch {
+        search_id: CanonicalUuid,
+        from: SearchCursorDto,
+    },
+    CancelTerminalSearch {
+        search_id: CanonicalUuid,
     },
     ClipboardPasteText {
         transfer_id: CanonicalUuid,
@@ -186,9 +194,9 @@ pub struct TerminalSizeDto {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchCursorDto {
-    pub row: u16,
+    pub absolute_line: DecimalU64,
     pub column: u16,
-    pub surface_sequence: DecimalU64,
+    pub owner_content_revision: DecimalU64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -652,21 +660,28 @@ pub struct ImportStatsDto {
     pub secrets_imported: u32,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SearchResultsDto {
-    pub matches: Vec<SearchMatchDto>,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub next_cursor: RequiredNullable<SearchCursorDto>,
-    pub truncated: bool,
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SearchOutcomeDto {
+    Page {
+        matches: Vec<SearchMatchDto>,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        next_cursor: RequiredNullable<SearchCursorDto>,
+        truncated: bool,
+    },
+    StaleSurface {
+        current_owner_content_revision: DecimalU64,
+    },
+    SearchExpired {},
+    InvalidStream {},
+    ResourceLimit {},
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchMatchDto {
-    pub start_row: u16,
-    pub start_col: u16,
-    pub end_row: u16,
-    pub end_col: u16,
     pub absolute_line: DecimalU64,
+    pub start_col: u16,
+    pub end_col: u16,
 }
 
 impl CommandEnvelope {
@@ -693,7 +708,9 @@ impl CommandEnvelope {
             | C::ResizeRdpSession { .. }
             | C::ResyncRdpFrame { .. }
             | C::SetViewport { .. }
-            | C::SearchTerminal { .. }
+            | C::StartTerminalSearch { .. }
+            | C::ContinueTerminalSearch { .. }
+            | C::CancelTerminalSearch { .. }
             | C::ClipboardPasteText { .. }
             | C::RespondChallenge { .. } => (true, false, false),
         };
@@ -745,7 +762,19 @@ fn validate_command(command: &CommandDto) -> Result<(), crate::ProtocolError> {
             ..
         } => validate_quick_connect(target, auth),
         C::SessionInput { input, .. } => validate_session_input(input),
-        C::SearchTerminal { query, .. } => check_string(query, 4096),
+        C::StartTerminalSearch { query, from, .. } => {
+            if query.is_empty() || from.owner_content_revision.0 == 0 {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            check_string(query, crate::MAX_SEARCH_QUERY_BYTES)
+        }
+        C::ContinueTerminalSearch { from, .. } => {
+            if from.owner_content_revision.0 == 0 {
+                Err(crate::ProtocolError::InvalidRequest)
+            } else {
+                Ok(())
+            }
+        }
         C::ResyncRdpFrame {
             frame_epoch,
             frame_sequence,

@@ -201,6 +201,9 @@ fn snapshot() -> cm_core::GridSnapshot {
     use cm_core::{Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, TerminalSize};
     let size = TerminalSize { rows: 24, cols: 80 };
     GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
         size,
         cells: vec![
             Cell {

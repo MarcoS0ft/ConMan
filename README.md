@@ -10,6 +10,11 @@ importing, and exporting connections and configuration. Saved connections live
 in SQLite, credentials use the operating system's credential store, and user
 preferences remain in an editable `conman.ini` file.
 
+Native terminal search reads retained history in bounded pages and reports stale,
+expired or limited results with an explicit retry. Copy All uses a separate
+bounded terminal export. Browser history search remains disabled while its
+integration and live qualification are completed.
+
 ## Project status
 
 ConMan is under active development. Rolling `dev` builds are intended for

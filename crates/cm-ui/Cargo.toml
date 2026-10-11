@@ -19,6 +19,7 @@ cm-update = { path = "../cm-update" }
 cm-storage = { path = "../cm-storage" }
 cm-platform = { path = "../cm-platform" }
 cm-session = { path = "../cm-session" }
+uuid = { version = "=1.23.4", default-features = false, features = ["std", "v4"] }
 # Native import/export wiring reports skipped secrets from the storage envelope.
 serde_json = "1"
 # Native RDP clipboard sync and import/export file dialogs.
@@ -29,6 +30,7 @@ cosmic-text = { version = "=0.19.0", default-features = false, features = ["std"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash", "wasm-web"] }
 web-time = "=1.1.0"
+uuid = { version = "=1.23.4", default-features = false, features = ["std", "v4", "js"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

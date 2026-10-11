@@ -68,8 +68,13 @@ pub use stream_budget::{
     StagingCredit, StagingReservation, StreamStagingBudget, StreamStagingBudgetError,
 };
 pub use terminal::{
-    Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers,
-    MouseAction, MouseButton, MouseEvent, TerminalEngine, TerminalSize,
+    BufferCellRef, BufferRowAccessError, BufferRowVisit, BufferVisitStop, Cell, CellAttrs, Color,
+    CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers, MouseAction, MouseButton,
+    MouseEvent, RetainedBufferInfo, RetainedBufferInfoError, RevisionExhausted,
+    TerminalBufferExportReply, TerminalCellWidth, TerminalContentRevision, TerminalEngine,
+    TerminalFeedOutcome, TerminalResizeOutcome, TerminalSearchCursor, TerminalSearchDirection,
+    TerminalSearchId, TerminalSearchMatch, TerminalSearchOperation, TerminalSearchOutcome,
+    TerminalSearchReply, TerminalSize, UnsupportedCellReason,
 };
 
 pub use application::{
@@ -81,8 +86,7 @@ pub use application::{
     MAX_CHALLENGE_TTL_MS, MAX_WORKSPACE_RECORDS, MAX_WORKSPACE_RECOVERY_REFS,
     MAX_WORKSPACE_ROW_DECODE_BYTES, MutationMeta, MutationOutcome, MutationResult,
     NotificationError, OverflowAction, OverflowSignalBatch, PreviewId, RequestId, ResultClass,
-    RowDecodePermit, SearchCursor, SearchDirection, SearchMatch, SearchResultsDto, SecretChange,
-    SecretRefId, SessionDto, SessionFailureKind, SessionId, SessionTarget, SubmitError,
-    UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRecordCounts,
-    WorkspaceResultOverhead, WorkspaceRevision, WorkspaceSnapshotBuilder,
+    RowDecodePermit, SecretChange, SecretRefId, SessionDto, SessionFailureKind, SessionId,
+    SessionTarget, SubmitError, UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation,
+    WorkspaceRecordCounts, WorkspaceResultOverhead, WorkspaceRevision, WorkspaceSnapshotBuilder,
 };

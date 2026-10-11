@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -258,13 +258,6 @@ struct ClipboardSourceLease {
     users: BTreeSet<(cm_core::SessionEndpointId, cm_core::LocalClipboardRevision)>,
 }
 
-/// One nonblocking "Copy All Scrollback" request awaiting the terminal
-/// engine-owner's existing full-buffer text reply.
-struct PendingTerminalBufferCopy {
-    target: cm_core::SessionEndpointId,
-    reply: Receiver<Vec<String>>,
-}
-
 /// Press-time owner of an in-flight pointer gesture. Slint keeps delivering
 /// captured moves/releases after focus or tab selection changes; retaining the
 /// stable endpoint here prevents the tail of a gesture from leaking into the
@@ -375,7 +368,7 @@ struct Tab {
     /// tab): a "named group" here is a saved custom selection, not a new
     /// persisted entity (see the API contract for the reasoning).
     broadcast_saved_groups: Vec<(String, BTreeSet<usize>)>,
-    /// Whole-buffer search overlay state, targeting the pane that was focused
+    /// Bounded owner-paged search state, targeting the pane that was focused
     /// when Find opened.
     search: search::SearchState,
     /// #3: this tab's own `"user@host:port"` identity (or a local
@@ -512,7 +505,10 @@ struct State {
     clipboard_staged_lease: Option<(cm_core::ClipboardSnapshot, std::path::PathBuf)>,
     clipboard_source_leases: HashMap<std::path::PathBuf, ClipboardSourceLease>,
     clipboard_observed_source: Option<std::path::PathBuf>,
-    pending_terminal_buffer_copies: Vec<PendingTerminalBufferCopy>,
+    /// One exact-pane, bounded scrollback export awaiting its owner reply.
+    pending_terminal_buffer_copy: Option<sessions::PendingTerminalBufferCopy>,
+    #[cfg(any(test, feature = "ui-introspection"))]
+    ui_text_copy_submission_count: usize,
     secure_clipboard_root: Option<Arc<cm_platform::secure_temp::SecureClipboardRoot>>,
     /// the Slint list-model backing `launchpad-recents`. Lives on
     /// `State` (like `io` above) so both the tab-lifecycle code that shows
@@ -718,6 +714,12 @@ pub(crate) fn terminal_paste_request_probe(ctx: &Ctx) -> Box<dyn Fn() -> usize> 
     })
 }
 
+#[cfg(any(test, feature = "ui-introspection"))]
+pub(crate) fn ui_text_copy_submission_count_probe(ctx: &Ctx) -> Box<dyn Fn() -> usize> {
+    let state = ctx.state.clone();
+    Box::new(move || state.borrow().ui_text_copy_submission_count)
+}
+
 /// Shared assembly behind [`run`] (production) and [`build_for_test`] ('s
 /// hermetic element-test harness): model setup + every `wire_*`
 /// registration, through wiring the redraw timer and (if applicable)
@@ -906,7 +908,9 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         clipboard_staged_lease: None,
         clipboard_source_leases: HashMap::new(),
         clipboard_observed_source: None,
-        pending_terminal_buffer_copies: Vec::new(),
+        pending_terminal_buffer_copy: None,
+        #[cfg(any(test, feature = "ui-introspection"))]
+        ui_text_copy_submission_count: 0,
         pointer_gesture: None,
         scroll_rev: 0,
         secure_clipboard_root,

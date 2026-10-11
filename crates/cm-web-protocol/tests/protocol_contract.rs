@@ -27,6 +27,17 @@ fn canonical_primitives_reject_alternate_spellings() {
     assert!(parse_strict::<cm_web_protocol::DecimalU64>(br#""01""#).is_err());
     assert!(parse_strict::<cm_web_protocol::DecimalI64>(br#""-0""#).is_err());
     assert!(parse_strict::<CanonicalUuid>(br#""49D2F963-2BC2-4B47-95F0-7DCE77E973F0""#).is_err());
+
+    let bytes = [
+        0x49, 0xd2, 0xf9, 0x63, 0x2b, 0xc2, 0x4b, 0x47, 0x95, 0xf0, 0x7d, 0xce, 0x77, 0xe9, 0x73,
+        0xf0,
+    ];
+    let uuid = CanonicalUuid::from_bytes(bytes);
+    assert_eq!(uuid.as_bytes(), &bytes);
+    assert_eq!(
+        serde_json::to_string(&uuid).unwrap(),
+        r#""49d2f963-2bc2-4b47-95f0-7dce77e973f0""#
+    );
 }
 
 #[test]
@@ -58,9 +69,267 @@ fn set_viewport_requires_session_scope() {
 }
 
 #[test]
+fn terminal_search_commands_use_exact_revision_bound_streams() {
+    let base = format!(
+        r#"{{"request_id":"{REQUEST}","gateway_epoch":"{EPOCH}","lease_generation":"2","session_id":"b4204de7-4dcb-4dd9-8f36-9117e42a18ac","session_generation":"1","expected_revision":null,"idempotency_id":null,"command":{{}}}}"#
+    );
+    let start = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"needle","direction":"backward","from":{"absolute_line":"18446744073709551615","column":65535,"owner_content_revision":"9"}}"#,
+    );
+    let decoded = parse_command(start.as_bytes()).expect("large absolute line is representable");
+    assert!(matches!(
+        decoded.command,
+        cm_web_protocol::CommandDto::StartTerminalSearch {
+            search_id: CanonicalUuid(id),
+            from: cm_web_protocol::SearchCursorDto {
+                absolute_line: cm_web_protocol::DecimalU64(u64::MAX),
+                column: u16::MAX,
+                owner_content_revision: cm_web_protocol::DecimalU64(9),
+            },
+            ..
+        } if id.to_string() == "00000000-0000-4000-8000-000000000005"
+    ));
+
+    let continue_command = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"continue_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","from":{"absolute_line":"70000","column":3,"owner_content_revision":"9"}}"#,
+    );
+    assert!(matches!(
+        parse_command(continue_command.as_bytes()).unwrap().command,
+        cm_web_protocol::CommandDto::ContinueTerminalSearch { .. }
+    ));
+
+    let cancel = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"cancel_terminal_search","search_id":"00000000-0000-4000-8000-000000000005"}"#,
+    );
+    assert!(matches!(
+        parse_command(cancel.as_bytes()).unwrap().command,
+        cm_web_protocol::CommandDto::CancelTerminalSearch { .. }
+    ));
+
+    let old = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"search_terminal","query":"needle","direction":"forward","from":{"row":0,"column":0,"surface_sequence":"1"}}"#,
+    );
+    assert!(parse_command(old.as_bytes()).is_err());
+
+    let empty_query = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"","direction":"forward","from":{"absolute_line":"0","column":0,"owner_content_revision":"9"}}"#,
+    );
+    assert_eq!(
+        parse_command(empty_query.as_bytes()),
+        Err(ProtocolError::InvalidRequest)
+    );
+
+    let zero_revision = base.replace(
+        "\"command\":{}",
+        r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"needle","direction":"forward","from":{"absolute_line":"0","column":0,"owner_content_revision":"0"}}"#,
+    );
+    assert_eq!(
+        parse_command(zero_revision.as_bytes()),
+        Err(ProtocolError::InvalidRequest)
+    );
+
+    for invalid in [
+        base.replace(
+            "\"command\":{}",
+            r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"","direction":"forward","from":{"absolute_line":"0","column":0,"owner_content_revision":"9"}}"#,
+        ),
+        base.replace(
+            "\"command\":{}",
+            r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"needle","direction":"forward","from":{"absolute_line":"0","column":0,"owner_content_revision":"0"}}"#,
+        ),
+        base.replace(
+            "\"command\":{}",
+            r#""command":{"type":"continue_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","from":{"absolute_line":"0","column":0,"owner_content_revision":"0"}}"#,
+        ),
+        base.replace(
+            "\"command\":{}",
+            r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"needle","direction":"forward","from":{"absolute_line":"0","column":0,"owner_content_revision":"0"}}"#,
+        ),
+        base.replace(
+            "\"command\":{}",
+            r#""command":{"type":"start_terminal_search","search_id":"00000000-0000-4000-8000-000000000005","query":"needle","direction":"forward","from":{"row":0,"column":0,"surface_sequence":"9"}}"#,
+        ),
+    ] {
+        assert!(parse_command(invalid.as_bytes()).is_err());
+    }
+    let oversized_query = start.replace(
+        "\"query\":\"needle\"",
+        &format!(
+            "\"query\":\"{}\"",
+            "x".repeat(cm_web_protocol::MAX_SEARCH_QUERY_BYTES + 1)
+        ),
+    );
+    assert_eq!(
+        parse_command(oversized_query.as_bytes()),
+        Err(ProtocolError::ResourceLimit)
+    );
+}
+
+#[test]
+fn terminal_search_results_echo_id_revision_and_typed_outcomes() {
+    use cm_web_protocol::{ResultDto, SearchCursorDto, SearchMatchDto, SearchOutcomeDto};
+
+    let search_id = CanonicalUuid(uuid::Uuid::parse_str(REQUEST).unwrap());
+    let revision = cm_web_protocol::DecimalU64(9);
+    let page = ResultDto::TerminalSearch {
+        search_id: search_id.clone(),
+        owner_content_revision: revision,
+        outcome: SearchOutcomeDto::Page {
+            matches: vec![SearchMatchDto {
+                absolute_line: cm_web_protocol::DecimalU64(70_000),
+                start_col: u16::MAX - 1,
+                end_col: u16::MAX,
+            }],
+            next_cursor: cm_web_protocol::RequiredNullable(Some(SearchCursorDto {
+                absolute_line: cm_web_protocol::DecimalU64(70_001),
+                column: 0,
+                owner_content_revision: revision,
+            })),
+            truncated: false,
+        },
+    };
+    cm_web_protocol::validate_result(&page).expect("bounded page validates");
+    let encoded = cm_web_protocol::serialize_control(&page).unwrap();
+    assert_eq!(
+        encoded,
+        format!(
+            r#"{{"type":"terminal_search","search_id":"{REQUEST}","owner_content_revision":"9","outcome":{{"type":"page","matches":[{{"absolute_line":"70000","start_col":65534,"end_col":65535}}],"next_cursor":{{"absolute_line":"70001","column":0,"owner_content_revision":"9"}},"truncated":false}}}}"#
+        )
+        .as_bytes()
+    );
+    assert_eq!(serde_json::from_slice::<ResultDto>(&encoded).unwrap(), page);
+    assert!(serde_json::from_str::<ResultDto>(
+        r#"{"type":"terminal_search","search_id":"00000000-0000-4000-8000-000000000001","owner_content_revision":"9","outcome":{"type":"page","matches":[],"truncated":false}}"#
+    )
+    .is_err(), "page cursor is required even when it is explicitly null");
+
+    for outcome in [
+        SearchOutcomeDto::StaleSurface {
+            current_owner_content_revision: cm_web_protocol::DecimalU64(10),
+        },
+        SearchOutcomeDto::SearchExpired {},
+        SearchOutcomeDto::InvalidStream {},
+        SearchOutcomeDto::ResourceLimit {},
+    ] {
+        let result = ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome,
+        };
+        cm_web_protocol::validate_result(&result).expect("typed non-page outcome validates");
+        let encoded = cm_web_protocol::serialize_control(&result).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ResultDto>(&encoded).unwrap(),
+            result
+        );
+    }
+
+    for invalid in [
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: cm_web_protocol::DecimalU64(0),
+            outcome: SearchOutcomeDto::SearchExpired {},
+        },
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome: SearchOutcomeDto::StaleSurface {
+                current_owner_content_revision: revision,
+            },
+        },
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome: SearchOutcomeDto::StaleSurface {
+                current_owner_content_revision: cm_web_protocol::DecimalU64(8),
+            },
+        },
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome: SearchOutcomeDto::Page {
+                matches: Vec::new(),
+                next_cursor: cm_web_protocol::RequiredNullable(Some(SearchCursorDto {
+                    absolute_line: cm_web_protocol::DecimalU64(0),
+                    column: 0,
+                    owner_content_revision: cm_web_protocol::DecimalU64(10),
+                })),
+                truncated: false,
+            },
+        },
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome: SearchOutcomeDto::Page {
+                matches: Vec::new(),
+                next_cursor: cm_web_protocol::RequiredNullable(Some(SearchCursorDto {
+                    absolute_line: cm_web_protocol::DecimalU64(0),
+                    column: 0,
+                    owner_content_revision: revision,
+                })),
+                truncated: true,
+            },
+        },
+        ResultDto::TerminalSearch {
+            search_id: search_id.clone(),
+            owner_content_revision: revision,
+            outcome: SearchOutcomeDto::Page {
+                matches: vec![SearchMatchDto {
+                    absolute_line: cm_web_protocol::DecimalU64(1),
+                    start_col: 2,
+                    end_col: 1,
+                }],
+                next_cursor: cm_web_protocol::RequiredNullable(None),
+                truncated: false,
+            },
+        },
+    ] {
+        assert_eq!(
+            cm_web_protocol::validate_result(&invalid),
+            Err(cm_web_protocol::ProtocolError::InvalidRequest)
+        );
+    }
+
+    let overfull = ResultDto::TerminalSearch {
+        search_id: search_id.clone(),
+        owner_content_revision: revision,
+        outcome: SearchOutcomeDto::Page {
+            matches: vec![
+                SearchMatchDto {
+                    absolute_line: cm_web_protocol::DecimalU64(1),
+                    start_col: 0,
+                    end_col: 0,
+                };
+                cm_web_protocol::MAX_SEARCH_MATCHES + 1
+            ],
+            next_cursor: cm_web_protocol::RequiredNullable(None),
+            truncated: false,
+        },
+    };
+    assert_eq!(
+        cm_web_protocol::validate_result(&overfull),
+        Err(cm_web_protocol::ProtocolError::ResourceLimit)
+    );
+
+    let cancelled = ResultDto::TerminalSearchCancelled {
+        search_id: search_id.clone(),
+    };
+    let cancelled_wire = cm_web_protocol::serialize_control(&cancelled).unwrap();
+    assert_eq!(
+        cancelled_wire,
+        format!(r#"{{"type":"terminal_search_cancelled","search_id":"{REQUEST}"}}"#).as_bytes()
+    );
+}
+
+#[test]
 fn authentication_secrets_have_redacted_debug_and_strict_token_shape() {
     let login: cm_web_protocol::LoginRequestDto = serde_json::from_str(
-        r#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1,"password":"correct-horse-test"}"#,
+        r#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":2,"password":"correct-horse-test"}"#,
     )
     .unwrap();
     let debug = format!("{login:?}");
@@ -84,7 +353,7 @@ fn authentication_secrets_have_redacted_debug_and_strict_token_shape() {
 fn login_handshake_binds_exact_build_and_schema() {
     let build: cm_web_protocol::BuildId =
         serde_json::from_str(&format!("\"{}\"", "a".repeat(64))).unwrap();
-    let valid = br#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1,"password":"correct-horse-test"}"#;
+    let valid = br#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":2,"password":"correct-horse-test"}"#;
     cm_web_protocol::parse_login(valid, &build).unwrap();
 
     let different_build: cm_web_protocol::BuildId =
@@ -93,7 +362,7 @@ fn login_handshake_binds_exact_build_and_schema() {
         cm_web_protocol::parse_login(valid, &different_build).unwrap_err(),
         ProtocolError::BuildMismatch
     );
-    let wrong_schema = br#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":2,"password":"correct-horse-test"}"#;
+    let wrong_schema = br#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1,"password":"correct-horse-test"}"#;
     assert_eq!(
         cm_web_protocol::parse_login(wrong_schema, &build).unwrap_err(),
         ProtocolError::UnsupportedSchema

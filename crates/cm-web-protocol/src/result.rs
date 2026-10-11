@@ -51,8 +51,13 @@ pub enum ResultDto {
         outcome: RdpFrameResyncOutcomeDto,
     },
     ViewportSet {},
-    Search {
-        value: crate::command::SearchResultsDto,
+    TerminalSearch {
+        search_id: CanonicalUuid,
+        owner_content_revision: DecimalU64,
+        outcome: crate::command::SearchOutcomeDto,
+    },
+    TerminalSearchCancelled {
+        search_id: CanonicalUuid,
     },
     ClipboardAccepted {
         sequence: DecimalU64,

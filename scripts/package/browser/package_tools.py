@@ -25,6 +25,8 @@ MAX_SCANNER_OUTPUT_BYTES = 512 * 1024 + 16 * 1024
 MAX_PRIVATE_INDEX_BYTES = 128 * 1024
 MAX_PUBLIC_MANIFEST_BYTES = 64 * 1024
 MAX_PUBLIC_DIGESTS = 513
+PRIVATE_INDEX_FORMAT = 1
+PRIVATE_INDEX_SCHEMA = 1
 BUILD_ID_RE = re.compile(r"[0-9a-f]{64}\Z")
 ROUTE_CHARS_RE = re.compile(r"[A-Za-z0-9/._~-]+\Z")
 PLACEHOLDER = b"__CONMAN_BROWSER_BUILD_ID__"
@@ -355,7 +357,7 @@ def build_manifest(build_id: str, assets: list[dict[str, str]], gateway_digest: 
     hashes = sorted([gateway_digest, *(item["sha256"] for item in assets)])
     if len(hashes) > MAX_PUBLIC_DIGESTS:
         fail("public asset digest vector exceeds 513 entries")
-    value = {"build_id": build_id, "schema": 1, "asset_hashes": hashes}
+    value = {"build_id": build_id, "schema": stamp.WIRE_SCHEMA, "asset_hashes": hashes}
     body = canonical_json(value)
     if len(body) > MAX_PUBLIC_MANIFEST_BYTES:
         fail("public manifest exceeds 64 KiB")
@@ -364,9 +366,9 @@ def build_manifest(build_id: str, assets: list[dict[str, str]], gateway_digest: 
 
 def create_index(build_id: str, gateway_digest: str, assets: list[dict[str, str]]) -> dict[str, Any]:
     return {
-        "format": 1,
+        "format": PRIVATE_INDEX_FORMAT,
         "build_id": build_id,
-        "schema": 1,
+        "schema": PRIVATE_INDEX_SCHEMA,
         "gateway": {"file": GATEWAY_REL, "sha256": gateway_digest},
         "assets": assets,
     }
@@ -480,8 +482,13 @@ def assemble(args: argparse.Namespace) -> None:
 def validate_index(value: Any) -> tuple[str, dict[str, str], str, str]:
     if not isinstance(value, dict) or set(value) != PRIVATE_INDEX_FIELDS:
         fail("private package index has an unsupported field set")
-    if type(value["format"]) is not int or value["format"] != 1 or type(value["schema"]) is not int or value["schema"] != 1:
-        fail("private package index format and schema must be integer 1")
+    if (
+        type(value["format"]) is not int
+        or value["format"] != PRIVATE_INDEX_FORMAT
+        or type(value["schema"]) is not int
+        or value["schema"] != PRIVATE_INDEX_SCHEMA
+    ):
+        fail("private package index format and schema must match the supported private index versions")
     build_id = value["build_id"]
     if not isinstance(build_id, str) or not BUILD_ID_RE.fullmatch(build_id):
         fail("private package index has an invalid build ID")
@@ -534,8 +541,8 @@ def read_public(root: Path) -> tuple[dict[str, Any], bytes]:
         fail("public manifest contains fields outside AssetManifestDto")
     if not isinstance(value["build_id"], str) or not BUILD_ID_RE.fullmatch(value["build_id"]):
         fail("public manifest build ID is invalid")
-    if type(value["schema"]) is not int or value["schema"] != 1:
-        fail("public manifest schema must be integer 1")
+    if type(value["schema"]) is not int or value["schema"] != stamp.WIRE_SCHEMA:
+        fail(f"public manifest schema must be integer {stamp.WIRE_SCHEMA}")
     hashes = value["asset_hashes"]
     if not isinstance(hashes, list) or not 1 <= len(hashes) <= MAX_PUBLIC_DIGESTS:
         fail("public manifest digest vector must contain 1–513 entries")
@@ -637,7 +644,7 @@ def main() -> int:
     verify_parser = subs.add_parser("verify", help="verify private index, all package bytes, and public manifest")
     verify_parser.add_argument("--package-root", required=True)
     verify_parser.set_defaults(func=command_verify)
-    public_parser = subs.add_parser("public-manifest", help="write only the frozen public WIRE1 projection")
+    public_parser = subs.add_parser("public-manifest", help="write only the frozen public WIRE2 projection")
     public_parser.add_argument("--package-root", required=True)
     public_parser.add_argument("--output", required=True)
     public_parser.set_defaults(func=command_public_manifest)

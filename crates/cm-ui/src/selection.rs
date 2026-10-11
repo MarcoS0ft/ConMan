@@ -532,6 +532,9 @@ mod tests {
             }
         }
         GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize {
                 rows: rows.len() as u16,
                 cols,

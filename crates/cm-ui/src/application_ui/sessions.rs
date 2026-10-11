@@ -15,7 +15,8 @@ use web_time::{Duration as LocalDuration, Instant as LocalInstant};
 
 use cm_core::{
     ConnectionId, ConnectionKind, FrameUpdate, RdpInputEvent, Secret, StagingCredit,
-    StreamStagingBudget, StreamStagingBudgetError,
+    StreamStagingBudget, StreamStagingBudgetError, TerminalSearchCursor, TerminalSearchDirection,
+    TerminalSearchId, TerminalSearchMatch, TerminalSearchOutcome, TerminalSearchReply,
     application::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
         ChallengeResponse, RequestId, SessionId, SessionTarget,
@@ -35,6 +36,9 @@ const MAX_TERMINAL_COLS: u16 = 512;
 const MAX_TERMINAL_ROWS: u16 = 256;
 const MAX_RDP_FRAME_WIDTH: u16 = 1920;
 const MAX_RDP_FRAME_HEIGHT: u16 = 1080;
+const MAX_SEARCH_QUERY_BYTES: usize = 4 * 1024;
+const MAX_SEARCH_MATCHES: usize = 5_000;
+const SEARCH_DEADLINE: LocalDuration = LocalDuration::from_secs(2);
 
 #[repr(C)]
 struct SharedVectorHeaderLayout {
@@ -66,6 +70,7 @@ struct SessionView {
     target_pixels: (u32, u32),
     requested_viewport: u32,
     surface_valid: bool,
+    surface_serial: u64,
 }
 
 #[derive(Debug)]
@@ -208,12 +213,76 @@ enum ChallengeUiKind {
 
 #[derive(Debug)]
 enum SessionAction {
-    Open { title: String, kind: ConnectionKind },
+    Open {
+        title: String,
+        kind: ConnectionKind,
+    },
     Close(SessionKey),
     Input(SessionKey),
     Resize(SessionKey, TerminalSize),
     Viewport(SessionKey, u32),
     Respond(SessionKey, ChallengeId),
+    TerminalSearch {
+        key: SessionKey,
+        search_id: TerminalSearchId,
+        kind: TerminalSearchRequestKind,
+    },
+    TerminalSearchViewport {
+        key: SessionKey,
+        navigation: SearchViewportNavigation,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalSearchRequestKind {
+    Start,
+    Continue,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSearchTarget {
+    key: SessionKey,
+    tab_id: i32,
+    pane: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchNavigation {
+    request: RequestId,
+    search_id: TerminalSearchId,
+    match_index: usize,
+    revision: cm_core::TerminalContentRevision,
+    offset: u32,
+    baseline_surface_serial: u64,
+    viewport_accepted: bool,
+    snapshot_accepted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchViewportNavigation {
+    search_id: TerminalSearchId,
+    match_index: usize,
+    revision: cm_core::TerminalContentRevision,
+    offset: u32,
+    baseline_surface_serial: u64,
+}
+
+#[derive(Clone, Default)]
+struct TerminalSearchUiState {
+    open: bool,
+    target: Option<TerminalSearchTarget>,
+    query: String,
+    search_id: Option<TerminalSearchId>,
+    revision: Option<cm_core::TerminalContentRevision>,
+    matches: Vec<TerminalSearchMatch>,
+    current: Option<usize>,
+    next_cursor: Option<TerminalSearchCursor>,
+    started: Option<LocalInstant>,
+    pending_request: Option<RequestId>,
+    navigation: Option<SearchNavigation>,
+    status: String,
+    retry_enabled: bool,
 }
 
 #[derive(Default)]
@@ -233,6 +302,7 @@ pub(crate) struct SessionUiState {
     /// Exact accepted RDP key-down transitions, retained per session so
     /// changing active tabs can balance all keys without cross-target input.
     pressed_rdp_keys: HashMap<SessionKey, HashSet<(u8, bool)>>,
+    terminal_search: TerminalSearchUiState,
 }
 
 pub(super) fn connected_rdp_clipboard_key(
@@ -378,6 +448,15 @@ fn release_session_inputs(ui: &AppWindow, shared: &SharedUiState, key: SessionKe
 }
 
 fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    if shared
+        .borrow()
+        .sessions
+        .terminal_search
+        .target
+        .is_some_and(|target| target.key == key)
+    {
+        close_terminal_search(ui, shared);
+    }
     let index = tab_index(shared, key);
     if let Some(index) = index {
         let mut rows: Vec<_> = ui.get_tabs().iter().collect();
@@ -530,6 +609,15 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
             state.sessions.current.as_ref().map(|view| view.kind),
         )
     };
+    if shared
+        .borrow()
+        .sessions
+        .terminal_search
+        .target
+        .is_some_and(|target| target.key != key)
+    {
+        close_terminal_search(ui, shared);
+    }
     invalidate_rdp_geometry(shared);
     // Balance remote keys and a captured pointer before changing which session
     // owns the input surface.
@@ -699,6 +787,15 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             }
             let key = shared.borrow().sessions.key_at(index);
             if let Some(key) = key {
+                if shared
+                    .borrow()
+                    .sessions
+                    .terminal_search
+                    .target
+                    .is_some_and(|target| target.key == key)
+                {
+                    close_terminal_search(&ui, &shared);
+                }
                 if shared.borrow().sessions.pending.values().any(
                     |action| matches!(action, SessionAction::Close(existing) if *existing == key),
                 ) {
@@ -741,6 +838,17 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_terminal_search_open() {
+                handle_terminal_search_key(&ui, &shared, text.as_str(), special, mods);
+                return;
+            }
+            if mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+                == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+                && matches!(text.as_str(), "f" | "F")
+            {
+                open_terminal_search(&ui, &shared);
+                return;
+            }
             let key = shared
                 .borrow()
                 .sessions
@@ -898,6 +1006,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
 
     wire_rdp_inputs(ui, shared);
     wire_session_actions(ui, shared);
+    wire_terminal_search(ui, shared);
 
     wire_challenge_callbacks(ui, shared);
 }
@@ -951,7 +1060,1001 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
             );
         }
     });
+    ui.on_session_find({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                open_terminal_search(&ui, &shared);
+            }
+        }
+    });
     refresh_session_actions(ui, shared);
+}
+
+fn wire_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_search_edited({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            edit_terminal_search(&ui, &shared, query.as_str());
+        }
+    });
+    ui.on_search_next({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                navigate_terminal_search(&ui, &shared, true);
+            }
+        }
+    });
+    ui.on_search_prev({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                navigate_terminal_search(&ui, &shared, false);
+            }
+        }
+    });
+    ui.on_search_close({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                close_terminal_search(&ui, &shared);
+            }
+        }
+    });
+    ui.on_search_retry({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                retry_terminal_search(&ui, &shared);
+            }
+        }
+    });
+}
+
+fn fresh_terminal_search_id() -> TerminalSearchId {
+    TerminalSearchId(*uuid::Uuid::new_v4().as_bytes())
+}
+
+fn terminal_search_available(shared: &SharedUiState) -> bool {
+    shared.borrow().bootstrap.as_ref().is_some_and(|bootstrap| {
+        bootstrap
+            .capabilities
+            .contains(&cm_core::application::Capability::Search)
+    })
+}
+
+fn terminal_search_target_is_live(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    target: TerminalSearchTarget,
+) -> bool {
+    if target.pane != 0 {
+        return false;
+    }
+    let Some(index) = tab_index(shared, target.key) else {
+        return false;
+    };
+    ui.get_tabs()
+        .row_data(index)
+        .is_some_and(|row| row.id == target.tab_id)
+        && shared.borrow().sessions.view(target.key).is_some()
+}
+
+fn refresh_terminal_search_ui(ui: &AppWindow, shared: &SharedUiState) {
+    let state = shared.borrow();
+    let search = &state.sessions.terminal_search;
+    ui.set_terminal_search_match_count(search.matches.len().min(i32::MAX as usize) as i32);
+    ui.set_terminal_search_current_index(
+        search
+            .current
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(-1),
+    );
+    ui.set_terminal_search_status(search.status.clone().into());
+    ui.set_terminal_search_retry_enabled(search.retry_enabled);
+}
+
+fn open_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
+    if !terminal_search_available(shared) {
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.terminal_search.open = true;
+            state.sessions.terminal_search.target = None;
+            state.sessions.terminal_search.status = "Terminal search is unavailable".into();
+            state.sessions.terminal_search.retry_enabled = false;
+        }
+        ui.set_terminal_search_open(true);
+        refresh_terminal_search_ui(ui, shared);
+        return;
+    }
+    let target = {
+        let state = shared.borrow();
+        let Some(view) = state.sessions.current.as_ref().filter(|view| {
+            view.kind != ConnectionKind::Rdp
+                && view.status == "connected"
+                && view.surface_valid
+                && view.latest.is_some()
+        }) else {
+            drop(state);
+            ui.set_terminal_search_open(true);
+            let mut state = shared.borrow_mut();
+            state.sessions.terminal_search.open = true;
+            state.sessions.terminal_search.target = None;
+            state.sessions.terminal_search.status = "Select a connected terminal to search".into();
+            state.sessions.terminal_search.retry_enabled = false;
+            drop(state);
+            refresh_terminal_search_ui(ui, shared);
+            return;
+        };
+        let Some(index) = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|key| *key == view.key)
+        else {
+            return;
+        };
+        let Some(tab) = ui.get_tabs().row_data(index) else {
+            return;
+        };
+        TerminalSearchTarget {
+            key: view.key,
+            tab_id: tab.id,
+            // ApplicationUi currently presents exactly one pane per session tab.
+            pane: 0,
+        }
+    };
+    if shared.borrow().sessions.terminal_search.open {
+        close_terminal_search(ui, shared);
+    }
+    let saved_query = shared.borrow().sessions.terminal_search.query.clone();
+    {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        *search = TerminalSearchUiState {
+            open: true,
+            target: Some(target),
+            query: saved_query.clone(),
+            ..TerminalSearchUiState::default()
+        };
+    }
+    ui.set_terminal_search_query(saved_query.clone().into());
+    ui.set_terminal_search_open(true);
+    if !saved_query.is_empty() {
+        start_terminal_search(ui, shared, saved_query);
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn edit_terminal_search(ui: &AppWindow, shared: &SharedUiState, query: &str) {
+    if query.len() > MAX_SEARCH_QUERY_BYTES {
+        let mut state = shared.borrow_mut();
+        state.sessions.terminal_search.status = "Search query limit is 4 KiB".into();
+        state.sessions.terminal_search.retry_enabled = false;
+        let previous = state.sessions.terminal_search.query.clone();
+        drop(state);
+        ui.set_terminal_search_query(previous.into());
+        refresh_terminal_search_ui(ui, shared);
+        return;
+    }
+    let query = query.to_owned();
+    let target = shared.borrow().sessions.terminal_search.target;
+    if let Some(target) = target {
+        cancel_terminal_search_request(shared, target.key);
+    }
+    {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        search.query = query.clone();
+        search.search_id = None;
+        search.revision = None;
+        search.matches.clear();
+        search.current = None;
+        search.next_cursor = None;
+        search.started = None;
+        search.pending_request = None;
+        search.navigation = None;
+        search.retry_enabled = false;
+        search.status.clear();
+    }
+    if !query.is_empty() {
+        start_terminal_search(ui, shared, query);
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn retry_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
+    let query = {
+        let state = shared.borrow();
+        if !state.sessions.terminal_search.retry_enabled {
+            return;
+        }
+        state.sessions.terminal_search.query.clone()
+    };
+    if !query.is_empty() {
+        start_terminal_search(ui, shared, query);
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn start_terminal_search(ui: &AppWindow, shared: &SharedUiState, query: String) {
+    let target = shared.borrow().sessions.terminal_search.target;
+    let Some(target) = target else {
+        return;
+    };
+    if !terminal_search_target_is_live(ui, shared, target) {
+        set_terminal_search_failure(shared, "Search target ended — retry search", true);
+        return;
+    }
+    let snapshot = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .view(target.key)
+            .filter(|view| view.surface_valid && view.status == "connected")
+            .and_then(|view| view.latest.clone())
+    };
+    let Some(snapshot) = snapshot else {
+        set_terminal_search_failure(
+            shared,
+            "Terminal surface is unavailable — retry search",
+            true,
+        );
+        return;
+    };
+    if query.is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES {
+        set_terminal_search_failure(shared, "Search query limit is 4 KiB", true);
+        return;
+    }
+    cancel_terminal_search_request(shared, target.key);
+    let search_id = fresh_terminal_search_id();
+    let revision = snapshot.owner_content_revision;
+    {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        search.search_id = Some(search_id);
+        search.revision = Some(revision);
+        search.matches.clear();
+        search.current = None;
+        search.next_cursor = None;
+        search.started = Some(LocalInstant::now());
+        search.pending_request = None;
+        search.navigation = None;
+        search.retry_enabled = false;
+        search.status = "Searching terminal history…".into();
+    }
+    let command = AppCommand::StartTerminalSearch {
+        session_id: target.key.id,
+        session_generation: target.key.generation,
+        search_id,
+        query,
+        direction: TerminalSearchDirection::Forward,
+        from: TerminalSearchCursor {
+            // Continue forward from the viewport the user opened Find on.
+            // This keeps Start tied to the exact revision-bearing snapshot
+            // captured above instead of silently jumping to retained line 0.
+            absolute_line: u64::from(
+                snapshot
+                    .scrollback_len
+                    .saturating_sub(snapshot.scroll_offset),
+            ),
+            column: 0,
+            owner_content_revision: revision,
+        },
+    };
+    if let Some(request) = submit_session(
+        ui,
+        shared,
+        command,
+        SessionAction::TerminalSearch {
+            key: target.key,
+            search_id,
+            kind: TerminalSearchRequestKind::Start,
+        },
+    ) {
+        shared.borrow_mut().sessions.terminal_search.pending_request = Some(request);
+    } else {
+        set_terminal_search_failure(shared, "Search could not start — retry search", true);
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn cancel_terminal_search_request(shared: &SharedUiState, key: SessionKey) {
+    let search_id = {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        if search.target.is_some_and(|target| target.key != key) {
+            return;
+        }
+        let search_id = search.search_id.take();
+        search.pending_request = None;
+        search.next_cursor = None;
+        search.navigation = None;
+        search_id
+    };
+    if let Some(search_id) = search_id {
+        let requests: Vec<_> = shared
+            .borrow()
+            .sessions
+            .pending
+            .iter()
+            .filter_map(|(id, action)| match action {
+                SessionAction::TerminalSearch {
+                    key: pending_key,
+                    search_id: pending_id,
+                    ..
+                } if *pending_key == key && *pending_id == search_id => Some(*id),
+                SessionAction::TerminalSearchViewport {
+                    key: pending_key,
+                    navigation,
+                } if *pending_key == key && navigation.search_id == search_id => Some(*id),
+                _ => None,
+            })
+            .collect();
+        {
+            let mut state = shared.borrow_mut();
+            for id in requests {
+                state.sessions.pending.remove(&id);
+            }
+        }
+        let app = shared.borrow().application.clone();
+        if let Ok(request) = app.submit(AppCommand::CancelTerminalSearch {
+            session_id: key.id,
+            session_generation: key.generation,
+            search_id,
+        }) {
+            shared.borrow_mut().sessions.pending.insert(
+                request,
+                SessionAction::TerminalSearch {
+                    key,
+                    search_id,
+                    kind: TerminalSearchRequestKind::Cancel,
+                },
+            );
+        }
+    }
+}
+
+fn set_terminal_search_failure(shared: &SharedUiState, status: &str, retry_enabled: bool) {
+    let mut state = shared.borrow_mut();
+    let search = &mut state.sessions.terminal_search;
+    search.pending_request = None;
+    search.next_cursor = None;
+    search.navigation = None;
+    search.status = status.into();
+    search.retry_enabled = retry_enabled;
+}
+
+fn close_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
+    ui.set_terminal_search_open(false);
+    let target = {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        search.open = false;
+        let target = search.target;
+        search.target = None;
+        search.matches.clear();
+        search.current = None;
+        search.next_cursor = None;
+        search.navigation = None;
+        target
+    };
+    if let Some(target) = target {
+        cancel_terminal_search_request(shared, target.key);
+        repaint_search_target(ui, shared, target.key);
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn navigate_terminal_search(ui: &AppWindow, shared: &SharedUiState, forward: bool) {
+    let (target, search_id, current, match_count, navigation_pending) = {
+        let state = shared.borrow();
+        let search = &state.sessions.terminal_search;
+        (
+            search.target,
+            search.search_id,
+            search.current,
+            search.matches.len(),
+            search.navigation.is_some(),
+        )
+    };
+    let (Some(target), Some(search_id)) = (target, search_id) else {
+        return;
+    };
+    if !terminal_search_target_is_live(ui, shared, target) {
+        set_terminal_search_failure(shared, "Search target ended — retry search", true);
+        refresh_terminal_search_ui(ui, shared);
+        return;
+    }
+    if navigation_pending || match_count == 0 {
+        return;
+    }
+    let index = match current {
+        Some(index) if forward => (index + 1) % match_count,
+        Some(index) => index.checked_sub(1).unwrap_or(match_count - 1),
+        None => 0,
+    };
+    submit_search_viewport(ui, shared, target, search_id, index);
+}
+
+fn submit_search_viewport(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    target: TerminalSearchTarget,
+    search_id: TerminalSearchId,
+    match_index: usize,
+) {
+    let (revision, offset, baseline_surface_serial) = {
+        let mut state = shared.borrow_mut();
+        let search = &state.sessions.terminal_search;
+        if !search.open
+            || search.target != Some(target)
+            || search.search_id != Some(search_id)
+            || match_index >= search.matches.len()
+        {
+            return;
+        }
+        let Some(revision) = search.revision else {
+            return;
+        };
+        let match_line = search.matches[match_index].absolute_line;
+        let Some(view) = state.sessions.view_mut(target.key) else {
+            return;
+        };
+        let Some(snapshot) = view
+            .latest
+            .as_ref()
+            .filter(|surface| view.surface_valid && surface.owner_content_revision == revision)
+        else {
+            return;
+        };
+        let offset = snapshot
+            .scrollback_len
+            .saturating_sub(u32::try_from(match_line).unwrap_or(u32::MAX));
+        view.requested_viewport = offset;
+        (revision, offset, view.surface_serial)
+    };
+    let command = AppCommand::SetViewport {
+        session_id: target.key.id,
+        session_generation: target.key.generation,
+        offset,
+    };
+    let navigation = SearchViewportNavigation {
+        search_id,
+        match_index,
+        revision,
+        offset,
+        baseline_surface_serial,
+    };
+    let Some(request) = submit_session(
+        ui,
+        shared,
+        command,
+        SessionAction::TerminalSearchViewport {
+            key: target.key,
+            navigation,
+        },
+    ) else {
+        if let Some(view) = shared.borrow_mut().sessions.view_mut(target.key) {
+            view.requested_viewport = view
+                .latest
+                .as_ref()
+                .map_or(view.requested_viewport, |surface| surface.scroll_offset);
+        }
+        set_terminal_search_failure(shared, "Unable to position terminal — retry search", true);
+        refresh_terminal_search_ui(ui, shared);
+        return;
+    };
+    {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        if search.search_id == Some(search_id) && search.target == Some(target) {
+            search.navigation = Some(SearchNavigation {
+                request,
+                search_id,
+                match_index,
+                revision,
+                offset,
+                baseline_surface_serial,
+                viewport_accepted: false,
+                snapshot_accepted: false,
+            });
+            search.status = "Positioning terminal…".into();
+        }
+    }
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn maybe_finish_search_navigation(ui: &AppWindow, shared: &SharedUiState) {
+    let target = {
+        let mut state = shared.borrow_mut();
+        let Some(navigation) = state.sessions.terminal_search.navigation else {
+            return;
+        };
+        if !navigation.viewport_accepted || !navigation.snapshot_accepted {
+            return;
+        }
+        let Some(target) = state.sessions.terminal_search.target else {
+            return;
+        };
+        if state.sessions.terminal_search.search_id != Some(navigation.search_id)
+            || state
+                .sessions
+                .terminal_search
+                .matches
+                .get(navigation.match_index)
+                .is_none()
+        {
+            state.sessions.terminal_search.navigation = None;
+            return;
+        }
+        state.sessions.terminal_search.current = Some(navigation.match_index);
+        state.sessions.terminal_search.navigation = None;
+        state.sessions.terminal_search.status =
+            if state.sessions.terminal_search.next_cursor.is_some() {
+                "Searching terminal history…".into()
+            } else if state.sessions.terminal_search.status == "Positioning terminal…" {
+                "Search complete".into()
+            } else {
+                state.sessions.terminal_search.status.clone()
+            };
+        target
+    };
+    repaint_search_target(ui, shared, target.key);
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn repaint_search_target(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    let frame = {
+        let mut state = shared.borrow_mut();
+        let budget = state.stream_staging_budget.clone();
+        let search = state.sessions.terminal_search.clone();
+        let Some(view) = state.sessions.view_mut(key) else {
+            return;
+        };
+        let Some(snapshot) = view.latest.clone().filter(|_| view.surface_valid) else {
+            return;
+        };
+        let (matches, current) = search_render_data(&search, key, &snapshot);
+        match render_grid_frame(
+            &mut view.renderer,
+            &snapshot,
+            (view.target_pixels.0 > 0 && view.target_pixels.1 > 0).then_some(view.target_pixels),
+            &budget,
+            &matches,
+            current,
+        ) {
+            Ok(frame) => frame,
+            Err(_) => return,
+        }
+    };
+    publish_frame(ui, shared, key, frame);
+}
+
+fn handle_terminal_search_surface(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    surface: &GridSnapshot,
+) {
+    let serial = shared
+        .borrow()
+        .sessions
+        .view(key)
+        .map_or(0, |view| view.surface_serial);
+    let (revision_changed, navigation_changed) = {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        let mut revision_changed = false;
+        let mut navigation_changed = false;
+        if search.target.is_some_and(|target| target.key == key)
+            && let Some(revision) = search.revision
+        {
+            if revision != surface.owner_content_revision {
+                search.matches.clear();
+                search.current = None;
+                search.next_cursor = None;
+                search.navigation = None;
+                search.status = "Terminal changed — retry search".into();
+                search.retry_enabled = true;
+                revision_changed = true;
+            } else if let Some(navigation) = search.navigation.as_mut()
+                && Some(navigation.search_id) == search.search_id
+                && navigation.revision == surface.owner_content_revision
+                && surface.scroll_offset == navigation.offset
+                && serial > navigation.baseline_surface_serial
+            {
+                navigation.snapshot_accepted = true;
+                navigation_changed = true;
+            }
+        }
+        (revision_changed, navigation_changed)
+    };
+    if revision_changed {
+        cancel_terminal_search_request(shared, key);
+        refresh_terminal_search_ui(ui, shared);
+    } else if navigation_changed {
+        maybe_finish_search_navigation(ui, shared);
+        refresh_terminal_search_ui(ui, shared);
+    }
+}
+
+fn handle_terminal_search_key(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    text: &str,
+    special: i32,
+    mods: i32,
+) {
+    let ctrl_shift = mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+        == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT);
+    if ctrl_shift && matches!(text, "f" | "F") {
+        close_terminal_search(ui, shared);
+        return;
+    }
+    match special {
+        4 => close_terminal_search(ui, shared),
+        1 if mods & crate::input::MOD_SHIFT != 0 => navigate_terminal_search(ui, shared, false),
+        1 => navigate_terminal_search(ui, shared, true),
+        3 if mods & (crate::input::MOD_CTRL | crate::input::MOD_ALT) == 0 => {
+            let mut query = ui.get_terminal_search_query().to_string();
+            query.pop();
+            edit_terminal_search(ui, shared, &query);
+        }
+        0 if mods & (crate::input::MOD_CTRL | crate::input::MOD_ALT) == 0
+            && !text.is_empty()
+            && ui
+                .get_terminal_search_query()
+                .len()
+                .saturating_add(text.len())
+                <= MAX_SEARCH_QUERY_BYTES =>
+        {
+            let query = format!("{}{}", ui.get_terminal_search_query(), text);
+            edit_terminal_search(ui, shared, &query);
+        }
+        _ => {}
+    }
+}
+
+fn submit_search_continue(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    target: TerminalSearchTarget,
+    search_id: TerminalSearchId,
+    cursor: TerminalSearchCursor,
+) {
+    let Some(request) = submit_session(
+        ui,
+        shared,
+        AppCommand::ContinueTerminalSearch {
+            session_id: target.key.id,
+            session_generation: target.key.generation,
+            search_id,
+            from: cursor,
+        },
+        SessionAction::TerminalSearch {
+            key: target.key,
+            search_id,
+            kind: TerminalSearchRequestKind::Continue,
+        },
+    ) else {
+        set_terminal_search_failure(shared, "Search could not continue — retry search", true);
+        return;
+    };
+    shared.borrow_mut().sessions.terminal_search.pending_request = Some(request);
+}
+
+fn handle_terminal_search_completion(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    request: RequestId,
+    key: SessionKey,
+    search_id: TerminalSearchId,
+    kind: TerminalSearchRequestKind,
+    result: &Result<AppResult, AppError>,
+) {
+    if kind == TerminalSearchRequestKind::Cancel {
+        return;
+    }
+    let current = {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        if search.target.is_none_or(|target| target.key != key)
+            || search.search_id != Some(search_id)
+            || search.pending_request != Some(request)
+        {
+            false
+        } else {
+            search.pending_request = None;
+            true
+        }
+    };
+    if !current {
+        return;
+    }
+    let reply = match result {
+        Ok(AppResult::TerminalSearch(reply)) => reply.clone(),
+        _ => {
+            set_terminal_search_failure(shared, "Search failed — retry search", true);
+            refresh_terminal_search_ui(ui, shared);
+            return;
+        }
+    };
+    let (target, expected_revision, started) = {
+        let state = shared.borrow();
+        let search = &state.sessions.terminal_search;
+        (search.target, search.revision, search.started)
+    };
+    let (Some(target), Some(expected_revision)) = (target, expected_revision) else {
+        return;
+    };
+    if target.key != key {
+        return;
+    }
+    match reply {
+        TerminalSearchReply::Result {
+            search_id: reply_id,
+            owner_content_revision,
+            outcome:
+                TerminalSearchOutcome::Page {
+                    matches,
+                    next_cursor,
+                    truncated,
+                },
+        } if reply_id == search_id && owner_content_revision == expected_revision => {
+            let current_surface_revision = shared
+                .borrow()
+                .sessions
+                .view(key)
+                .and_then(|view| view.latest.as_ref())
+                .map(|surface| surface.owner_content_revision);
+            if current_surface_revision != Some(expected_revision) {
+                invalidate_terminal_search(ui, shared, key, "Terminal changed — retry search");
+                return;
+            }
+            if matches.len() > 200
+                || next_cursor
+                    .is_some_and(|cursor| cursor.owner_content_revision != expected_revision)
+            {
+                set_terminal_search_failure(
+                    shared,
+                    "Search response was invalid — retry search",
+                    true,
+                );
+                refresh_terminal_search_ui(ui, shared);
+                return;
+            }
+            let (start_navigation, continue_cursor) = {
+                let mut state = shared.borrow_mut();
+                let search = &mut state.sessions.terminal_search;
+                let remaining = MAX_SEARCH_MATCHES.saturating_sub(search.matches.len());
+                search.matches.extend(matches.into_iter().take(remaining));
+                let capped = search.matches.len() >= MAX_SEARCH_MATCHES;
+                search.next_cursor = if truncated || capped {
+                    None
+                } else {
+                    next_cursor
+                };
+                if truncated || capped {
+                    search.status = "Partial results — result limit reached".into();
+                    search.retry_enabled = false;
+                }
+                let time_left = started.is_some_and(|start| start.elapsed() < SEARCH_DEADLINE);
+                let continue_cursor = if !truncated && !capped && time_left {
+                    search.next_cursor
+                } else {
+                    if search.next_cursor.is_some() && !time_left {
+                        search.next_cursor = None;
+                        search.status = "Partial results — search time limit reached".into();
+                        search.retry_enabled = true;
+                    }
+                    None
+                };
+                let complete = next_cursor.is_none() && !truncated && !capped;
+                if complete {
+                    search.status = if search.matches.is_empty() {
+                        "No matches".into()
+                    } else {
+                        "Search complete".into()
+                    };
+                } else if continue_cursor.is_some() {
+                    search.status = "Searching terminal history…".into();
+                }
+                (
+                    search.current.is_none()
+                        && search.navigation.is_none()
+                        && !search.matches.is_empty(),
+                    continue_cursor,
+                )
+            };
+            if start_navigation {
+                submit_search_viewport(ui, shared, target, search_id, 0);
+            }
+            if let Some(cursor) = continue_cursor {
+                submit_search_continue(ui, shared, target, search_id, cursor);
+            }
+            refresh_terminal_search_ui(ui, shared);
+        }
+        TerminalSearchReply::Result {
+            search_id: reply_id,
+            owner_content_revision,
+            outcome: TerminalSearchOutcome::StaleSurface { .. },
+        } if reply_id == search_id && owner_content_revision == expected_revision => {
+            invalidate_terminal_search(ui, shared, key, "Terminal changed — retry search");
+        }
+        TerminalSearchReply::Result {
+            search_id: reply_id,
+            owner_content_revision,
+            outcome,
+        } if reply_id == search_id && owner_content_revision == expected_revision => {
+            let message = match outcome {
+                TerminalSearchOutcome::SearchExpired => {
+                    "Partial results — search time limit reached"
+                }
+                TerminalSearchOutcome::InvalidStream => "Search expired — retry search",
+                TerminalSearchOutcome::ResourceLimit => "Search limit reached — retry search",
+                TerminalSearchOutcome::NotTerminal => "This pane does not support terminal search",
+                TerminalSearchOutcome::Page { .. } | TerminalSearchOutcome::StaleSurface { .. } => {
+                    "Search response was invalid — retry search"
+                }
+            };
+            let has_matches = !shared.borrow().sessions.terminal_search.matches.is_empty();
+            set_terminal_search_failure(shared, message, true);
+            if !has_matches {
+                shared.borrow_mut().sessions.terminal_search.current = None;
+            }
+            refresh_terminal_search_ui(ui, shared);
+        }
+        TerminalSearchReply::Rejected {
+            search_id: reply_id,
+            ..
+        } if reply_id == search_id => {
+            set_terminal_search_failure(shared, "Search is unavailable — retry search", true);
+            refresh_terminal_search_ui(ui, shared);
+        }
+        _ => {
+            set_terminal_search_failure(
+                shared,
+                "Search response no longer matches — retry search",
+                true,
+            );
+            refresh_terminal_search_ui(ui, shared);
+        }
+    }
+}
+
+fn invalidate_terminal_search(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    key: SessionKey,
+    status: &str,
+) {
+    {
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        if search.target.is_none_or(|target| target.key != key) {
+            return;
+        }
+        search.matches.clear();
+        search.current = None;
+        search.next_cursor = None;
+        search.navigation = None;
+        search.status = status.into();
+        search.retry_enabled = true;
+    }
+    cancel_terminal_search_request(shared, key);
+    repaint_search_target(ui, shared, key);
+    refresh_terminal_search_ui(ui, shared);
+}
+
+fn handle_search_viewport_completion(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    request: RequestId,
+    key: SessionKey,
+    expected: SearchViewportNavigation,
+    result: &Result<AppResult, AppError>,
+) {
+    let valid = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .terminal_search
+            .navigation
+            .is_some_and(|nav| {
+                nav.request == request
+                    && nav.search_id == expected.search_id
+                    && nav.match_index == expected.match_index
+                    && nav.revision == expected.revision
+                    && nav.offset == expected.offset
+                    && nav.baseline_surface_serial == expected.baseline_surface_serial
+                    && state
+                        .sessions
+                        .terminal_search
+                        .target
+                        .is_some_and(|target| target.key == key)
+            })
+    };
+    if !valid {
+        return;
+    }
+    if !matches!(result, Ok(AppResult::ViewportSet)) {
+        if let Some(view) = shared.borrow_mut().sessions.view_mut(key) {
+            view.requested_viewport = view
+                .latest
+                .as_ref()
+                .map_or(view.requested_viewport, |surface| surface.scroll_offset);
+        }
+        set_terminal_search_failure(shared, "Unable to position terminal — retry search", true);
+        refresh_terminal_search_ui(ui, shared);
+        return;
+    }
+    {
+        let mut state = shared.borrow_mut();
+        let snapshot_accepted = state.sessions.view(key).is_some_and(|view| {
+            view.surface_serial > expected.baseline_surface_serial
+                && view.latest.as_ref().is_some_and(|surface| {
+                    surface.owner_content_revision == expected.revision
+                        && surface.scroll_offset == expected.offset
+                })
+        });
+        if let Some(navigation) = state.sessions.terminal_search.navigation.as_mut()
+            && navigation.request == request
+            && navigation.search_id == expected.search_id
+            && navigation.match_index == expected.match_index
+            && navigation.revision == expected.revision
+            && navigation.offset == expected.offset
+            && navigation.baseline_surface_serial == expected.baseline_surface_serial
+        {
+            navigation.viewport_accepted = true;
+            navigation.snapshot_accepted = snapshot_accepted;
+        }
+    }
+    maybe_finish_search_navigation(ui, shared);
+}
+
+pub(super) fn expire_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
+    let (target, expired, navigation_pending) = {
+        let state = shared.borrow();
+        let search = &state.sessions.terminal_search;
+        (
+            search.target,
+            search
+                .started
+                .is_some_and(|started| started.elapsed() >= SEARCH_DEADLINE)
+                && (search.next_cursor.is_some()
+                    || search.pending_request.is_some()
+                    || search.navigation.is_some()),
+            search.navigation.is_some(),
+        )
+    };
+    if !expired {
+        return;
+    }
+    if let Some(target) = target {
+        cancel_terminal_search_request(shared, target.key);
+        let mut state = shared.borrow_mut();
+        let search = &mut state.sessions.terminal_search;
+        if search.target == Some(target) {
+            search.status = if navigation_pending {
+                "Unable to position terminal — retry search".into()
+            } else {
+                "Partial results — search time limit reached".into()
+            };
+            search.retry_enabled = true;
+            search.next_cursor = None;
+        }
+        drop(state);
+        refresh_terminal_search_ui(ui, shared);
+    }
 }
 
 fn session_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
@@ -1555,6 +2658,8 @@ fn render_grid_frame(
     surface: &GridSnapshot,
     target: Option<(u32, u32)>,
     budget: &StreamStagingBudget,
+    matches: &[crate::terminal_renderer::SearchMatch],
+    current_match: Option<usize>,
 ) -> Result<PresentedFrame, FrameRenderError> {
     if surface.size.cols == 0
         || surface.size.rows == 0
@@ -1569,8 +2674,42 @@ fn render_grid_frame(
             .ok_or(FrameRenderError::InvalidDimensions)?,
     };
     render_reserved_frame(budget, target, || {
-        renderer.render_to(surface, target.0, target.1)
+        renderer.render_to_full(surface, target.0, target.1, None, matches, current_match)
     })
+}
+
+fn search_render_data(
+    search: &TerminalSearchUiState,
+    key: SessionKey,
+    snapshot: &GridSnapshot,
+) -> (Vec<crate::terminal_renderer::SearchMatch>, Option<usize>) {
+    if !search.open
+        || search.target.is_none_or(|target| target.key != key)
+        || search.revision != Some(snapshot.owner_content_revision)
+    {
+        return (Vec::new(), None);
+    }
+    let first = snapshot
+        .scrollback_len
+        .saturating_sub(snapshot.scroll_offset) as u64;
+    let last = first.saturating_add(u64::from(snapshot.size.rows));
+    let mut visible = Vec::new();
+    let mut current = None;
+    for (index, matched) in search.matches.iter().enumerate() {
+        if matched.absolute_line < first || matched.absolute_line >= last {
+            continue;
+        }
+        let visible_index = visible.len();
+        visible.push(crate::terminal_renderer::SearchMatch {
+            absolute_line: matched.absolute_line,
+            col_start: matched.start_column,
+            col_end: matched.end_column,
+        });
+        if search.current == Some(index) {
+            current = Some(visible_index);
+        }
+    }
+    (visible, current)
 }
 
 fn scaled_target_pixels(width: f32, height: f32, scale: f32) -> Option<(u32, u32)> {
@@ -1681,6 +2820,7 @@ fn present_terminal_surface(
     let rendered = {
         let mut state = shared.borrow_mut();
         let budget = state.stream_staging_budget.clone();
+        let search = state.sessions.terminal_search.clone();
         let Some(view) = state
             .sessions
             .view_mut(key)
@@ -1703,11 +2843,14 @@ fn present_terminal_surface(
             );
             return;
         }
+        let (matches, current_match) = search_render_data(&search, key, surface);
         let frame = match render_grid_frame(
             &mut view.renderer,
             surface,
             (view.target_pixels.0 > 0 && view.target_pixels.1 > 0).then_some(view.target_pixels),
             &budget,
+            &matches,
+            current_match,
         ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -1730,6 +2873,7 @@ fn present_terminal_surface(
         let old_snapshot = view.latest.replace(surface.clone());
         let old_frame = view.frame.replace(frame);
         view.surface_valid = true;
+        view.surface_serial = view.surface_serial.saturating_add(1);
         (
             image,
             old_frame,
@@ -1759,6 +2903,7 @@ fn present_terminal_surface(
         .borrow()
         .terminal_presentation_observer
         .presented(key.id, key.generation, surface);
+    handle_terminal_search_surface(ui, shared, key, surface);
 }
 
 fn present_rdp_frame(
@@ -1888,6 +3033,7 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
     let scale = ui.window().scale_factor();
     let mut state = shared.borrow_mut();
     let budget = state.stream_staging_budget.clone();
+    let search = state.sessions.terminal_search.clone();
     let Some(view) = state.sessions.current.as_mut() else {
         return;
     };
@@ -1931,7 +3077,15 @@ fn resize_from_surface(ui: &AppWindow, shared: &SharedUiState, width: f32, heigh
             );
             return;
         };
-        match render_grid_frame(&mut view.renderer, snapshot, Some(target_pixels), &budget) {
+        let (matches, current_match) = search_render_data(&search, view.key, snapshot);
+        match render_grid_frame(
+            &mut view.renderer,
+            snapshot,
+            Some(target_pixels),
+            &budget,
+            &matches,
+            current_match,
+        ) {
             Ok(frame) => Some(frame),
             Err(error) => {
                 drop(state);
@@ -2130,6 +3284,15 @@ pub(super) fn handle_completion(
                 id: session.id,
                 generation: session.generation,
             };
+            if shared
+                .borrow()
+                .sessions
+                .terminal_search
+                .target
+                .is_some_and(|target| target.key != key)
+            {
+                close_terminal_search(ui, shared);
+            }
             let initial_status = shared
                 .borrow_mut()
                 .sessions
@@ -2151,6 +3314,7 @@ pub(super) fn handle_completion(
                 latest_resize_request: None,
                 last_accepted_resize_request: None,
                 surface_valid: false,
+                surface_serial: 0,
             };
             let used_ids: HashSet<_> = ui.get_tabs().iter().map(|row| row.id).collect();
             let (tab_index, tab_id) = {
@@ -2318,6 +3482,19 @@ pub(super) fn handle_completion(
                 clear_challenge(ui, shared);
             }
         }
+        (
+            SessionAction::TerminalSearch {
+                key,
+                search_id,
+                kind,
+            },
+            result,
+        ) => {
+            handle_terminal_search_completion(ui, shared, request, key, search_id, kind, result);
+        }
+        (SessionAction::TerminalSearchViewport { key, navigation }, result) => {
+            handle_search_viewport_completion(ui, shared, request, key, navigation, result);
+        }
         (SessionAction::Input(key), Err(AppError::StaleSession))
         | (SessionAction::Resize(key, _), Err(AppError::StaleSession))
         | (SessionAction::Viewport(key, _), Err(AppError::StaleSession))
@@ -2386,6 +3563,16 @@ pub(super) fn handle_notification(
                 id: *session_id,
                 generation: *session_generation,
             };
+            if *status != cm_core::application::ApplicationSessionStatus::Connected
+                && shared
+                    .borrow()
+                    .sessions
+                    .terminal_search
+                    .target
+                    .is_some_and(|target| target.key == key)
+            {
+                close_terminal_search(ui, shared);
+            }
             if let cm_core::application::ApplicationSessionStatus::Failed(reason) = status {
                 if shared.borrow().sessions.view(key).is_some() {
                     fail_session(ui, shared, key, &session_failure_detail(*reason));
@@ -3367,6 +4554,29 @@ mod tests {
                 if session_id == id && session_generation == generation
         ));
         SessionKey { id, generation }
+    }
+
+    fn terminal_search_test_context(
+        id: SessionId,
+        generation: u64,
+    ) -> (AppWindow, Rc<TestApplication>, SharedUiState, SessionKey) {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.capabilities = vec![cm_core::application::Capability::Search];
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        let key = open_test_ssh_session(&ui, &app, &shared, id, generation);
+        let surface = terminal_search_surface(20, 10);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: surface.clone(),
+            },
+        );
+        (ui, app, shared, key)
     }
 
     #[test]
@@ -4818,6 +6028,9 @@ mod tests {
 
     fn snapshot(text: &str) -> Arc<GridSnapshot> {
         Arc::new(GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize { cols: 2, rows: 1 },
             cells: vec![
                 Cell {
@@ -4839,6 +6052,385 @@ mod tests {
             scroll_offset: 0,
             mouse_tracking: false,
         })
+    }
+
+    fn terminal_search_surface(scrollback_len: u32, scroll_offset: u32) -> Arc<GridSnapshot> {
+        let mut surface = snapshot("ab");
+        let surface = Arc::make_mut(&mut surface);
+        surface.scrollback_len = scrollback_len;
+        surface.scroll_offset = scroll_offset.min(scrollback_len);
+        Arc::new(surface.clone())
+    }
+
+    fn search_match(absolute_line: u64, start_column: u16) -> TerminalSearchMatch {
+        TerminalSearchMatch {
+            absolute_line,
+            start_column,
+            end_column: start_column + 1,
+        }
+    }
+
+    fn complete_search_page(
+        ui: &AppWindow,
+        shared: &SharedUiState,
+        request: RequestId,
+        search_id: TerminalSearchId,
+        revision: cm_core::TerminalContentRevision,
+        matches: Vec<TerminalSearchMatch>,
+        next_cursor: Option<TerminalSearchCursor>,
+    ) {
+        let result = Ok(AppResult::TerminalSearch(TerminalSearchReply::Result {
+            search_id,
+            owner_content_revision: revision,
+            outcome: TerminalSearchOutcome::Page {
+                matches,
+                next_cursor,
+                truncated: false,
+            },
+        }));
+        assert!(handle_completion(ui, shared, request, &result));
+    }
+
+    #[test]
+    fn application_search_submits_start_paginates_and_requires_both_viewport_signals() {
+        let (ui, app, shared, key) = terminal_search_test_context(SessionId(920), 4);
+        let revision = shared
+            .borrow()
+            .sessions
+            .view(key)
+            .unwrap()
+            .latest
+            .as_ref()
+            .unwrap()
+            .owner_content_revision;
+
+        ui.invoke_session_find();
+        assert!(ui.get_terminal_search_open());
+        ui.invoke_search_edited("needle".into());
+        let (start_request, start_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("query edit submits C1 search start");
+        let search_id = match start_command {
+            AppCommand::StartTerminalSearch {
+                session_id,
+                session_generation,
+                search_id,
+                query,
+                direction: TerminalSearchDirection::Forward,
+                from,
+            } => {
+                assert_eq!(session_id, key.id);
+                assert_eq!(session_generation, key.generation);
+                assert_eq!(query, "needle");
+                assert_eq!(from.absolute_line, 10, "start is anchored to captured view");
+                assert_eq!(from.column, 0);
+                assert_eq!(from.owner_content_revision, revision);
+                assert_eq!(search_id.0[6] >> 4, 4, "search identifiers are UUID v4");
+                assert_eq!(search_id.0[8] & 0xc0, 0x80, "UUID variant bits");
+                search_id
+            }
+            other => panic!("expected StartTerminalSearch, got {other:?}"),
+        };
+        let cursor = TerminalSearchCursor {
+            absolute_line: 11,
+            column: 0,
+            owner_content_revision: revision,
+        };
+        complete_search_page(
+            &ui,
+            &shared,
+            start_request,
+            search_id,
+            revision,
+            vec![search_match(10, 0)],
+            Some(cursor),
+        );
+
+        let (viewport_request, viewport_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("first page automatically positions first match");
+        assert!(matches!(
+            viewport_command,
+            AppCommand::SetViewport {
+                session_id,
+                session_generation,
+                offset: 10,
+            } if session_id == key.id && session_generation == key.generation
+        ));
+        let (continue_request, continue_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("paged search eagerly continues");
+        assert!(matches!(
+            continue_command,
+            AppCommand::ContinueTerminalSearch {
+                session_id,
+                session_generation,
+                search_id: continue_id,
+                from,
+            } if session_id == key.id
+                && session_generation == key.generation
+                && continue_id == search_id
+                && from == cursor
+        ));
+        complete_search_page(
+            &ui,
+            &shared,
+            continue_request,
+            search_id,
+            revision,
+            vec![search_match(11, 1)],
+            None,
+        );
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "a page arriving while initial navigation is pending must not submit another viewport"
+        );
+        assert_eq!(shared.borrow().sessions.terminal_search.current, None);
+
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            viewport_request,
+            &Ok(AppResult::ViewportSet),
+        ));
+        assert_eq!(shared.borrow().sessions.terminal_search.current, None);
+        let first_position = terminal_search_surface(20, 10);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: first_position,
+            },
+        );
+        assert_eq!(shared.borrow().sessions.terminal_search.current, Some(0));
+
+        ui.invoke_search_next();
+        let (next_viewport_request, next_viewport_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("Next submits viewport for the second match");
+        assert!(matches!(
+            next_viewport_command,
+            AppCommand::SetViewport {
+                session_id,
+                session_generation,
+                offset: 9,
+            } if session_id == key.id && session_generation == key.generation
+        ));
+        let second_position = terminal_search_surface(20, 9);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: key.id,
+                session_generation: key.generation,
+                surface: second_position,
+            },
+        );
+        assert_eq!(
+            shared.borrow().sessions.terminal_search.current,
+            Some(0),
+            "a newer matching snapshot alone cannot change the current result"
+        );
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            next_viewport_request,
+            &Ok(AppResult::ViewportSet),
+        ));
+        assert_eq!(shared.borrow().sessions.terminal_search.current, Some(1));
+    }
+
+    #[test]
+    fn application_search_cancel_and_generation_correlation_drop_late_pages() {
+        let (ui, app, shared, key) = terminal_search_test_context(SessionId(921), 9);
+        let revision = shared
+            .borrow()
+            .sessions
+            .view(key)
+            .unwrap()
+            .latest
+            .as_ref()
+            .unwrap()
+            .owner_content_revision;
+        ui.invoke_session_find();
+        ui.invoke_search_edited("needle".into());
+        let (start_request, start_command) =
+            app.0.borrow_mut().take_command().expect("search start");
+        let search_id = match start_command {
+            AppCommand::StartTerminalSearch { search_id, .. } => search_id,
+            other => panic!("expected StartTerminalSearch, got {other:?}"),
+        };
+
+        ui.invoke_search_close();
+        let (_, cancel_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("closing Find submits owner Cancel");
+        assert!(matches!(
+            cancel_command,
+            AppCommand::CancelTerminalSearch {
+                session_id,
+                session_generation,
+                search_id: cancel_id,
+            } if session_id == key.id
+                && session_generation == key.generation
+                && cancel_id == search_id
+        ));
+        let late_page = Ok(AppResult::TerminalSearch(TerminalSearchReply::Result {
+            search_id,
+            owner_content_revision: revision,
+            outcome: TerminalSearchOutcome::Page {
+                matches: vec![search_match(0, 0)],
+                next_cursor: None,
+                truncated: false,
+            },
+        }));
+        assert!(!handle_completion(&ui, &shared, start_request, &late_page));
+        assert!(shared.borrow().sessions.terminal_search.matches.is_empty());
+
+        ui.invoke_search_edited(SharedString::default());
+        ui.invoke_session_find();
+        ui.invoke_search_edited("fresh".into());
+        let (generation_request, generation_command) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("second search start");
+        let generation_search_id = match generation_command {
+            AppCommand::StartTerminalSearch { search_id, .. } => search_id,
+            other => panic!("expected StartTerminalSearch, got {other:?}"),
+        };
+        let tab_id = shared
+            .borrow()
+            .sessions
+            .terminal_search
+            .target
+            .unwrap()
+            .tab_id;
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.terminal_search.target = Some(TerminalSearchTarget {
+                key: SessionKey {
+                    generation: key.generation + 1,
+                    ..key
+                },
+                tab_id,
+                pane: 0,
+            });
+        }
+        let late_generation_page = Ok(AppResult::TerminalSearch(TerminalSearchReply::Result {
+            search_id: generation_search_id,
+            owner_content_revision: revision,
+            outcome: TerminalSearchOutcome::Page {
+                matches: vec![search_match(0, 0)],
+                next_cursor: None,
+                truncated: false,
+            },
+        }));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            generation_request,
+            &late_generation_page,
+        ));
+        assert!(shared.borrow().sessions.terminal_search.matches.is_empty());
+    }
+
+    #[test]
+    fn terminal_search_highlights_follow_open_target_revision_and_viewport() {
+        let key = SessionKey {
+            id: SessionId(1),
+            generation: 7,
+        };
+        let mut surface = snapshot("ab");
+        {
+            let surface = Arc::make_mut(&mut surface);
+            surface.size.rows = 2;
+            surface.cells.extend([Cell::default(), Cell::default()]);
+            surface.scrollback_len = 20;
+            surface.scroll_offset = 10;
+        }
+        let revision = surface.owner_content_revision;
+        let mut search = TerminalSearchUiState {
+            open: true,
+            target: Some(TerminalSearchTarget {
+                key,
+                tab_id: 3,
+                pane: 0,
+            }),
+            revision: Some(revision),
+            matches: vec![
+                TerminalSearchMatch {
+                    absolute_line: 10,
+                    start_column: 0,
+                    end_column: 1,
+                },
+                TerminalSearchMatch {
+                    absolute_line: 11,
+                    start_column: 1,
+                    end_column: 2,
+                },
+                TerminalSearchMatch {
+                    absolute_line: 12,
+                    start_column: 0,
+                    end_column: 2,
+                },
+            ],
+            current: Some(1),
+            ..TerminalSearchUiState::default()
+        };
+
+        let (visible, current) = search_render_data(&search, key, &surface);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|matched| matched.absolute_line)
+                .collect::<Vec<_>>(),
+            [10, 11]
+        );
+        assert_eq!(current, Some(1));
+
+        search.open = false;
+        assert_eq!(
+            search_render_data(&search, key, &surface),
+            (Vec::new(), None)
+        );
+        search.open = true;
+        search.target = Some(TerminalSearchTarget {
+            key: SessionKey {
+                generation: 8,
+                ..key
+            },
+            tab_id: 3,
+            pane: 0,
+        });
+        assert_eq!(
+            search_render_data(&search, key, &surface),
+            (Vec::new(), None)
+        );
+        search.target = Some(TerminalSearchTarget {
+            key,
+            tab_id: 3,
+            pane: 0,
+        });
+        search.revision = Some(cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(2).unwrap(),
+        ));
+        assert_eq!(
+            search_render_data(&search, key, &surface),
+            (Vec::new(), None)
+        );
     }
 
     #[test]
@@ -4915,6 +6507,7 @@ mod tests {
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 surface_valid: false,
+                surface_serial: 0,
             },
         );
 
@@ -4985,6 +6578,7 @@ mod tests {
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 surface_valid: false,
+                surface_serial: 0,
             },
         );
         let mut oversized = (*snapshot("wide")).clone();
@@ -5055,6 +6649,7 @@ mod tests {
                 target_pixels: old_target,
                 requested_viewport: 0,
                 surface_valid: true,
+                surface_serial: 0,
             },
         );
         ui.set_frame(old_image);
@@ -5120,6 +6715,7 @@ mod tests {
                 target_pixels: accepted_pixels,
                 requested_viewport: 0,
                 surface_valid: true,
+                surface_serial: 0,
             },
         );
 
@@ -5316,6 +6912,7 @@ mod tests {
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 surface_valid: false,
+                surface_serial: 0,
             },
         );
 
@@ -5482,6 +7079,7 @@ mod tests {
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 surface_valid: false,
+                surface_serial: 0,
             },
         );
         ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(vec![TabItem {
@@ -5897,6 +7495,7 @@ mod tests {
                 target_pixels: (0, 0),
                 requested_viewport: 0,
                 surface_valid: false,
+                surface_serial: 0,
             },
         );
 

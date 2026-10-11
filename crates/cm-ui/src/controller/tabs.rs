@@ -877,6 +877,20 @@ mod tests {
         fn try_admit(&self, _command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         }
+        fn search_terminal(
+            &self,
+            operation: cm_core::TerminalSearchOperation,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+        ) {
+            let _ =
+                reply.send(operation.rejection_reply(cm_core::TerminalSearchOutcome::NotTerminal));
+        }
+        fn request_terminal_buffer_export(
+            &self,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+        ) {
+            let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+        }
     }
 
     #[test]

@@ -13,7 +13,220 @@
 //! The snapshot is the **visible viewport**, including scrollback, selection,
 //! and search through the caller-supplied offset.
 
-use std::ops::{BitOr, BitOrAssign};
+use std::num::NonZeroU64;
+use std::ops::{BitOr, BitOrAssign, ControlFlow};
+
+/// Native owner identity for terminal content and retained-row coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TerminalContentRevision(NonZeroU64);
+
+impl TerminalContentRevision {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+    pub fn checked_next(self) -> Option<Self> {
+        NonZeroU64::new(self.get().checked_add(1)?).map(Self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalSearchId(pub [u8; 16]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalSearchDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSearchCursor {
+    pub absolute_line: u64,
+    pub column: u16,
+    pub owner_content_revision: TerminalContentRevision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSearchOperation {
+    Start {
+        search_id: TerminalSearchId,
+        query: String,
+        direction: TerminalSearchDirection,
+        from: TerminalSearchCursor,
+    },
+    Continue {
+        search_id: TerminalSearchId,
+        from: TerminalSearchCursor,
+    },
+    Cancel {
+        search_id: TerminalSearchId,
+    },
+}
+
+impl TerminalSearchOperation {
+    /// Build a bounded rejection reply while preserving the request binding.
+    #[must_use]
+    pub fn rejection_reply(&self, outcome: TerminalSearchOutcome) -> TerminalSearchReply {
+        match self {
+            Self::Start {
+                search_id, from, ..
+            }
+            | Self::Continue { search_id, from } => TerminalSearchReply::Result {
+                search_id: *search_id,
+                owner_content_revision: from.owner_content_revision,
+                outcome,
+            },
+            Self::Cancel { search_id } => TerminalSearchReply::Rejected {
+                search_id: *search_id,
+                outcome,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub absolute_line: u64,
+    pub start_column: u16,
+    pub end_column: u16,
+}
+
+/// One bounded, revision-bound export of the native terminal's retained text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalBufferExportReply {
+    Complete {
+        owner_content_revision: TerminalContentRevision,
+        text: String,
+    },
+    StaleSurface {
+        current_revision: TerminalContentRevision,
+    },
+    ResourceLimit,
+    NotTerminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSearchOutcome {
+    Page {
+        matches: Vec<TerminalSearchMatch>,
+        next_cursor: Option<TerminalSearchCursor>,
+        truncated: bool,
+    },
+    StaleSurface {
+        current_owner_content_revision: TerminalContentRevision,
+    },
+    SearchExpired,
+    InvalidStream,
+    ResourceLimit,
+    NotTerminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSearchReply {
+    Result {
+        search_id: TerminalSearchId,
+        owner_content_revision: TerminalContentRevision,
+        outcome: TerminalSearchOutcome,
+    },
+    Cancelled {
+        search_id: TerminalSearchId,
+    },
+    /// Internal dispatch rejection, not a wire search outcome. In particular,
+    /// a nonterminal Cancel must not be fabricated as a successful ack.
+    Rejected {
+        search_id: TerminalSearchId,
+        outcome: TerminalSearchOutcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedBufferInfo {
+    pub content_revision: TerminalContentRevision,
+    pub row_count: u32,
+    pub column_count: u16,
+    pub scrollback_rows: u32,
+    pub active_rows: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferRowVisit {
+    pub next_column: u16,
+    pub visited_cells: u16,
+    pub grapheme_utf8_bytes: u32,
+    pub stop: BufferVisitStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferVisitStop {
+    RowComplete,
+    CellLimit,
+    ByteLimit,
+    VisitorStopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedCellReason {
+    GraphemeReadFailed,
+    GraphemeExceedsInlineCapacity,
+    WidthUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferRowAccessError {
+    RowOutOfRange,
+    ColumnOutOfRange,
+    CellUnavailable,
+    UnsupportedCell(UnsupportedCellReason),
+    InconsistentRetainedWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedBufferInfoError {
+    EngineQueryFailed,
+    RowCountOverflow,
+    InconsistentRetainedWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionExhausted;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalFeedOutcome {
+    Unchanged { revision: TerminalContentRevision },
+    Applied { revision: TerminalContentRevision },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalResizeOutcome {
+    Unchanged {
+        revision: TerminalContentRevision,
+    },
+    Applied {
+        revision: TerminalContentRevision,
+        size: TerminalSize,
+    },
+    Rejected {
+        revision: TerminalContentRevision,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalCellWidth {
+    Narrow,
+    Wide,
+    SpacerTail,
+    SpacerHead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferCellRef<'a> {
+    pub grapheme: &'a [char],
+    pub width: TerminalCellWidth,
+}
 
 /// Terminal grid dimensions, in character cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +411,9 @@ pub struct CursorState {
 /// (`scrollback_len - scroll_offset + row`) without a second round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridSnapshot {
+    /// Native owner identity for content and retained-row coordinates.
+    /// Viewport-only snapshots preserve this value.
+    pub owner_content_revision: TerminalContentRevision,
     pub size: TerminalSize,
     pub cells: Vec<Cell>,
     pub cursor: CursorState,
@@ -295,10 +511,10 @@ pub struct MouseEvent {
 pub trait TerminalEngine {
     /// Feed raw VT bytes (from a PTY/SSH stream). Never panics on malformed
     /// input — the engine parses defensively and fails soft.
-    fn feed(&mut self, bytes: &[u8]);
+    fn feed(&mut self, bytes: &[u8]) -> Result<TerminalFeedOutcome, RevisionExhausted>;
 
     /// Resize the grid to `size`.
-    fn resize(&mut self, size: TerminalSize);
+    fn resize(&mut self, size: TerminalSize) -> Result<TerminalResizeOutcome, RevisionExhausted>;
 
     /// Return a checked upper bound for the allocation produced by the next
     /// snapshot of the engine's current grid, including the `Arc<GridSnapshot>` backing,
@@ -326,18 +542,19 @@ pub trait TerminalEngine {
         0
     }
 
-    /// Plain-text rows spanning the full retained buffer (scrollback +
-    /// active screen), oldest first, for whole-buffer search. Row `i`
-    /// is `i` lines above the buffer's origin — the same address space as
-    /// `GridSnapshot::scrollback_len`/`scroll_offset` (`scrollback_len -
-    /// scroll_offset` is the absolute row of the snapshot's first visible
-    /// row). Trailing blank cells per line are trimmed. Reading the full
-    /// buffer can be expensive for a large scrollback, so callers should call
-    /// this only on an explicit search action, not on every keystroke.
-    /// Default: empty (no scrollback / not implemented).
-    fn buffer_text(&self) -> Vec<String> {
-        Vec::new()
-    }
+    /// Describe the current oldest-retained row window without materializing it.
+    fn retained_buffer_info(&self) -> Result<RetainedBufferInfo, RetainedBufferInfoError>;
+
+    /// Visit a bounded slice of one retained row. `start_column` is inclusive;
+    /// borrowed grapheme scalars are valid only for the callback.
+    fn visit_retained_row(
+        &self,
+        row: u32,
+        start_column: u16,
+        max_cells: u16,
+        max_grapheme_utf8_bytes: u32,
+        visitor: &mut dyn FnMut(u16, BufferCellRef<'_>) -> ControlFlow<()>,
+    ) -> Result<BufferRowVisit, BufferRowAccessError>;
 
     /// Encode a key event into bytes, honoring active terminal modes (e.g.
     /// application-cursor mode).

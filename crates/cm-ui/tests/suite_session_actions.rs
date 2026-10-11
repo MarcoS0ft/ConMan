@@ -31,6 +31,8 @@ fn terminal_menu_and_split_targeting() {
     let (h, _repo, provider) = harness();
     h.ui.window()
         .set_size(slint::LogicalSize::new(900.0, 600.0));
+    provider.publish_terminal_grid(0, terminal_snapshot());
+    pump_ticks(1);
 
     h.ui.invoke_open_palette();
     assert!(palette_has(&h.ui, "Copy Visible Screen"));
@@ -50,30 +52,104 @@ fn terminal_menu_and_split_targeting() {
         .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(1);
     assert_compact_anchored_menu(&h.ui, &menu, "Find");
+    provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
+        owner_content_revision: owner_revision(1),
+        text: "captured primary scrollback".to_owned(),
+    });
     find_descendant_by_label(&menu, "Copy All Scrollback").invoke_accessible_default_action();
     assert!(!h.ui.get_session_actions_open());
-    assert_eq!(provider.search_request_sessions(), vec![0]);
-    pump_ticks(1); // drain the nonblocking buffer reply into the clipboard worker
+    assert_eq!(provider.terminal_search_operation_count(), 0);
+    pump_ticks(1);
+    assert_eq!(provider.terminal_buffer_export_request_count(), 1);
+    assert_eq!(h.ui_text_copy_submission_count(), 1);
 
     h.ui.invoke_split_pane_h();
+    provider.publish_terminal_grid(1, terminal_snapshot());
     pump_ticks(1);
     assert_eq!(h.ui.get_active_pane(), 1);
     let menu = open_menu(&h.ui);
+    provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
+        owner_content_revision: owner_revision(1),
+        text: "captured split-pane scrollback".to_owned(),
+    });
     find_descendant_by_label(&menu, "Copy All Scrollback").invoke_accessible_default_action();
-    assert_eq!(
-        provider.search_request_sessions(),
-        vec![0, 1],
-        "the action must target the focused extra terminal pane"
-    );
+    assert_eq!(provider.terminal_search_operation_count(), 0);
+    pump_ticks(1);
+    assert_eq!(provider.terminal_buffer_export_request_count(), 2);
+    assert_eq!(provider.terminal_buffer_export_sessions(), vec![0, 1]);
+    assert_eq!(h.ui_text_copy_submission_count(), 2);
 
     h.ui.invoke_pane_focused(0);
     let menu = open_menu(&h.ui);
+    provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
+        owner_content_revision: owner_revision(1),
+        text: "captured primary scrollback".to_owned(),
+    });
     find_descendant_by_label(&menu, "Copy All Scrollback").invoke_accessible_default_action();
-    assert_eq!(
-        provider.search_request_sessions(),
-        vec![0, 1, 0],
-        "focus returning to pane 0 must route back to its session"
+    assert_eq!(provider.terminal_search_operation_count(), 0);
+    // The reply is already queued, but changing the focused endpoint before
+    // the UI tick must prevent the old pane's text from replacing clipboard.
+    h.ui.invoke_pane_focused(1);
+    pump_ticks(1);
+    assert_eq!(provider.terminal_buffer_export_request_count(), 3);
+    assert_eq!(h.ui_text_copy_submission_count(), 2);
+
+    h.ui.invoke_pane_focused(0);
+    let menu = open_menu(&h.ui);
+    provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
+        owner_content_revision: owner_revision(2),
+        text: "stale revision must not copy".to_owned(),
+    });
+    find_descendant_by_label(&menu, "Copy All Scrollback").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(provider.terminal_buffer_export_request_count(), 4);
+    assert_eq!(h.ui_text_copy_submission_count(), 2);
+
+    provider.defer_next_terminal_buffer_export_reply();
+    let menu = open_menu(&h.ui);
+    find_descendant_by_label(&menu, "Copy All Scrollback").invoke_accessible_default_action();
+    provider.publish_terminal_grid(0, terminal_snapshot_with_revision(2));
+    pump_ticks(1);
+    provider.complete_pending_terminal_buffer_export(
+        cm_core::TerminalBufferExportReply::Complete {
+            owner_content_revision: owner_revision(1),
+            text: "old revision must not copy".to_owned(),
+        },
     );
+    pump_ticks(1);
+    assert_eq!(provider.terminal_buffer_export_request_count(), 5);
+    assert_eq!(
+        provider.terminal_buffer_export_sessions(),
+        vec![0, 1, 0, 0, 0]
+    );
+    assert_eq!(h.ui_text_copy_submission_count(), 2);
+}
+
+fn owner_revision(value: u64) -> cm_core::TerminalContentRevision {
+    cm_core::TerminalContentRevision::new(std::num::NonZeroU64::new(value).unwrap())
+}
+
+fn terminal_snapshot() -> cm_core::GridSnapshot {
+    terminal_snapshot_with_revision(1)
+}
+
+fn terminal_snapshot_with_revision(revision: u64) -> cm_core::GridSnapshot {
+    cm_core::GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(revision).unwrap(),
+        ),
+        size: cm_core::TerminalSize { rows: 1, cols: 1 },
+        cells: vec![cm_core::Cell::default()],
+        cursor: cm_core::CursorState {
+            row: 0,
+            col: 0,
+            visible: false,
+            shape: cm_core::CursorShape::Block,
+        },
+        scrollback_len: 0,
+        scroll_offset: 0,
+        mouse_tracking: false,
+    }
 }
 
 fn rdp_menu_and_split_targeting() {

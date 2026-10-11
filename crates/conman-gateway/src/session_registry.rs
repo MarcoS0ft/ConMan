@@ -2,6 +2,7 @@
 //! challenges. Browser UUIDs are opaque aliases; Core identifiers never cross
 //! this boundary.
 
+use cm_core::ConnectionKind;
 use cm_core::application::{ChallengeId, SessionId};
 use cm_web_protocol::CanonicalUuid;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ pub(crate) struct ResolvedSession {
     pub(crate) owner: SessionOwner,
     pub(crate) accepts_input: bool,
     pub(crate) rdp_resize_ready: bool,
+    pub(crate) kind: ConnectionKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,7 @@ struct SessionBinding {
     owner: SessionOwner,
     accepts_input: bool,
     rdp_resize_ready: bool,
+    kind: ConnectionKind,
     challenge: Option<ChallengeBinding>,
     close_acknowledgeable: bool,
     close_ack_consumed: bool,
@@ -61,6 +64,7 @@ pub(crate) struct RetiredCloseBinding {
     pub(crate) core_id: SessionId,
     pub(crate) generation: u64,
     pub(crate) owner: SessionOwner,
+    pub(crate) kind: ConnectionKind,
 }
 
 /// Fixed-size live table plus a small ring of exact close evidence created
@@ -94,6 +98,7 @@ impl SessionRegistry {
         core_id: SessionId,
         generation: u64,
         owner: SessionOwner,
+        kind: ConnectionKind,
         rdp_resize_ready: bool,
     ) -> Result<(), RegistryError> {
         if self
@@ -114,6 +119,7 @@ impl SessionRegistry {
             owner,
             accepts_input: true,
             rdp_resize_ready,
+            kind,
             challenge: None,
             close_acknowledgeable: false,
             close_ack_consumed: false,
@@ -149,6 +155,7 @@ impl SessionRegistry {
             owner: entry.owner,
             accepts_input: entry.accepts_input,
             rdp_resize_ready: entry.rdp_resize_ready,
+            kind: entry.kind,
         })
     }
 
@@ -504,6 +511,7 @@ impl SessionRegistry {
                 core_id: entry.core_id,
                 generation: entry.generation,
                 owner: entry.owner,
+                kind: entry.kind,
             });
             self.next_retired_close = (self.next_retired_close + 1) % MAX_RETIRED_CLOSE_RECEIPTS;
         }
@@ -542,13 +550,21 @@ mod tests {
                     SessionId(index as u64 + 1),
                     9,
                     owner(),
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .expect("register bounded slot");
         }
         assert_eq!(registry.len(), MAX_LIVE_SESSION_BINDINGS);
         assert_eq!(
-            registry.register_with_rdp_resize_ready(&uuid(20), SessionId(20), 9, owner(), false),
+            registry.register_with_rdp_resize_ready(
+                &uuid(20),
+                SessionId(20),
+                9,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false
+            ),
             Err(RegistryError::Capacity)
         );
         assert_eq!(
@@ -574,7 +590,14 @@ mod tests {
         let mut registry = SessionRegistry::new();
         let wire = uuid(41);
         registry
-            .register_with_rdp_resize_ready(&wire, SessionId(41), 9, owner(), false)
+            .register_with_rdp_resize_ready(
+                &wire,
+                SessionId(41),
+                9,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         registry.mark_close_acknowledgeable(SessionId(41), 9);
         registry.invalidate(SessionId(41), 9);
@@ -587,6 +610,7 @@ mod tests {
                 core_id: SessionId(41),
                 generation: 9,
                 owner: owner(),
+                kind: cm_core::ConnectionKind::Ssh,
             })
         );
         assert_eq!(
@@ -618,7 +642,14 @@ mod tests {
             let wire_id = uuid(100 + index as u128);
             let core_id = SessionId(100 + index as u64);
             registry
-                .register_with_rdp_resize_ready(&wire_id, core_id, 1, owner(), false)
+                .register_with_rdp_resize_ready(
+                    &wire_id,
+                    core_id,
+                    1,
+                    owner(),
+                    cm_core::ConnectionKind::Ssh,
+                    false,
+                )
                 .unwrap();
             registry.mark_close_acknowledgeable(core_id, 1);
             registry.retire(core_id, 1);
@@ -640,7 +671,14 @@ mod tests {
         let mut registry = SessionRegistry::new();
         let wire = uuid(61);
         registry
-            .register_with_rdp_resize_ready(&wire, SessionId(61), 4, owner(), false)
+            .register_with_rdp_resize_ready(
+                &wire,
+                SessionId(61),
+                4,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         registry.mark_close_acknowledgeable(SessionId(61), 4);
         registry.purge_close_receipts_for_owner(owner());
@@ -657,7 +695,14 @@ mod tests {
         let session_wire = uuid(1);
         let challenge_wire = uuid(2);
         registry
-            .register_with_rdp_resize_ready(&session_wire, SessionId(4), 6, owner(), false)
+            .register_with_rdp_resize_ready(
+                &session_wire,
+                SessionId(4),
+                6,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .expect("session");
         registry
             .register_challenge(SessionId(4), 6, owner(), &challenge_wire, ChallengeId(88))
@@ -721,7 +766,14 @@ mod tests {
     fn logical_invalidation_keeps_route_until_exact_retirement() {
         let mut registry = SessionRegistry::new();
         registry
-            .register_with_rdp_resize_ready(&uuid(1), SessionId(4), 6, owner(), false)
+            .register_with_rdp_resize_ready(
+                &uuid(1),
+                SessionId(4),
+                6,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .expect("session");
         assert!(registry.invalidate(SessionId(4), 6));
         assert_eq!(
@@ -741,7 +793,14 @@ mod tests {
         let generation = 8;
         let wire = uuid(54);
         registry
-            .register_with_rdp_resize_ready(&wire, session, generation, owner(), false)
+            .register_with_rdp_resize_ready(
+                &wire,
+                session,
+                generation,
+                owner(),
+                cm_core::ConnectionKind::Rdp,
+                false,
+            )
             .expect("register not-ready RDP session");
         assert!(
             !registry

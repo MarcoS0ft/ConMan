@@ -66,7 +66,7 @@ python3 scripts/package/browser/package_tools.py verify \
 ```
 
 Exporting a publishable manifest re-verifies the complete private package and
-writes only the frozen public WIRE1 projection:
+writes only the frozen public WIRE2 projection:
 
 ```sh
 python3 scripts/package/browser/package_tools.py public-manifest \

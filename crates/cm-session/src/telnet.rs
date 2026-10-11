@@ -101,38 +101,48 @@ struct TelnetControlSource {
 }
 
 impl ControlSource for TelnetControlSource {
-    fn recv_msg(&self) -> Result<Msg, ()> {
+    fn recv_msg_timeout(&self, timeout: Duration) -> Result<Option<Msg>, ()> {
+        let deadline = Instant::now() + timeout;
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(());
             }
             if let Some(command) = self.admission.recv_timeout(Duration::ZERO) {
-                return Ok(Msg::Admitted(command));
+                return Ok(Some(Msg::Admitted(command)));
             }
             let ui_disconnected = match self.ui_rx.try_recv() {
-                Ok(message) => return Ok(message),
+                Ok(message) => return Ok(Some(message)),
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Disconnected) => true,
             };
             if let Some(bytes) = self.remote_rx.try_recv() {
-                return Ok(Msg::Bytes(bytes));
+                return Ok(Some(Msg::Bytes(bytes)));
             }
             let remote_disconnected = self.remote_rx.is_finished();
             if ui_disconnected && remote_disconnected {
                 return Err(());
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let wait = QUEUE_RETRY_INTERVAL.min(remaining);
             let result = if ui_disconnected {
                 self.remote_rx
-                    .recv_timeout(QUEUE_RETRY_INTERVAL)
+                    .recv_timeout(wait)
                     .map(Msg::Bytes)
                     .ok_or(RecvTimeoutError::Disconnected)
             } else {
-                self.ui_rx.recv_timeout(QUEUE_RETRY_INTERVAL)
+                self.ui_rx.recv_timeout(wait)
             };
             match result {
-                Ok(message) => return Ok(message),
+                Ok(message) => return Ok(Some(message)),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if ui_disconnected && remote_disconnected {
+                        return Err(());
+                    }
+                }
             }
         }
     }
@@ -424,10 +434,22 @@ impl Session for TelnetTerminalSession {
             .try_admit(command, cm_core::SessionKind::Terminal)
     }
 
-    fn request_search_text(&self, reply: Sender<Vec<String>>) {
-        let fallback = reply.clone();
-        if !self.enqueue_control(Msg::QueryBuffer(reply)) {
-            let _ = fallback.send(Vec::new());
+    fn search_terminal(
+        &self,
+        operation: cm_core::TerminalSearchOperation,
+        reply: Sender<cm_core::TerminalSearchReply>,
+    ) {
+        let fallback = operation.rejection_reply(cm_core::TerminalSearchOutcome::ResourceLimit);
+        let fallback_sender = reply.clone();
+        if !self.enqueue_control(Msg::SearchTerminal { operation, reply }) {
+            let _ = fallback_sender.send(fallback);
+        }
+    }
+
+    fn request_terminal_buffer_export(&self, reply: Sender<cm_core::TerminalBufferExportReply>) {
+        let fallback_sender = reply.clone();
+        if !self.enqueue_control(Msg::ExportTerminalBuffer { reply }) {
+            let _ = fallback_sender.send(cm_core::TerminalBufferExportReply::ResourceLimit);
         }
     }
 }
@@ -772,13 +794,32 @@ mod tests {
 
         let started = Instant::now();
         let (reply_tx, reply_rx) = mpsc::channel();
-        <TelnetTerminalSession as Session>::request_search_text(&session, reply_tx);
-        assert_eq!(
+        let search_id = cm_core::TerminalSearchId([7; 16]);
+        let revision = cm_core::TerminalContentRevision::new(std::num::NonZeroU64::MIN);
+        <TelnetTerminalSession as Session>::search_terminal(
+            &session,
+            cm_core::TerminalSearchOperation::Start {
+                search_id,
+                query: "x".to_owned(),
+                direction: cm_core::TerminalSearchDirection::Forward,
+                from: cm_core::TerminalSearchCursor {
+                    absolute_line: 0,
+                    column: 0,
+                    owner_content_revision: revision,
+                },
+            },
+            reply_tx,
+        );
+        assert!(matches!(
             reply_rx
                 .recv_timeout(Duration::from_secs(1))
                 .expect("overloaded search fallback"),
-            Vec::<String>::new()
-        );
+            cm_core::TerminalSearchReply::Result {
+                search_id: id,
+                owner_content_revision,
+                outcome: cm_core::TerminalSearchOutcome::ResourceLimit,
+            } if id == search_id && owner_content_revision == revision
+        ));
         session.enqueue_control(Msg::Paste(b"must-not-disappear".to_vec()));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(
@@ -804,8 +845,14 @@ mod tests {
         remote_tx.send(b"remote".to_vec()).expect("queue remote");
         ui_tx.send(Msg::Paste(b"ui".to_vec())).expect("queue UI");
 
-        assert!(matches!(source.recv_msg(), Ok(Msg::Paste(bytes)) if bytes == b"ui"));
-        assert!(matches!(source.recv_msg(), Ok(Msg::Bytes(bytes)) if bytes == b"remote"));
+        assert!(matches!(
+            source.recv_msg_timeout(Duration::from_millis(10)),
+            Ok(Some(Msg::Paste(bytes))) if bytes == b"ui"
+        ));
+        assert!(matches!(
+            source.recv_msg_timeout(Duration::from_millis(10)),
+            Ok(Some(Msg::Bytes(bytes))) if bytes == b"remote"
+        ));
     }
 
     #[test]

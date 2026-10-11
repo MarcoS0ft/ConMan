@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::{collections::VecDeque, sync::atomic::AtomicBool};
 
 use cm_core::latest::{LatestSender, latest_channel};
 use cm_core::rdp::{CertVerifier, RdpAuthInput};
@@ -41,8 +42,13 @@ pub(crate) struct ScriptedSession {
 struct ScriptedSessionShared {
     inputs: Arc<Mutex<Vec<SessionInput>>>,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
-    search_requests: Arc<AtomicUsize>,
-    search_request_sessions: Arc<Mutex<Vec<usize>>>,
+    terminal_search_operations: Arc<AtomicUsize>,
+    terminal_buffer_export_requests: Arc<AtomicUsize>,
+    terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
+    next_terminal_buffer_export_reply: Arc<Mutex<Option<cm_core::TerminalBufferExportReply>>>,
+    defer_next_terminal_buffer_export_reply: Arc<AtomicBool>,
+    pending_terminal_buffer_export_replies:
+        Arc<Mutex<VecDeque<Sender<cm_core::TerminalBufferExportReply>>>>,
     shutdowns: Arc<AtomicUsize>,
 }
 
@@ -145,14 +151,53 @@ impl Session for ScriptedSession {
         AdmissionResult::Accepted { sequence: 1 }
     }
 
-    fn request_search_text(&self, reply: Sender<Vec<String>>) {
-        self.shared.search_requests.fetch_add(1, Ordering::SeqCst);
+    fn search_terminal(
+        &self,
+        operation: cm_core::TerminalSearchOperation,
+        reply: Sender<cm_core::TerminalSearchReply>,
+    ) {
         self.shared
-            .search_request_sessions
+            .terminal_search_operations
+            .fetch_add(1, Ordering::SeqCst);
+        let outcome = cm_core::TerminalSearchOutcome::NotTerminal;
+        let result = match operation {
+            cm_core::TerminalSearchOperation::Cancel { search_id } => {
+                cm_core::TerminalSearchReply::Rejected { search_id, outcome }
+            }
+            operation => operation.rejection_reply(outcome),
+        };
+        let _ = reply.send(result);
+    }
+
+    fn request_terminal_buffer_export(&self, reply: Sender<cm_core::TerminalBufferExportReply>) {
+        self.shared
+            .terminal_buffer_export_requests
+            .fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .terminal_buffer_export_sessions
             .lock()
-            .expect("ScriptedSession search request sessions mutex poisoned")
+            .expect("ScriptedSession export sessions mutex poisoned")
             .push(self.session_id);
-        let _ = reply.send(vec!["mock full buffer".to_owned()]);
+        if self
+            .shared
+            .defer_next_terminal_buffer_export_reply
+            .swap(false, Ordering::SeqCst)
+        {
+            self.shared
+                .pending_terminal_buffer_export_replies
+                .lock()
+                .expect("ScriptedSession pending export reply mutex poisoned")
+                .push_back(reply);
+            return;
+        }
+        let result = self
+            .shared
+            .next_terminal_buffer_export_reply
+            .lock()
+            .expect("ScriptedSession export reply mutex poisoned")
+            .take()
+            .unwrap_or(cm_core::TerminalBufferExportReply::NotTerminal);
+        let _ = reply.send(result);
     }
 }
 
@@ -185,8 +230,13 @@ pub(crate) struct MockSessionProvider {
     cursors: Mutex<Vec<SharedCursor>>,
     next_session_id: AtomicUsize,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
-    search_requests: Arc<AtomicUsize>,
-    search_request_sessions: Arc<Mutex<Vec<usize>>>,
+    terminal_search_operations: Arc<AtomicUsize>,
+    terminal_buffer_export_requests: Arc<AtomicUsize>,
+    terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
+    next_terminal_buffer_export_reply: Arc<Mutex<Option<cm_core::TerminalBufferExportReply>>>,
+    defer_next_terminal_buffer_export_reply: Arc<AtomicBool>,
+    pending_terminal_buffer_export_replies:
+        Arc<Mutex<VecDeque<Sender<cm_core::TerminalBufferExportReply>>>>,
     ssh_verifiers: Mutex<Vec<Arc<dyn HostKeyVerifier>>>,
     rdp_verifiers: Mutex<Vec<Arc<dyn CertVerifier>>>,
 }
@@ -196,8 +246,16 @@ impl MockSessionProvider {
         ScriptedSessionShared {
             inputs: self.inputs.clone(),
             tagged_inputs: self.tagged_inputs.clone(),
-            search_requests: self.search_requests.clone(),
-            search_request_sessions: self.search_request_sessions.clone(),
+            terminal_search_operations: self.terminal_search_operations.clone(),
+            terminal_buffer_export_requests: self.terminal_buffer_export_requests.clone(),
+            terminal_buffer_export_sessions: self.terminal_buffer_export_sessions.clone(),
+            next_terminal_buffer_export_reply: self.next_terminal_buffer_export_reply.clone(),
+            defer_next_terminal_buffer_export_reply: self
+                .defer_next_terminal_buffer_export_reply
+                .clone(),
+            pending_terminal_buffer_export_replies: self
+                .pending_terminal_buffer_export_replies
+                .clone(),
             shutdowns: self.shutdowns.clone(),
         }
     }
@@ -216,8 +274,12 @@ impl MockSessionProvider {
             cursors: Mutex::new(Vec::new()),
             next_session_id: AtomicUsize::new(0),
             tagged_inputs: Arc::new(Mutex::new(Vec::new())),
-            search_requests: Arc::new(AtomicUsize::new(0)),
-            search_request_sessions: Arc::new(Mutex::new(Vec::new())),
+            terminal_search_operations: Arc::new(AtomicUsize::new(0)),
+            terminal_buffer_export_requests: Arc::new(AtomicUsize::new(0)),
+            terminal_buffer_export_sessions: Arc::new(Mutex::new(Vec::new())),
+            next_terminal_buffer_export_reply: Arc::new(Mutex::new(None)),
+            defer_next_terminal_buffer_export_reply: Arc::new(AtomicBool::new(false)),
+            pending_terminal_buffer_export_replies: Arc::new(Mutex::new(VecDeque::new())),
             ssh_verifiers: Mutex::new(Vec::new()),
             rdp_verifiers: Mutex::new(Vec::new()),
         })
@@ -271,15 +333,47 @@ impl MockSessionProvider {
         self.shutdowns.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn search_request_count(&self) -> usize {
-        self.search_requests.load(Ordering::SeqCst)
+    pub(crate) fn terminal_search_operation_count(&self) -> usize {
+        self.terminal_search_operations.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn search_request_sessions(&self) -> Vec<usize> {
-        self.search_request_sessions
+    pub(crate) fn terminal_buffer_export_request_count(&self) -> usize {
+        self.terminal_buffer_export_requests.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn terminal_buffer_export_sessions(&self) -> Vec<usize> {
+        self.terminal_buffer_export_sessions
             .lock()
-            .expect("MockSessionProvider search request sessions mutex poisoned")
+            .expect("MockSessionProvider export sessions mutex poisoned")
             .clone()
+    }
+
+    pub(crate) fn reply_to_next_terminal_buffer_export(
+        &self,
+        reply: cm_core::TerminalBufferExportReply,
+    ) {
+        *self
+            .next_terminal_buffer_export_reply
+            .lock()
+            .expect("MockSessionProvider export reply mutex poisoned") = Some(reply);
+    }
+
+    pub(crate) fn defer_next_terminal_buffer_export_reply(&self) {
+        self.defer_next_terminal_buffer_export_reply
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn complete_pending_terminal_buffer_export(
+        &self,
+        reply: cm_core::TerminalBufferExportReply,
+    ) {
+        let sender = self
+            .pending_terminal_buffer_export_replies
+            .lock()
+            .expect("MockSessionProvider pending export reply mutex poisoned")
+            .pop_front()
+            .expect("a deferred terminal export reply must be pending");
+        let _ = sender.send(reply);
     }
 
     /// Terminal mouse inputs delivered through the real controller wiring.

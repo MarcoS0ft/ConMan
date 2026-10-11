@@ -19,8 +19,11 @@ use std::rc::Rc;
 use crate::MAX_TERMINAL_HISTORY_BYTES_PER_PANE;
 use cm_core::TerminalOptions;
 use cm_core::terminal::{
-    Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers,
-    MouseAction, MouseButton, MouseEvent, TerminalEngine, TerminalSize,
+    BufferCellRef, BufferRowAccessError, BufferRowVisit, BufferVisitStop, Cell, CellAttrs, Color,
+    CursorShape, CursorState, GridSnapshot, Key, KeyEvent, KeyModifiers, MouseAction, MouseButton,
+    MouseEvent, RetainedBufferInfo, RetainedBufferInfoError, RevisionExhausted, TerminalCellWidth,
+    TerminalContentRevision, TerminalEngine, TerminalFeedOutcome, TerminalResizeOutcome,
+    TerminalSize, UnsupportedCellReason,
 };
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::style::{Style as VtStyle, StyleColor, Underline};
@@ -71,6 +74,7 @@ pub struct LibghosttyEngine {
     term: Terminal<'static, 'static>,
     size: TerminalSize,
     max_scrollback_lines: usize,
+    content_revision: TerminalContentRevision,
     /// Bytes the terminal wants written back to the PTY (replies to host
     /// queries such as DSR/`CSI 6 n`). Filled by the `on_pty_write` callback
     /// during `feed`; drained by [`take_responses`](TerminalEngine::take_responses).
@@ -129,6 +133,7 @@ impl LibghosttyEngine {
             term,
             size,
             max_scrollback_lines: options.max_scrollback,
+            content_revision: TerminalContentRevision::new(std::num::NonZeroU64::MIN),
             responses,
         })
     }
@@ -245,7 +250,16 @@ impl TerminalEngine for LibghosttyEngine {
             )
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Result<TerminalFeedOutcome, RevisionExhausted> {
+        if bytes.is_empty() {
+            return Ok(TerminalFeedOutcome::Unchanged {
+                revision: self.content_revision,
+            });
+        }
+        let next_revision = self
+            .content_revision
+            .checked_next()
+            .ok_or(RevisionExhausted)?;
         // vt_write never fails and never panics on malformed input.
         let mut responses = self.responses.borrow_mut();
         let capacity = responses.bytes.capacity();
@@ -256,15 +270,37 @@ impl TerminalEngine for LibghosttyEngine {
         }
         drop(responses);
         self.term.vt_write(bytes);
+        self.content_revision = next_revision;
+        Ok(TerminalFeedOutcome::Applied {
+            revision: next_revision,
+        })
     }
 
-    fn resize(&mut self, size: TerminalSize) {
+    fn resize(&mut self, size: TerminalSize) -> Result<TerminalResizeOutcome, RevisionExhausted> {
+        if size == self.size {
+            return Ok(TerminalResizeOutcome::Unchanged {
+                revision: self.content_revision,
+            });
+        }
+        let next_revision = self
+            .content_revision
+            .checked_next()
+            .ok_or(RevisionExhausted)?;
         if self
             .term
             .resize(size.cols, size.rows, NOMINAL_CELL_PX_W, NOMINAL_CELL_PX_H)
             .is_ok()
         {
             self.size = size;
+            self.content_revision = next_revision;
+            Ok(TerminalResizeOutcome::Applied {
+                revision: next_revision,
+                size,
+            })
+        } else {
+            Ok(TerminalResizeOutcome::Rejected {
+                revision: self.content_revision,
+            })
         }
     }
 
@@ -315,6 +351,7 @@ impl TerminalEngine for LibghosttyEngine {
         };
 
         GridSnapshot {
+            owner_content_revision: self.content_revision,
             size: self.size,
             cells,
             cursor,
@@ -333,22 +370,151 @@ impl TerminalEngine for LibghosttyEngine {
         u32::try_from(retained).unwrap_or(u32::MAX)
     }
 
-    fn buffer_text(&self) -> Vec<String> {
-        let total_rows = u32::try_from(self.term.total_rows().unwrap_or(0)).unwrap_or(0);
-        let retained_rows = self
-            .scrollback_len()
-            .saturating_add(u32::from(self.size.rows));
-        let first_row = total_rows.saturating_sub(retained_rows);
-        let mut lines = Vec::with_capacity(total_rows.saturating_sub(first_row) as usize);
-        for y in first_row..total_rows {
-            let mut line = String::new();
-            for x in 0..self.size.cols {
-                let cell = self.read_cell(Point::Screen(PointCoordinate { x, y }));
-                line.push_str(&cell.grapheme);
-            }
-            lines.push(line.trim_end().to_string());
+    fn retained_buffer_info(&self) -> Result<RetainedBufferInfo, RetainedBufferInfoError> {
+        let scrollback = self
+            .term
+            .scrollback_rows()
+            .map_err(|_| RetainedBufferInfoError::EngineQueryFailed)?
+            .min(self.max_scrollback_lines);
+        let scrollback_rows =
+            u32::try_from(scrollback).map_err(|_| RetainedBufferInfoError::RowCountOverflow)?;
+        let active_rows = self.size.rows;
+        let row_count = scrollback_rows
+            .checked_add(u32::from(active_rows))
+            .ok_or(RetainedBufferInfoError::RowCountOverflow)?;
+        let total_rows = u32::try_from(
+            self.term
+                .total_rows()
+                .map_err(|_| RetainedBufferInfoError::EngineQueryFailed)?,
+        )
+        .map_err(|_| RetainedBufferInfoError::RowCountOverflow)?;
+        if total_rows < row_count {
+            return Err(RetainedBufferInfoError::InconsistentRetainedWindow);
         }
-        lines
+        Ok(RetainedBufferInfo {
+            content_revision: self.content_revision,
+            row_count,
+            column_count: self.size.cols,
+            scrollback_rows,
+            active_rows,
+        })
+    }
+
+    fn visit_retained_row(
+        &self,
+        row: u32,
+        start_column: u16,
+        max_cells: u16,
+        max_grapheme_utf8_bytes: u32,
+        visitor: &mut dyn FnMut(u16, BufferCellRef<'_>) -> std::ops::ControlFlow<()>,
+    ) -> Result<BufferRowVisit, BufferRowAccessError> {
+        let info = self
+            .retained_buffer_info()
+            .map_err(|_| BufferRowAccessError::InconsistentRetainedWindow)?;
+        if row >= info.row_count {
+            return Err(BufferRowAccessError::RowOutOfRange);
+        }
+        if start_column >= info.column_count {
+            return Err(BufferRowAccessError::ColumnOutOfRange);
+        }
+        let total_rows = u32::try_from(
+            self.term
+                .total_rows()
+                .map_err(|_| BufferRowAccessError::InconsistentRetainedWindow)?,
+        )
+        .map_err(|_| BufferRowAccessError::InconsistentRetainedWindow)?;
+        let first_screen_row = total_rows
+            .checked_sub(info.row_count)
+            .ok_or(BufferRowAccessError::InconsistentRetainedWindow)?;
+        let screen_row = first_screen_row
+            .checked_add(row)
+            .ok_or(BufferRowAccessError::InconsistentRetainedWindow)?;
+        let mut next_column;
+        let mut visited_cells = 0u16;
+        let mut grapheme_utf8_bytes = 0u32;
+        let mut column = start_column;
+        while column < info.column_count {
+            if visited_cells >= max_cells {
+                return Ok(BufferRowVisit {
+                    next_column: column,
+                    visited_cells,
+                    grapheme_utf8_bytes,
+                    stop: BufferVisitStop::CellLimit,
+                });
+            }
+            let point = Point::Screen(PointCoordinate {
+                x: column,
+                y: screen_row,
+            });
+            let grid = self
+                .term
+                .grid_ref(point)
+                .map_err(|_| BufferRowAccessError::CellUnavailable)?;
+            let mut buf = ['\0'; GRAPHEME_BUF_LEN];
+            let count = match grid.graphemes(&mut buf) {
+                Ok(count) => count,
+                Err(libghostty_vt::Error::OutOfSpace { .. }) => {
+                    return Err(BufferRowAccessError::UnsupportedCell(
+                        UnsupportedCellReason::GraphemeExceedsInlineCapacity,
+                    ));
+                }
+                Err(_) => {
+                    return Err(BufferRowAccessError::UnsupportedCell(
+                        UnsupportedCellReason::GraphemeReadFailed,
+                    ));
+                }
+            };
+            let cell = grid
+                .cell()
+                .map_err(|_| BufferRowAccessError::CellUnavailable)?;
+            let width = match cell.wide().map_err(|_| {
+                BufferRowAccessError::UnsupportedCell(UnsupportedCellReason::WidthUnavailable)
+            })? {
+                CellWide::Narrow => TerminalCellWidth::Narrow,
+                CellWide::Wide => TerminalCellWidth::Wide,
+                CellWide::SpacerTail => TerminalCellWidth::SpacerTail,
+                CellWide::SpacerHead => TerminalCellWidth::SpacerHead,
+            };
+            let cell_bytes: u32 = buf[..count].iter().map(|ch| ch.len_utf8() as u32).sum();
+            let Some(total_bytes) = grapheme_utf8_bytes.checked_add(cell_bytes) else {
+                return Err(BufferRowAccessError::UnsupportedCell(
+                    UnsupportedCellReason::WidthUnavailable,
+                ));
+            };
+            if total_bytes > max_grapheme_utf8_bytes {
+                return Ok(BufferRowVisit {
+                    next_column: column,
+                    visited_cells,
+                    grapheme_utf8_bytes: total_bytes,
+                    stop: BufferVisitStop::ByteLimit,
+                });
+            }
+            grapheme_utf8_bytes = total_bytes;
+            let flow = visitor(
+                column,
+                BufferCellRef {
+                    grapheme: &buf[..count],
+                    width,
+                },
+            );
+            visited_cells += 1;
+            next_column = column.saturating_add(1);
+            if flow.is_break() {
+                return Ok(BufferRowVisit {
+                    next_column,
+                    visited_cells,
+                    grapheme_utf8_bytes,
+                    stop: BufferVisitStop::VisitorStopped,
+                });
+            }
+            column = next_column;
+        }
+        Ok(BufferRowVisit {
+            next_column: info.column_count,
+            visited_cells,
+            grapheme_utf8_bytes,
+            stop: BufferVisitStop::RowComplete,
+        })
     }
 
     fn encode_key(&self, ev: &KeyEvent) -> Vec<u8> {
@@ -580,6 +746,31 @@ mod tests {
         .expect("engine init")
     }
 
+    fn feed_test(e: &mut LibghosttyEngine, bytes: &[u8]) {
+        let _ = e.feed(bytes).expect("revision has room for test feed");
+    }
+
+    fn resize_test(e: &mut LibghosttyEngine, size: TerminalSize) {
+        let _ = e.resize(size).expect("revision has room for test resize");
+    }
+
+    fn retained_lines(e: &LibghosttyEngine) -> Vec<String> {
+        let info = e.retained_buffer_info().expect("retained window");
+        (0..info.row_count)
+            .map(|row| {
+                let mut line = String::new();
+                let visit = e
+                    .visit_retained_row(row, 0, u16::MAX, u32::MAX, &mut |_, cell| {
+                        line.extend(cell.grapheme);
+                        std::ops::ControlFlow::Continue(())
+                    })
+                    .expect("row is readable");
+                assert_eq!(visit.stop, BufferVisitStop::RowComplete);
+                line.trim_end().to_owned()
+            })
+            .collect()
+    }
+
     fn cell_at(snap: &GridSnapshot, row: u16, col: u16) -> &Cell {
         &snap.cells[usize::from(row) * usize::from(snap.size.cols) + usize::from(col)]
     }
@@ -592,7 +783,7 @@ mod tests {
         let mut e = engine(24, 80);
         assert!(e.take_responses().is_empty(), "no reply before any query");
         // Move the cursor to row 3, col 5 (1-based CSI), then request CPR.
-        e.feed(b"\x1b[3;5H\x1b[6n");
+        feed_test(&mut e, b"\x1b[3;5H\x1b[6n");
         let reply = e.take_responses();
         assert_eq!(
             reply, b"\x1b[3;5R",
@@ -605,7 +796,7 @@ mod tests {
     #[test]
     fn plain_text_and_cursor() {
         let mut e = engine(6, 20);
-        e.feed(b"Hello");
+        feed_test(&mut e, b"Hello");
         let snap = e.snapshot(0);
         assert_eq!(cell_at(&snap, 0, 0).grapheme, "H");
         assert_eq!(cell_at(&snap, 0, 4).grapheme, "o");
@@ -618,7 +809,7 @@ mod tests {
     fn sgr_attrs_and_truecolor() {
         let mut e = engine(4, 20);
         // bold + italic + underline + reverse + truecolor fg, one char.
-        e.feed(b"\x1b[1;3;4;7m\x1b[38;2;10;20;30mX\x1b[0m");
+        feed_test(&mut e, b"\x1b[1;3;4;7m\x1b[38;2;10;20;30mX\x1b[0m");
         let c = e.snapshot(0);
         let cell = cell_at(&c, 0, 0);
         assert_eq!(cell.grapheme, "X");
@@ -639,16 +830,16 @@ mod tests {
     #[test]
     fn clears_ed_el() {
         let mut e = engine(4, 10);
-        e.feed(b"abc\x1b[1;1H\x1b[K"); // write, home, erase-to-EOL
+        feed_test(&mut e, b"abc\x1b[1;1H\x1b[K"); // write, home, erase-to-EOL
         assert_eq!(cell_at(&e.snapshot(0), 0, 0).grapheme, "");
-        e.feed(b"xyz\x1b[2J"); // write, erase display
+        feed_test(&mut e, b"xyz\x1b[2J"); // write, erase display
         assert_eq!(cell_at(&e.snapshot(0), 0, 0).grapheme, "");
     }
 
     #[test]
     fn line_wrap() {
         let mut e = engine(4, 8);
-        e.feed(b"ABCDEFGHIJKL"); // 12 chars into 8 cols
+        feed_test(&mut e, b"ABCDEFGHIJKL"); // 12 chars into 8 cols
         let s = e.snapshot(0);
         assert_eq!(cell_at(&s, 0, 7).grapheme, "H");
         assert_eq!(cell_at(&s, 1, 0).grapheme, "I");
@@ -658,7 +849,7 @@ mod tests {
     #[test]
     fn cjk_wide_and_emoji() {
         let mut e = engine(4, 20);
-        e.feed("中a😀".as_bytes());
+        feed_test(&mut e, "中a😀".as_bytes());
         let s = e.snapshot(0);
         let wide = cell_at(&s, 0, 0);
         assert_eq!(wide.grapheme, "中");
@@ -674,10 +865,10 @@ mod tests {
     #[test]
     fn resize_reflow_lossless() {
         let mut e = engine(6, 20);
-        e.feed(b"0123456789ABCDEFGHIJ"); // exactly 20 cols
+        feed_test(&mut e, b"0123456789ABCDEFGHIJ"); // exactly 20 cols
         assert_eq!(cell_at(&e.snapshot(0), 0, 19).grapheme, "J");
 
-        e.resize(TerminalSize { rows: 6, cols: 10 });
+        resize_test(&mut e, TerminalSize { rows: 6, cols: 10 });
         let s = e.snapshot(0);
         assert_eq!(s.size.cols, 10);
         assert_eq!(cell_at(&s, 0, 0).grapheme, "0");
@@ -685,7 +876,7 @@ mod tests {
         assert_eq!(cell_at(&s, 1, 0).grapheme, "A");
         assert_eq!(cell_at(&s, 1, 9).grapheme, "J");
 
-        e.resize(TerminalSize { rows: 6, cols: 20 });
+        resize_test(&mut e, TerminalSize { rows: 6, cols: 20 });
         let s = e.snapshot(0);
         assert_eq!(cell_at(&s, 0, 0).grapheme, "0");
         assert_eq!(cell_at(&s, 0, 19).grapheme, "J");
@@ -735,7 +926,7 @@ mod tests {
     fn encode_mouse_sgr() {
         let mut e = engine(10, 40);
         // Enable normal mouse tracking (?1000) + SGR extended mode (?1006).
-        e.feed(b"\x1b[?1000h\x1b[?1006h");
+        feed_test(&mut e, b"\x1b[?1000h\x1b[?1006h");
         let bytes = e.encode_mouse(&MouseEvent {
             button: MouseButton::Left,
             action: MouseAction::Press,
@@ -751,25 +942,25 @@ mod tests {
     fn bracketed_paste_enabled_tracks_decset_2004() {
         let mut e = engine(10, 40);
         assert!(!e.bracketed_paste_enabled(), "off by default");
-        e.feed(b"\x1b[?2004h");
+        feed_test(&mut e, b"\x1b[?2004h");
         assert!(e.bracketed_paste_enabled());
-        e.feed(b"\x1b[?2004l");
+        feed_test(&mut e, b"\x1b[?2004l");
         assert!(!e.bracketed_paste_enabled());
     }
 
-    // ──: scrollback offset / follow-tail / search text ────────────────
+    // ──: scrollback offset / follow-tail / bounded retained-row access ─
 
     /// Feed `n` numbered lines ("L0".."L{n-1}"), each on its own row.
     fn feed_numbered_lines(e: &mut LibghosttyEngine, n: usize) {
         for i in 0..n {
-            e.feed(format!("L{i}\r\n").as_bytes());
+            feed_test(e, format!("L{i}\r\n").as_bytes());
         }
     }
 
     #[test]
     fn snapshot_zero_offset_matches_tail_and_reports_no_scrollback_yet() {
         let mut e = engine(4, 10);
-        e.feed(b"hi");
+        feed_test(&mut e, b"hi");
         let s = e.snapshot(0);
         assert_eq!(s.scrollback_len, 0);
         assert_eq!(s.scroll_offset, 0);
@@ -781,7 +972,10 @@ mod tests {
     fn snapshot_allocation_bound_covers_current_grid_after_rejected_resize() {
         let mut e = engine(4, 10);
         let original_size = e.size;
-        e.resize(TerminalSize { rows: 0, cols: 0 });
+        assert!(matches!(
+            e.resize(TerminalSize { rows: 0, cols: 0 }),
+            Ok(TerminalResizeOutcome::Rejected { .. })
+        ));
         let snapshot = e.snapshot(0);
         assert_eq!(snapshot.size, original_size);
 
@@ -830,7 +1024,7 @@ mod tests {
 
         assert_eq!(e.scrollback_len(), 0);
         assert_eq!(e.snapshot(u32::MAX).scroll_offset, 0);
-        assert_eq!(e.buffer_text().len(), 4, "only active rows are retained");
+        assert_eq!(retained_lines(&e).len(), 4, "only active rows are retained");
     }
 
     #[test]
@@ -840,7 +1034,7 @@ mod tests {
 
         assert_eq!(e.scrollback_len(), 3);
         assert_eq!(e.snapshot(u32::MAX).scroll_offset, 3);
-        assert_eq!(e.buffer_text().len(), 7, "history plus four active rows");
+        assert_eq!(retained_lines(&e).len(), 7, "history plus four active rows");
     }
 
     #[test]
@@ -849,7 +1043,7 @@ mod tests {
         feed_numbered_lines(&mut e, 10_100);
 
         assert_eq!(e.scrollback_len(), 10_000);
-        assert_eq!(e.buffer_text().len(), 10_004);
+        assert_eq!(retained_lines(&e).len(), 10_004);
     }
 
     #[test]
@@ -876,7 +1070,7 @@ mod tests {
     #[test]
     fn pathological_long_line_stays_within_the_line_and_memory_caps() {
         let mut e = engine_with_scrollback(4, 10, cm_core::MAX_SCROLLBACK_LIMIT);
-        e.feed(&vec![b'x'; 256 * 1024]);
+        feed_test(&mut e, &vec![b'x'; 256 * 1024]);
 
         assert!(e.scrollback_len() <= cm_core::MAX_SCROLLBACK_LIMIT as u32);
         assert_eq!(
@@ -892,11 +1086,11 @@ mod tests {
         let mut row = vec![b'x'; usize::from(u16::MAX)];
         row.extend_from_slice(b"\r\n");
         for _ in 0..100 {
-            e.feed(&row);
+            feed_test(&mut e, &row);
         }
 
         assert_eq!(e.scrollback_len(), requested_lines as u32);
-        assert_eq!(e.buffer_text().len(), requested_lines + 4);
+        assert_eq!(retained_lines(&e).len(), requested_lines + 4);
         assert_eq!(
             scrollback_memory_budget(e.max_scrollback_lines),
             MAX_TERMINAL_HISTORY_BYTES_PER_PANE
@@ -930,17 +1124,17 @@ mod tests {
     fn mouse_tracking_flag_tracks_decset_1000() {
         let mut e = engine(10, 40);
         assert!(!e.snapshot(0).mouse_tracking, "off by default");
-        e.feed(b"\x1b[?1000h");
+        feed_test(&mut e, b"\x1b[?1000h");
         assert!(e.snapshot(0).mouse_tracking);
-        e.feed(b"\x1b[?1000l");
+        feed_test(&mut e, b"\x1b[?1000l");
         assert!(!e.snapshot(0).mouse_tracking);
     }
 
     #[test]
-    fn buffer_text_covers_scrollback_and_active_oldest_first() {
+    fn retained_row_visitor_covers_scrollback_and_active_oldest_first() {
         let mut e = engine(4, 10);
         feed_numbered_lines(&mut e, 10);
-        let lines = e.buffer_text();
+        let lines = retained_lines(&e);
         assert!(lines.len() >= 10, "expected at least the 10 fed lines");
         assert_eq!(lines[0], "L0", "oldest retained line comes first");
         assert!(
@@ -950,11 +1144,9 @@ mod tests {
     }
 
     #[test]
-    fn buffer_text_on_empty_terminal_is_all_blank_lines() {
-        // Maximal/empty-input edge case: no scrollback yet,
-        // buffer_text degrades to just the blank active rows, never panics.
+    fn retained_row_visitor_reads_empty_active_rows_without_allocation_failure() {
         let e = engine(4, 10);
-        let lines = e.buffer_text();
+        let lines = retained_lines(&e);
         assert_eq!(lines.len(), 4);
         assert!(lines.iter().all(String::is_empty));
     }

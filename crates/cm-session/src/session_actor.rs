@@ -291,6 +291,28 @@ impl SessionActor {
         }
     }
 
+    /// Forward one typed terminal-search operation to the exact active
+    /// session generation. The reply channel owns only a bounded page or a
+    /// fixed typed outcome; the engine-owner keeps query/scanner state local.
+    pub fn search_terminal(
+        &mut self,
+        key: SessionKey,
+        operation: cm_core::TerminalSearchOperation,
+        reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+    ) -> Result<(), SessionActorError> {
+        match self.find_mut(key).map(|slot| &mut slot.state) {
+            Some(SlotState::Active {
+                session,
+                cancellation_signalled: false,
+                ..
+            }) => {
+                session.search_terminal(operation, reply);
+                Ok(())
+            }
+            _ => Err(SessionActorError::StaleGeneration),
+        }
+    }
+
     /// Current readiness snapshot for this exact active session generation.
     /// Opening, retiring, stale and non-existent keys have no snapshot.
     pub fn rdp_resize_ready(&self, key: SessionKey) -> Option<bool> {
@@ -712,6 +734,38 @@ mod tests {
                 SessionCommand::RefreshSurface => AdmissionResult::Accepted { sequence: 1 },
             }
         }
+        fn search_terminal(
+            &self,
+            operation: cm_core::TerminalSearchOperation,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+        ) {
+            let response = match operation {
+                cm_core::TerminalSearchOperation::Start {
+                    search_id, from, ..
+                }
+                | cm_core::TerminalSearchOperation::Continue { search_id, from } => {
+                    cm_core::TerminalSearchReply::Result {
+                        search_id,
+                        owner_content_revision: from.owner_content_revision,
+                        outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+                    }
+                }
+                cm_core::TerminalSearchOperation::Cancel { search_id } => {
+                    cm_core::TerminalSearchReply::Rejected {
+                        search_id,
+                        outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+                    }
+                }
+            };
+            let _ = reply.send(response);
+        }
+
+        fn request_terminal_buffer_export(
+            &self,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+        ) {
+            let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+        }
 
         fn rdp_resize_ready(&self) -> bool {
             self.resize_ready.load(Ordering::Acquire)
@@ -839,6 +893,9 @@ mod tests {
         let (session, tx, _, _, _) = FakeSession::new();
         let staging = cm_core::StreamStagingBudget::with_limit(1024);
         let snapshot = GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::MIN,
+            ),
             size: TerminalSize { rows: 1, cols: 1 },
             cells: vec![Cell {
                 grapheme: "x".into(),

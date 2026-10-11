@@ -4,6 +4,7 @@
 //! It only carries caller-owned identities through and converts bounded DTOs.
 
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 
 use crate::session_registry::ResolvedSession;
 use cm_core::application::{
@@ -341,7 +342,46 @@ fn map_command_inner(
             return Err(unavailable(Capability::Import));
         }
         CommandDto::ExportSecretFree {} => return Err(unavailable(Capability::Export)),
-        CommandDto::SearchTerminal { .. } => return Err(unavailable(Capability::Search)),
+        CommandDto::StartTerminalSearch {
+            search_id,
+            query,
+            direction,
+            from,
+        } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::StartTerminalSearch {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                search_id: cm_core::TerminalSearchId(*search_id.as_bytes()),
+                query,
+                direction: match direction {
+                    cm_web_protocol::SearchDirectionDto::Forward => {
+                        cm_core::TerminalSearchDirection::Forward
+                    }
+                    cm_web_protocol::SearchDirectionDto::Backward => {
+                        cm_core::TerminalSearchDirection::Backward
+                    }
+                },
+                from: map_search_cursor(from)?,
+            }
+        }
+        CommandDto::ContinueTerminalSearch { search_id, from } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::ContinueTerminalSearch {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                search_id: cm_core::TerminalSearchId(*search_id.as_bytes()),
+                from: map_search_cursor(from)?,
+            }
+        }
+        CommandDto::CancelTerminalSearch { search_id } => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::CancelTerminalSearch {
+                session_id: session.core_id,
+                session_generation: session.generation,
+                search_id: cm_core::TerminalSearchId(*search_id.as_bytes()),
+            }
+        }
         CommandDto::ClipboardPasteText { .. } => {
             return Err(unavailable(Capability::TextClipboard));
         }
@@ -449,6 +489,18 @@ fn map_command_inner(
         socket_instance: context.socket_instance,
         auth_session_id: context.auth_session_id,
         query_outcome_not_retained,
+    })
+}
+
+fn map_search_cursor(
+    cursor: cm_web_protocol::SearchCursorDto,
+) -> Result<cm_core::TerminalSearchCursor, MappingError> {
+    let revision = NonZeroU64::new(cursor.owner_content_revision.0)
+        .ok_or(MappingError::Protocol(ProtocolError::InvalidRequest))?;
+    Ok(cm_core::TerminalSearchCursor {
+        absolute_line: cursor.absolute_line.0,
+        column: cursor.column,
+        owner_content_revision: cm_core::TerminalContentRevision::new(revision),
     })
 }
 
@@ -1062,15 +1114,80 @@ pub(crate) fn map_result(
             MappedResult::Inline(ResultDto::RdpResizeAccepted { width, height })
         }
         A::ViewportSet => MappedResult::Inline(ResultDto::ViewportSet {}),
+        A::TerminalSearch(cm_core::TerminalSearchReply::Cancelled { search_id }) => {
+            MappedResult::Inline(ResultDto::TerminalSearchCancelled {
+                search_id: CanonicalUuid(Uuid::from_bytes(search_id.0)),
+            })
+        }
+        A::TerminalSearch(cm_core::TerminalSearchReply::Result {
+            search_id,
+            owner_content_revision,
+            outcome,
+        }) => {
+            use cm_core::TerminalSearchOutcome as O;
+            let outcome = match outcome {
+                O::Page {
+                    matches,
+                    next_cursor,
+                    truncated,
+                } => cm_web_protocol::SearchOutcomeDto::Page {
+                    matches: matches
+                        .into_iter()
+                        .map(|item| cm_web_protocol::SearchMatchDto {
+                            absolute_line: DecimalU64(item.absolute_line),
+                            start_col: item.start_column,
+                            end_col: item.end_column,
+                        })
+                        .collect(),
+                    next_cursor: RequiredNullable(next_cursor.map(search_cursor_to_wire)),
+                    truncated,
+                },
+                O::StaleSurface {
+                    current_owner_content_revision,
+                } => cm_web_protocol::SearchOutcomeDto::StaleSurface {
+                    current_owner_content_revision: DecimalU64(
+                        current_owner_content_revision.get(),
+                    ),
+                },
+                O::SearchExpired => cm_web_protocol::SearchOutcomeDto::SearchExpired {},
+                O::InvalidStream => cm_web_protocol::SearchOutcomeDto::InvalidStream {},
+                O::ResourceLimit => cm_web_protocol::SearchOutcomeDto::ResourceLimit {},
+                O::NotTerminal => {
+                    return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+                }
+            };
+            MappedResult::Inline(ResultDto::TerminalSearch {
+                search_id: CanonicalUuid(Uuid::from_bytes(search_id.0)),
+                owner_content_revision: DecimalU64(owner_content_revision.get()),
+                outcome,
+            })
+        }
+        A::TerminalSearch(cm_core::TerminalSearchReply::Rejected { outcome, .. }) => {
+            return Err(match outcome {
+                cm_core::TerminalSearchOutcome::NotTerminal => {
+                    MappingError::Protocol(ProtocolError::InvalidRequest)
+                }
+                _ => MappingError::InternalContract,
+            });
+        }
         A::SessionAttached(_) | A::SessionDetached => {
             return Err(unavailable(Capability::ControlTransfer));
         }
-        A::Search(_) => return Err(unavailable(Capability::Search)),
         A::ClipboardAccepted { sequence } => MappedResult::Inline(ResultDto::ClipboardAccepted {
             sequence: DecimalU64(sequence),
         }),
         A::ChallengeResponded => MappedResult::Inline(ResultDto::ChallengeResponded {}),
     })
+}
+
+fn search_cursor_to_wire(
+    cursor: cm_core::TerminalSearchCursor,
+) -> cm_web_protocol::SearchCursorDto {
+    cm_web_protocol::SearchCursorDto {
+        absolute_line: DecimalU64(cursor.absolute_line),
+        column: cursor.column,
+        owner_content_revision: DecimalU64(cursor.owner_content_revision.get()),
+    }
 }
 
 pub(crate) fn map_notification(
@@ -1869,6 +1986,7 @@ mod tests {
             },
             accepts_input: true,
             rdp_resize_ready: false,
+            kind: cm_core::ConnectionKind::LocalTerminal,
         }
     }
 
@@ -2080,6 +2198,148 @@ mod tests {
             panic!("expected group upsert");
         };
         assert_eq!(value.name, "wire group");
+    }
+
+    #[test]
+    fn terminal_search_commands_preserve_exact_session_search_and_content_revision() {
+        let search_id = uuid(0xabc);
+        let cursor = cm_web_protocol::SearchCursorDto {
+            absolute_line: DecimalU64(41),
+            column: 7,
+            owner_content_revision: DecimalU64(19),
+        };
+        for command in [
+            CommandDto::StartTerminalSearch {
+                search_id: search_id.clone(),
+                query: "needle".to_owned(),
+                direction: cm_web_protocol::SearchDirectionDto::Backward,
+                from: cursor,
+            },
+            CommandDto::ContinueTerminalSearch {
+                search_id: search_id.clone(),
+                from: cursor,
+            },
+            CommandDto::CancelTerminalSearch {
+                search_id: search_id.clone(),
+            },
+        ] {
+            let mut request = envelope(command);
+            request.expected_revision = RequiredNullable(None);
+            request.idempotency_id = RequiredNullable(None);
+            request.session_id = RequiredNullable(Some(uuid(88)));
+            request.session_generation = RequiredNullable(Some(DecimalU64(7)));
+            let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+            ctx.resolved_session = Some(resolved_session());
+            let mapped = map_command(request, ctx).expect("exact active session maps");
+            assert_eq!(
+                mapped.command.result_class(),
+                cm_core::application::ResultClass::Search
+            );
+            match mapped.command {
+                AppCommand::StartTerminalSearch {
+                    session_id,
+                    session_generation,
+                    search_id: actual,
+                    query,
+                    direction,
+                    from,
+                } => {
+                    assert_eq!(session_id, cm_core::application::SessionId(42));
+                    assert_eq!(session_generation, 7);
+                    assert_eq!(actual, cm_core::TerminalSearchId(*search_id.as_bytes()));
+                    assert_eq!(query, "needle");
+                    assert_eq!(direction, cm_core::TerminalSearchDirection::Backward);
+                    assert_eq!(from.absolute_line, 41);
+                    assert_eq!(from.column, 7);
+                    assert_eq!(from.owner_content_revision.get(), 19);
+                }
+                AppCommand::ContinueTerminalSearch {
+                    session_id,
+                    session_generation,
+                    search_id: actual,
+                    from,
+                } => {
+                    assert_eq!(session_id, cm_core::application::SessionId(42));
+                    assert_eq!(session_generation, 7);
+                    assert_eq!(actual, cm_core::TerminalSearchId(*search_id.as_bytes()));
+                    assert_eq!(from.absolute_line, 41);
+                    assert_eq!(from.owner_content_revision.get(), 19);
+                }
+                AppCommand::CancelTerminalSearch {
+                    session_id,
+                    session_generation,
+                    search_id: actual,
+                } => {
+                    assert_eq!(session_id, cm_core::application::SessionId(42));
+                    assert_eq!(session_generation, 7);
+                    assert_eq!(actual, cm_core::TerminalSearchId(*search_id.as_bytes()));
+                }
+                _ => panic!("search DTO must map to its distinct Core operation"),
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_search_results_map_content_revisions_and_reject_unwireable_rejections() {
+        let search_id = cm_core::TerminalSearchId([9; 16]);
+        let revision = cm_core::TerminalContentRevision::new(NonZeroU64::new(19).unwrap());
+        let mapped = map_result(
+            AppResult::TerminalSearch(cm_core::TerminalSearchReply::Result {
+                search_id,
+                owner_content_revision: revision,
+                outcome: cm_core::TerminalSearchOutcome::Page {
+                    matches: vec![cm_core::TerminalSearchMatch {
+                        absolute_line: 45,
+                        start_column: 2,
+                        end_column: 8,
+                    }],
+                    next_cursor: Some(cm_core::TerminalSearchCursor {
+                        absolute_line: 46,
+                        column: 0,
+                        owner_content_revision: revision,
+                    }),
+                    truncated: false,
+                },
+            }),
+            result_context(None),
+        )
+        .unwrap();
+        let MappedResult::Inline(ResultDto::TerminalSearch {
+            search_id: actual_id,
+            owner_content_revision,
+            outcome:
+                cm_web_protocol::SearchOutcomeDto::Page {
+                    matches,
+                    next_cursor,
+                    truncated,
+                },
+        }) = mapped
+        else {
+            panic!("terminal page result maps into the v2 page envelope");
+        };
+        assert_eq!(actual_id, CanonicalUuid::from_bytes([9; 16]));
+        assert_eq!(owner_content_revision, DecimalU64(19));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].absolute_line, DecimalU64(45));
+        assert_eq!(matches[0].start_col, 2);
+        assert_eq!(matches[0].end_col, 8);
+        assert_eq!(
+            next_cursor.0.unwrap().owner_content_revision,
+            DecimalU64(19)
+        );
+        assert!(!truncated);
+
+        let rejected = map_result(
+            AppResult::TerminalSearch(cm_core::TerminalSearchReply::Rejected {
+                search_id,
+                outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+            }),
+            result_context(None),
+        );
+        assert!(matches!(
+            rejected,
+            Err(MappingError::Protocol(ProtocolError::InvalidRequest))
+        ));
     }
 
     #[test]

@@ -1,19 +1,24 @@
-//! Bounded full-snapshot codec for browser terminal surfaces (CMTS v1).
+//! Bounded full-snapshot codec for browser terminal surfaces (CMTS v2).
+//!
+//! CMTS v2 uses a 40-byte header: the CMTS v1 fields and zero reserved word
+//! occupy bytes 0..31, and a nonzero little-endian owner content revision
+//! occupies bytes 32..39. Cell data begins at byte 40. CMTS v1 is rejected.
 //!
 //! This is a wire DTO codec. Native terminal/grid objects must be mapped into
 //! these value types by their owner; this module does not serialize native
 //! structs or define transport, delta, or acknowledgement behavior.
 
+use crate::DecimalU64;
 use std::str;
 
-pub const TERMINAL_SNAPSHOT_HEADER_BYTES: usize = 32;
+pub const TERMINAL_SNAPSHOT_HEADER_BYTES: usize = 40;
 pub const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TERMINAL_DECODED_OWNED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TERMINAL_ROWS: u16 = 256;
 pub const MAX_TERMINAL_COLS: u16 = 512;
 pub const MAX_TERMINAL_GRAPHEME_BYTES: usize = 4096;
 const MAGIC: &[u8; 4] = b"CMTS";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const ATTR_MASK: u16 = 0x00ff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +49,8 @@ pub struct TerminalCell {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSnapshot {
+    /// Native owner identity for terminal content; never the gateway sequence.
+    pub owner_content_revision: DecimalU64,
     pub rows: u16,
     pub cols: u16,
     pub cursor_row: u16,
@@ -83,6 +90,7 @@ impl<'a> From<&'a TerminalCell> for TerminalCellRef<'a> {
 /// Header values shared by the owned DTO and native borrowed encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSnapshotHeader {
+    pub owner_content_revision: DecimalU64,
     pub rows: u16,
     pub cols: u16,
     pub cursor_row: u16,
@@ -97,6 +105,7 @@ pub struct TerminalSnapshotHeader {
 impl From<&TerminalSnapshot> for TerminalSnapshotHeader {
     fn from(snapshot: &TerminalSnapshot) -> Self {
         Self {
+            owner_content_revision: snapshot.owner_content_revision,
             rows: snapshot.rows,
             cols: snapshot.cols,
             cursor_row: snapshot.cursor_row,
@@ -131,6 +140,7 @@ pub enum TerminalSnapshotError {
     InvalidCursorShape,
     InvalidFlags,
     InvalidScrollback,
+    InvalidOwnerContentRevision,
     InvalidCellCount,
     ReservedNonzero,
     InvalidColor,
@@ -145,7 +155,7 @@ pub enum TerminalSnapshotError {
     UnstableBorrowedView,
 }
 
-/// Decode a complete CMTS v1 snapshot. The entire byte stream is validated
+/// Decode a complete CMTS v2 snapshot. The entire byte stream is validated
 /// before the first heap allocation is made.
 pub fn decode_terminal_snapshot(
     bytes: &[u8],
@@ -196,6 +206,7 @@ pub fn decode_terminal_snapshot(
 
     Ok((
         TerminalSnapshot {
+            owner_content_revision: header.owner_content_revision,
             rows: header.rows,
             cols: header.cols,
             cursor_row: header.cursor_row,
@@ -216,7 +227,7 @@ pub fn decode_terminal_snapshot(
     ))
 }
 
-/// Encode one full CMTS v1 snapshot after validating every field and the final
+/// Encode one full CMTS v2 snapshot after validating every field and the final
 /// size. The output is one bounded contiguous wire payload.
 pub fn encode_terminal_snapshot(
     snapshot: &TerminalSnapshot,
@@ -276,6 +287,7 @@ pub fn encode_terminal_snapshot_borrowed<'a>(
     put_u32(&mut output, header.scroll_offset);
     put_u32(&mut output, cell_count as u32);
     put_u32(&mut output, 0);
+    put_u64(&mut output, header.owner_content_revision.0);
     for index in 0..cell_count {
         let cell = cell_at(index).ok_or(TerminalSnapshotError::InvalidCellCount)?;
         validate_borrowed_cell(cell)?;
@@ -308,6 +320,7 @@ pub fn encode_terminal_snapshot_borrowed<'a>(
 
 #[derive(Clone, Copy)]
 struct Header {
+    owner_content_revision: DecimalU64,
     rows: u16,
     cols: u16,
     cursor_row: u16,
@@ -332,6 +345,10 @@ fn validate_header(bytes: &[u8]) -> Result<(Header, usize), TerminalSnapshotErro
     }
     if get_u16(bytes, 4) != VERSION {
         return Err(TerminalSnapshotError::UnsupportedVersion);
+    }
+    let owner_content_revision = get_u64(bytes, 32);
+    if owner_content_revision == 0 {
+        return Err(TerminalSnapshotError::InvalidOwnerContentRevision);
     }
     let rows = get_u16(bytes, 6);
     let cols = get_u16(bytes, 8);
@@ -367,6 +384,7 @@ fn validate_header(bytes: &[u8]) -> Result<(Header, usize), TerminalSnapshotErro
     }
     Ok((
         Header {
+            owner_content_revision: DecimalU64(owner_content_revision),
             rows,
             cols,
             cursor_row,
@@ -473,6 +491,9 @@ fn validate_header_fields(
     header: TerminalSnapshotHeader,
     cell_count: usize,
 ) -> Result<(), TerminalSnapshotError> {
+    if header.owner_content_revision.0 == 0 {
+        return Err(TerminalSnapshotError::InvalidOwnerContentRevision);
+    }
     if header.rows == 0
         || header.rows > MAX_TERMINAL_ROWS
         || header.cols == 0
@@ -527,10 +548,21 @@ fn get_u32(bytes: &[u8], offset: usize) -> u32 {
     )
 }
 
+fn get_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(
+        bytes[offset..offset + 8]
+            .try_into()
+            .expect("validated field bounds"),
+    )
+}
+
 fn put_u16(output: &mut Vec<u8>, value: u16) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 fn put_u32(output: &mut Vec<u8>, value: u32) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+fn put_u64(output: &mut Vec<u8>, value: u64) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -556,6 +588,7 @@ mod tests {
 
     fn sample() -> TerminalSnapshot {
         TerminalSnapshot {
+            owner_content_revision: DecimalU64(0x0102_0304_0506_0708),
             rows: 2,
             cols: 2,
             cursor_row: 1,
@@ -612,11 +645,18 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn set_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
     #[test]
     fn round_trip_preserves_unicode_colors_attributes_and_viewport() {
         let expected = sample();
         let wire = encode_terminal_snapshot(&expected).unwrap();
         assert_eq!(&wire[..4], b"CMTS");
+        assert_eq!(get_u16(&wire, 4), 2);
+        assert_eq!(get_u64(&wire, 32), expected.owner_content_revision.0);
+        assert_eq!(&wire[32..40], &[8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(
             wire.len(),
             TERMINAL_SNAPSHOT_HEADER_BYTES + 4 * 14 + 1 + 3 + 3
@@ -686,6 +726,7 @@ mod tests {
         );
 
         let header = TerminalSnapshotHeader {
+            owner_content_revision: DecimalU64(1),
             rows: 256,
             cols: 512,
             cursor_row: 0,
@@ -714,6 +755,7 @@ mod tests {
     #[test]
     fn borrowed_encoder_rejects_changed_indexed_view() {
         let header = TerminalSnapshotHeader {
+            owner_content_revision: DecimalU64(1),
             rows: 1,
             cols: 1,
             cursor_row: 0,
@@ -758,10 +800,19 @@ mod tests {
     #[test]
     fn rejects_header_bounds_and_reserved_fields() {
         let mut bytes = encoded();
-        bytes[4] = 2;
+        bytes[4] = 1;
         assert_eq!(
             decode_terminal_snapshot(&bytes),
             Err(TerminalSnapshotError::UnsupportedVersion)
+        );
+
+        let mut legacy_v1_layout = encoded();
+        legacy_v1_layout[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        legacy_v1_layout.drain(32..40);
+        assert_eq!(
+            decode_terminal_snapshot(&legacy_v1_layout),
+            Err(TerminalSnapshotError::UnsupportedVersion),
+            "the old 32-byte CMTS v1 header is not accepted"
         );
 
         let mut bytes = encoded();
@@ -797,6 +848,13 @@ mod tests {
         assert_eq!(
             decode_terminal_snapshot(&bytes),
             Err(TerminalSnapshotError::InvalidCellCount)
+        );
+
+        let mut bytes = encoded();
+        set_u64(&mut bytes, 32, 0);
+        assert_eq!(
+            decode_terminal_snapshot(&bytes),
+            Err(TerminalSnapshotError::InvalidOwnerContentRevision)
         );
 
         let mut bytes = encoded();
@@ -901,6 +959,13 @@ mod tests {
             encode_terminal_snapshot(&snapshot),
             Err(TerminalSnapshotError::InvalidScrollback)
         );
+
+        let mut snapshot = sample();
+        snapshot.owner_content_revision = DecimalU64(0);
+        assert_eq!(
+            encode_terminal_snapshot(&snapshot),
+            Err(TerminalSnapshotError::InvalidOwnerContentRevision)
+        );
     }
 
     #[test]
@@ -920,6 +985,7 @@ mod tests {
         put_u32(&mut wire, 0);
         put_u32(&mut wire, count as u32);
         put_u32(&mut wire, 0);
+        put_u64(&mut wire, 1);
         for _ in 0..count {
             wire.extend_from_slice(&[0; 10]);
             wire.extend_from_slice(&[1, 0]);

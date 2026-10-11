@@ -14,7 +14,7 @@ import tomllib
 from typing import Any
 
 FORMAT = 1
-WIRE_SCHEMA = 1
+WIRE_SCHEMA = 2
 NATIVE_TARGET = "x86_64-unknown-linux-gnu"
 WASM_TARGET = "wasm32-unknown-unknown"
 PROFILE = "release"

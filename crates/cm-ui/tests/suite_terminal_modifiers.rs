@@ -113,6 +113,9 @@ fn drag_target(area: &i_slint_backend_testing::ElementHandle) -> LogicalPosition
 fn terminal_snapshot(grapheme: &str) -> GridSnapshot {
     let size = TerminalSize { rows: 24, cols: 80 };
     GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
         size,
         cells: (0..usize::from(size.rows) * usize::from(size.cols))
             .map(|_| Cell {

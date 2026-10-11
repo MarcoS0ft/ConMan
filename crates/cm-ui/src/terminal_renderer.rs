@@ -162,22 +162,19 @@ impl Selection {
     }
 }
 
-/// A single search-match span within one row, in the same absolute
-/// buffer-line address space as [`SelectionPoint::row`]. `col_start`/`col_end`
-/// are inclusive. Produced by `cm-ui`'s search logic (`controller/search.rs`)
-/// scanning `TerminalEngine::buffer_text`'s plain-text lines — never by this
-/// module, which only draws whatever spans it is given.
+/// A single search-match span in the owner's absolute retained-buffer address
+/// space. `col_start`/`col_end` are inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
-    pub row: u16,
+    pub absolute_line: u64,
     pub col_start: u16,
     pub col_end: u16,
 }
 
 impl SearchMatch {
     #[must_use]
-    pub fn contains(&self, row: u16, col: u16) -> bool {
-        self.row == row && col >= self.col_start && col <= self.col_end
+    pub fn contains(&self, absolute_line: u64, col: u16) -> bool {
+        self.absolute_line == absolute_line && col >= self.col_start && col <= self.col_end
     }
 }
 
@@ -632,6 +629,7 @@ impl TerminalRenderer {
         // erase a wide glyph tail or italic overhang drawn into that neighbor.
         for row in 0..rows {
             let abs_row = u16::try_from(abs_top + row as u32).unwrap_or(u16::MAX);
+            let absolute_line = u64::from(abs_top) + row as u64;
             for col in 0..cols {
                 let idx = row * cols + col;
                 let Some(cell) = snap.cells.get(idx) else {
@@ -641,6 +639,7 @@ impl TerminalRenderer {
                 let (_, bg) = self.resolved_cell_colors(
                     cell,
                     abs_row,
+                    absolute_line,
                     col_u16,
                     snap.size.cols,
                     selection,
@@ -712,6 +711,7 @@ impl TerminalRenderer {
         &self,
         cell: &cm_core::Cell,
         abs_row: u16,
+        absolute_line: u64,
         col: u16,
         cols: u16,
         selection: Option<&Selection>,
@@ -727,7 +727,9 @@ impl TerminalRenderer {
             && sel.contains(abs_row, col, cols)
         {
             bg = self.theme.selection_bg;
-        } else if let Some(match_index) = matches.iter().position(|m| m.contains(abs_row, col)) {
+        } else if let Some(match_index) =
+            matches.iter().position(|m| m.contains(absolute_line, col))
+        {
             bg = if current_match == Some(match_index) {
                 self.theme.search_current_bg
             } else {
@@ -995,6 +997,9 @@ mod tests {
 
     fn snap(rows: u16, cols: u16, cells: Vec<Cell>, cursor: CursorState) -> GridSnapshot {
         GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize { rows, cols },
             cells,
             cursor,
@@ -1517,7 +1522,7 @@ mod tests {
             mk("", Color::Default, bg, CellAttrs::empty(), 1),
         ];
         let m = SearchMatch {
-            row: 0,
+            absolute_line: 0,
             col_start: 0,
             col_end: 0,
         };
@@ -1544,12 +1549,12 @@ mod tests {
         ];
         let matches = [
             SearchMatch {
-                row: 0,
+                absolute_line: 0,
                 col_start: 0,
                 col_end: 0,
             },
             SearchMatch {
-                row: 0,
+                absolute_line: 0,
                 col_start: 1,
                 col_end: 1,
             },
@@ -1577,7 +1582,7 @@ mod tests {
         let cell = mk("", Color::Default, bg, CellAttrs::empty(), 1);
         let sel = Selection::new(pt(0, 0), pt(0, 0));
         let m = SearchMatch {
-            row: 0,
+            absolute_line: 0,
             col_start: 0,
             col_end: 0,
         };

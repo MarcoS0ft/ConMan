@@ -88,10 +88,20 @@ fn wire_palette_activated(ctx: &Ctx) {
         let state = ctx.state.clone();
         let tab_model = ctx.tab_model.clone();
         let pal_model_dispatch = ctx.palette_model.clone();
+        let toast_model = ctx.toast_model.clone();
+        let toast_next_id = ctx.toast_next_id.clone();
         let weak = ctx.ui.as_weak();
         move |idx| {
             if let Some(ui) = weak.upgrade() {
-                dispatch_palette_action(&state, &tab_model, &pal_model_dispatch, &ui, idx as usize);
+                dispatch_palette_action(
+                    &state,
+                    &tab_model,
+                    &pal_model_dispatch,
+                    &toast_model,
+                    &toast_next_id,
+                    &ui,
+                    idx as usize,
+                );
             }
         }
     });
@@ -134,6 +144,8 @@ pub(super) fn dispatch_palette_action(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     palette_model: &Rc<VecModel<PaletteAction>>,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
     ui: &AppWindow,
     idx: usize,
 ) {
@@ -271,7 +283,7 @@ pub(super) fn dispatch_palette_action(
         // ── FOCUSED SESSION ──────────────────────────────────
         "Copy Selection" => sessions::copy_selection(state),
         "Copy Visible Screen" => sessions::copy_visible_screen(state),
-        "Copy All Scrollback" => sessions::copy_all_scrollback(state),
+        "Copy All Scrollback" => sessions::copy_all_scrollback(state, toast_model, toast_next_id),
         "Paste" => sessions::paste(state),
         "Find" => search::open_search(ui, state),
         "Send Ctrl+Alt+Delete" => {

@@ -1,4 +1,4 @@
-//! Value-only bridge between the frozen C1 grid and the CMTS v1 wire codec.
+//! Value-only bridge between the frozen C1 grid and the CMTS v2 wire codec.
 //!
 //! The transport owner calls the decoder only after a TerminalSnapshot permit
 //! reaches `AckRequired`; the caller retains the decoded snapshot until the UI
@@ -10,13 +10,17 @@ use cm_web_protocol::terminal::{
     MAX_TERMINAL_ROWS, TerminalColor, TerminalSnapshotError, decode_terminal_snapshot,
 };
 #[cfg(test)]
-use cm_web_protocol::terminal::{TerminalCell, TerminalSnapshot, encode_terminal_snapshot};
+use cm_web_protocol::{
+    DecimalU64,
+    terminal::{TerminalCell, TerminalSnapshot, encode_terminal_snapshot},
+};
 
 #[cfg(test)]
 pub(crate) fn encode_grid_snapshot(
     source: &GridSnapshot,
 ) -> Result<Vec<u8>, TerminalSnapshotError> {
     let snapshot = TerminalSnapshot {
+        owner_content_revision: DecimalU64(source.owner_content_revision.get()),
         rows: source.size.rows,
         cols: source.size.cols,
         cursor_row: source.cursor.row,
@@ -82,6 +86,10 @@ pub(crate) fn decode_grid_snapshot(
     }
     Ok((
         GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(source.owner_content_revision.0)
+                    .ok_or(TerminalSnapshotError::InvalidOwnerContentRevision)?,
+            ),
             size: TerminalSize {
                 rows: source.rows,
                 cols: source.cols,
@@ -165,7 +173,10 @@ fn attrs_from_bits(bits: u16) -> CellAttrs {
 #[cfg(test)]
 mod tests {
     use super::{MAX_TERMINAL_DECODED_OWNED_BYTES, decode_grid_snapshot, encode_grid_snapshot};
-    use cm_core::{Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, TerminalSize};
+    use cm_core::{
+        Cell, CellAttrs, Color, CursorShape, CursorState, GridSnapshot, TerminalContentRevision,
+        TerminalSize,
+    };
 
     #[test]
     fn cmts_round_trip_preserves_grid_presentation_and_viewport() {
@@ -174,6 +185,9 @@ mod tests {
         attrs.insert(CellAttrs::ITALIC);
         attrs.insert(CellAttrs::STRIKETHROUGH);
         let source = GridSnapshot {
+            owner_content_revision: TerminalContentRevision::new(
+                std::num::NonZeroU64::new(7).unwrap(),
+            ),
             size: TerminalSize { rows: 1, cols: 2 },
             cells: vec![
                 Cell {

@@ -1296,6 +1296,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "unicode-script",
+ "uuid",
  "web-time",
  "windows",
 ]

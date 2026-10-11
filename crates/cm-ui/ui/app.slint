@@ -1986,10 +1986,13 @@ export component AppWindow inherits Window {
     // "current+1 / match-count".
     in property <int>        terminal-search-match-count: 0;
     in property <int>        terminal-search-current-index: -1;
+    in property <string>     terminal-search-status: "";
+    in property <bool>       terminal-search-retry-enabled: false;
     callback search-edited(string);
     callback search-next();
     callback search-prev();
     callback search-close();
+    callback search-retry();
 
     // ── Session overlays ──────────────────────────────────────────────
     in-out property <bool>   overlay-connecting: false;
@@ -3597,10 +3600,13 @@ export component AppWindow inherits Window {
                 query <=> terminal-search-query;
                 match-count: terminal-search-match-count;
                 current-index: terminal-search-current-index;
+                status: terminal-search-status;
+                retry-enabled: terminal-search-retry-enabled;
                 edited(q) => { root.search-edited(q); }
                 next => { root.search-next(); }
                 prev => { root.search-prev(); }
                 close => { root.search-close(); }
+                retry => { root.search-retry(); }
             }
             }
 

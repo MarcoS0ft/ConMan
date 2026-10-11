@@ -64,8 +64,28 @@ class PackageToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pkg, scanner = fixture(Path(directory))
             value, body = pt.verify_package(pkg, scanner=scanner)
-            self.assertEqual(value["schema"], 1)
+            self.assertEqual(value["schema"], stamp.WIRE_SCHEMA)
+            index = json.loads((pkg / pt.INDEX_REL).read_text())
+            self.assertEqual(index["format"], pt.PRIVATE_INDEX_FORMAT)
+            self.assertEqual(index["schema"], pt.PRIVATE_INDEX_SCHEMA)
             self.assertEqual(body, pt.canonical_json(value))
+
+    def test_public_wire_schema_two_is_required_and_private_index_stays_schema_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pkg, scanner = fixture(Path(directory))
+            public = json.loads((pkg / pt.PUBLIC_REL).read_text())
+            public["schema"] = 1
+            put(pkg, pt.PUBLIC_REL, pt.canonical_json(public))
+            with self.assertRaisesRegex(pt.PackageError, "public manifest schema must be integer 2"):
+                pt.verify_package(pkg, scanner=scanner)
+
+        with tempfile.TemporaryDirectory() as directory:
+            pkg, scanner = fixture(Path(directory))
+            index = json.loads((pkg / pt.INDEX_REL).read_text())
+            index["schema"] = 2
+            put(pkg, pt.INDEX_REL, pt.canonical_json(index))
+            with self.assertRaisesRegex(pt.PackageError, "private package index format and schema"):
+                pt.verify_package(pkg, scanner=scanner)
 
     def test_rejects_byte_tampering_and_unindexed_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -129,7 +149,7 @@ class PackageToolTests(unittest.TestCase):
     def test_stamp_requires_exact_frozen_empty_feature_shape(self):
         value = {
             "format": 1,
-            "wire_schema": 1,
+            "wire_schema": 2,
             "git_sha": "a" * 40,
             "cargo_lock_sha256": "b" * 64,
             "rustc_verbose": "release: 1.96.0\nhost: x86_64-unknown-linux-gnu\n",
@@ -143,6 +163,10 @@ class PackageToolTests(unittest.TestCase):
         }
         encoded = stamp.canonical_json(value)
         self.assertEqual(stamp.parse_stamp(encoded), value)
+        value["wire_schema"] = 1
+        with self.assertRaisesRegex(stamp.StampError, "unsupported wire schema"):
+            stamp.parse_stamp(stamp.canonical_json(value))
+        value["wire_schema"] = stamp.WIRE_SCHEMA
         with self.assertRaisesRegex(stamp.StampError, "canonical"):
             stamp.parse_stamp(encoded[:-1])
         value["wasm_features"] = ["unexpected"]

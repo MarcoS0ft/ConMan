@@ -2229,6 +2229,7 @@ async fn handle_command_text(
                                 owner: receipt.owner,
                                 accepts_input: false,
                                 rdp_resize_ready: false,
+                                kind: receipt.kind,
                             }),
                             Some(receipt),
                         ),
@@ -2305,6 +2306,20 @@ async fn handle_command_text(
             });
         }
         resolved_session = Some(resolved);
+        if is_terminal_search_command(&envelope.command) && !terminal_search_allowed(&resolved) {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::InvalidRequest,
+                    "terminal search requires a gateway terminal session",
+                )),
+            )
+            .await;
+        }
     }
     if let cm_web_protocol::CommandDto::ClipboardPasteText {
         transfer_id: supplied,
@@ -4807,10 +4822,22 @@ fn command_has_session(command: &cm_web_protocol::CommandDto) -> bool {
             | cm_web_protocol::CommandDto::ResizeRdpSession { .. }
             | cm_web_protocol::CommandDto::SetViewport { .. }
             | cm_web_protocol::CommandDto::ResyncRdpFrame { .. }
-            | cm_web_protocol::CommandDto::SearchTerminal { .. }
             | cm_web_protocol::CommandDto::ClipboardPasteText { .. }
             | cm_web_protocol::CommandDto::RespondChallenge { .. }
+    ) || is_terminal_search_command(command)
+}
+
+fn is_terminal_search_command(command: &cm_web_protocol::CommandDto) -> bool {
+    matches!(
+        command,
+        cm_web_protocol::CommandDto::StartTerminalSearch { .. }
+            | cm_web_protocol::CommandDto::ContinueTerminalSearch { .. }
+            | cm_web_protocol::CommandDto::CancelTerminalSearch { .. }
     )
+}
+
+fn terminal_search_allowed(session: &ResolvedSession) -> bool {
+    session.kind == cm_core::ConnectionKind::LocalTerminal
 }
 
 fn mapping_error(error: crate::wire_mapping::MappingError, request_id: CanonicalUuid) -> ErrorDto {
@@ -7013,6 +7040,34 @@ mod authority_tests {
     use uuid::Uuid;
 
     #[test]
+    fn terminal_search_is_gated_to_exact_gateway_terminal_kind() {
+        let resolved = |kind| ResolvedSession {
+            core_id: SessionId(4),
+            generation: 9,
+            owner: SessionOwner {
+                auth_session_id: Uuid::from_u128(1),
+                socket_instance: 2,
+                lease_generation: 3,
+            },
+            accepts_input: true,
+            rdp_resize_ready: false,
+            kind,
+        };
+        assert!(terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::LocalTerminal
+        )));
+        assert!(!terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::Ssh
+        )));
+        assert!(!terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::Rdp
+        )));
+        assert!(!terminal_search_allowed(&resolved(
+            cm_core::ConnectionKind::Telnet
+        )));
+    }
+
+    #[test]
     fn import_preview_alias_is_single_owner_revision_and_five_minute_bound() {
         let now = Instant::now();
         let owner = ImportPreviewOwner {
@@ -7776,6 +7831,10 @@ mod authority_tests {
         panic!("correlated reply missing after bounded control notifications");
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test case coordinates both socket peers and their generation barriers"
+    )]
     fn websocket_quick_connect_synthetic_watch_fault_case(
         address: std::net::SocketAddr,
         cookie: String,
@@ -7993,7 +8052,14 @@ mod authority_tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&saved_wire_id, SessionId(0x773), 7, saved_owner, false)
+            .register_with_rdp_resize_ready(
+                &saved_wire_id,
+                SessionId(0x773),
+                7,
+                saved_owner,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .expect("register existing saved session");
 
         let gateway_epoch = CanonicalUuid(Uuid::from_u128(0x774));
@@ -8530,7 +8596,14 @@ mod authority_tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&saved_wire_id, SessionId(0x773), 7, saved_owner, false)
+            .register_with_rdp_resize_ready(
+                &saved_wire_id,
+                SessionId(0x773),
+                7,
+                saved_owner,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .expect("register existing saved session");
 
         let gateway_epoch = CanonicalUuid(Uuid::from_u128(0x774));
@@ -8650,13 +8723,13 @@ mod authority_tests {
 
                     tokio::time::timeout(Duration::from_secs(5), async {
                         loop {
-                            let lease_state = lease
-                                .state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let closed =
-                                lease_state.generation == 2 && lease_state.active_socket.is_none();
-                            drop(lease_state);
+                            let closed = {
+                                let lease_state = lease
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                lease_state.generation == 2 && lease_state.active_socket.is_none()
+                            };
                             if closed {
                                 break;
                             }
@@ -8693,12 +8766,13 @@ mod authority_tests {
                         .expect("replacement socket claims control through RequestControl");
                     tokio::time::timeout(Duration::from_secs(5), async {
                         loop {
-                            let state = lease
-                                .state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let claimed = state.generation == 3 && state.active_socket == Some(2);
-                            drop(state);
+                            let claimed = {
+                                let state = lease
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                state.generation == 3 && state.active_socket == Some(2)
+                            };
                             if claimed {
                                 break;
                             }
@@ -9529,6 +9603,9 @@ mod authority_tests {
             .unwrap();
 
         let grid = || GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize { rows: 1, cols: 1 },
             cells: vec![Cell::default()],
             cursor: CursorState {
@@ -9758,6 +9835,9 @@ mod authority_tests {
         let notifications = NotificationBudget::with_stream_staging_budget(staging.clone());
         let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(staging)));
         let grid = || GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize { rows: 1, cols: 1 },
             cells: vec![Cell::default()],
             cursor: CursorState {
@@ -10520,6 +10600,7 @@ mod authority_tests {
                     core_session_id,
                     session_generation,
                     owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -10839,6 +10920,7 @@ mod authority_tests {
                     cm_core::application::SessionId(41),
                     3,
                     owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -10848,6 +10930,7 @@ mod authority_tests {
                     cm_core::application::SessionId(42),
                     4,
                     owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -11122,10 +11205,24 @@ mod authority_tests {
             let sessions = bridge.session_registry();
             let mut sessions = sessions.lock().unwrap();
             sessions
-                .register_with_rdp_resize_ready(&target_wire, target_core, 3, owner, false)
+                .register_with_rdp_resize_ready(
+                    &target_wire,
+                    target_core,
+                    3,
+                    owner,
+                    cm_core::ConnectionKind::Ssh,
+                    false,
+                )
                 .unwrap();
             sessions
-                .register_with_rdp_resize_ready(&other_wire, other_core, 4, owner, false)
+                .register_with_rdp_resize_ready(
+                    &other_wire,
+                    other_core,
+                    4,
+                    owner,
+                    cm_core::ConnectionKind::Ssh,
+                    false,
+                )
                 .unwrap();
         }
         assert!(bridge.notify_stream_timeout(owner, target_core, 3, target_wire.clone()));

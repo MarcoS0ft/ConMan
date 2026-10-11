@@ -760,8 +760,30 @@ impl Session for SshTerminalSession {
             .try_admit(command, cm_core::SessionKind::Terminal)
     }
 
-    fn request_search_text(&self, reply: Sender<Vec<String>>) {
-        let _ = self.control_tx.send(Msg::QueryBuffer(reply));
+    fn search_terminal(
+        &self,
+        operation: cm_core::TerminalSearchOperation,
+        reply: Sender<cm_core::TerminalSearchReply>,
+    ) {
+        let fallback = operation.rejection_reply(cm_core::TerminalSearchOutcome::ResourceLimit);
+        if let Err(error) = self
+            .control_tx
+            .send(Msg::SearchTerminal { operation, reply })
+            && let Msg::SearchTerminal { reply, .. } = error.0
+        {
+            let _ = reply.send(fallback);
+        }
+    }
+
+    fn request_terminal_buffer_export(&self, reply: Sender<cm_core::TerminalBufferExportReply>) {
+        let fallback_sender = reply.clone();
+        if let Err(error) = self.control_tx.send(Msg::ExportTerminalBuffer { reply }) {
+            if let Msg::ExportTerminalBuffer { reply } = error.0 {
+                let _ = reply.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+            } else {
+                let _ = fallback_sender.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+            }
+        }
     }
 }
 

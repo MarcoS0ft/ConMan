@@ -476,6 +476,7 @@ impl ApplicationUiController {
         }
         if let Some(ui) = self._ui.upgrade() {
             sessions::expire_challenge(&ui, &self.state);
+            sessions::expire_terminal_search(&ui, &self.state);
         }
     }
 

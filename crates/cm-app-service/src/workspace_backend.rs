@@ -39,8 +39,8 @@ pub use secret_mutations::{
 };
 
 use crate::{
-    BackendInitError, NativeBackendEvent, NativeCommandBackend, NativeSessionAllocation,
-    OpenSessionExecutionContext,
+    BackendCommandCompletion, BackendCommandExecution, BackendInitError, NativeBackendEvent,
+    NativeCommandBackend, NativeSessionAllocation, OpenSessionExecutionContext,
 };
 
 const OUTCOME_CAPACITY: usize = 1_024;
@@ -74,6 +74,16 @@ struct RetainedOutcome {
     outcome: MutationOutcome,
 }
 
+struct PendingTerminalSearch {
+    request_id: RequestId,
+    key: SessionKey,
+    search_id: cm_core::TerminalSearchId,
+    requested_revision: Option<cm_core::TerminalContentRevision>,
+    cancel: bool,
+    deadline: Instant,
+    reply: std::sync::mpsc::Receiver<cm_core::TerminalSearchReply>,
+}
+
 struct WorkspaceCommandBackend {
     repository: SqliteRepository,
     config: Arc<dyn AppConfigStore>,
@@ -84,6 +94,8 @@ struct WorkspaceCommandBackend {
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
     outcomes: VecDeque<RetainedOutcome>,
+    pending_searches: [Option<PendingTerminalSearch>; cm_session::MAX_SESSION_ACTOR_SLOTS],
+    ready_search_completions: VecDeque<BackendCommandCompletion>,
     secret_access: PreparedCredentialAccess,
     secret_coordinator: Option<secret_mutations::SecretCoordinator>,
     import_previews: backend_import::ImportPreviewManager,
@@ -153,6 +165,15 @@ impl WorkspaceCommandBackend {
                 "failed to reserve mutation outcome capacity",
             ));
         }
+        let mut ready_search_completions = VecDeque::new();
+        ready_search_completions
+            .try_reserve_exact(cm_core::application::MAX_ACCEPTED_REQUESTS)
+            .map_err(|_| BackendInitError::new("failed to reserve terminal-search completions"))?;
+        if ready_search_completions.capacity() < cm_core::application::MAX_ACCEPTED_REQUESTS {
+            return Err(BackendInitError::new(
+                "failed to reserve terminal-search completions",
+            ));
+        }
 
         Ok(WorkspaceCommandBackend {
             repository,
@@ -167,6 +188,8 @@ impl WorkspaceCommandBackend {
             preferences,
             revision: WorkspaceRevision(0),
             outcomes,
+            pending_searches: std::array::from_fn(|_| None),
+            ready_search_completions,
             secret_coordinator: prepared_access.coordinator(),
             secret_access: prepared_access,
             import_previews: Default::default(),
@@ -972,6 +995,31 @@ fn preferences_from_settings(
 }
 
 impl NativeCommandBackend for WorkspaceCommandBackend {
+    fn execute_with_completion(
+        &mut self,
+        request_id: RequestId,
+        session: Option<crate::NativeSessionAllocation>,
+        command: AppCommand,
+        context: OpenSessionExecutionContext,
+    ) -> BackendCommandExecution {
+        if Self::is_search_command(&command) {
+            if session.is_some() || context.dispatch_authority().is_some() {
+                return BackendCommandExecution::Immediate(Err(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Setup,
+                }));
+            }
+            return match self.queue_search_command(request_id, command) {
+                Ok(()) => BackendCommandExecution::Pending,
+                Err(error) => BackendCommandExecution::Immediate(Err(error)),
+            };
+        }
+        BackendCommandExecution::Immediate(self.execute(request_id, session, command, context))
+    }
+
+    fn try_recv_command_completion(&mut self) -> Option<BackendCommandCompletion> {
+        self.poll_terminal_search_completion()
+    }
+
     fn execute(
         &mut self,
         request_id: RequestId,
@@ -1098,10 +1146,14 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                 },
                 offset,
             ),
+            AppCommand::StartTerminalSearch { .. }
+            | AppCommand::ContinueTerminalSearch { .. }
+            | AppCommand::CancelTerminalSearch { .. } => Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            }),
             AppCommand::DetachSession { .. } | AppCommand::AttachSession { .. } => {
                 Err(unavailable(Capability::ControlTransfer))
             }
-            AppCommand::SearchTerminal { .. } => Err(unavailable(Capability::Search)),
             AppCommand::ClipboardPasteText {
                 session_id,
                 session_generation,
@@ -1253,6 +1305,251 @@ fn map_session_actor_event(event: SessionActorEvent) -> NativeBackendEvent {
 }
 
 impl WorkspaceCommandBackend {
+    fn schedule_terminal_search(
+        &mut self,
+        request_id: RequestId,
+        key: SessionKey,
+        search_id: cm_core::TerminalSearchId,
+        requested_revision: Option<cm_core::TerminalContentRevision>,
+        cancel: bool,
+        operation: cm_core::TerminalSearchOperation,
+    ) -> Result<(), AppError> {
+        let existing = self
+            .pending_searches
+            .iter()
+            .position(|pending| pending.as_ref().is_some_and(|pending| pending.key == key));
+        let free = self.pending_searches.iter().position(Option::is_none);
+        let slot = existing.or(free).ok_or(AppError::ResourceLimit)?;
+        if existing.is_some()
+            && self.ready_search_completions.len() >= cm_core::application::MAX_ACCEPTED_REQUESTS
+        {
+            return Err(AppError::ResourceLimit);
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.actor
+            .search_terminal(key, operation, reply_tx)
+            .map_err(|_| AppError::StaleSession)?;
+        if let Some(previous) = self.pending_searches[slot].take() {
+            let result = if previous.cancel {
+                Err(AppError::ResourceLimit)
+            } else {
+                Ok(AppResult::TerminalSearch(
+                    cm_core::TerminalSearchReply::Result {
+                        search_id: previous.search_id,
+                        owner_content_revision: previous
+                            .requested_revision
+                            .expect("non-cancel search has a request revision"),
+                        outcome: cm_core::TerminalSearchOutcome::SearchExpired,
+                    },
+                ))
+            };
+            self.ready_search_completions
+                .push_back(BackendCommandCompletion {
+                    request_id: previous.request_id,
+                    result,
+                });
+        }
+        self.pending_searches[slot] = Some(PendingTerminalSearch {
+            request_id,
+            key,
+            search_id,
+            requested_revision,
+            cancel,
+            deadline: Instant::now() + Duration::from_secs(2),
+            reply: reply_rx,
+        });
+        Ok(())
+    }
+
+    fn poll_terminal_search_completion(&mut self) -> Option<BackendCommandCompletion> {
+        if let Some(completion) = self.ready_search_completions.pop_front() {
+            return Some(completion);
+        }
+        for index in 0..self.pending_searches.len() {
+            let Some(pending) = self.pending_searches[index].as_ref() else {
+                continue;
+            };
+            if !self.sessions.contains(&Some(pending.key)) {
+                let pending = self.pending_searches[index].take()?;
+                return Some(BackendCommandCompletion {
+                    request_id: pending.request_id,
+                    result: Err(AppError::StaleSession),
+                });
+            }
+            if Instant::now() >= pending.deadline {
+                let pending = self.pending_searches[index].take()?;
+                if !pending.cancel {
+                    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+                    let _ = self.actor.search_terminal(
+                        pending.key,
+                        cm_core::TerminalSearchOperation::Cancel {
+                            search_id: pending.search_id,
+                        },
+                        cancel_tx,
+                    );
+                    drop(cancel_rx);
+                    return Some(BackendCommandCompletion {
+                        request_id: pending.request_id,
+                        result: Ok(AppResult::TerminalSearch(
+                            cm_core::TerminalSearchReply::Result {
+                                search_id: pending.search_id,
+                                owner_content_revision: pending
+                                    .requested_revision
+                                    .expect("non-cancel search has a request revision"),
+                                outcome: cm_core::TerminalSearchOutcome::SearchExpired,
+                            },
+                        )),
+                    });
+                }
+                return Some(BackendCommandCompletion {
+                    request_id: pending.request_id,
+                    result: Err(AppError::ResourceLimit),
+                });
+            }
+            match pending.reply.try_recv() {
+                Ok(reply) => {
+                    let pending = self.pending_searches[index].take()?;
+                    let result = self.map_terminal_search_reply(&pending, reply);
+                    return Some(BackendCommandCompletion {
+                        request_id: pending.request_id,
+                        result,
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let pending = self.pending_searches[index].take()?;
+                    return Some(BackendCommandCompletion {
+                        request_id: pending.request_id,
+                        result: Err(AppError::StaleSession),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn map_terminal_search_reply(
+        &self,
+        pending: &PendingTerminalSearch,
+        reply: cm_core::TerminalSearchReply,
+    ) -> Result<AppResult, AppError> {
+        use cm_core::{TerminalSearchOutcome as O, TerminalSearchReply as R};
+        match reply {
+            R::Result {
+                search_id,
+                owner_content_revision,
+                outcome,
+            } if !pending.cancel
+                && search_id == pending.search_id
+                && Some(owner_content_revision) == pending.requested_revision =>
+            {
+                if outcome == O::NotTerminal {
+                    return Err(AppError::Validation {
+                        field: AppField::Input,
+                    });
+                }
+                Ok(AppResult::TerminalSearch(R::Result {
+                    search_id,
+                    owner_content_revision,
+                    outcome,
+                }))
+            }
+            R::Cancelled { search_id } if pending.cancel && search_id == pending.search_id => {
+                Ok(AppResult::TerminalSearch(R::Cancelled { search_id }))
+            }
+            R::Rejected { search_id, outcome }
+                if search_id == pending.search_id && outcome == O::NotTerminal =>
+            {
+                Err(AppError::Validation {
+                    field: AppField::Input,
+                })
+            }
+            R::Rejected {
+                search_id,
+                outcome: O::ResourceLimit,
+            } if search_id == pending.search_id => Err(AppError::ResourceLimit),
+            _ => Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            }),
+        }
+    }
+
+    fn queue_search_command(
+        &mut self,
+        request_id: RequestId,
+        command: AppCommand,
+    ) -> Result<(), AppError> {
+        use AppCommand as C;
+        match command {
+            C::StartTerminalSearch {
+                session_id,
+                session_generation,
+                search_id,
+                query,
+                direction,
+                from,
+            } => self.schedule_terminal_search(
+                request_id,
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                search_id,
+                Some(from.owner_content_revision),
+                false,
+                cm_core::TerminalSearchOperation::Start {
+                    search_id,
+                    query,
+                    direction,
+                    from,
+                },
+            ),
+            C::ContinueTerminalSearch {
+                session_id,
+                session_generation,
+                search_id,
+                from,
+            } => self.schedule_terminal_search(
+                request_id,
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                search_id,
+                Some(from.owner_content_revision),
+                false,
+                cm_core::TerminalSearchOperation::Continue { search_id, from },
+            ),
+            C::CancelTerminalSearch {
+                session_id,
+                session_generation,
+                search_id,
+            } => self.schedule_terminal_search(
+                request_id,
+                SessionKey {
+                    id: session_id,
+                    generation: session_generation,
+                },
+                search_id,
+                None,
+                true,
+                cm_core::TerminalSearchOperation::Cancel { search_id },
+            ),
+            _ => Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            }),
+        }
+    }
+
+    fn is_search_command(command: &AppCommand) -> bool {
+        matches!(
+            command,
+            AppCommand::StartTerminalSearch { .. }
+                | AppCommand::ContinueTerminalSearch { .. }
+                | AppCommand::CancelTerminalSearch { .. }
+        )
+    }
+
     fn open_session(
         &mut self,
         allocation: NativeSessionAllocation,
@@ -3675,6 +3972,106 @@ mod tests {
                 sequence: self.admitted.fetch_add(1, Ordering::Relaxed) + 1,
             }
         }
+
+        fn search_terminal(
+            &self,
+            operation: cm_core::TerminalSearchOperation,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+        ) {
+            let _ =
+                reply.send(operation.rejection_reply(cm_core::TerminalSearchOutcome::NotTerminal));
+        }
+
+        fn request_terminal_buffer_export(
+            &self,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+        ) {
+            let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+        }
+    }
+
+    struct ControlledSearchCall {
+        operation: cm_core::TerminalSearchOperation,
+        reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+    }
+
+    struct ControlledSearchSession {
+        surface: cm_core::Surface,
+        cancellation: cm_core::SessionCancelHandle,
+        search_calls: std::sync::mpsc::Sender<ControlledSearchCall>,
+    }
+
+    impl cm_core::Session for ControlledSearchSession {
+        fn surface(&self) -> &cm_core::Surface {
+            &self.surface
+        }
+
+        fn status(&self) -> cm_core::SessionStatus {
+            cm_core::SessionStatus::Connected
+        }
+
+        fn rdp_resize_ready(&self) -> bool {
+            false
+        }
+
+        fn take_rdp_resize_ready_event(&self) -> bool {
+            false
+        }
+
+        fn shutdown(&self) {
+            self.cancellation.cancel();
+        }
+
+        fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+            &self.cancellation
+        }
+
+        fn try_admit(&self, _: cm_core::SessionCommand) -> cm_core::AdmissionResult {
+            cm_core::AdmissionResult::Accepted { sequence: 1 }
+        }
+
+        fn search_terminal(
+            &self,
+            operation: cm_core::TerminalSearchOperation,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+        ) {
+            let _ = self
+                .search_calls
+                .send(ControlledSearchCall { operation, reply });
+        }
+
+        fn request_terminal_buffer_export(
+            &self,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+        ) {
+            let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+        }
+    }
+
+    fn install_controlled_search_session(
+        backend: &mut WorkspaceCommandBackend,
+    ) -> (SessionKey, std::sync::mpsc::Receiver<ControlledSearchCall>) {
+        let key = SessionKey {
+            id: cm_core::SessionId(71),
+            generation: 4,
+        };
+        let (search_calls, received_calls) = std::sync::mpsc::channel();
+        let (surface_sender, surface) = cm_core::latest::latest_channel();
+        drop(surface_sender);
+        let reservation = backend.actor.reserve(key).expect("reserve test actor");
+        backend
+            .actor
+            .commit(
+                reservation,
+                Box::new(ControlledSearchSession {
+                    surface: cm_core::Surface::TerminalGrid(surface),
+                    cancellation: cm_core::SessionCancelHandle::new(|| {}),
+                    search_calls,
+                }),
+            )
+            .expect("commit controlled search actor");
+        backend.sessions[0] = Some(key);
+        (key, received_calls)
     }
 
     struct TestRdpSessionConfig {
@@ -3696,6 +4093,9 @@ mod tests {
         fn new(staging: cm_core::StreamStagingBudget) -> Self {
             let (sender, receiver) = cm_core::latest::latest_channel();
             let snapshot = cm_core::GridSnapshot {
+                owner_content_revision: cm_core::TerminalContentRevision::new(
+                    std::num::NonZeroU64::new(1).unwrap(),
+                ),
                 size: cm_core::TerminalSize { cols: 2, rows: 1 },
                 cells: vec![cm_core::Cell::default(); 2],
                 cursor: cm_core::CursorState {
@@ -8601,20 +9001,25 @@ mod tests {
             backend.execute(
                 ids[6],
                 None,
-                AppCommand::SearchTerminal {
+                AppCommand::StartTerminalSearch {
                     session_id: cm_core::SessionId(1),
                     session_generation: 1,
+                    search_id: cm_core::TerminalSearchId([1; 16]),
                     query: "x".to_owned(),
-                    direction: cm_core::SearchDirection::Forward,
-                    from: cm_core::SearchCursor {
-                        row: 0,
+                    direction: cm_core::TerminalSearchDirection::Forward,
+                    from: cm_core::TerminalSearchCursor {
+                        absolute_line: 0,
                         column: 0,
-                        surface_sequence: 0
+                        owner_content_revision: cm_core::TerminalContentRevision::new(
+                            std::num::NonZeroU64::new(1).unwrap(),
+                        ),
                     },
                 },
                 OpenSessionExecutionContext::default()
             ),
-            Err(unavailable(Capability::Search))
+            Err(AppError::SessionFailed {
+                reason: cm_core::application::SessionFailureKind::Setup,
+            })
         );
         assert_eq!(
             backend.execute(
@@ -8718,6 +9123,267 @@ mod tests {
             ),
             Err(AppError::StaleSession)
         );
+        remove_config(&path);
+    }
+
+    fn search_cursor(revision: u64) -> cm_core::TerminalSearchCursor {
+        cm_core::TerminalSearchCursor {
+            absolute_line: 3,
+            column: 2,
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(revision).expect("nonzero test revision"),
+            ),
+        }
+    }
+
+    fn start_search(key: SessionKey, search_id: u8, revision: u64) -> AppCommand {
+        AppCommand::StartTerminalSearch {
+            session_id: key.id,
+            session_generation: key.generation,
+            search_id: cm_core::TerminalSearchId([search_id; 16]),
+            query: "needle".to_owned(),
+            direction: cm_core::TerminalSearchDirection::Forward,
+            from: search_cursor(revision),
+        }
+    }
+
+    fn search_reply(search_id: u8, revision: u64) -> cm_core::TerminalSearchReply {
+        cm_core::TerminalSearchReply::Result {
+            search_id: cm_core::TerminalSearchId([search_id; 16]),
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(revision).expect("nonzero test revision"),
+            ),
+            outcome: cm_core::TerminalSearchOutcome::Page {
+                matches: vec![cm_core::TerminalSearchMatch {
+                    absolute_line: 5,
+                    start_column: 1,
+                    end_column: 7,
+                }],
+                next_cursor: None,
+                truncated: false,
+            },
+        }
+    }
+
+    #[test]
+    fn terminal_search_completion_waits_for_exact_owner_reply() {
+        let (mut backend, path, _) = backend();
+        let (key, owner_calls) = install_controlled_search_session(&mut backend);
+        let request_id = request_ids(1)[0];
+        assert!(matches!(
+            backend.execute_with_completion(
+                request_id,
+                None,
+                start_search(key, 11, 7),
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+
+        let call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            call.operation,
+            cm_core::TerminalSearchOperation::Start {
+                search_id,
+                ..
+            } if search_id == cm_core::TerminalSearchId([11; 16])
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+        call.reply.send(search_reply(11, 7)).unwrap();
+
+        let completion = backend
+            .try_recv_command_completion()
+            .expect("owner reply completes the exact request");
+        assert_eq!(completion.request_id, request_id);
+        assert!(matches!(
+            completion.result,
+            Ok(AppResult::TerminalSearch(cm_core::TerminalSearchReply::Result {
+                search_id,
+                owner_content_revision,
+                outcome: cm_core::TerminalSearchOutcome::Page { .. },
+            })) if search_id == cm_core::TerminalSearchId([11; 16])
+                && owner_content_revision.get() == 7
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn replacing_terminal_search_expires_old_request_and_keeps_new_request_live() {
+        let (mut backend, path, _) = backend();
+        let (key, owner_calls) = install_controlled_search_session(&mut backend);
+        let requests = request_ids(2);
+        assert!(matches!(
+            backend.execute_with_completion(
+                requests[0],
+                None,
+                start_search(key, 21, 8),
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let old_call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            old_call.operation,
+            cm_core::TerminalSearchOperation::Start {
+                search_id,
+                ..
+            } if search_id == cm_core::TerminalSearchId([21; 16])
+        ));
+        assert!(matches!(
+            backend.execute_with_completion(
+                requests[1],
+                None,
+                start_search(key, 22, 9),
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let new_call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let old_completion = backend
+            .try_recv_command_completion()
+            .expect("replacement expires the prior accepted request");
+        assert_eq!(old_completion.request_id, requests[0]);
+        assert!(matches!(
+            old_completion.result,
+            Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Result {
+                    search_id,
+                    outcome: cm_core::TerminalSearchOutcome::SearchExpired,
+                    ..
+                }
+            )) if search_id == cm_core::TerminalSearchId([21; 16])
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+        new_call.reply.send(search_reply(22, 9)).unwrap();
+        let new_completion = backend
+            .try_recv_command_completion()
+            .expect("replacement remains pending until its owner reply");
+        assert_eq!(new_completion.request_id, requests[1]);
+        assert!(matches!(
+            new_completion.result,
+            Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Result {
+                    search_id,
+                    outcome: cm_core::TerminalSearchOutcome::Page { .. },
+                    ..
+                }
+            )) if search_id == cm_core::TerminalSearchId([22; 16])
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn terminal_search_cancel_completes_only_after_owner_acknowledges() {
+        let (mut backend, path, _) = backend();
+        let (key, owner_calls) = install_controlled_search_session(&mut backend);
+        let request_id = request_ids(1)[0];
+        assert!(matches!(
+            backend.execute_with_completion(
+                request_id,
+                None,
+                AppCommand::CancelTerminalSearch {
+                    session_id: key.id,
+                    session_generation: key.generation,
+                    search_id: cm_core::TerminalSearchId([31; 16]),
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            call.operation,
+            cm_core::TerminalSearchOperation::Cancel {
+                search_id,
+            } if search_id == cm_core::TerminalSearchId([31; 16])
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+        call.reply
+            .send(cm_core::TerminalSearchReply::Cancelled {
+                search_id: cm_core::TerminalSearchId([31; 16]),
+            })
+            .unwrap();
+        let completion = backend
+            .try_recv_command_completion()
+            .expect("owner cancellation ack completes request");
+        assert_eq!(completion.request_id, request_id);
+        assert_eq!(
+            completion.result,
+            Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Cancelled {
+                    search_id: cm_core::TerminalSearchId([31; 16]),
+                }
+            ))
+        );
+        assert!(backend.try_recv_command_completion().is_none());
+        remove_config(&path);
+    }
+
+    #[test]
+    fn terminal_search_deadline_and_stale_generation_settle_once() {
+        let (mut backend, path, _) = backend();
+        let (key, owner_calls) = install_controlled_search_session(&mut backend);
+        let requests = request_ids(2);
+        assert!(matches!(
+            backend.execute_with_completion(
+                requests[0],
+                None,
+                start_search(key, 41, 12),
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let timed_call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        backend.pending_searches[0]
+            .as_mut()
+            .expect("pending timeout fixture")
+            .deadline = Instant::now() - Duration::from_millis(1);
+        let timed_out = backend
+            .try_recv_command_completion()
+            .expect("deadline settles pending search");
+        assert_eq!(timed_out.request_id, requests[0]);
+        assert!(matches!(
+            timed_out.result,
+            Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Result {
+                    outcome: cm_core::TerminalSearchOutcome::SearchExpired,
+                    ..
+                }
+            ))
+        ));
+        drop(timed_call);
+        let timeout_cancel = owner_calls
+            .recv_timeout(Duration::from_secs(1))
+            .expect("deadline asks the owner to stop the expired stream");
+        assert!(matches!(
+            timeout_cancel.operation,
+            cm_core::TerminalSearchOperation::Cancel {
+                search_id,
+            } if search_id == cm_core::TerminalSearchId([41; 16])
+        ));
+        assert!(backend.try_recv_command_completion().is_none());
+
+        assert!(matches!(
+            backend.execute_with_completion(
+                requests[1],
+                None,
+                start_search(key, 42, 13),
+                OpenSessionExecutionContext::default(),
+            ),
+            BackendCommandExecution::Pending
+        ));
+        let stale_call = owner_calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        backend.sessions[0] = None;
+        let stale = backend
+            .try_recv_command_completion()
+            .expect("retired generation settles pending search");
+        assert_eq!(stale.request_id, requests[1]);
+        assert_eq!(stale.result, Err(AppError::StaleSession));
+        drop(stale_call);
+        assert!(backend.try_recv_command_completion().is_none());
         remove_config(&path);
     }
 

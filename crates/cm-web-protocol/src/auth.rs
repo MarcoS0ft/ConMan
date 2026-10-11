@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn parsed_auth_secrets_are_redacted_and_transfer_to_zeroizing_owners() {
         let login: LoginRequestDto = serde_json::from_str(
-            r#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1,"password":"correct-horse-test"}"#,
+            r#"{"build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":2,"password":"correct-horse-test"}"#,
         )
         .unwrap();
         assert_eq!(format!("{:?}", login.password), "SecretText(<redacted>)");
@@ -105,7 +105,7 @@ mod tests {
         drop(password);
 
         let ticket: WsAuthenticateDto = serde_json::from_str(
-            r#"{"ticket":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":1}"#,
+            r#"{"ticket":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","build_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":2}"#,
         )
         .unwrap();
         assert_eq!(

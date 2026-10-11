@@ -251,6 +251,7 @@ pub struct TestHarness {
     pub config_store: Arc<dyn AppConfigStore>,
     terminal_selection_probe: Box<dyn Fn() -> bool>,
     terminal_paste_request_probe: Box<dyn Fn() -> usize>,
+    ui_text_copy_submission_count_probe: Box<dyn Fn() -> usize>,
     _keepalive: Box<dyn std::any::Any>,
 }
 
@@ -279,6 +280,14 @@ impl TestHarness {
     pub fn pending_terminal_paste_requests(&self) -> usize {
         (self.terminal_paste_request_probe)()
     }
+
+    /// Number of accepted UI text-copy submissions, independent of the host
+    /// operating system clipboard backend. Intended for bounded terminal-copy
+    /// acceptance tests.
+    #[must_use]
+    pub fn ui_text_copy_submission_count(&self) -> usize {
+        (self.ui_text_copy_submission_count_probe)()
+    }
 }
 
 /// Builds the real `AppWindow` + controller wiring
@@ -304,11 +313,13 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
     let (ui, ctx, redraw) = controller::build_for_test(config);
     let terminal_selection_probe = controller::terminal_selection_probe(&ctx);
     let terminal_paste_request_probe = controller::terminal_paste_request_probe(&ctx);
+    let ui_text_copy_submission_count_probe = controller::ui_text_copy_submission_count_probe(&ctx);
     TestHarness {
         ui,
         config_store,
         terminal_selection_probe,
         terminal_paste_request_probe,
+        ui_text_copy_submission_count_probe,
         _keepalive: Box::new((ctx, redraw)),
     }
 }

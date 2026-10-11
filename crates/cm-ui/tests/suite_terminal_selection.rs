@@ -65,6 +65,9 @@ fn drag_target(area: &ElementHandle) -> LogicalPosition {
 fn terminal_snapshot(mouse_tracking: bool) -> GridSnapshot {
     let size = TerminalSize { rows: 24, cols: 80 };
     GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
         size,
         cells: (0..usize::from(size.rows) * usize::from(size.cols))
             .map(|_| Cell {

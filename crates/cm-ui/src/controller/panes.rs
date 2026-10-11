@@ -1888,6 +1888,20 @@ mod tests {
             }
             cm_core::AdmissionResult::Accepted { sequence: 1 }
         }
+        fn search_terminal(
+            &self,
+            operation: cm_core::TerminalSearchOperation,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+        ) {
+            let _ =
+                reply.send(operation.rejection_reply(cm_core::TerminalSearchOutcome::NotTerminal));
+        }
+        fn request_terminal_buffer_export(
+            &self,
+            reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+        ) {
+            let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+        }
     }
 
     /// Build a `count`-pane tab (pane id 0 = primary, ids 1.. = extras), each

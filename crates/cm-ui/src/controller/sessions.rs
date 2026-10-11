@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -25,6 +25,12 @@ use crate::keys::KeysPanel;
 use crate::{AppWindow, ConnRow, KbdPromptRow, TabItem, ToastEntry};
 
 use super::*;
+
+pub(super) struct PendingTerminalBufferCopy {
+    endpoint: cm_core::SessionEndpointId,
+    owner_content_revision: cm_core::TerminalContentRevision,
+    reply: Receiver<cm_core::TerminalBufferExportReply>,
+}
 
 pub(super) fn wire_sessions(ctx: &Ctx) {
     wire_key_input(ctx);
@@ -492,7 +498,9 @@ fn wire_session_actions(ctx: &Ctx) {
     });
     ctx.ui.on_session_copy_all({
         let state = ctx.state.clone();
-        move || copy_all_scrollback(&state)
+        let toast_model = ctx.toast_model.clone();
+        let toast_next_id = ctx.toast_next_id.clone();
+        move || copy_all_scrollback(&state, &toast_model, &toast_next_id)
     });
     ctx.ui.on_session_paste({
         let state = ctx.state.clone();
@@ -574,31 +582,156 @@ pub(super) fn copy_visible_screen(state: &Rc<RefCell<State>>) {
     submit_ui_text_copy(&mut st, text);
 }
 
-pub(super) fn copy_all_scrollback(state: &Rc<RefCell<State>>) {
+pub(super) fn copy_all_scrollback(
+    state: &Rc<RefCell<State>>,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) {
     let mut st = state.borrow_mut();
+    if st.pending_terminal_buffer_copy.is_some() {
+        super::push_error_toast(
+            toast_model,
+            toast_next_id,
+            "A scrollback copy is already in progress.",
+        );
+        return;
+    }
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
-    let focused = tab.pane_group.focused();
-    let (target, session): (cm_core::SessionEndpointId, &dyn cm_session::Session) = if focused == 0
-    {
+    let pane = tab.pane_group.focused();
+    let (endpoint, revision, reply) = if pane == 0 {
         if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Copy All requires a terminal pane.",
+            );
             return;
         }
-        (tab.endpoint_id, tab.session.as_ref())
-    } else {
-        let Some(pane) = tab.extra_panes.get(focused - 1) else {
+        let Some(snapshot) = tab.last.as_deref() else {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Terminal content is not available yet.",
+            );
             return;
         };
-        if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tab.session.request_terminal_buffer_export(tx);
+        (tab.endpoint_id, snapshot.owner_content_revision, rx)
+    } else {
+        let Some(target) = tab.extra_panes.get(pane - 1) else {
+            return;
+        };
+        if !matches!(target.session.surface(), Surface::TerminalGrid(_)) {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Copy All requires a terminal pane.",
+            );
             return;
         }
-        (pane.endpoint_id, pane.session.as_ref())
+        let Some(snapshot) = target.last.as_deref() else {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Terminal content is not available yet.",
+            );
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        target.session.request_terminal_buffer_export(tx);
+        (target.endpoint_id, snapshot.owner_content_revision, rx)
     };
-    let (tx, rx) = std::sync::mpsc::channel();
-    session.request_search_text(tx);
-    st.pending_terminal_buffer_copies
-        .push(PendingTerminalBufferCopy { target, reply: rx });
+    st.pending_terminal_buffer_copy = Some(PendingTerminalBufferCopy {
+        endpoint,
+        owner_content_revision: revision,
+        reply,
+    });
+}
+
+fn tick_terminal_buffer_copy(
+    st: &mut State,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) {
+    let received = match st.pending_terminal_buffer_copy.as_ref() {
+        Some(pending) => pending.reply.try_recv(),
+        None => return,
+    };
+    let reply = match received {
+        Ok(reply) => reply,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            st.pending_terminal_buffer_copy = None;
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Could not read terminal scrollback.",
+            );
+            return;
+        }
+    };
+    let Some(pending) = st.pending_terminal_buffer_copy.take() else {
+        return;
+    };
+    let text = match reply {
+        cm_core::TerminalBufferExportReply::Complete {
+            owner_content_revision,
+            text,
+        } if owner_content_revision == pending.owner_content_revision => text,
+        cm_core::TerminalBufferExportReply::Complete { .. }
+        | cm_core::TerminalBufferExportReply::StaleSurface { .. } => {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Terminal changed before scrollback could be copied. Try again.",
+            );
+            return;
+        }
+        cm_core::TerminalBufferExportReply::ResourceLimit => {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Scrollback is too large to copy in one operation.",
+            );
+            return;
+        }
+        cm_core::TerminalBufferExportReply::NotTerminal => {
+            super::push_error_toast(
+                toast_model,
+                toast_next_id,
+                "Copy All requires a terminal pane.",
+            );
+            return;
+        }
+    };
+    let active_surface = st.tabs.get(st.active).and_then(|tab| {
+        let focused = tab.pane_group.focused();
+        if focused == 0 {
+            tab.last
+                .as_deref()
+                .map(|snapshot| (tab.endpoint_id, snapshot.owner_content_revision))
+        } else {
+            tab.extra_panes.get(focused - 1).and_then(|pane| {
+                pane.last
+                    .as_deref()
+                    .map(|snapshot| (pane.endpoint_id, snapshot.owner_content_revision))
+            })
+        }
+    });
+    if active_surface != Some((pending.endpoint, pending.owner_content_revision)) {
+        super::push_error_toast(
+            toast_model,
+            toast_next_id,
+            "Terminal changed before scrollback could be copied. Try again.",
+        );
+        return;
+    }
+    if !text.is_empty() {
+        submit_ui_text_copy(st, text);
+    }
 }
 
 fn snapshot_text(snapshot: &GridSnapshot) -> String {
@@ -606,7 +739,7 @@ fn snapshot_text(snapshot: &GridSnapshot) -> String {
     if cols == 0 {
         return String::new();
     }
-    let mut lines = snapshot
+    let lines = snapshot
         .cells
         .chunks(cols)
         .map(|row| {
@@ -617,25 +750,24 @@ fn snapshot_text(snapshot: &GridSnapshot) -> String {
             line.trim_end().to_owned()
         })
         .collect::<Vec<_>>();
-    trim_trailing_empty_lines(&mut lines);
-    lines.join("\n")
+    buffer_lines_text(lines)
 }
 
 fn buffer_lines_text(mut lines: Vec<String>) -> String {
     for line in &mut lines {
         *line = line.trim_end().to_owned();
     }
-    trim_trailing_empty_lines(&mut lines);
-    lines.join("\n")
-}
-
-fn trim_trailing_empty_lines(lines: &mut Vec<String>) {
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
+    lines.join("\n")
 }
 
 fn submit_ui_text_copy(st: &mut State, text: String) {
+    #[cfg(any(test, feature = "ui-introspection"))]
+    {
+        st.ui_text_copy_submission_count += 1;
+    }
     let replaced = st.sys_clipboard.submit_write(
         crate::clipboard::ClipboardWritePurpose::UiTextCopy,
         crate::clipboard::ClipboardWrite::Text(text),
@@ -643,42 +775,6 @@ fn submit_ui_text_copy(st: &mut State, text: String) {
     if let Some(replaced) = replaced {
         handle_replaced_clipboard_write(st, &replaced);
     }
-}
-
-fn poll_terminal_buffer_copies(st: &mut State) {
-    let mut idx = 0;
-    while idx < st.pending_terminal_buffer_copies.len() {
-        match st.pending_terminal_buffer_copies[idx].reply.try_recv() {
-            Ok(lines) => {
-                let request = st.pending_terminal_buffer_copies.remove(idx);
-                // Stable identity prevents a reply from a closed/replaced pane
-                // becoming an unrelated session's clipboard content.
-                if endpoint_exists(st, request.target) {
-                    let text = buffer_lines_text(lines);
-                    if !text.is_empty() {
-                        submit_ui_text_copy(st, text);
-                    }
-                }
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                st.pending_terminal_buffer_copies.remove(idx);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => idx += 1,
-        }
-    }
-}
-
-fn endpoint_exists(st: &State, endpoint: cm_core::SessionEndpointId) -> bool {
-    st.tabs.iter().any(|tab| {
-        tab.endpoint_id == endpoint
-            || tab
-                .extra_panes
-                .iter()
-                .any(|pane| pane.endpoint_id == endpoint)
-    }) || st
-        .detached
-        .iter()
-        .any(|detached| detached.endpoint_id == endpoint)
 }
 
 /// Mouse button discriminants mirrored from `input::map_mouse`; this file
@@ -2691,22 +2787,32 @@ pub(super) fn visible_search_highlights(
     if !search.is_open() {
         return (Vec::new(), None);
     }
-    let abs_top = snap.scrollback_len.saturating_sub(snap.scroll_offset);
-    let abs_bottom = abs_top + u32::from(snap.size.rows);
+    if search.owner_revision() != Some(snap.owner_content_revision) {
+        return (Vec::new(), None);
+    }
+    let abs_top = u64::from(snap.scrollback_len.saturating_sub(snap.scroll_offset));
+    let abs_bottom = abs_top + u64::from(snap.size.rows);
     let current_match = search
         .current()
         .and_then(|i| search.matches().get(i))
-        .copied();
+        .cloned();
     let visible: Vec<_> = search
         .matches()
         .iter()
-        .filter(|m| {
-            let r = u32::from(m.row);
-            r >= abs_top && r < abs_bottom
+        .filter(|m| m.absolute_line >= abs_top && m.absolute_line < abs_bottom)
+        .map(|m| crate::terminal_renderer::SearchMatch {
+            absolute_line: m.absolute_line,
+            col_start: m.start_column,
+            col_end: m.end_column,
         })
-        .copied()
         .collect();
-    let current_idx = current_match.and_then(|cm| visible.iter().position(|m| *m == cm));
+    let current_idx = current_match.and_then(|cm| {
+        visible.iter().position(|m| {
+            m.absolute_line == cm.absolute_line
+                && m.col_start == cm.start_column
+                && m.col_end == cm.end_column
+        })
+    });
     (visible, current_idx)
 }
 
@@ -3888,7 +3994,32 @@ fn tick_tab(
     // force a render + refresh the overlay's match-count UI now (same
     // "no new GridSnapshot, but the highlight changed" situation
     // `wire_pointer`'s `selection_changed` handles for mouse selection).
-    if i == active && st.tabs[i].search.is_open() && st.tabs[i].search.poll() {
+    let search_changed = if i == active && st.tabs[i].search.is_open() {
+        let tab = &mut st.tabs[i];
+        let target_pane = tab.search.target_pane();
+        if target_pane == 0 && tab.search.targets_endpoint(tab.endpoint_id) {
+            let invalidated = tab
+                .last
+                .as_deref()
+                .is_some_and(|snapshot| tab.search.surface_changed(tab.session.as_ref(), snapshot));
+            let completed = tab.search.poll(tab.session.as_ref());
+            invalidated || completed
+        } else if target_pane > 0
+            && let Some(pane) = tab.extra_panes.get(target_pane - 1)
+            && tab.search.targets_endpoint(pane.endpoint_id)
+        {
+            let invalidated = pane.last.as_deref().is_some_and(|snapshot| {
+                tab.search.surface_changed(pane.session.as_ref(), snapshot)
+            });
+            let completed = tab.search.poll(pane.session.as_ref());
+            invalidated || completed
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if search_changed {
         search::refresh_search_ui_from(ui, st);
         if st.tabs[i].search.target_pane() == 0 {
             if let Some(snap) = st.tabs[i].last.clone() {
@@ -4814,8 +4945,8 @@ pub(super) fn tick(
     super::updates::tick(&mut st, ui);
     super::close::tick_update_completion(&mut st, ui);
     let active = st.active;
-    poll_terminal_buffer_copies(&mut st);
     let terminal_selection_cleared = tick_clipboard(&mut st);
+    tick_terminal_buffer_copy(&mut st, toast_model, toast_next_id);
     let target = st.target_px();
     let mut to_close: Vec<usize> = Vec::new();
 
@@ -4848,7 +4979,12 @@ pub(super) fn tick(
         if ui.get_terminal_search_open() {
             ui.set_terminal_search_open(false);
             if let Some(tab) = st.tabs.get_mut(old) {
-                tab.search.close();
+                let target = tab.search.target_pane();
+                if target == 0 {
+                    tab.search.close(tab.session.as_ref());
+                } else if let Some(pane) = tab.extra_panes.get(target - 1) {
+                    tab.search.close(pane.session.as_ref());
+                }
             }
         }
         st.last_active_tab = active;
@@ -5146,6 +5282,9 @@ mod tests {
 
     fn scrub_snap(scrollback_len: u32, scroll_offset: u32, rows: u16) -> GridSnapshot {
         GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: cm_core::TerminalSize { rows, cols: 80 },
             cells: Vec::new(),
             cursor: CursorState {
@@ -5198,6 +5337,9 @@ mod tests {
         let size = cm_core::TerminalSize { rows: 3, cols: 4 };
         let graphemes = ["a", "b", " ", " ", "c", " ", " ", " ", " ", " ", " ", " "];
         let snapshot = GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size,
             cells: graphemes
                 .into_iter()

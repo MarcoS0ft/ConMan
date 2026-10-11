@@ -287,6 +287,9 @@ enum PendingKind {
         generation: u64,
         target: RdpResizeTarget,
     },
+    TerminalSearch {
+        search_id: [u8; 16],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +751,7 @@ struct Shared {
     text_clipboard_available: bool,
     clipboard_max_bytes: usize,
     rdp_resize_available: bool,
+    search_available: bool,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
@@ -877,6 +881,7 @@ impl BrowserApplication {
                     .contains(&Capability::TextClipboard),
                 clipboard_max_bytes: bootstrap.limits.max_clipboard_bytes as usize,
                 rdp_resize_available: bootstrap.capabilities.contains(&Capability::RdpResize),
+                search_available: bootstrap.capabilities.contains(&Capability::Search),
                 session_ids,
                 close_only_session_ids,
                 rdp_session_ids,
@@ -2937,7 +2942,8 @@ impl BrowserApplication {
             PendingKind::Workspace
             | PendingKind::Simple
             | PendingKind::ClipboardPaste { .. }
-            | PendingKind::RdpResize { .. } => reply.lease_generation.0 == current_generation,
+            | PendingKind::RdpResize { .. }
+            | PendingKind::TerminalSearch { .. } => reply.lease_generation.0 == current_generation,
         };
         if !generation_matches {
             self.finish_request(pending.local_id, Err(AppError::NotController));
@@ -3217,6 +3223,91 @@ impl BrowserApplication {
             }
             ResultDto::RdpFrameResync { .. } => Err(WireAdapterError::InvalidControlMessage),
             ResultDto::ViewportSet {} => Ok(Ok(AppResult::ViewportSet)),
+            ResultDto::TerminalSearch {
+                search_id,
+                owner_content_revision,
+                outcome,
+            } => {
+                let (Some(session_id), Some(generation)) =
+                    (pending.session_id.as_ref(), pending.session_generation)
+                else {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                };
+                let shared = self.shared.borrow();
+                if shared
+                    .session_ids
+                    .get(session_id)
+                    .is_none_or(|(_, current)| *current != generation)
+                    || !matches!(pending.kind, PendingKind::TerminalSearch { search_id: expected } if expected == *search_id.as_bytes())
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let search_id = cm_core::TerminalSearchId(*search_id.as_bytes());
+                let revision = terminal_content_revision(owner_content_revision.0)?;
+                let outcome = match outcome {
+                    cm_web_protocol::SearchOutcomeDto::Page {
+                        matches,
+                        next_cursor,
+                        truncated,
+                    } => cm_core::TerminalSearchOutcome::Page {
+                        matches: matches
+                            .into_iter()
+                            .map(|value| cm_core::TerminalSearchMatch {
+                                absolute_line: value.absolute_line.0,
+                                start_column: value.start_col,
+                                end_column: value.end_col,
+                            })
+                            .collect(),
+                        next_cursor: next_cursor.0.map(terminal_search_cursor).transpose()?,
+                        truncated,
+                    },
+                    cm_web_protocol::SearchOutcomeDto::StaleSurface {
+                        current_owner_content_revision,
+                    } => cm_core::TerminalSearchOutcome::StaleSurface {
+                        current_owner_content_revision: terminal_content_revision(
+                            current_owner_content_revision.0,
+                        )?,
+                    },
+                    cm_web_protocol::SearchOutcomeDto::SearchExpired {} => {
+                        cm_core::TerminalSearchOutcome::SearchExpired
+                    }
+                    cm_web_protocol::SearchOutcomeDto::InvalidStream {} => {
+                        cm_core::TerminalSearchOutcome::InvalidStream
+                    }
+                    cm_web_protocol::SearchOutcomeDto::ResourceLimit {} => {
+                        cm_core::TerminalSearchOutcome::ResourceLimit
+                    }
+                };
+                Ok(Ok(AppResult::TerminalSearch(
+                    cm_core::TerminalSearchReply::Result {
+                        search_id,
+                        owner_content_revision: revision,
+                        outcome,
+                    },
+                )))
+            }
+            ResultDto::TerminalSearchCancelled { search_id } => {
+                let (Some(session_id), Some(generation)) =
+                    (pending.session_id.as_ref(), pending.session_generation)
+                else {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                };
+                if self
+                    .shared
+                    .borrow()
+                    .session_ids
+                    .get(session_id)
+                    .is_none_or(|(_, current)| *current != generation)
+                    || !matches!(pending.kind, PendingKind::TerminalSearch { search_id: expected } if expected == *search_id.as_bytes())
+                {
+                    return Err(WireAdapterError::InvalidControlMessage);
+                }
+                Ok(Ok(AppResult::TerminalSearch(
+                    cm_core::TerminalSearchReply::Cancelled {
+                        search_id: cm_core::TerminalSearchId(*search_id.as_bytes()),
+                    },
+                )))
+            }
             ResultDto::ClipboardAccepted { sequence } => {
                 let (Some(session_id), Some(generation)) =
                     (pending.session_id.as_ref(), pending.session_generation)
@@ -4357,6 +4448,7 @@ impl BrowserApplication {
             control,
             secret_store_available,
             quick_connect_uploads_blocked,
+            search_available,
         ) = {
             let shared = self.shared.borrow();
             (
@@ -4371,8 +4463,24 @@ impl BrowserApplication {
                 shared.control,
                 shared.secret_store_available,
                 shared.quick_connect_uploads_blocked,
+                shared.search_available,
             )
         };
+        if matches!(
+            &command,
+            AppCommand::StartTerminalSearch { .. }
+                | AppCommand::ContinueTerminalSearch { .. }
+                | AppCommand::CancelTerminalSearch { .. }
+        ) && !search_available
+        {
+            self.finish_request(
+                id,
+                Err(AppError::CapabilityUnavailable {
+                    capability: Capability::Search,
+                }),
+            );
+            return;
+        }
         if let AppCommand::SessionInput {
             session_id,
             input: cm_core::SessionInput::Rdp(_),
@@ -4540,6 +4648,13 @@ impl BrowserApplication {
                         session_id,
                         generation,
                         target,
+                    }
+                } else if let CommandDto::StartTerminalSearch { search_id, .. }
+                | CommandDto::ContinueTerminalSearch { search_id, .. }
+                | CommandDto::CancelTerminalSearch { search_id } = &envelope.command
+                {
+                    PendingKind::TerminalSearch {
+                        search_id: *search_id.as_bytes(),
                     }
                 } else if matches!(&envelope.command, CommandDto::ListWorkspace {}) {
                     PendingKind::Workspace
@@ -5145,6 +5260,86 @@ fn wire_command(
                 clipboard_upload: None,
             })
         }
+        AppCommand::StartTerminalSearch {
+            session_id: local,
+            session_generation: generation,
+            search_id,
+            query,
+            direction,
+            from,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::StartTerminalSearch {
+                    search_id: CanonicalUuid::from_bytes(search_id.0),
+                    query,
+                    direction: match direction {
+                        cm_core::TerminalSearchDirection::Forward => {
+                            cm_web_protocol::SearchDirectionDto::Forward
+                        }
+                        cm_core::TerminalSearchDirection::Backward => {
+                            cm_web_protocol::SearchDirectionDto::Backward
+                        }
+                    },
+                    from: cm_web_protocol::SearchCursorDto {
+                        absolute_line: DecimalU64(from.absolute_line),
+                        column: from.column,
+                        owner_content_revision: DecimalU64(from.owner_content_revision.get()),
+                    },
+                },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: None,
+                clipboard_upload: None,
+            })
+        }
+        AppCommand::ContinueTerminalSearch {
+            session_id: local,
+            session_generation: generation,
+            search_id,
+            from,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::ContinueTerminalSearch {
+                    search_id: CanonicalUuid::from_bytes(search_id.0),
+                    from: cm_web_protocol::SearchCursorDto {
+                        absolute_line: DecimalU64(from.absolute_line),
+                        column: from.column,
+                        owner_content_revision: DecimalU64(from.owner_content_revision.get()),
+                    },
+                },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: None,
+                clipboard_upload: None,
+            })
+        }
+        AppCommand::CancelTerminalSearch {
+            session_id: local,
+            session_generation: generation,
+            search_id,
+        } => {
+            map_session(local, generation)?;
+            Ok(MappedCommand {
+                command: CommandDto::CancelTerminalSearch {
+                    search_id: CanonicalUuid::from_bytes(search_id.0),
+                },
+                expected_revision: None,
+                session_id,
+                session_generation,
+                outcome_for: None,
+                challenge_id: None,
+                secret_upload: None,
+                clipboard_upload: None,
+            })
+        }
         AppCommand::RespondChallenge {
             session_id: local,
             session_generation: generation,
@@ -5198,9 +5393,6 @@ fn wire_command(
         }),
         AppCommand::ExportSecretFree => Err(AppError::CapabilityUnavailable {
             capability: Capability::Export,
-        }),
-        AppCommand::SearchTerminal { .. } => Err(AppError::CapabilityUnavailable {
-            capability: Capability::Search,
         }),
         AppCommand::ClipboardPasteText {
             session_id: local,
@@ -5363,6 +5555,24 @@ fn wire_command(
             })
         }
     }
+}
+
+fn terminal_content_revision(
+    value: u64,
+) -> Result<cm_core::TerminalContentRevision, WireAdapterError> {
+    std::num::NonZeroU64::new(value)
+        .map(cm_core::TerminalContentRevision::new)
+        .ok_or(WireAdapterError::InvalidControlMessage)
+}
+
+fn terminal_search_cursor(
+    value: cm_web_protocol::SearchCursorDto,
+) -> Result<cm_core::TerminalSearchCursor, WireAdapterError> {
+    Ok(cm_core::TerminalSearchCursor {
+        absolute_line: value.absolute_line.0,
+        column: value.column,
+        owner_content_revision: terminal_content_revision(value.owner_content_revision.0)?,
+    })
 }
 
 fn rdp_mouse_button_to_wire(button: RdpMouseButton) -> RdpMouseButtonDto {
@@ -6037,6 +6247,91 @@ mod tests {
         ApplicationMailbox::default()
             .accept(AppCommand::Bootstrap)
             .unwrap()
+    }
+
+    #[test]
+    fn terminal_search_wire_reply_requires_exact_search_and_session_generation() {
+        let session_wire = idempotency_id();
+        let fixture = test_application(session_wire.clone(), idempotency_id());
+        let expected_search_id = cm_core::TerminalSearchId([0x11; 16]);
+        let wire_request = idempotency_id();
+        let base_pending = PendingRequest {
+            local_id: request_id(),
+            kind: PendingKind::TerminalSearch {
+                search_id: expected_search_id.0,
+            },
+            outcome_for: None,
+            session_id: Some(session_wire),
+            session_generation: Some(4),
+            challenge_id: None,
+            lease_generation: 3,
+        };
+        let page = || ResultDto::TerminalSearch {
+            search_id: CanonicalUuid::from_bytes(expected_search_id.0),
+            owner_content_revision: DecimalU64(9),
+            outcome: cm_web_protocol::SearchOutcomeDto::Page {
+                matches: Vec::new(),
+                next_cursor: RequiredNullable(None),
+                truncated: false,
+            },
+        };
+        let cancelled = || ResultDto::TerminalSearchCancelled {
+            search_id: CanonicalUuid::from_bytes(expected_search_id.0),
+        };
+
+        let wrong_id = ResultDto::TerminalSearch {
+            search_id: CanonicalUuid::from_bytes([0x22; 16]),
+            owner_content_revision: DecimalU64(9),
+            outcome: cm_web_protocol::SearchOutcomeDto::Page {
+                matches: Vec::new(),
+                next_cursor: RequiredNullable(None),
+                truncated: false,
+            },
+        };
+        assert!(matches!(
+            fixture
+                .app
+                .map_result(wire_request.clone(), base_pending.clone(), wrong_id),
+            Err(WireAdapterError::StaleConnection)
+        ));
+
+        let mut stale_generation = base_pending.clone();
+        stale_generation.session_generation = Some(5);
+        assert!(matches!(
+            fixture
+                .app
+                .map_result(wire_request.clone(), stale_generation, page()),
+            Err(WireAdapterError::StaleConnection)
+        ));
+
+        let mut stale_cancel_generation = base_pending.clone();
+        stale_cancel_generation.session_generation = Some(5);
+        assert!(matches!(
+            fixture
+                .app
+                .map_result(wire_request.clone(), stale_cancel_generation, cancelled(),),
+            Err(WireAdapterError::InvalidControlMessage)
+        ));
+
+        assert!(matches!(
+            fixture
+                .app
+                .map_result(wire_request.clone(), base_pending.clone(), cancelled()),
+            Ok(Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Cancelled { search_id }
+            ))) if search_id == expected_search_id
+        ));
+
+        assert!(matches!(
+            fixture.app.map_result(wire_request, base_pending, page()),
+            Ok(Ok(AppResult::TerminalSearch(
+                cm_core::TerminalSearchReply::Result {
+                    search_id,
+                    owner_content_revision,
+                    ..
+                }
+            ))) if search_id == expected_search_id && owner_content_revision.get() == 9
+        ));
     }
 
     fn rdp_announcement(
@@ -8677,6 +8972,9 @@ mod tests {
             ))
             .unwrap();
         let source = cm_core::GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell {
                 grapheme: "λ".to_owned(),
@@ -8962,6 +9260,9 @@ mod tests {
         fixture.app.receive_notification(notification).unwrap();
 
         let source = cm_core::GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell {
                 grapheme: "R".to_owned(),

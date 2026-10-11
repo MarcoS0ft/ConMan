@@ -19,6 +19,13 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Bounded terminal-history search with revision-bound pages, cancellation and
+  explicit retry after stale, expired or limited results. Native Copy All uses
+  a separate bounded export. Browser search wiring is implemented but its
+  gateway capability remains disabled pending integration and live qualification.
+- Browser wire schema 2 with an explicit terminal content revision, separate
+  from surface publication sequence, and strict typed history-search operations.
+
 - Browser Quick Connect for temporary SSH and RDP password sessions, without
   saved connection rows or credential-store writes. Session admission and
   password uploads are bounded and canceled on authentication or control loss.

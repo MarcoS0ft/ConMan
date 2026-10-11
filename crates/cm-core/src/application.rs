@@ -19,6 +19,10 @@ use std::{
     time::Duration,
 };
 
+use crate::terminal::{
+    TerminalSearchCursor, TerminalSearchDirection, TerminalSearchId, TerminalSearchOutcome,
+    TerminalSearchReply,
+};
 use crate::{
     AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
     CredentialFolder, CredentialFolderId, CredentialId, CredentialPurpose, CredentialSource,
@@ -621,12 +625,24 @@ pub enum AppCommand {
         session_generation: u64,
         offset: u32,
     },
-    SearchTerminal {
+    StartTerminalSearch {
         session_id: SessionId,
         session_generation: u64,
+        search_id: TerminalSearchId,
         query: String,
-        direction: SearchDirection,
-        from: SearchCursor,
+        direction: TerminalSearchDirection,
+        from: TerminalSearchCursor,
+    },
+    ContinueTerminalSearch {
+        session_id: SessionId,
+        session_generation: u64,
+        search_id: TerminalSearchId,
+        from: TerminalSearchCursor,
+    },
+    CancelTerminalSearch {
+        session_id: SessionId,
+        session_generation: u64,
+        search_id: TerminalSearchId,
     },
     ClipboardPasteText {
         session_id: SessionId,
@@ -679,7 +695,9 @@ impl AppCommand {
                 ResultClass::Workspace
             }
             AppCommand::ImportPreview { .. } => ResultClass::ImportPreview,
-            AppCommand::SearchTerminal { .. } => ResultClass::Search,
+            AppCommand::StartTerminalSearch { .. }
+            | AppCommand::ContinueTerminalSearch { .. }
+            | AppCommand::CancelTerminalSearch { .. } => ResultClass::Search,
             AppCommand::QueryOutcome { .. }
             | AppCommand::RequestControl
             | AppCommand::Mutate { .. }
@@ -771,31 +789,6 @@ pub enum ImportWarningCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundledFont {
     JetBrainsMonoNerdFontMono,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchDirection {
-    Forward,
-    Backward,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchCursor {
-    pub row: u16,
-    pub column: u16,
-    pub surface_sequence: u64,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub start_row: u16,
-    pub start_col: u16,
-    pub end_row: u16,
-    pub end_col: u16,
-    pub absolute_line: u64,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchResultsDto {
-    pub matches: Vec<SearchMatch>,
-    pub next_cursor: Option<SearchCursor>,
-    pub truncated: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportCounts {
@@ -1037,7 +1030,7 @@ pub enum AppResult {
         height: u32,
     },
     ViewportSet,
-    Search(SearchResultsDto),
+    TerminalSearch(TerminalSearchReply),
     ClipboardAccepted {
         sequence: u64,
     },
@@ -2762,12 +2755,13 @@ fn command_capacity(value: &AppCommand) -> Result<usize, SubmitError> {
         },
         AppCommand::OpenSession { target, .. } => add_session_target(&mut n, target)?,
         AppCommand::SessionInput { input, .. } => add_session_input(&mut n, input)?,
-        AppCommand::SearchTerminal { query, .. } => {
+        AppCommand::StartTerminalSearch { query, .. } => {
             if query.len() > 4 * 1024 {
                 return Err(SubmitError::ResourceLimit);
             }
             add_string(&mut n, query)?;
         }
+        AppCommand::ContinueTerminalSearch { .. } | AppCommand::CancelTerminalSearch { .. } => {}
         AppCommand::ClipboardPasteText { text, .. } => {
             if text.len() > 1024 * 1024 || text.contains('\0') {
                 return Err(SubmitError::ResourceLimit);
@@ -2815,7 +2809,15 @@ fn result_capacity(value: &AppResult) -> Result<usize, SubmitError> {
         | AppResult::ClipboardAccepted { .. }
         | AppResult::ChallengeResponded
         | AppResult::ControlTransferRequested => {}
-        AppResult::Search(v) => add_vec(&mut n, &v.matches)?,
+        AppResult::TerminalSearch(TerminalSearchReply::Result {
+            outcome: TerminalSearchOutcome::Page { matches, .. },
+            ..
+        }) => add_vec(&mut n, matches)?,
+        AppResult::TerminalSearch(
+            TerminalSearchReply::Result { .. }
+            | TerminalSearchReply::Cancelled { .. }
+            | TerminalSearchReply::Rejected { .. },
+        ) => {}
         AppResult::MutationCommitted { result, .. } => add_mutation_result(&mut n, result)?,
         AppResult::MutationOutcome(v) => add_mutation_outcome(&mut n, v)?,
     }
@@ -3742,6 +3744,9 @@ mod tests {
 
     fn empty_grid() -> GridSnapshot {
         GridSnapshot {
+            owner_content_revision: crate::TerminalContentRevision::new(
+                NonZeroU64::new(1).unwrap(),
+            ),
             size: TerminalSize { rows: 1, cols: 1 },
             cells: vec![Cell {
                 grapheme: String::with_capacity(40),

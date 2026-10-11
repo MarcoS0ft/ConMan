@@ -3812,6 +3812,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                                     session.id,
                                     session.generation,
                                     *owner,
+                                    session.kind,
                                     session.rdp_resize_ready,
                                 )
                                 .is_err()
@@ -4649,7 +4650,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(66), 67, owner, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(66),
+                67,
+                owner,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
 
         assert!(!sender.notify_stream_timeout(stale_owner, SessionId(66), 67, wire_id.clone()));
@@ -4830,7 +4838,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(17), 18, owner, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(17),
+                18,
+                owner,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -4872,7 +4887,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(26), 27, owner_id, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(26),
+                27,
+                owner_id,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(26), 27)
@@ -4907,7 +4929,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(56), 57, owner_id, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(56),
+                57,
+                owner_id,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(56), 57)
@@ -4939,7 +4968,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(36), 37, owner_id, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(36),
+                37,
+                owner_id,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         sender
             .request_session_cancel(owner_id, SessionId(36), 37)
@@ -5019,6 +5055,7 @@ mod tests {
                     SessionId(477),
                     1,
                     session_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5028,6 +5065,7 @@ mod tests {
                     SessionId(478),
                     2,
                     session_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5265,7 +5303,14 @@ mod tests {
             .session_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_with_rdp_resize_ready(&wire_id, SessionId(46), 47, owner_id, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                SessionId(46),
+                47,
+                owner_id,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .unwrap();
         sender
             .request_session_refresh(owner_id, SessionId(46), 47)
@@ -5308,6 +5353,7 @@ mod tests {
                     SessionId(75),
                     76,
                     socket_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5317,6 +5363,7 @@ mod tests {
                     SessionId(77),
                     78,
                     socket_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5384,6 +5431,7 @@ mod tests {
                     SessionId(85),
                     86,
                     socket_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5393,6 +5441,7 @@ mod tests {
                     SessionId(87),
                     88,
                     socket_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .unwrap();
@@ -5927,7 +5976,7 @@ mod tests {
             ) {
                 return Err(OpenSessionAdmissionError::WrongTarget);
             }
-            let ticket = authority.take_ticket().map_err(|error| error)?;
+            let ticket = authority.take_ticket()?;
             let request_id =
                 self.mailbox
                     .borrow_mut()
@@ -7252,7 +7301,14 @@ mod tests {
         let session_id = SessionId(7);
         let wire_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(201));
         lock(&owner.sessions)
-            .register_with_rdp_resize_ready(&wire_id, session_id, 9, primary, false)
+            .register_with_rdp_resize_ready(
+                &wire_id,
+                session_id,
+                9,
+                primary,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
             .expect("register successful session identity");
         let budget = cm_core::application::NotificationBudget::new();
         let delivery = budget
@@ -7332,6 +7388,7 @@ mod tests {
                     disconnected_session,
                     disconnected_generation,
                     disconnected_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .expect("register exact disconnected session generation");
@@ -7341,6 +7398,7 @@ mod tests {
                     live_session,
                     live_generation,
                     live_owner,
+                    cm_core::ConnectionKind::Ssh,
                     false,
                 )
                 .expect("register sibling live session");
@@ -7770,6 +7828,7 @@ mod tests {
                         core_id,
                         generation,
                         socket_owner,
+                        cm_core::ConnectionKind::Ssh,
                         false,
                     )
                     .unwrap();

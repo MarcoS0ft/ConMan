@@ -64,6 +64,18 @@ impl<'de> Deserialize<'de> for DecimalU64 {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalUuid(pub Uuid);
 
+impl CanonicalUuid {
+    /// Constructs the wire UUID from its canonical 16-byte UUID representation.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Uuid::from_bytes(bytes))
+    }
+
+    /// Returns the canonical 16-byte UUID representation without formatting.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+}
+
 impl Serialize for CanonicalUuid {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0.hyphenated().to_string())

@@ -207,7 +207,7 @@ export component ErrorOverlay inherits Rectangle {
 }
 
 // ── SearchOverlay ──────────────────────────────────────────────────────────────
-// Whole-buffer terminal search: a small floating find-bar over the
+// Bounded, owner-paged terminal search: a small floating find-bar over the
 // top-right of a live terminal (not full-bleed — the terminal underneath stays
 // visible and live). Typed keys normally reach this via the terminal FocusScope
 // forwarding to Rust (`sessions.rs`'s `wire_key_input` → `search::handle_search_key`,
@@ -218,10 +218,13 @@ export component SearchOverlay inherits Rectangle {
     in-out property <string> query: "";
     in property <int> match-count: 0;
     in property <int> current-index: -1; // 0-based; -1 = no matches
+    in property <string> status: "";
+    in property <bool> retry-enabled: false;
     callback edited(string);
     callback next();
     callback prev();
     callback close();
+    callback retry();
 
     // a small finder popup — dialog-like but not modal; groupbox +
     // static label (its own content, the query text, is separately labeled
@@ -229,8 +232,8 @@ export component SearchOverlay inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: "Find in scrollback dialog";
 
-    width: 320px;
-    height: 44px;
+    width: 400px;
+    height: root.status == "" ? 44px : 68px;
     background: Theme.color-overlay;
     border-radius: Theme.radius-md;
     border-width: 1px;
@@ -238,7 +241,9 @@ export component SearchOverlay inherits Rectangle {
 
     TouchArea {} // absorb clicks so they don't fall through to the terminal beneath
 
-    HorizontalLayout {
+    VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
         padding-left: Theme.space-3; padding-right: Theme.space-3;
         spacing: Theme.space-2;
         Text {
@@ -280,6 +285,28 @@ export component SearchOverlay inherits Rectangle {
             size: 22px; glyph-size: Theme.icon-xs;
             tooltip: "Close (Esc)";
             clicked => { root.close(); }
+        }
+        }
+        if root.status != "" : HorizontalLayout {
+            padding-left: Theme.space-3; padding-right: Theme.space-3;
+            spacing: Theme.space-2;
+            Text {
+                text: root.status;
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-xs;
+                font-family: Theme.font-family-mono;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+                accessible-role: text;
+            }
+            if root.retry-enabled : IconButton {
+                glyph: "\u{EAB4}";
+                size: 22px; glyph-size: Theme.icon-xs;
+                tooltip: "Retry search";
+                accessible-label: "Retry search";
+                clicked => { root.retry(); }
+            }
         }
     }
 }

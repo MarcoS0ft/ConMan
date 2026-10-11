@@ -1,17 +1,17 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    AuthenticatedDto, CanonicalUuid, CommandDto, CommandEnvelope, LoginRequestDto,
+    AuthenticatedDto, CanonicalUuid, CommandDto, CommandEnvelope, DecimalU64, LoginRequestDto,
     NotificationEnvelope, ReplyEnvelope, WsAuthenticateDto,
     auth::{AssetManifestDto, WsTicketRequestDto},
-    command::{ConnectionDto, CredentialDto, SearchResultsDto},
+    command::{ConnectionDto, CredentialDto, SearchOutcomeDto},
     result::{
         BootstrapResultDto, ChallengeKindDto, MutationOutcomeDto, NotificationDto, ResultDto,
         WorkspaceDto,
     },
 };
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_CONTROL_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_NESTING: usize = 32;
 pub const MAX_STRING_BYTES: usize = 64 * 1024;
@@ -169,7 +169,11 @@ pub fn validate_result(value: &ResultDto) -> Result<(), ProtocolError> {
         ResultDto::RdpResizeAccepted { width, height } => {
             crate::command::validate_rdp_dimensions(*width, *height)
         }
-        ResultDto::Search { value } => validate_search(value),
+        ResultDto::TerminalSearch {
+            owner_content_revision,
+            outcome,
+            ..
+        } => validate_search(*owner_content_revision, outcome),
         ResultDto::MutationCommitted { result, .. } => match result {
             crate::result::MutationResultDto::Preferences { .. }
             | crate::result::MutationResultDto::ConnectionId { .. }
@@ -271,8 +275,44 @@ fn validate_session(value: &crate::result::SessionDto) -> Result<(), ProtocolErr
     }
 }
 
-fn validate_search(value: &SearchResultsDto) -> Result<(), ProtocolError> {
-    check_array(&value.matches, MAX_SEARCH_MATCHES)
+fn validate_search(
+    owner_content_revision: DecimalU64,
+    outcome: &SearchOutcomeDto,
+) -> Result<(), ProtocolError> {
+    if owner_content_revision.0 == 0 {
+        return Err(ProtocolError::InvalidRequest);
+    }
+    match outcome {
+        SearchOutcomeDto::Page {
+            matches,
+            next_cursor,
+            truncated,
+        } => {
+            check_array(matches, MAX_SEARCH_MATCHES)?;
+            if matches.iter().any(|value| value.start_col > value.end_col)
+                || next_cursor
+                    .0
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.owner_content_revision != owner_content_revision)
+                || (*truncated && next_cursor.0.is_some())
+            {
+                return Err(ProtocolError::InvalidRequest);
+            }
+            Ok(())
+        }
+        SearchOutcomeDto::StaleSurface {
+            current_owner_content_revision,
+        } => {
+            if current_owner_content_revision.0 <= owner_content_revision.0 {
+                Err(ProtocolError::InvalidRequest)
+            } else {
+                Ok(())
+            }
+        }
+        SearchOutcomeDto::SearchExpired {}
+        | SearchOutcomeDto::InvalidStream {}
+        | SearchOutcomeDto::ResourceLimit {} => Ok(()),
+    }
 }
 
 pub fn validate_workspace(value: &WorkspaceDto) -> Result<(), ProtocolError> {

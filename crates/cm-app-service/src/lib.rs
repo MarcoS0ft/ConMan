@@ -65,6 +65,25 @@ pub trait NativeCommandBackend: Send + 'static {
         context: OpenSessionExecutionContext,
     ) -> Result<AppResult, AppError>;
 
+    /// Start a command that may have an owner-produced completion. Existing
+    /// backends remain synchronous; the workspace backend overrides this for
+    /// terminal searches so the serialized service worker never waits on an
+    /// engine-owner reply.
+    fn execute_with_completion(
+        &mut self,
+        request_id: RequestId,
+        session: Option<NativeSessionAllocation>,
+        command: AppCommand,
+        context: OpenSessionExecutionContext,
+    ) -> BackendCommandExecution {
+        BackendCommandExecution::Immediate(self.execute(request_id, session, command, context))
+    }
+
+    /// Drain one bounded asynchronous command completion, if any.
+    fn try_recv_command_completion(&mut self) -> Option<BackendCommandCompletion> {
+        None
+    }
+
     /// Return one allocation whose provider/actor teardown has actually
     /// completed. A logical close result is not a retirement signal.
     fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation>;
@@ -82,6 +101,25 @@ pub trait NativeCommandBackend: Send + 'static {
     /// Fail closed if exact overflow events could not be retained. Backends
     /// must cancel or fail every active session/challenge owner.
     fn fail_closed_notification_overflow(&mut self);
+}
+
+#[derive(Debug)]
+// Keep the synchronous hot path inline; boxing `AppResult` would add a heap
+// allocation to every ordinary command just to represent the rare pending
+// terminal-search case.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "preserve allocation-free immediate command completions"
+)]
+pub enum BackendCommandExecution {
+    Immediate(Result<AppResult, AppError>),
+    Pending,
+}
+
+#[derive(Debug)]
+pub struct BackendCommandCompletion {
+    pub request_id: RequestId,
+    pub result: Result<AppResult, AppError>,
 }
 
 /// Opaque service-owned execution authority for one admitted Quick Connect.
@@ -845,7 +883,9 @@ impl NativeApplicationService {
         budget -= completion_budget - completion_remaining;
         if disconnected {
             report.closed = true;
-            if !self.stopping {
+            if self.stopping {
+                self.settle_shutdown_requests();
+            } else {
                 self.fail_service();
             }
             return report;
@@ -977,8 +1017,9 @@ impl NativeApplicationService {
         }
 
         if self.stopping && self.dispatch_tx.is_some() {
-            // C1 has at most 64 accepted requests total. The loop above has
-            // therefore taken every queued command before reaching this point.
+            // Stop after this pump's bounded dispatch quota. If commands
+            // remain queued, shutdown settlement completes them locally once
+            // the worker confirms that no late completion can arrive.
             self.dispatch_tx.take();
         }
 
@@ -991,7 +1032,9 @@ impl NativeApplicationService {
         let used = self.drain_notifications(&mut budget, remaining);
         let _ = self.drain_overflow_notices(&mut budget, remaining - used);
         if disconnected {
-            if !self.stopping {
+            if self.stopping {
+                self.settle_shutdown_requests();
+            } else {
                 self.fail_service();
             }
             report.closed = true;
@@ -1469,6 +1512,32 @@ impl NativeApplicationService {
             });
         self.dispatch_tx.take();
     }
+
+    fn settle_shutdown_requests(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.closed = true;
+        clear_unsubmitted_dispatches(&mut shared);
+        release_unsubmitted_reservations(&mut shared);
+        while shared.mailbox.take_command().is_some() {}
+
+        let unsettled = shared
+            .requests
+            .iter()
+            .map(|(id, state)| (*id, *state))
+            .collect::<Vec<_>>();
+        for (request_id, state) in unsettled {
+            let error = match state {
+                DispatchState::Queued => AppError::ServiceStopping,
+                DispatchState::Dispatched => AppError::TransportUncertain { request_id },
+                DispatchState::Completed => continue,
+            };
+            let enqueue = shared.mailbox.enqueue_completion(request_id, Err(error));
+            debug_assert!(enqueue.is_ok(), "C1 reserved completion must enqueue");
+            if enqueue.is_ok() {
+                shared.requests.insert(request_id, DispatchState::Completed);
+            }
+        }
+    }
 }
 
 impl Drop for NativeApplicationService {
@@ -1533,25 +1602,26 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
             Ok(work) => {
                 debug_assert_eq!(work.result_class, work.command.result_class());
                 let completion_context = work.execution_context.completion_copy();
-                let result = resources
+                let execution = resources
                     .backend
                     .as_mut()
                     .expect("backend lives through worker loop")
-                    .execute(
+                    .execute_with_completion(
                         work.request_id,
                         work.session,
                         work.command,
                         work.execution_context,
                     );
-                if completion_tx
-                    .send(Completion {
-                        request_id: work.request_id,
-                        session: work.session,
-                        closing_session: work.closing_session,
-                        execution_context: completion_context,
-                        result,
-                    })
-                    .is_err()
+                if let BackendCommandExecution::Immediate(result) = execution
+                    && completion_tx
+                        .send(Completion {
+                            request_id: work.request_id,
+                            session: work.session,
+                            closing_session: work.closing_session,
+                            execution_context: completion_context,
+                            result,
+                        })
+                        .is_err()
                 {
                     break;
                 }
@@ -1563,6 +1633,19 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
             .backend
             .as_mut()
             .expect("backend lives through worker loop");
+        if let Some(command_completion) = backend.try_recv_command_completion()
+            && completion_tx
+                .send(Completion {
+                    request_id: command_completion.request_id,
+                    session: None,
+                    closing_session: None,
+                    execution_context: OpenSessionExecutionContext::default(),
+                    result: command_completion.result,
+                })
+                .is_err()
+        {
+            break;
+        }
         if let Some(retirement) = pending_retirement
             .take()
             .or_else(|| backend.try_recv_retired_session())
@@ -1652,8 +1735,7 @@ fn worker_main<B: NativeCommandBackend>(mut resources: WorkerResources<B>, runti
 mod tests {
     use super::*;
     use cm_core::application::{
-        Capability, CriticalOverflow, ImportFormat, QuickConnectAuth, SearchCursor,
-        SearchDirection, SessionId,
+        Capability, CriticalOverflow, ImportFormat, QuickConnectAuth, SessionId,
     };
     use cm_platform::WorkspaceLockError;
     use std::collections::VecDeque;
@@ -1720,6 +1802,52 @@ mod tests {
         ) -> Option<CriticalOverflow> {
             None
         }
+        fn fail_closed_notification_overflow(&mut self) {}
+    }
+
+    struct PendingCommandBackend {
+        pending: SyncSender<RequestId>,
+    }
+
+    impl NativeCommandBackend for PendingCommandBackend {
+        fn execute(
+            &mut self,
+            _request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+            _context: OpenSessionExecutionContext,
+        ) -> Result<AppResult, AppError> {
+            unreachable!("pending command uses execute_with_completion")
+        }
+
+        fn execute_with_completion(
+            &mut self,
+            request_id: RequestId,
+            _session: Option<NativeSessionAllocation>,
+            _command: AppCommand,
+            _context: OpenSessionExecutionContext,
+        ) -> BackendCommandExecution {
+            self.pending
+                .send(request_id)
+                .expect("test observes pending dispatch");
+            BackendCommandExecution::Pending
+        }
+
+        fn try_recv_event(&mut self) -> Option<NativeBackendEvent> {
+            None
+        }
+
+        fn try_recv_retired_session(&mut self) -> Option<NativeSessionAllocation> {
+            None
+        }
+
+        fn handle_notification_overflow(
+            &mut self,
+            _overflow: CriticalOverflow,
+        ) -> Option<CriticalOverflow> {
+            None
+        }
+
         fn fail_closed_notification_overflow(&mut self) {}
     }
 
@@ -2406,6 +2534,9 @@ mod tests {
         let workspace = TempDir::new();
         let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
         let surface = cm_core::GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                NonZeroU64::new(1).unwrap(),
+            ),
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell::default()],
             cursor: cm_core::CursorState {
@@ -2521,6 +2652,9 @@ mod tests {
         let path_budget = StreamStagingBudget::with_limit(1024 * 1024);
         let foreign_budget = StreamStagingBudget::with_limit(1024 * 1024);
         let surface = cm_core::GridSnapshot {
+            owner_content_revision: cm_core::TerminalContentRevision::new(
+                NonZeroU64::new(1).unwrap(),
+            ),
             size: cm_core::TerminalSize { rows: 1, cols: 1 },
             cells: vec![cm_core::Cell::default()],
             cursor: cm_core::CursorState {
@@ -2713,6 +2847,9 @@ mod tests {
             session_id: SessionId(27),
             session_generation: 5,
             surface: Arc::new(cm_core::GridSnapshot {
+                owner_content_revision: cm_core::TerminalContentRevision::new(
+                    NonZeroU64::new(1).unwrap(),
+                ),
                 size: cm_core::TerminalSize { rows: 1, cols: 1 },
                 cells: vec![cm_core::Cell::default()],
                 cursor: cm_core::CursorState {
@@ -3390,6 +3527,90 @@ mod tests {
         AppCommand::RequestControl
     }
 
+    fn terminal_search_command() -> AppCommand {
+        AppCommand::StartTerminalSearch {
+            session_id: SessionId(1),
+            session_generation: 1,
+            search_id: cm_core::TerminalSearchId([77; 16]),
+            query: "needle".to_owned(),
+            direction: cm_core::TerminalSearchDirection::Forward,
+            from: cm_core::TerminalSearchCursor {
+                absolute_line: 0,
+                column: 0,
+                owner_content_revision: cm_core::TerminalContentRevision::new(
+                    std::num::NonZeroU64::new(1).unwrap(),
+                ),
+            },
+        }
+    }
+
+    #[test]
+    fn shutdown_settles_pending_async_request_once_after_worker_exits() {
+        let workspace = TempDir::new();
+        let guard = WorkspaceGuard::acquire(&workspace.canonical()).unwrap();
+        const ADMITTED: usize = 40;
+        let (pending_tx, pending_rx) = mpsc::sync_channel(PUMP_BUDGET / 2);
+        let mut service =
+            NativeApplicationService::start(guard, test_stream_staging_budget(), move || {
+                Ok(PendingCommandBackend {
+                    pending: pending_tx,
+                })
+            })
+            .unwrap();
+        let application = service.application();
+        let request_ids = (0..ADMITTED)
+            .map(|_| application.submit(terminal_search_command()).unwrap())
+            .collect::<Vec<_>>();
+
+        // Shutdown pumps only half the accepted command bound before closing
+        // dispatch. The worker must release dispatched requests as uncertain,
+        // while the owner settles the remaining queued requests locally.
+        service.begin_shutdown();
+        wait_for_shutdown(&mut service);
+        let mut pending = (0..PUMP_BUDGET / 2)
+            .map(|_| pending_rx.recv_timeout(Duration::from_secs(1)).unwrap())
+            .collect::<Vec<_>>();
+        pending.sort();
+        service.finish_shutdown().unwrap();
+        let mut completed = Vec::new();
+        while let Some(event) = application.try_recv() {
+            if let AppEvent::Completed {
+                request_id: actual,
+                result,
+            } = event
+            {
+                completed.push((actual, result));
+            }
+        }
+        assert_eq!(
+            completed.len(),
+            ADMITTED,
+            "each accepted request settles exactly once"
+        );
+        for expected_request in request_ids {
+            let (_, result) = completed
+                .iter()
+                .find(|(actual, _)| *actual == expected_request)
+                .expect("every accepted request has one completion");
+            let expected_error = if pending.contains(&expected_request) {
+                "dispatched"
+            } else {
+                "queued"
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(AppError::TransportUncertain { request_id: actual })
+                        if expected_error == "dispatched" && *actual == expected_request
+                ) || matches!(
+                    result,
+                    Err(AppError::ServiceStopping) if expected_error == "queued"
+                )
+            );
+        }
+        assert!(application.try_recv().is_none());
+    }
+
     fn collect_completions(
         app: &NativeApplication,
         expected: usize,
@@ -3599,16 +3820,44 @@ mod tests {
             ResultClass::ImportPreview
         );
         assert_eq!(
-            AppCommand::SearchTerminal {
+            AppCommand::StartTerminalSearch {
                 session_id: SessionId(1),
                 session_generation: 1,
+                search_id: cm_core::TerminalSearchId([1; 16]),
                 query: String::new(),
-                direction: SearchDirection::Forward,
-                from: SearchCursor {
-                    row: 0,
+                direction: cm_core::TerminalSearchDirection::Forward,
+                from: cm_core::TerminalSearchCursor {
+                    absolute_line: 0,
                     column: 0,
-                    surface_sequence: 0,
+                    owner_content_revision: cm_core::TerminalContentRevision::new(
+                        std::num::NonZeroU64::new(1).unwrap(),
+                    ),
                 },
+            }
+            .result_class(),
+            ResultClass::Search
+        );
+        assert_eq!(
+            AppCommand::ContinueTerminalSearch {
+                session_id: SessionId(1),
+                session_generation: 1,
+                search_id: cm_core::TerminalSearchId([1; 16]),
+                from: cm_core::TerminalSearchCursor {
+                    absolute_line: 0,
+                    column: 0,
+                    owner_content_revision: cm_core::TerminalContentRevision::new(
+                        std::num::NonZeroU64::new(1).unwrap(),
+                    ),
+                },
+            }
+            .result_class(),
+            ResultClass::Search
+        );
+        assert_eq!(
+            AppCommand::CancelTerminalSearch {
+                session_id: SessionId(1),
+                session_generation: 1,
+                search_id: cm_core::TerminalSearchId([1; 16]),
             }
             .result_class(),
             ResultClass::Search

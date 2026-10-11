@@ -26,7 +26,7 @@ use uuid::Uuid;
 const MAX_SESSIONS: usize = 8;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESYNC_FAILURES: u8 = 3;
-const TERMINAL_HEADER_BYTES: usize = 32;
+const TERMINAL_HEADER_BYTES: usize = cm_web_protocol::TERMINAL_SNAPSHOT_HEADER_BYTES;
 const TERMINAL_CELL_HEADER_BYTES: usize = 14;
 
 /// Gateway identity for the exact authenticated socket which owns a session.
@@ -705,6 +705,7 @@ fn encode_grid_snapshot(
     let upper_bound = snapshot_upper_bound(grid)?;
     let mut reservation = budget.try_reserve(upper_bound).map_err(map_budget_error)?;
     let header = TerminalSnapshotHeader {
+        owner_content_revision: cm_web_protocol::DecimalU64(grid.owner_content_revision.get()),
         rows: grid.size.rows,
         cols: grid.size.cols,
         cursor_row: grid.cursor.row,
@@ -809,12 +810,14 @@ mod tests {
     use cm_core::application::NotificationBudget;
     use cm_core::terminal::TerminalEngine;
     use cm_core::{
-        AppNotification, CellAttrs, CursorState, StagedArc, TerminalOptions, TerminalSize,
+        AppNotification, CellAttrs, CursorState, StagedArc, TerminalContentRevision,
+        TerminalOptions, TerminalSize,
     };
     use cm_web_protocol::{
         CursorShape, TerminalCell, TerminalColor, TerminalSnapshot, decode_terminal_snapshot,
         encode_terminal_snapshot,
     };
+    use std::num::NonZeroU64;
     use std::sync::Arc;
 
     fn key(socket_instance: u64, generation: u64) -> TerminalSessionKey {
@@ -840,6 +843,7 @@ mod tests {
         attrs.insert(CellAttrs::BOLD);
         attrs.insert(CellAttrs::ITALIC);
         GridSnapshot {
+            owner_content_revision: TerminalContentRevision::new(NonZeroU64::new(1).unwrap()),
             size: TerminalSize { rows: 2, cols: 2 },
             cells: vec![
                 Cell {
@@ -920,6 +924,7 @@ mod tests {
 
     fn expected_grid() -> TerminalSnapshot {
         TerminalSnapshot {
+            owner_content_revision: cm_web_protocol::DecimalU64(1),
             rows: 2,
             cols: 2,
             cursor_row: 1,
@@ -1796,12 +1801,24 @@ mod tests {
             TerminalOptions::default(),
         )
         .expect("native VT engine initializes");
-        engine.feed(b"\x1b[1;3;4;5;7;8;9mA\x1b[0m");
-        engine.feed(b"\x1b[38;5;196mP\x1b[0m");
-        engine.feed(b"\x1b[38;2;1;2;3;48;2;4;5;6mR\x1b[0m");
-        engine.feed("e\u{301}界".as_bytes());
-        engine.feed(b"\x1b[5 q\x1b[?25l\x1b[?1000h");
-        engine.feed(b"\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5");
+        engine
+            .feed(b"\x1b[1;3;4;5;7;8;9mA\x1b[0m")
+            .expect("feed styled cells");
+        engine
+            .feed(b"\x1b[38;5;196mP\x1b[0m")
+            .expect("feed palette color");
+        engine
+            .feed(b"\x1b[38;2;1;2;3;48;2;4;5;6mR\x1b[0m")
+            .expect("feed RGB colors");
+        engine
+            .feed("e\u{301}界".as_bytes())
+            .expect("feed grapheme clusters");
+        engine
+            .feed(b"\x1b[5 q\x1b[?25l\x1b[?1000h")
+            .expect("feed cursor and mouse modes");
+        engine
+            .feed(b"\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5")
+            .expect("feed scrollback lines");
 
         let history_lines = engine.snapshot(0).scrollback_len;
         assert!(history_lines > 0);
@@ -1882,7 +1899,9 @@ mod tests {
             assert_eq!(decoded_shape.cursor_shape, map_cursor_shape(shape));
         }
 
-        engine.resize(TerminalSize { rows: 3, cols: 16 });
+        engine
+            .resize(TerminalSize { rows: 3, cols: 16 })
+            .expect("resize native VT engine");
         let resized_history_lines = engine.snapshot(0).scrollback_len;
         let after_resize = engine.snapshot(resized_history_lines.min(1));
         let resized = encode_grid_snapshot(&budget, &after_resize).unwrap();

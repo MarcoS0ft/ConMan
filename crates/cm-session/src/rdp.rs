@@ -887,6 +887,39 @@ impl Session for RdpSession {
         )
     }
 
+    fn search_terminal(
+        &self,
+        operation: cm_core::TerminalSearchOperation,
+        reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+    ) {
+        let response = match operation {
+            cm_core::TerminalSearchOperation::Start {
+                search_id, from, ..
+            }
+            | cm_core::TerminalSearchOperation::Continue { search_id, from } => {
+                cm_core::TerminalSearchReply::Result {
+                    search_id,
+                    owner_content_revision: from.owner_content_revision,
+                    outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+                }
+            }
+            cm_core::TerminalSearchOperation::Cancel { search_id } => {
+                cm_core::TerminalSearchReply::Rejected {
+                    search_id,
+                    outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+                }
+            }
+        };
+        let _ = reply.send(response);
+    }
+
+    fn request_terminal_buffer_export(
+        &self,
+        reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+    ) {
+        let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+    }
+
     fn rdp_resize_ready(&self) -> bool {
         self.display_control_readiness.is_ready()
     }
