@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, createRdpFairnessObserver, exactRdpAck, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const TRANSFER = '33333333-3333-4333-8333-333333333333';
@@ -45,6 +46,36 @@ test('browser cleanup escalates to SIGKILL and waits for the child to exit', asy
 test('CLI requires only fields consumed by the fairness driver', () => {
   assert.throws(() => parseArgs(['--credential-id', '17']), /Invalid argument --credential-id/);
   assert.throws(() => parseArgs(['--rdp-profile-name', 'RDP']), /Invalid argument --rdp-profile-name/);
+});
+
+test('failure diagnostics retain only the current action index, last named condition, and RDP record count', () => {
+  const progress = createFailureProgressTracker();
+  progress.begin(2, { type: 'wait-for', condition: 'rdp-connected', timeoutMs: 60000 });
+  progress.begin(3, { type: 'click', x: 100, y: 200 });
+  progress.begin(4, { type: 'wait-for', condition: 'ssh-connected', timeoutMs: 60000 });
+  assert.deepEqual(progress.snapshot(7), { stepIndex: 5, lastCondition: 'ssh-connected', rdpDataRecords: 7 });
+});
+
+test('failure screenshot is captured only as bounded PNG inside a private directory', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'fairness-failure-'));
+  await chmod(directory, 0o700);
+  try {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p3sAAAAASUVORK5CYII=', 'base64');
+    const result = await captureFailureScreenshot({ send: async (method, params) => {
+      assert.equal(method, 'Page.captureScreenshot');
+      assert.deepEqual(params, { format: 'png', fromSurface: true, captureBeyondViewport: false });
+      return { data: png.toString('base64') };
+    } }, directory);
+    assert.equal(result.file, 'failure.png');
+    assert.equal(result.bytes, png.length);
+    assert.match(result.sha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual(await readFile(path.join(directory, result.file)), png);
+    assert.equal((await stat(path.join(directory, result.file))).mode & 0o777, 0o600);
+
+    await assert.rejects(captureFailureScreenshot({ send: async () => ({ data: Buffer.alloc(8 * 1024 * 1024 + 1).toString('base64') }) }, directory), /encoded bound/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 async function readFixture(name) {
@@ -219,6 +250,7 @@ test('notification alone cannot nominate the ACK fault; complete validated CMRF 
   const frame = tinyCmrf();
   observer.pushBinary('in', record({ flag: 1, chunkIndex: 0, chunkCount: 1, totalBytes: frame.length, payload: frame }));
   observer.assertHealthy();
+  assert.equal(observer.counts.rdpRecords, 1, 'one inbound RDP DATA record is counted');
   assert.deepEqual(observer.faultCandidate, { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null, faultEligible: true, validated: true });
 });
 

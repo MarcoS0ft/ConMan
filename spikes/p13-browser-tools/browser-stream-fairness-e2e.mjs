@@ -5,7 +5,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,51 @@ import { click, evaluate, readGatewayPassword, waitFor } from './browser-rdp-e2e
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const HOLD_MS = 3000;
+const MAX_FAILURE_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_FAILURE_SCREENSHOT_DIMENSION = 4096;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function createFailureProgressTracker() {
+  let stepIndex = 0;
+  let lastCondition = null;
+  return {
+    begin(index, action) {
+      stepIndex = index + 1;
+      if (action.type === 'wait-for') lastCondition = action.condition;
+    },
+    snapshot(rdpDataRecords) {
+      return { stepIndex, lastCondition, rdpDataRecords };
+    },
+  };
+}
+
+export async function captureFailureScreenshot(cdp, outDir) {
+  if (!cdp) throw new Error('browser unavailable');
+  const directory = await realpath(outDir);
+  const original = await lstat(outDir);
+  const details = await lstat(directory);
+  if (!original.isDirectory() || original.isSymbolicLink() || !details.isDirectory() || (details.mode & 0o077) !== 0) {
+    throw new Error('failure evidence directory is not private');
+  }
+  const response = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false });
+  const encoded = response?.data;
+  if (typeof encoded !== 'string' || encoded.length === 0 || encoded.length > Math.ceil(MAX_FAILURE_SCREENSHOT_BYTES * 4 / 3)
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error('failure screenshot exceeds its encoded bound');
+  const bytes = Buffer.from(encoded, 'base64');
+  try {
+    if (bytes.length > MAX_FAILURE_SCREENSHOT_BYTES || bytes.length < 24
+        || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+        || bytes.toString('ascii', 12, 16) !== 'IHDR') throw new Error('failure screenshot is not a bounded PNG');
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+    if (width < 1 || height < 1 || width > MAX_FAILURE_SCREENSHOT_DIMENSION || height > MAX_FAILURE_SCREENSHOT_DIMENSION
+        || width * height > MAX_FAILURE_SCREENSHOT_DIMENSION ** 2) throw new Error('failure screenshot dimensions exceed their bound');
+    const file = path.join(directory, 'failure.png');
+    await writeFile(file, bytes, { mode: 0o600, flag: 'wx' });
+    return { file: 'failure.png', bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  } finally {
+    bytes.fill(0);
+  }
+}
 
 export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) {
   const expected = new Map([['rdp', String(rdpConnectionId)], ['ssh', String(sshConnectionId)]]);
@@ -176,6 +220,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
       if (record.kind !== 9) return;
       const id = record.transferId.toLowerCase();
       if (direction === 'in' && (record.flag === 0 || record.flag === 1)) {
+        counts.rdpRecords++;
         const meta = notifications.get(id);
         if (!meta) return fail('RDP frame DATA lacks its exact session notification');
         let transfer = transfers.get(id);
@@ -417,6 +462,7 @@ async function main() {
   config.outDir = path.join(parent, path.basename(config.outDir));
   if (!path.relative(ROOT, config.outDir).startsWith('..')) throw new Error('evidence directory must be outside source tree');
   await mkdir(config.outDir, { mode: 0o700 });
+  await chmod(config.outDir, 0o700);
   const actions = actionsFrom(await readFile(config.actionsFile, 'utf8'));
   const secret = await readGatewayPassword();
   const tmpBase = process.env.P13_BROWSER_TMPDIR ?? os.tmpdir(); await mkdir(tmpBase, { recursive: true, mode: 0o700 });
@@ -433,6 +479,7 @@ async function main() {
   let ws = null, cdp = null, wire = observeWire(), rdp = createRdpFairnessObserver({ rdpConnectionId: config.rdpConnectionId, sshConnectionId: config.sshConnectionId });
   let targetMarkerAckAt = null;
   let activeRequestId = null, targetTransfer = null, pendingTransfer = null, faultArmed = false, candidateError = null, faultScriptId = null;
+  const progress = createFailureProgressTracker();
   const transportGate = createWebSocketTransportGate(webSocketOrigin(config.base));
   wire.profileName = config.sshProfileName;
   try {
@@ -525,7 +572,8 @@ async function main() {
       'rdp-session-closed': () => rdp.rdpSession?.closed === true,
       'ssh-session-closed': () => wire.hasTargetSessionClosed(),
     };
-    for (const action of actions) {
+    for (const [actionIndex, action] of actions.entries()) {
+      progress.begin(actionIndex, action);
       if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1);
       else if (action.type === 'text') await cdp.send('Input.insertText', { text: action.value });
       else if (action.type === 'key') await key(cdp, action.key);
@@ -549,6 +597,9 @@ async function main() {
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
+    evidence.diagnostics = progress.snapshot(rdp.counts.rdpRecords);
+    try { evidence.failureScreenshot = await captureFailureScreenshot(cdp, config.outDir); }
+    catch { evidence.failureScreenshot = { status: 'unavailable' }; }
     try { if (cdp) { const state = await evaluate(cdp, 'window.__conmanAckFault?.flush?.()'); evidence.cleanupAckFlushed = state === true; } } catch { evidence.cleanupAckFlushed = false; }
     evidence.transport = transportGate.evidence; evidence.wire = { counts: wire.counts, observerError: wire.observerError, targetSessionKey: wire.targetSessionKey, lifecycle: wire.lifecycleEvidence() }; evidence.rdp = rdp.evidence(); process.exitCode = 1;
   } finally {
