@@ -2704,6 +2704,9 @@ fn distinct_rgb_count(rgba: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    #[path = "redirect_peer.rs"]
+    mod rdp_redirect_peer;
+
     #[test]
     fn pointer_policy_controls_ironrdp_pointer_decoding() {
         // IronRDP's FastPathProcessor::process_pointer_update returns before

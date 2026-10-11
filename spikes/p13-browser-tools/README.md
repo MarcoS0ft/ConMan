@@ -622,3 +622,15 @@ at twelve periodic summaries and one final summary per RDP session. It records
 no clipboard contents, byte counts, hashes, destinations or session identifiers.
 These counters describe protocol stages and do not establish visible clipboard
 delivery. Keep diagnostic stderr with the task-owned qualification evidence.
+
+## Native RDP redirect rejection fixture
+
+The [scripted active peer](../../crates/cm-session/src/rdp/tests/redirect_peer.rs)
+completes X.224/TLS/MCS/licensing/activation, receives actual Fast-Path input,
+and then sends an Enhanced Server Redirection PDU. It checks the pinned decoder
+rejection and measures actual accepts on the original endpoint while probing
+a same-port loopback redirect canary. Both listeners remain open through the
+bounded post-failure window. Run the two tests with
+`cargo test -p cm-session --lib rdp::tests::rdp_redirect_peer::`.
+This is native approved-address/fail-closed protocol proof; it does not enable
+redirect support or establish browser presentation, soak or multi-session proof.
