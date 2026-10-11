@@ -9,13 +9,14 @@ import {
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
+  validateManifest,
   validateTicketResponse,
 } from "../assets/auth-protocol.mjs";
 
-const manifest = { build_id: "a".repeat(64), schema: 1 };
+const manifest = { build_id: "a".repeat(64), schema: 2 };
 const bootstrap = {
   build_id: manifest.build_id,
-  schema: 1,
+  schema: 2,
   gateway_epoch: "019a1234-5678-7abc-8def-0123456789ab",
   lease_generation: "0",
   workspace_revision: "42",
@@ -74,10 +75,10 @@ test("authenticated WIRE failure classification never returns caller-controlled 
   assert.equal(JSON.stringify(labels).includes(secret), false);
 });
 
-test("login and ticket responses require exact WIRE1 fields and matching identity", () => {
+test("login and ticket responses require exact WIRE2 fields and matching identity", () => {
   assert.equal(validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest }, manifest), "b".repeat(64));
   assert.throws(() => validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest, extra: true }, manifest));
-  assert.throws(() => validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest, schema: 2 }, manifest));
+  assert.throws(() => validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest, schema: 1 }, manifest));
   assert.deepEqual(validateTicketResponse({ ticket: "c".repeat(64), expires_in_seconds: 30 }), {
     ticket: "c".repeat(64),
     expires_in_seconds: 30,
@@ -85,12 +86,20 @@ test("login and ticket responses require exact WIRE1 fields and matching identit
   assert.throws(() => validateTicketResponse({ ticket: "c".repeat(64), expires_in_seconds: 31 }));
 });
 
+test("the bootstrap manifest validator accepts schema 2 and rejects old and unknown schemas", () => {
+  const candidate = { ...manifest, asset_hashes: ["b".repeat(64)] };
+  assert.equal(validateManifest(candidate, manifest.build_id), candidate);
+  assert.throws(() => validateManifest({ ...candidate, schema: 1 }, manifest.build_id));
+  assert.throws(() => validateManifest({ ...candidate, schema: 3 }, manifest.build_id));
+  assert.throws(() => validateManifest({ ...candidate, unexpected: true }, manifest.build_id));
+});
+
 test("authenticated bootstrap requires matching build, UUID epoch, control state and decimal counters", () => {
   assert.equal(validateAuthenticated({ bootstrap }, manifest), bootstrap);
   assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, gateway_epoch: manifest.build_id } }, manifest));
   assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, control_state: "controller" } }, manifest));
   assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, workspace_revision: 42 } }, manifest));
-  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, schema: 2 } }, manifest));
+  assert.throws(() => validateAuthenticated({ bootstrap: { ...bootstrap, schema: 1 } }, manifest));
 });
 
 test("canonical UUID validation accepts non-RFC version and variant bits", () => {

@@ -80,6 +80,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Validate browser startup against manifest schema 2 in both JavaScript and WebAssembly.
+
 - Accept the gateway's Quick Connect password capability during browser sign-in
   so the authenticated workspace can load.
 

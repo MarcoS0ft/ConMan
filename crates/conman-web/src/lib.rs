@@ -12,7 +12,7 @@ mod terminal_mapping;
 mod wasm;
 
 #[cfg(any(test, target_arch = "wasm32"))]
-const WIRE_SCHEMA: u32 = 1;
+const WIRE_SCHEMA: u32 = cm_web_protocol::SCHEMA_VERSION;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn validate_manifest_identity(
@@ -66,19 +66,19 @@ mod tests {
     const BUILD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn accepts_only_matching_schema_one_identity() {
-        assert!(validate_manifest_identity(BUILD, BUILD, 1).is_ok());
+    fn accepts_only_matching_schema_two_identity() {
+        assert!(validate_manifest_identity(BUILD, BUILD, 2).is_ok());
     }
 
     #[test]
     fn rejects_build_and_schema_mismatches() {
         let different = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         assert_eq!(
-            validate_manifest_identity(BUILD, different, 1),
+            validate_manifest_identity(BUILD, different, 2),
             Err(Error::BuildMismatch)
         );
         assert_eq!(
-            validate_manifest_identity(BUILD, BUILD, 2),
+            validate_manifest_identity(BUILD, BUILD, 1),
             Err(Error::UnsupportedSchema)
         );
     }

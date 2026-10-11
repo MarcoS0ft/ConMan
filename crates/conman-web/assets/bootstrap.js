@@ -6,6 +6,7 @@ import {
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
+  validateManifest,
   validateTicketResponse,
 } from "/assets/auth-protocol.mjs";
 
@@ -15,13 +16,11 @@ const reloadButton = document.querySelector("#reload-button");
 const loginForm = document.querySelector("#login-form");
 const passwordNode = document.querySelector("#gateway-password");
 const loginButton = document.querySelector("#login-button");
-const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
 let wasmApplication;
 // The package assembler substitutes its content-derived P13.5 identity here
 // before the immutable bundle is served. There is intentionally no dev value.
 const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_ASSET_HASHES = 513;
 
 function showFailure(message) {
   if (document.documentElement.dataset.browserState === "context-lost") return;
@@ -284,14 +283,6 @@ async function authenticate(manifest) {
   }
 }
 
-function hasValidAssetHashes(assetHashes) {
-  return (
-    Array.isArray(assetHashes) &&
-    assetHashes.length <= MAX_ASSET_HASHES &&
-    assetHashes.every((hash) => typeof hash === "string" && BUILD_ID_PATTERN.test(hash))
-  );
-}
-
 function observeCanvas(canvas) {
   if (canvas.dataset.contextLossObserved === "true") return;
   canvas.dataset.contextLossObserved = "true";
@@ -355,23 +346,7 @@ async function readManifest() {
     throw new Error("The gateway build manifest is invalid.");
   }
 
-  if (
-    manifest === null ||
-    typeof manifest !== "object" ||
-    manifest.schema !== 1 ||
-    typeof manifest.build_id !== "string" ||
-    !BUILD_ID_PATTERN.test(manifest.build_id) ||
-    !hasValidAssetHashes(manifest.asset_hashes)
-  ) {
-    throw new Error("The gateway manifest has an unsupported schema or invalid identity.");
-  }
-  if (!BUILD_ID_PATTERN.test(EXPECTED_BUILD_ID)) {
-    throw new Error("The browser package build identity is unavailable.");
-  }
-  if (manifest.build_id !== EXPECTED_BUILD_ID) {
-    throw new Error("Browser and gateway builds differ; reload the application.");
-  }
-  return manifest;
+  return validateManifest(manifest, EXPECTED_BUILD_ID);
 }
 
 function requireWebGl2() {

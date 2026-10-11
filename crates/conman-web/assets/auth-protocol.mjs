@@ -1,4 +1,6 @@
 const BUILD_ID_PATTERN = /^[0-9a-f]{64}$/;
+const WIRE_SCHEMA = 2;
+const MAX_MANIFEST_HASHES = 513;
 const CLIENT_POLICY_CLOSE_CODE = 4008;
 // Match cm-web-protocol::CanonicalUuid: lowercase, hyphenated Uuid spelling.
 // The wire contract does not require RFC version or variant bits.
@@ -140,6 +142,25 @@ export function hasExactKeys(value, expected) {
     Object.keys(value).length === expected.length &&
     expected.every((key) => Object.hasOwn(value, key))
   );
+}
+
+export function validateManifest(manifest, expectedBuildId) {
+  if (
+    !hasExactKeys(manifest, ["build_id", "schema", "asset_hashes"]) ||
+    manifest.schema !== WIRE_SCHEMA ||
+    typeof manifest.build_id !== "string" ||
+    !BUILD_ID_PATTERN.test(manifest.build_id) ||
+    !Array.isArray(manifest.asset_hashes) ||
+    manifest.asset_hashes.length > MAX_MANIFEST_HASHES ||
+    !manifest.asset_hashes.every((hash) => typeof hash === "string" && BUILD_ID_PATTERN.test(hash))
+  ) throw new Error("The gateway manifest has an unsupported schema or invalid identity.");
+  if (typeof expectedBuildId !== "string" || !BUILD_ID_PATTERN.test(expectedBuildId)) {
+    throw new Error("The browser package build identity is unavailable.");
+  }
+  if (manifest.build_id !== expectedBuildId) {
+    throw new Error("Browser and gateway builds differ; reload the application.");
+  }
+  return manifest;
 }
 
 export function validateLoginResponse(login, manifest) {
