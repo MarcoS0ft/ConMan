@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionsFrom, createRuntimeDiagnostics, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode } from './browser-clipboard-e2e.mjs';
+import { actionsFrom, createRuntimeDiagnostics, parseArgs, recordRuntimeDiagnostic, recordWebSocketCloseCode, typeTrustedAscii } from './browser-clipboard-e2e.mjs';
 import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
@@ -151,4 +151,25 @@ test('trusted printable fixture input sends bounded keyDown/keyUp events instead
   assert.deepEqual(trustedAsciiKeyEvents('-')[0], { type: 'keyDown', key: '-', code: 'Minus', text: '-', unmodifiedText: '-', modifiers: 0, windowsVirtualKeyCode: 189 });
   assert.equal(trustedAsciiKeyEvents('-').some((event) => event.key === 'Shift'), false);
   for (const invalid of ['', 'ab', ' ', ';', 'é', '\n']) assert.throws(() => trustedAsciiKeyEvents(invalid), /Trusted ASCII input/);
+});
+
+test('trusted ASCII typing drains exact input replies between balanced characters at 150ms pacing', async () => {
+  const order = [];
+  const cdp = { async send(method, event) { order.push([method, event.type, event.key]); } };
+  await typeTrustedAscii(cdp, 'R_', {
+    waitForInputDrain: async () => { order.push(['drain']); },
+    sleep: async (ms) => { order.push(['sleep', ms]); },
+  });
+  assert.deepEqual(order, [
+    ['Input.dispatchKeyEvent', 'rawKeyDown', 'Shift'],
+    ['Input.dispatchKeyEvent', 'keyDown', 'R'],
+    ['Input.dispatchKeyEvent', 'keyUp', 'R'],
+    ['Input.dispatchKeyEvent', 'keyUp', 'Shift'],
+    ['drain'], ['sleep', 150],
+    ['Input.dispatchKeyEvent', 'rawKeyDown', 'Shift'],
+    ['Input.dispatchKeyEvent', 'keyDown', '_'],
+    ['Input.dispatchKeyEvent', 'keyUp', '_'],
+    ['Input.dispatchKeyEvent', 'keyUp', 'Shift'],
+    ['drain'], ['sleep', 150],
+  ]);
 });

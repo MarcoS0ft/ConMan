@@ -574,6 +574,10 @@ clipboard to that marker without writing the clipboard contents to evidence.
 Notepad and the bounded ASCII remote marker use individual trusted key pairs,
 including physical Shift presses for capital letters and underscores.
 Immediately before trusted Ctrl+C, the observer arms the remote-copy proof.
+The fixture drains correlated input replies between balanced characters and waits
+150 milliseconds before the next character. It also allows one second after paste
+admission for native clipboard publication. This paced test does not qualify
+high-rate keyboard throughput; admission alone does not prove a visible paste.
 Only the first exact-session clipboard offer notified after that point can
 qualify; earlier offers remain protocol-checked, and their later-arriving DATA
 cannot satisfy the marker proof.

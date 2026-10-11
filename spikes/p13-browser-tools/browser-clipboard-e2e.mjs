@@ -154,15 +154,20 @@ async function assertClickTarget(cdp, purpose, x, y) {
   if (!valid) throw new Error(`Measured ${purpose} coordinate does not hit its visible target`);
 }
 
-async function typeTrustedAscii(cdp, text) {
+export async function typeTrustedAscii(cdp, text, { waitForInputDrain, sleep = delay, delayMs = 150 } = {}) {
   if (typeof text !== 'string' || text.length < 1 || text.length > 96 || !/^[A-Za-z0-9_-]+$/.test(text)) throw new Error('RDP text must be a bounded non-secret ASCII fixture token');
+  if (typeof waitForInputDrain !== 'function' || typeof sleep !== 'function' || !Number.isFinite(delayMs) || delayMs < 0) throw new Error('trusted ASCII input pacing requires a bounded drain waiter');
   for (const char of text) {
     for (const event of trustedAsciiKeyEvents(char)) await cdp.send('Input.dispatchKeyEvent', event);
-    await delay(35);
+    // Do not split Shift-modified characters: the entire balanced key sequence
+    // is sent before waiting for the gateway's exact outstanding count to drain.
+    await waitForInputDrain();
+    await sleep(delayMs);
   }
 }
 
 async function runActions(cdp, actions, observer, secrets, config, evidence) {
+  const waitForInputDrain = () => waitFor(() => observer.evidence.sessionInput.outstanding === 0, 5000, 'RDP session input queue drain');
   const waitCondition = async (condition) => {
     observer.assertHealthy();
     switch (condition) {
@@ -195,6 +200,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
       finally { password = ''; secrets.gateway = ''; }
     } else if (action.type === 'key') {
       await assertCanvasKeyboard(action.key);
+      await waitForInputDrain();
       if (action.key === 'CTRL+C') evidence.checks.remoteCopyArmed = observer.armRemoteCopy();
       const events = trustedKeyEvents(action.key);
       if (events) for (const event of events) await cdp.send('Input.dispatchKeyEvent', event);
@@ -204,8 +210,9 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
       } else throw new Error('Unsupported trusted key action');
     } else if (action.type === 'text') {
       await assertCanvasKeyboard('TEXT');
+      await waitForInputDrain();
       const value = action.value === 'notepad' ? 'notepad' : action.value === 'paste-marker' ? config.pasteMarker : config.remoteMarker;
-      await typeTrustedAscii(cdp, value);
+      await typeTrustedAscii(cdp, value, { waitForInputDrain, sleep: delay, delayMs: 150 });
     } else if (action.type === 'seed-browser-clipboard') {
       const encoded = JSON.stringify(config.pasteMarker);
       const seeded = await evaluate(cdp, `(async()=>{await navigator.clipboard.writeText(${encoded});return await navigator.clipboard.readText()===${encoded}})()`);
@@ -221,6 +228,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
       evidence.checks[action.condition] = true;
       if (action.condition === 'paste-admitted') evidence.checks.pasteWire = observer.evidence.paste;
       if (action.condition === 'remote-offer-acked') evidence.checks.remoteWire = observer.evidence.remote;
+      if (action.condition === 'paste-admitted') await delay(1000);
     } else if (action.type === 'wait') await delay(action.ms);
     else if (action.type === 'screenshot') {
       const passwordPresent = await evaluate(cdp, `Array.from(document.querySelectorAll('input[type="password"]')).some((e)=>e.value.length>0)`);
