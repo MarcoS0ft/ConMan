@@ -1,0 +1,29 @@
+# ConMan gateway operator configuration, version 1.
+# Replace the example origin and destination policy before use.
+gateway_config_version = 1
+workspace_dir = "/home/conman/.local/share/conman-gateway/workspace"
+package_dir = "/home/conman/.local/share/conman-gateway/current"
+external_origin = "https://connections.example.com"
+owner_verifier_file = "/home/conman/.config/conman-gateway/owner-verifier"
+
+# The gateway listens only on loopback. The HTTPS reverse proxy connects here.
+# Omit this field to use both default loopback addresses on port 39080.
+listen_addresses = ["127.0.0.1:39080"]
+
+# Empty lists deny all outbound session destinations. Add only the destination
+# networks, DNS names, and ports this gateway owner is allowed to reach.
+[destination_policy.ssh]
+cidrs = []
+dns_names = []
+ports = []
+
+[destination_policy.telnet]
+cidrs = []
+dns_names = []
+ports = []
+
+[destination_policy.rdp]
+cidrs = []
+dns_names = []
+ports = []
+allow_redirects = false

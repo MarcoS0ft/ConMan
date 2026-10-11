@@ -21,8 +21,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 - Bounded terminal-history search with revision-bound pages, cancellation and
   explicit retry after stale, expired or limited results. Native Copy All uses
-  a separate bounded export. Browser search wiring is implemented but its
-  gateway capability remains disabled pending integration and live qualification.
+  a separate bounded export. Browser search is enabled for SSH and Telnet
+  sessions; packaged live search qualification remains pending.
+- Saved SSH password authentication through the gateway credential store,
+  with credential-kind validation before connection dispatch.
 - Browser wire schema 2 with an explicit terminal content revision, separate
   from surface publication sequence, and strict typed history-search operations.
 
@@ -32,7 +34,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   Chromium live RDP qualification reached the Windows desktop and confirmed
   session close and native resource cleanup. SSH Quick Connect reached a real
   Bash PTY on a temporary local SSH server, with browser command entry and output
-  visually confirmed. Remote SSH destination qualification remains pending.
+  visually confirmed. Chromium also connected to a real remote SSH destination
+  and showed typed PowerShell command output through the native gateway.
 - Browser ConMan JSON import with a bounded preview and explicit commit, plus
   secret-free JSON export and download. Secret-bearing imports use durable
   gateway recovery records, with exact-reference guards and explicit recovery.

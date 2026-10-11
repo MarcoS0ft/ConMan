@@ -4837,7 +4837,12 @@ fn is_terminal_search_command(command: &cm_web_protocol::CommandDto) -> bool {
 }
 
 fn terminal_search_allowed(session: &ResolvedSession) -> bool {
-    session.kind == cm_core::ConnectionKind::LocalTerminal
+    matches!(
+        session.kind,
+        cm_core::ConnectionKind::Ssh
+            | cm_core::ConnectionKind::Telnet
+            | cm_core::ConnectionKind::LocalTerminal
+    )
 }
 
 fn mapping_error(error: crate::wire_mapping::MappingError, request_id: CanonicalUuid) -> ErrorDto {
@@ -7040,7 +7045,7 @@ mod authority_tests {
     use uuid::Uuid;
 
     #[test]
-    fn terminal_search_is_gated_to_exact_gateway_terminal_kind() {
+    fn terminal_search_is_gated_to_terminal_session_kinds() {
         let resolved = |kind| ResolvedSession {
             core_id: SessionId(4),
             generation: 9,
@@ -7053,17 +7058,11 @@ mod authority_tests {
             rdp_resize_ready: false,
             kind,
         };
-        assert!(terminal_search_allowed(&resolved(
-            cm_core::ConnectionKind::LocalTerminal
-        )));
-        assert!(!terminal_search_allowed(&resolved(
-            cm_core::ConnectionKind::Ssh
-        )));
+        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::LocalTerminal)));
+        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::Ssh)));
+        assert!(terminal_search_allowed(&resolved(cm_core::ConnectionKind::Telnet)));
         assert!(!terminal_search_allowed(&resolved(
             cm_core::ConnectionKind::Rdp
-        )));
-        assert!(!terminal_search_allowed(&resolved(
-            cm_core::ConnectionKind::Telnet
         )));
     }
 

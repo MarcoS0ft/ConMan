@@ -40,7 +40,11 @@ is lost. Chromium live RDP Quick Connect reached the Windows desktop and closed
 the session with native resource cleanup verified. SSH Quick Connect also
 connected to a temporary SSH server with a real Bash PTY; command entry and
 output were visually confirmed in Chromium through the packaged WebAssembly
-client and native gateway. Remote SSH destination qualification remains pending.
+client and native gateway. Chromium also reached a real remote SSH destination
+and visibly executed a PowerShell command through the native gateway.
+Saved SSH password authentication uses the gateway credential store. Terminal
+history search is enabled for SSH and Telnet; packaged live search qualification
+remains pending.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI also supports bounded saved Password
@@ -74,6 +78,8 @@ Linux service tests verify recovery after SIGKILL at durable import boundaries;
 packaged browser crash recovery remains unverified live.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
 for the development workflow and qualification limits.
+See the [Linux gateway setup guide](docs/gateway-setup.md) for owner provisioning,
+HTTPS deployment, persistent workspace setup and service management.
 
 ## Downloads
 

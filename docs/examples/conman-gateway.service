@@ -1,0 +1,14 @@
+[Unit]
+Description=ConMan browser gateway
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/conman-gateway/current/bin/conman-gateway serve %h/.config/conman-gateway/gateway.toml
+Restart=on-failure
+RestartSec=3
+UMask=0077
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY
+
+[Install]
+WantedBy=default.target

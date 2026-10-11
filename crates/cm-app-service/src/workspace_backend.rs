@@ -1637,9 +1637,17 @@ impl WorkspaceCommandBackend {
         let ConnectionSettings::Ssh(settings) = &connection.settings else {
             return Err(AppError::PersistenceFailed);
         };
-        if matches!(&settings.auth_method, SshAuthMethod::Password) {
-            return Err(AppError::SessionFailed {
-                reason: cm_core::application::SessionFailureKind::Authentication,
+        if matches!(&settings.auth_method, SshAuthMethod::Password)
+            && let Some(credential_id) =
+                cm_core::resolve_effective_credential(connection, &snapshot.groups)
+            && snapshot
+                .credentials
+                .iter()
+                .find(|credential| credential.id == credential_id)
+                .is_none_or(|credential| credential.kind != CredentialKind::Password)
+        {
+            return Err(AppError::Validation {
+                field: AppField::Credential,
             });
         }
         let authorized = self
@@ -2146,11 +2154,28 @@ impl WorkspaceCommandBackend {
     ) -> Result<cm_core::ssh::SshAuthInput, AppError> {
         match &settings.auth_method {
             SshAuthMethod::Agent => Ok(cm_core::ssh::SshAuthInput::Agent),
-            // Password auth has no independent driver-side password prompt
-            // bridge yet. Do not route it through keyboard-interactive.
-            SshAuthMethod::Password => Err(AppError::SessionFailed {
-                reason: cm_core::application::SessionFailureKind::Authentication,
-            }),
+            // Password mode consumes the saved Password-purpose credential.
+            // A Prompt source remains unavailable here because saved SSH has
+            // no independent password-collection flow.
+            SshAuthMethod::Password => {
+                let auth = cm_core::resolve_connection_auth(
+                    connection,
+                    groups,
+                    credentials,
+                    self.dependencies.credentials.as_ref(),
+                    CredentialPurpose::Password,
+                )
+                .map_err(|_| AppError::SecretStoreUnavailable)?;
+                let password = auth.secret.ok_or(AppError::SessionFailed {
+                    reason: cm_core::application::SessionFailureKind::Authentication,
+                })?;
+                if password.expose().is_empty() {
+                    return Err(AppError::Validation {
+                        field: AppField::Credential,
+                    });
+                }
+                Ok(cm_core::ssh::SshAuthInput::Password(password))
+            }
             SshAuthMethod::PublicKey { .. } => {
                 let key = cm_core::resolve_connection_auth(
                     connection,
@@ -2475,6 +2500,7 @@ impl WorkspaceCommandBackend {
             Capability::QuickConnectPassword,
             Capability::RdpResize,
             Capability::TextClipboard,
+            Capability::Search,
             Capability::Import,
             Capability::Export,
         ];
@@ -3832,6 +3858,7 @@ mod tests {
     #[derive(Debug)]
     struct TestSessionProvider {
         calls: Arc<AtomicUsize>,
+        ssh_password_matches_expected: Arc<AtomicBool>,
         rdp_calls: Arc<AtomicUsize>,
         rdp_parameters_valid: Arc<AtomicBool>,
         fail_ssh: bool,
@@ -4180,7 +4207,7 @@ mod tests {
             &self,
             _: &SshSettings,
             target: cm_core::SessionNetworkTarget,
-            _: cm_core::ssh::SshAuthInput,
+            auth: cm_core::ssh::SshAuthInput,
             _: Arc<dyn cm_core::ssh::HostKeyVerifier>,
             _: cm_core::TerminalSize,
             _: cm_core::TerminalOptions,
@@ -4189,6 +4216,11 @@ mod tests {
                 target,
                 cm_core::SessionNetworkTarget::ApprovedAddresses(_)
             ));
+            self.ssh_password_matches_expected.store(
+                matches!(auth, cm_core::ssh::SshAuthInput::Password(secret)
+                    if secret.expose() == b"stored-ssh-password"),
+                Ordering::Relaxed,
+            );
             self.calls.fetch_add(1, Ordering::Relaxed);
             if self.fail_ssh {
                 return Err(cm_core::SessionSetupError::new("test setup failure"));
@@ -4281,6 +4313,7 @@ mod tests {
     fn test_session_provider(calls: Arc<AtomicUsize>, fail_ssh: bool) -> Arc<TestSessionProvider> {
         Arc::new(TestSessionProvider {
             calls,
+            ssh_password_matches_expected: Arc::new(AtomicBool::new(false)),
             rdp_calls: Arc::new(AtomicUsize::new(0)),
             rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
             fail_ssh,
@@ -4393,6 +4426,7 @@ mod tests {
         let dependencies = WorkspaceBackendDependencies {
             session_provider: Arc::new(TestSessionProvider {
                 calls: Arc::clone(&calls),
+                ssh_password_matches_expected: Arc::new(AtomicBool::new(false)),
                 rdp_calls: Arc::clone(&rdp_calls),
                 rdp_parameters_valid: Arc::clone(&rdp_parameters_valid),
                 fail_ssh: false,
@@ -5387,6 +5421,7 @@ mod tests {
                 Capability::QuickConnectPassword,
                 Capability::RdpResize,
                 Capability::TextClipboard,
+                Capability::Search,
                 Capability::Import,
                 Capability::Export,
                 Capability::SecretStore,
@@ -5465,6 +5500,7 @@ mod tests {
                 Capability::QuickConnectPassword,
                 Capability::RdpResize,
                 Capability::TextClipboard,
+                Capability::Search,
                 Capability::Import,
                 Capability::Export,
             ]
@@ -10550,6 +10586,104 @@ mod tests {
             })
         );
         assert!(backend.sessions.iter().all(Option::is_none));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn saved_ssh_password_uses_exact_password_credential_and_rejects_wrong_kind() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let password_credential = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "saved SSH password".to_owned(),
+                kind: CredentialKind::Password,
+                folder_id: None,
+                username: Some("saved-login".to_owned()),
+            })
+            .unwrap();
+        let wrong_kind_credential = repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "SSH key used as password".to_owned(),
+                kind: CredentialKind::SshKey,
+                folder_id: None,
+                username: None,
+            })
+            .unwrap();
+
+        let store = Arc::new(FaultCredentialStore::default());
+        store.values.lock().unwrap().insert(
+            cm_core::CredentialRef::new(password_credential, CredentialPurpose::Password)
+                .account()
+                .to_owned(),
+            b"stored-ssh-password".to_vec(),
+        );
+        // A password secret under the wrong-kind credential ID must not make
+        // that credential valid for password authentication.
+        store.values.lock().unwrap().insert(
+            cm_core::CredentialRef::new(wrong_kind_credential, CredentialPurpose::Password)
+                .account()
+                .to_owned(),
+            b"stored-ssh-password".to_vec(),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = test_session_provider(Arc::clone(&calls), false);
+        let mut dependencies = test_dependencies(false, Arc::clone(&calls));
+        dependencies.session_provider = Arc::clone(&provider) as Arc<dyn cm_core::SessionProvider>;
+        dependencies.credentials = Arc::clone(&store) as Arc<dyn cm_core::CredentialStore>;
+        let mut backend = backend_with_dependencies(repository, config, dependencies);
+
+        let mut saved = new_connection("saved SSH password", None);
+        saved.credential_source = Some(CredentialSource::Object(password_credential));
+        let saved_id = backend.repository.upsert_connection(&saved).unwrap();
+        let allocation = crate::NativeSessionAllocation {
+            session_id: cm_core::SessionId(801),
+            generation: 3,
+        };
+        assert!(matches!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(saved_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert!(
+            provider
+                .ssh_password_matches_expected
+                .load(Ordering::Relaxed)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let mut invalid = new_connection("wrong-kind SSH credential", None);
+        invalid.credential_source = Some(CredentialSource::Object(wrong_kind_credential));
+        let invalid_id = backend.repository.upsert_connection(&invalid).unwrap();
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(crate::NativeSessionAllocation {
+                    session_id: cm_core::SessionId(802),
+                    generation: 3,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(invalid_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Err(AppError::Validation {
+                field: AppField::Credential,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.actor.occupied_slots(), 1);
         remove_config(&path);
     }
 
