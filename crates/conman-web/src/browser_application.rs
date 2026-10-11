@@ -3468,10 +3468,13 @@ impl BrowserApplication {
             .is_some_and(|key| pending.authority == key)
             && now_ms.saturating_sub(pending.started_ms) < CLIPBOARD_PASTE_TTL_MS;
         let mut transfers = self.transfers.borrow_mut();
-        transfers
-            .register_permit(self.socket, permit.clone(), now_ms)
-            .map_err(|_| WireAdapterError::InvalidTransfer)?;
         if !current {
+            // Cancellation still needs a registered transfer permit. The
+            // ordinary DATA path registers atomically inside
+            // `queue_outbound_owned` below.
+            transfers
+                .register_permit(self.socket, permit.clone(), now_ms)
+                .map_err(|_| WireAdapterError::InvalidTransfer)?;
             let cancel = transfers
                 .prepare_cancel(
                     self.socket,
@@ -6199,6 +6202,148 @@ mod tests {
             .unwrap();
         let sent = fixture.transport.sent_text.borrow();
         serde_json::from_slice(sent.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn clipboard_upload_ready_queues_owned_payload_once_and_retains_credit_until_ack() {
+        let epoch = idempotency_id();
+        let wire_session = idempotency_id();
+        let fixture = test_rdp_application(wire_session.clone(), epoch.clone());
+        let local_session = cm_core::SessionId(7);
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.text_clipboard_available = true;
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+            shared
+                .rdp_resize_states
+                .insert(local_session, super::RdpResizeState::new(4, true, true));
+        }
+
+        let key = cm_ui::BrowserClipboardSessionKey {
+            session_id: local_session,
+            generation: 4,
+        };
+        let token = fixture.app.begin_clipboard_paste(key).unwrap();
+        fixture.app.complete_clipboard_read(token, 0, b"a".to_vec());
+        let command: CommandEnvelope =
+            serde_json::from_slice(fixture.transport.sent_text.borrow().last().unwrap()).unwrap();
+        let transfer_id = match &command.command {
+            CommandDto::ClipboardPasteText { transfer_id } => transfer_id.clone(),
+            _ => panic!("expected clipboard paste command"),
+        };
+        assert!(fixture.transport.sent_binary.borrow().is_empty());
+
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::ClipboardUploadReady {
+                    request_id: command.request_id,
+                    transfer_id: transfer_id.clone(),
+                    session_id: wire_session,
+                    session_generation: DecimalU64(4),
+                },
+            })
+            .unwrap();
+
+        let sent_binary = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent_binary.len(), 1);
+        let data =
+            parse_binary_record(&sent_binary[0], TransferDirection::BrowserToGateway).unwrap();
+        assert_eq!(data.header.kind, TransferKindDto::ClipboardText);
+        assert_eq!(
+            data.header.record_type,
+            BinaryRecordType::Data { final_chunk: true }
+        );
+        assert_eq!(data.header.transfer_id, transfer_id);
+        assert_eq!(data.payload(), b"a");
+        drop(sent_binary);
+        assert!(fixture.budget.used_bytes() > 0);
+
+        let mut ack = encode_binary_record_header(
+            &BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Ack,
+                record_seq: 0,
+                gateway_epoch: epoch,
+                transfer_id,
+                chunk_index: 0,
+                chunk_count: 0,
+                total_bytes: 0,
+            },
+            &[],
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(
+            fixture
+                .transfers
+                .borrow_mut()
+                .receive_binary(
+                    fixture.socket,
+                    TransferDirection::GatewayToBrowser,
+                    &mut ack,
+                    0,
+                )
+                .unwrap(),
+            TransferProgress::Acknowledged
+        );
+        assert_eq!(fixture.budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn stale_clipboard_upload_ready_sends_cancel_without_data() {
+        let epoch = idempotency_id();
+        let wire_session = idempotency_id();
+        let fixture = test_rdp_application(wire_session.clone(), epoch.clone());
+        let local_session = cm_core::SessionId(7);
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.text_clipboard_available = true;
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+            shared
+                .rdp_resize_states
+                .insert(local_session, super::RdpResizeState::new(4, true, true));
+        }
+        let key = cm_ui::BrowserClipboardSessionKey {
+            session_id: local_session,
+            generation: 4,
+        };
+        let token = fixture.app.begin_clipboard_paste(key).unwrap();
+        fixture.app.complete_clipboard_read(token, 0, b"a".to_vec());
+        let command: CommandEnvelope =
+            serde_json::from_slice(fixture.transport.sent_text.borrow().last().unwrap()).unwrap();
+        let transfer_id = match &command.command {
+            CommandDto::ClipboardPasteText { transfer_id } => transfer_id.clone(),
+            _ => panic!("expected clipboard paste command"),
+        };
+
+        // Authority can disappear after the command is accepted but before
+        // the corresponding readiness notification reaches the browser.
+        fixture.app.shared.borrow_mut().text_clipboard_available = false;
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch,
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::ClipboardUploadReady {
+                    request_id: command.request_id,
+                    transfer_id,
+                    session_id: wire_session,
+                    session_generation: DecimalU64(4),
+                },
+            })
+            .unwrap();
+
+        let sent_binary = fixture.transport.sent_binary.borrow();
+        assert_eq!(sent_binary.len(), 1);
+        let cancel =
+            parse_binary_record(&sent_binary[0], TransferDirection::BrowserToGateway).unwrap();
+        assert_eq!(cancel.header.record_type, BinaryRecordType::Cancel);
+        assert_eq!(fixture.transfers.borrow().usage().live_permits, 0);
+        assert_eq!(fixture.budget.used_bytes(), 0);
     }
 
     #[test]

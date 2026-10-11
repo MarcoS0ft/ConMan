@@ -41,6 +41,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Register browser RDP clipboard paste transfers once when upload readiness
+  arrives, so DATA can be sent without closing the gateway connection.
 - Wire the browser RDP session action menu and its keyboard ownership through
   the shared application UI, including local Escape dismissal.
 - Report the browser RDP pane's initial geometry after mounting, before the
