@@ -39,6 +39,13 @@ function observer() {
   assert.equal(sessionEvidence(value).connected, true);
   return value;
 }
+function maxRoundtripObserver(clipboardLimit = 1024 * 1024) {
+  const value = createClipboardObserver({ mode: 'max-roundtrip', maxBytes: 1024 * 1024, profiles: [{ connectionId: CONNECTION }] });
+  value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
+  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: clipboardLimit } } }));
+  return value;
+}
 function sessionEvidence(value, sessionKey = SESSION_KEY) { return value.sessionEvidence(sessionKey); }
 function pasteProof(value) { return sessionEvidence(value)?.paste; }
 function remoteProof(value) { return sessionEvidence(value)?.remote; }
@@ -229,6 +236,46 @@ test('ClipboardAccepted may precede WIRE ACK but cannot qualify until both arriv
   assert.equal(value.hasPasteAccepted(SESSION_KEY), false);
   value.pushBinary('in', record({ flag: 4, sequence: 1, transferId: PASTE_TRANSFER }));
   assert.equal(value.hasPasteAccepted(SESSION_KEY), true);
+});
+
+test('max-roundtrip observes exact 1 MiB ASCII in both directions using four DATA records each', () => {
+  const value = maxRoundtripObserver();
+  assert.equal(value.maxClipboardBytes, 1024 * 1024);
+  sessionOpened(value);
+  const chunkSize = 256 * 1024, chunkCount = 4, total = chunkSize * chunkCount;
+  const pushFourChunks = (direction, transferId, startingSequence) => {
+    for (let index = 0; index < chunkCount; index++) {
+      const payload = Buffer.alloc(chunkSize, 0x41);
+      const bytes = record({ flag: index === chunkCount - 1 ? 1 : 0, sequence: startingSequence + index, transferId, bytes: payload, index, count: chunkCount, total });
+      value.pushBinary(direction, bytes); bytes.fill(0); payload.fill(0);
+    }
+  };
+
+  value.armPaste(SESSION_KEY); command(value); ready(value);
+  pushFourChunks('out', PASTE_TRANSFER, 1);
+  accepted(value);
+  value.pushBinary('in', record({ flag: 4, sequence: 1, transferId: PASTE_TRANSFER }));
+  assert.equal(value.hasPasteAccepted(SESSION_KEY), true);
+  assert.equal(pasteProof(value)?.bytes, total);
+
+  value.armRemoteCopy(SESSION_KEY); offer(value);
+  pushFourChunks('in', REMOTE_TRANSFER, 2);
+  value.pushBinary('out', record({ flag: 4, sequence: 5, transferId: REMOTE_TRANSFER }));
+  assert.equal(value.hasRemoteTransferAcked(SESSION_KEY), true);
+  assert.equal(remoteProof(value)?.bytes, total);
+  assert.equal(sessionEvidence(value).counts.pasteDataRecords, 4);
+  assert.equal(sessionEvidence(value).counts.remoteDataRecords, 4);
+  assert.equal(pasteProof(value).payloadLabel, 'ascii_a_1mib');
+  assert.equal(remoteProof(value).payloadLabel, 'ascii_a_1mib');
+  assert.equal(pasteProof(value).sha256, remoteProof(value).sha256);
+  assert.equal(JSON.stringify(value.evidence).includes('AAAAAAAA'), false);
+  assert.equal(value.error, null);
+});
+
+test('max-roundtrip refuses any bootstrap clipboard cap other than exactly 1 MiB', () => {
+  const value = maxRoundtripObserver(1024 * 1024 - 1);
+  assert.match(value.error, /exact 1 MiB/);
+  assert.equal(value.activeWs, null);
 });
 
 test('incomplete transfers and unaccepted paste never produce session proof', () => {

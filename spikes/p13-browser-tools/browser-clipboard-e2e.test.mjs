@@ -8,6 +8,7 @@ const actionFixture = () => [
   { type: 'gateway-password' },
   { type: 'click', purpose: 'login', x: 640, y: 250 },
   { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 10000 },
+  { type: 'wait-for', condition: 'profile-verified', timeoutMs: 30000 },
   { type: 'click', purpose: 'profile', x: 300, y: 200, clickCount: 2 },
   { type: 'wait-for', condition: 'certificate-pending', timeoutMs: 60000 },
   { type: 'click', purpose: 'certificate-accept', x: 650, y: 440 },
@@ -41,7 +42,8 @@ const actionFixture = () => [
 
 test('clipboard action contract accepts the ordered trusted-input round trip with measured targets', () => {
   const actions = actionFixture();
-  assert.deepEqual(actionsFrom(JSON.stringify(actions)), actions);
+  assert.deepEqual(actionsFrom(JSON.stringify(actions), 'small-markers'), actions);
+  assert.throws(() => actionsFrom(JSON.stringify(actions)), /scenario must be explicit/);
 });
 
 test('clipboard action contract rejects reordered paste, arbitrary text, and unbounded waits', () => {
@@ -49,35 +51,67 @@ test('clipboard action contract rejects reordered paste, arbitrary text, and unb
   const seed = beforeSeed.findIndex((a) => a.type === 'seed-browser-clipboard');
   const pasteMenu = beforeSeed.findIndex((a) => a.type === 'click' && a.purpose === 'paste-menu');
   [beforeSeed[seed], beforeSeed[pasteMenu]] = [beforeSeed[pasteMenu], beforeSeed[seed]];
-  assert.throws(() => actionsFrom(JSON.stringify(beforeSeed)), /order/);
+  assert.throws(() => actionsFrom(JSON.stringify(beforeSeed), 'small-markers'), /sequence differs|step/);
 
   const arbitraryText = actionFixture(); arbitraryText[7] = { type: 'text', value: 'secret-or-arbitrary' };
-  assert.throws(() => actionsFrom(JSON.stringify(arbitraryText)), /invalid clipboard action/);
+  assert.throws(() => actionsFrom(JSON.stringify(arbitraryText), 'small-markers'), /invalid clipboard action|sequence differs/);
 
   const unboundedWait = actionFixture(); unboundedWait[5].timeoutMs = 999999;
-  assert.throws(() => actionsFrom(JSON.stringify(unboundedWait)), /invalid clipboard action/);
+  assert.throws(() => actionsFrom(JSON.stringify(unboundedWait), 'small-markers'), /invalid clipboard action/);
 
   const noMaximize = actionFixture().filter((a) => a.type !== 'key' || a.key !== 'WIN+UP');
-  assert.throws(() => actionsFrom(JSON.stringify(noMaximize)), /order/);
+  assert.throws(() => actionsFrom(JSON.stringify(noMaximize), 'small-markers'), /wrong number of steps|sequence differs/);
 
   const maximizeBeforeLaunch = actionFixture();
   const maximizeIndex = maximizeBeforeLaunch.findIndex((a) => a.type === 'key' && a.key === 'WIN+UP');
   const launchIndex = maximizeBeforeLaunch.findIndex((a) => a.type === 'key' && a.key === 'ENTER');
   [maximizeBeforeLaunch[maximizeIndex], maximizeBeforeLaunch[launchIndex]] = [maximizeBeforeLaunch[launchIndex], maximizeBeforeLaunch[maximizeIndex]];
-  assert.throws(() => actionsFrom(JSON.stringify(maximizeBeforeLaunch)), /order/);
+  assert.throws(() => actionsFrom(JSON.stringify(maximizeBeforeLaunch), 'small-markers'), /sequence differs/);
 
   const duplicateMaximize = actionFixture();
   duplicateMaximize.splice(duplicateMaximize.findIndex((a) => a.type === 'key' && a.key === 'WIN+UP'), 0, { type: 'key', key: 'WIN+UP' });
-  assert.throws(() => actionsFrom(JSON.stringify(duplicateMaximize)), /exactly 1 WIN\+UP/);
+  assert.throws(() => actionsFrom(JSON.stringify(duplicateMaximize), 'small-markers'), /wrong number of steps/);
 });
 
-test('clipboard arguments require loopback HTTPS, distinct fixture markers, and reject secret-bearing options', () => {
-  const args = ['--base-url', 'https://localhost:19443/', '--tls-cert', '/tmp/localhost.pem', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/actions.json', '--connection-id', '73', '--paste-marker', 'BROWSER_TO_REMOTE_01', '--remote-marker', 'REMOTE_TO_BROWSER_01'];
+test('max-roundtrip has one UI paste and remote-copy action with no million-character typing', () => {
+  const actions = [
+    { type: 'click', purpose: 'password-field', x: 500, y: 200 }, { type: 'gateway-password' },
+    { type: 'click', purpose: 'login', x: 640, y: 250 }, { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 10000 },
+    { type: 'wait-for', condition: 'profile-verified', timeoutMs: 30000 }, { type: 'click', purpose: 'profile', x: 300, y: 200, clickCount: 2 },
+    { type: 'wait-for', condition: 'certificate-pending', timeoutMs: 60000 }, { type: 'click', purpose: 'certificate-accept', x: 650, y: 440 },
+    { type: 'wait-for', condition: 'challenge-accepted', timeoutMs: 30000 }, { type: 'wait-for', condition: 'session-connected', timeoutMs: 60000 },
+    { type: 'key', key: 'WIN+R' }, { type: 'text', value: 'notepad' }, { type: 'key', key: 'ENTER' }, { type: 'wait', ms: 2000 },
+    { type: 'key', key: 'WIN+UP' }, { type: 'wait', ms: 500 }, { type: 'screenshot', name: 'notepad-open' },
+    { type: 'key', key: 'CTRL+A' }, { type: 'seed-browser-clipboard' }, { type: 'click', purpose: 'paste-menu', x: 1200, y: 20 },
+    { type: 'click', purpose: 'paste-text', x: 1100, y: 150 }, { type: 'wait-for', condition: 'paste-admitted', timeoutMs: 30000 },
+    { type: 'click', purpose: 'remote-focus', x: 550, y: 360 }, { type: 'key', key: 'CTRL+V' }, { type: 'wait', ms: 5000 },
+    { type: 'screenshot', name: 'browser-to-remote' }, { type: 'key', key: 'CTRL+A' }, { type: 'key', key: 'CTRL+C' },
+    { type: 'wait-for', condition: 'remote-offer-acked', timeoutMs: 30000 }, { type: 'click', purpose: 'copy-menu', x: 1200, y: 20 },
+    { type: 'click', purpose: 'copy-offered', x: 1100, y: 180 }, { type: 'clipboard-readback' },
+    { type: 'screenshot', name: 'remote-to-browser' },
+  ];
+  assert.deepEqual(actionsFrom(JSON.stringify(actions), 'max-roundtrip'), actions);
+  assert.equal(actions.some((action) => action.type === 'text' && action.value === 'remote-marker'), false);
+  assert.throws(() => actionsFrom(JSON.stringify(actionFixture()), 'max-roundtrip'), /wrong number of steps|sequence differs/);
+});
+
+test('clipboard arguments require explicit scenario and the authorized .103 endpoint', () => {
+  const args = ['--scenario', 'small-markers', '--base-url', 'https://localhost:19443/', '--tls-cert', '/tmp/localhost.pem', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/actions.json', '--connection-id', '73', '--credential-id', '74', '--expected-host', '10.200.0.103', '--expected-port', '3389', '--paste-marker', 'BROWSER_TO_REMOTE_01', '--remote-marker', 'REMOTE_TO_BROWSER_01'];
   assert.equal(parseArgs(args).base.origin, 'https://localhost:19443');
+  assert.equal(parseArgs(args).scenario, 'small-markers');
   assert.throws(() => parseArgs([...args, '--password', 'secret']), /Invalid argument/);
   assert.throws(() => parseArgs(args.map((value) => value === 'https://localhost:19443/' ? 'http://localhost:19443/' : value)), /HTTPS loopback/);
   const sameMarkers = args.map((value) => value === 'REMOTE_TO_BROWSER_01' ? 'BROWSER_TO_REMOTE_01' : value);
   assert.throws(() => parseArgs(sameMarkers), /must differ/);
+  assert.throws(() => parseArgs(args.map((value) => value === '3389' ? '3390' : value)), /authorized 10\.200\.0\.103:3389/);
+  assert.throws(() => parseArgs(args.filter((value) => value !== '--scenario' && value !== 'small-markers')), /Missing --scenario/);
+});
+
+test('max-roundtrip arguments reject marker aliases and require exact endpoint identity', () => {
+  const args = ['--scenario', 'max-roundtrip', '--base-url', 'https://localhost:19443/', '--tls-cert', '/tmp/localhost.pem', '--out-dir', '/tmp/evidence', '--actions-file', '/tmp/actions.json', '--connection-id', '73', '--credential-id', '74', '--expected-host', '10.200.0.103', '--expected-port', '3389'];
+  assert.equal(parseArgs(args).scenario, 'max-roundtrip');
+  assert.throws(() => parseArgs([...args, '--paste-marker', 'UNUSED_MARKER']), /does not accept marker options/);
+  assert.throws(() => parseArgs(args.map((value) => value === '10.200.0.103' ? '10.200.0.102' : value)), /authorized 10\.200\.0\.103:3389/);
 });
 
 test('runtime diagnostics retain only bounded counters and allowlisted classes', () => {

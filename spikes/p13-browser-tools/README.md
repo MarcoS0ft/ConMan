@@ -545,6 +545,10 @@ Windows visual proof; review the saved desktop screenshot.
 browser/RDP text clipboard contract against the integrated disposable gateway.
 It requires a preseeded saved RDP profile, an authenticated fixture that
 advertises `text_clipboard`, and coordinates measured from that exact package.
+Choose `--scenario small-markers` or `--scenario max-roundtrip` explicitly.
+Before opening, the driver verifies the saved profile's connection ID, password
+credential ID and exact authorized endpoint `10.200.0.103:3389` against the
+authenticated workspace snapshot.
 It does not seed an app session or synthesize WIRE1/WIRE2 traffic. The saved
 profile must open through the Slint UI and its exact `session_opened` reply
 binds the observer to the returned session ID and generation.
@@ -589,15 +593,28 @@ Example invocation (the test markers are non-secret ASCII fixture values):
 ```sh
 P13_BROWSER_TMPDIR=/path/to/task-owned/tmp \
 node spikes/p13-browser-tools/browser-clipboard-e2e.mjs \
+  --scenario small-markers \
   --base-url https://localhost:PORT/ \
   --tls-cert /path/to/task-owned-test-cert.pem \
   --out-dir /path/to/task-owned/clipboard-evidence \
   --actions-file /path/to/task-owned/clipboard-flow.json \
   --connection-id 73 \
+  --credential-id 74 \
+  --expected-host 10.200.0.103 --expected-port 3389 \
   --paste-marker BROWSER_TO_REMOTE_UNIQUE \
   --remote-marker REMOTE_TO_BROWSER_UNIQUE \
   < /path/to/one-line-password-input
 ```
+
+For `--scenario max-roundtrip`, omit both marker options and use its distinct
+action file. The driver requires an advertised 1,048,576-byte clipboard cap,
+generates exactly that many ASCII `A` characters locally, and pastes them through
+the UI into Notepad. It then selects and copies the received text remotely and
+uses Copy offered text to verify the entire browser readback. It requires four
+complete WIRE2 DATA records and an ACK in each direction. The action sequence
+clears prior Notepad text before paste and never types a million characters.
+This gate covers maximum-sized plain text for one session; it does not qualify
+high-rate input, simultaneous RDP sessions, or other browsers.
 
 The driver grants `clipboardReadWrite` and `clipboardSanitizedWrite` only to
 the exact HTTPS origin in its isolated Chromium process, and resets browser

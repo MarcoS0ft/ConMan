@@ -53,18 +53,21 @@ function newCounts() {
 }
 function incrementCount(state, name) { state.counts[name] = boundedIncrement(state.counts[name]); }
 
-export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYTES, clock = () => globalThis.performance.now() } = {}) {
-  if (!Array.isArray(profiles) || profiles.length < 1 || profiles.length > MAX_PROFILES || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_CLIPBOARD_BYTES) throw new Error('invalid clipboard qualification profiles');
+export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYTES, mode = 'small-markers', clock = () => globalThis.performance.now() } = {}) {
+  if (!['small-markers', 'max-roundtrip'].includes(mode) || !Array.isArray(profiles) || profiles.length < 1 || profiles.length > MAX_PROFILES || (mode === 'max-roundtrip' && profiles.length !== 1) || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_CLIPBOARD_BYTES || (mode === 'max-roundtrip' && maxBytes !== MAX_CLIPBOARD_BYTES)) throw new Error('invalid clipboard qualification profiles');
   const configured = new Map(), markers = new Set();
   for (const profile of profiles) {
     const { connectionId, pasteMarker, remoteMarker } = profile ?? {};
-    if (!profile || Object.keys(profile).sort().join(',') !== 'connectionId,pasteMarker,remoteMarker'
+    const expectedKeys = mode === 'max-roundtrip' ? 'connectionId' : 'connectionId,pasteMarker,remoteMarker';
+    if (!profile || Object.keys(profile).sort().join(',') !== expectedKeys
       || typeof connectionId !== 'string' || !/^[1-9]\d{0,18}$/.test(connectionId) || BigInt(connectionId) > 9223372036854775807n
-      || typeof pasteMarker !== 'string' || pasteMarker.length === 0 || typeof remoteMarker !== 'string' || remoteMarker.length === 0 || pasteMarker === remoteMarker
-      || Buffer.byteLength(pasteMarker, 'utf8') > maxBytes || Buffer.byteLength(remoteMarker, 'utf8') > maxBytes || configured.has(connectionId) || markers.has(pasteMarker) || markers.has(remoteMarker)) throw new Error('invalid or duplicate clipboard profile fixture');
-    markers.add(pasteMarker); markers.add(remoteMarker);
+      || (mode === 'small-markers' && (typeof pasteMarker !== 'string' || pasteMarker.length === 0 || typeof remoteMarker !== 'string' || remoteMarker.length === 0 || pasteMarker === remoteMarker
+        || Buffer.byteLength(pasteMarker, 'utf8') > maxBytes || Buffer.byteLength(remoteMarker, 'utf8') > maxBytes || markers.has(pasteMarker) || markers.has(remoteMarker)))
+      || configured.has(connectionId)) throw new Error('invalid or duplicate clipboard profile fixture');
+    if (mode === 'small-markers') { markers.add(pasteMarker); markers.add(remoteMarker); }
     configured.set(connectionId, {
-      connectionId, expectedPaste: Buffer.from(pasteMarker, 'utf8'), expectedRemote: Buffer.from(remoteMarker, 'utf8'),
+      connectionId, expectedPaste: mode === 'small-markers' ? Buffer.from(pasteMarker, 'utf8') : null,
+      expectedRemote: mode === 'small-markers' ? Buffer.from(remoteMarker, 'utf8') : null,
       sessionId: null, generation: null, sessionKey: null, connected: false, closed: false, closeAcknowledged: false,
       counts: newCounts(), sessionInputReplied: 0, sessionInputAccepted: 0, sessionInputRejected: 0, sessionInputCorrelationMismatches: 0, sessionInputUntracked: 0,
       sessionInputErrorCodes: Object.create(null), sessionInputOutstandingAtClose: 0, sessionInputPeakOutstanding: 0, sessionInputMaxRttMs: 0,
@@ -128,10 +131,17 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
     const bytes = Buffer.concat(transfer.parts, transfer.bytes);
     try {
       if (bytes.includes(0)) return fail('clipboard payload contains NUL');
-      new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const expected = direction === 'paste' ? transfer.state.expectedPaste : transfer.state.expectedRemote;
-      const matchesFixtureMarker = bytes.equals(expected);
+      let matchesFixtureMarker;
+      if (mode === 'max-roundtrip') {
+        matchesFixtureMarker = bytes.length === MAX_CLIPBOARD_BYTES;
+        for (let i = 0; matchesFixtureMarker && i < bytes.length; i++) matchesFixtureMarker = bytes[i] === 0x41;
+      } else {
+        new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        const expected = direction === 'paste' ? transfer.state.expectedPaste : transfer.state.expectedRemote;
+        matchesFixtureMarker = bytes.equals(expected);
+      }
       const proof = { sessionKey: transfer.state.sessionKey, transferId: transfer.transferId, ...(transfer.revision !== undefined ? { revision: transfer.revision } : {}), bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), matchesFixtureMarker, complete: true };
+      if (mode === 'max-roundtrip') proof.payloadLabel = 'ascii_a_1mib';
       if (direction === 'paste' && !matchesFixtureMarker) return fail('clipboard upload did not match its non-secret fixture marker');
       if (direction === 'remote' && transfer.eligibleForRemoteCopy && !matchesFixtureMarker) return fail('armed remote clipboard offer did not match its non-secret fixture marker');
       transfer.proof = proof; transfer.complete = true;
@@ -156,6 +166,7 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
   return {
     get error() { return error; },
     get activeWs() { return authenticated ? activeRequestId : null; },
+    get maxClipboardBytes() { return negotiatedMaxBytes; },
     sessionKeyForConnection(connectionId) { const state = configured.get(connectionId); return state?.connected && !state.closed ? state.sessionKey : null; },
     sessionEvidence(sessionKey) { const state = sessions.get(sessionKey); return state ? basicSessionEvidence(state) : null; },
     get evidence() { return { epoch, leaseGeneration: lease, controlState, profiles: [...configured.values()].map((state) => basicSessionEvidence(state)), observerError: error }; },
@@ -213,6 +224,7 @@ export function createClipboardObserver({ profiles, maxBytes = MAX_CLIPBOARD_BYT
           && Array.isArray(bootstrap.capabilities) && bootstrap.capabilities.length <= 64 && bootstrap.capabilities.every((cap) => CAPABILITIES.has(cap))
           && bootstrap.capabilities.includes('text_clipboard') && new Set(bootstrap.capabilities).size === bootstrap.capabilities.length
           && Number.isInteger(limit) && limit > 0 && limit <= MAX_CLIPBOARD_BYTES && Array.isArray(bootstrap.sessions) && bootstrap.sessions.length === 0) {
+          if (mode === 'max-roundtrip' && limit !== MAX_CLIPBOARD_BYTES) return fail('max-roundtrip requires the exact 1 MiB advertised clipboard limit');
           authenticated = true; epoch = bootstrap.gateway_epoch.toLowerCase(); lease = bootstrap.lease_generation; controlState = bootstrap.control_state; negotiatedMaxBytes = Math.min(maxBytes, limit);
         } else fail('clipboard WIRE2 bootstrap invalid for a fresh per-session qualification');
         return;
