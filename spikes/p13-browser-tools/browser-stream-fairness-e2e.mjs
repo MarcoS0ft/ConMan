@@ -71,6 +71,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
   const sockets = new Map();
   const counts = { opened: { rdp: 0, ssh: 0 }, connected: { rdp: 0, ssh: 0 }, rdpNotifications: 0, rdpRecords: 0, rdpAcks: 0, rdpInputSent: 0, rdpInputAccepted: 0, sessionsClosed: { rdp: 0, ssh: 0 } };
   let error = null, gatewayEpoch = null, leaseGeneration = null, controlled = false, nextFaultCandidate = null, reservedFaultTransferId = null;
+  let designatedInputActive = false, designatedInputStarted = false, designatedKeyboardAccepted = 0, designatedFrameGateOpen = false;
   let apiSocketCount = 0;
   const sequences = { in: null, out: null };
   const fail = (message) => { error ??= message; return null; };
@@ -172,7 +173,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
         const session = sessionFor(n.session_id, n.session_generation);
         if (!session || session.kind !== 'rdp' || !session.connected || !UUID_RE.test(n.transfer_id ?? '') || !/^\d{1,20}$/.test(String(n.frame_epoch)) || !/^\d{1,20}$/.test(String(n.frame_sequence)) || (n.base_sequence !== null && !/^\d{1,20}$/.test(String(n.base_sequence)))) return fail('RDP frame notification did not bind a connected configured session');
         if (notifications.size >= 8 || notifications.has(n.transfer_id)) return fail('RDP frame notification bound or transfer identity invalid');
-        const info = { transferId: n.transfer_id.toLowerCase(), sessionId: n.session_id, generation: String(n.session_generation), frameEpoch: String(n.frame_epoch), frameSequence: String(n.frame_sequence), baseSequence: n.base_sequence === null ? null : String(n.base_sequence), faultEligible: counts.rdpInputAccepted > 0 && nextFaultCandidate === null && reservedFaultTransferId === null };
+        const info = { transferId: n.transfer_id.toLowerCase(), sessionId: n.session_id, generation: String(n.session_generation), frameEpoch: String(n.frame_epoch), frameSequence: String(n.frame_sequence), baseSequence: n.base_sequence === null ? null : String(n.base_sequence), faultEligible: designatedFrameGateOpen && nextFaultCandidate === null && reservedFaultTransferId === null };
         notifications.set(info.transferId, info); counts.rdpNotifications++;
         if (info.faultEligible) reservedFaultTransferId = info.transferId;
       }
@@ -190,13 +191,18 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
         if (!Array.isArray(envelope.command.input.events) || envelope.command.input.events.length < 1 || envelope.command.input.events.length > 16) return fail('trusted RDP input event count is outside its supported bound');
         if (!envelope.command.input.events.every(validRdpEvent)) return fail('trusted RDP input contained an unsupported or malformed event');
         const keyboard = envelope.command.input.events.some((event) => event?.type === 'key_down' || event?.type === 'key_up');
-        inputs.set(envelope.request_id, { sessionId: session.sessionId, generation: session.generation, key, keyboard });
+        inputs.set(envelope.request_id, { sessionId: session.sessionId, generation: session.generation, key, keyboard, designated: keyboard && designatedInputActive });
         if (keyboard) counts.rdpInputSent++;
       }
       if (direction === 'in' && typeof envelope.request_id === 'string' && inputs.has(envelope.request_id)) {
         const input = inputs.get(envelope.request_id); inputs.delete(envelope.request_id);
         if (envelope.result?.type !== 'session_input_accepted' || !/^\d{1,20}$/.test(String(envelope.result.sequence))) return fail('trusted RDP input request did not receive its exact acceptance result');
         if (input.keyboard) counts.rdpInputAccepted++;
+        if (input.designated) {
+          designatedKeyboardAccepted++;
+          designatedFrameGateOpen = true;
+          designatedInputActive = false;
+        }
       }
       if (direction === 'out' && envelope.command?.type === 'close_session') {
         const session = sessionFor(envelope.session_id, envelope.session_generation);
@@ -216,6 +222,7 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
     counts,
     get error() { return error; },
     get pendingInputCount() { return inputs.size; },
+    get designatedKeyboardAccepted() { return designatedKeyboardAccepted; },
     get controlled() { return controlled; },
     get rdpSession() { return [...sessions.values()].find((session) => session.kind === 'rdp') ?? null; },
     get sshSession() { return [...sessions.values()].find((session) => session.kind === 'ssh') ?? null; },
@@ -224,6 +231,17 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
         && session.connectionId === expected.get('rdp') && !session.closed && session.rdpCertificatePending);
     },
     get faultCandidate() { return nextFaultCandidate ? { ...nextFaultCandidate } : null; },
+    beginDesignatedInput() {
+      if (error || designatedInputStarted || designatedInputActive || designatedFrameGateOpen) return false;
+      designatedInputStarted = true;
+      designatedInputActive = true;
+      designatedFrameGateOpen = false;
+      reservedFaultTransferId = null;
+      nextFaultCandidate = null;
+      for (const meta of notifications.values()) meta.faultEligible = false;
+      for (const frame of validFrames.values()) frame.faultEligible = false;
+      return true;
+    },
     socketCreated(requestId, socketUrl, expectedOrigin) {
       if (error) return;
       if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 256 || sockets.has(requestId)) return fail('API WebSocket creation identity invalid or duplicated');
@@ -298,13 +316,13 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
     },
     assertHealthy() { if (error) throw new Error(error); },
     evidence() {
-      return { counts, pendingInputCount: inputs.size, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
+      return { counts, pendingInputCount: inputs.size, designatedKeyboardAccepted, designatedFrameGateOpen, controlled, gatewayEpoch, sockets: [...sockets.entries()].map(([requestId, socket]) => ({ requestId, ...socket })), sessions: [...sessions.values()].map(({ sessionId, generation, kind, connectionId, connected, closed }) => ({ sessionId, generation, kind, connectionId, connected, closed })), faultCandidate: nextFaultCandidate ? { ...nextFaultCandidate } : null, validatedFrameCount: validFrames.size, error };
     },
   };
 }
 
 export function parseArgs(argv) {
-  const allowed = new Set(['--base-url', '--tls-cert', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker', '--browser']);
+  const allowed = new Set(['--scenario', '--base-url', '--tls-cert', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker', '--browser']);
   const values = new Map();
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i];
@@ -313,7 +331,9 @@ export function parseArgs(argv) {
     if (values.has(name)) throw new Error(`Duplicate argument ${name}`);
     values.set(name, argv[++i]);
   }
-  for (const name of ['--base-url', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker']) if (!values.has(name)) throw new Error(`Missing ${name}`);
+  for (const name of ['--scenario', '--base-url', '--out-dir', '--actions-file', '--rdp-connection-id', '--ssh-connection-id', '--ssh-profile-name', '--marker']) if (!values.has(name)) throw new Error(`Missing ${name}`);
+  const scenario = values.get('--scenario');
+  if (!['normal', 'ack-hold'].includes(scenario)) throw new Error('--scenario must be normal or ack-hold');
   const base = new URL(values.get('--base-url'));
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) throw new Error('--base-url must be a loopback HTTP(S) URL without credentials/query/fragment');
   if ((base.protocol === 'https:') !== values.has('--tls-cert')) throw new Error('HTTPS needs --tls-cert; HTTP must not use --tls-cert');
@@ -327,13 +347,17 @@ export function parseArgs(argv) {
   if (values.get('--rdp-connection-id') === values.get('--ssh-connection-id')) throw new Error('RDP and SSH must use distinct saved profiles');
   if (!/^[A-Za-z0-9 _.-]{1,64}$/.test(values.get('--ssh-profile-name'))) throw new Error('--ssh-profile-name must be a safe 1..64 character saved-profile name');
   base.pathname = '/';
-  return { base, outDir: path.resolve(values.get('--out-dir')), actionsFile: path.resolve(values.get('--actions-file')), rdpConnectionId: values.get('--rdp-connection-id'), sshConnectionId: values.get('--ssh-connection-id'), sshProfileName: values.get('--ssh-profile-name'), marker, browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser', tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null };
+  return { scenario, base, outDir: path.resolve(values.get('--out-dir')), actionsFile: path.resolve(values.get('--actions-file')), rdpConnectionId: values.get('--rdp-connection-id'), sshConnectionId: values.get('--ssh-connection-id'), sshProfileName: values.get('--ssh-profile-name'), marker, browser: values.get('--browser') ?? process.env.P13_CHROMIUM ?? 'chromium-browser', tlsCert: values.has('--tls-cert') ? path.resolve(values.get('--tls-cert')) : null };
 }
 
-export function actionsFrom(text) {
+export function actionsFrom(text, scenario) {
+  if (!['normal', 'ack-hold'].includes(scenario)) throw new Error('scenario must be normal or ack-hold');
   const actions = JSON.parse(text);
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 32) throw new Error('actions file must have 1..32 steps');
-  const conditions = new Set(['gateway-ready', 'rdp-certificate-pending', 'rdp-connected', 'ssh-connected', 'fault-ack-held', 'ssh-marker-acked', 'fault-ack-released', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed']);
+  const requiredConditions = scenario === 'normal'
+    ? ['gateway-ready', 'rdp-connected', 'ssh-connected', 'rdp-frame-acked', 'ssh-marker-acked', 'rdp-session-closed', 'ssh-session-closed']
+    : ['gateway-ready', 'rdp-connected', 'ssh-connected', 'fault-ack-held', 'ssh-marker-acked', 'fault-ack-released', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed'];
+  const conditions = new Set(['gateway-ready', 'rdp-certificate-pending', 'rdp-connected', 'ssh-connected', 'ssh-marker-acked', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed', ...(scenario === 'ack-hold' ? ['fault-ack-held', 'fault-ack-released'] : [])]);
   let gatewayReady = false, rdpConnected = false, rdpInput = false, sshConnected = false;
   let rdpCertificateWaited = false, waitingForRdpCertificateClick = false, rdpCertificateSettleWaited = false, rdpCertificateClickSeen = false;
   let sawHeld = false, sawSshAck = false, sawReleased = false, sshCommand = false, rdpAcked = false, rdpClosed = false;
@@ -355,26 +379,26 @@ export function actionsFrom(text) {
     if (action.type === 'key' && keys.every((key) => ['type', 'key'].includes(key)) && ['ENTER', 'TAB', 'ESCAPE', 'DOWNARROW'].includes(action.key)) continue;
     if (action.type === 'rdp-key' && keys.every((key) => ['type', 'key'].includes(key)) && typeof action.key === 'string' && /^[A-Za-z0-9]$/.test(action.key)) { if (!rdpConnected || !sshConnected || rdpInput) throw new Error('RDP trusted input must occur once after both GUI sessions open'); rdpInput = true; continue; }
     if (action.type === 'wait' && keys.length === 2 && keys.every((key) => ['type', 'ms'].includes(key)) && Number.isInteger(action.ms) && action.ms >= 50 && action.ms <= 10000) continue;
-    if (action.type === 'ssh-marker-command' && keys.length === 1) { if (!sawHeld || !sshConnected || sshCommand) throw new Error('SSH marker command must be trusted input after both GUI sessions open and during the RDP ACK hold'); sshCommand = true; continue; }
+    if (action.type === 'ssh-marker-command' && keys.length === 1) { if ((scenario === 'ack-hold' && !sawHeld) || (scenario === 'normal' && !rdpAcked) || !sshConnected || sshCommand) throw new Error('SSH marker command must follow the required RDP frame ACK barrier and both GUI sessions'); sshCommand = true; continue; }
     if (action.type === 'wait-for' && keys.every((key) => ['type', 'condition', 'timeoutMs'].includes(key)) && conditions.has(action.condition) && Number.isInteger(action.timeoutMs) && action.timeoutMs >= 1000 && action.timeoutMs <= 60000) {
       if (action.condition === 'gateway-ready') gatewayReady = true;
       if (action.condition === 'rdp-certificate-pending') { if (!gatewayReady || rdpConnected || rdpCertificateWaited) throw new Error('RDP certificate wait must follow gateway readiness and precede the RDP connected wait'); rdpCertificateWaited = true; waitingForRdpCertificateClick = true; }
       if (action.condition === 'rdp-connected') { if (!gatewayReady || (rdpCertificateWaited && (!rdpCertificateClickSeen || waitingForRdpCertificateClick))) throw new Error('RDP GUI open must follow the trusted certificate decision'); rdpConnected = true; }
       if (action.condition === 'ssh-connected') { if (!rdpConnected) throw new Error('SSH GUI open must follow RDP GUI open'); sshConnected = true; }
       if (action.condition === 'fault-ack-held') { if (!rdpInput || !sshConnected) throw new Error('RDP ACK hold must follow both GUI sessions and RDP input'); sawHeld = true; }
-      if (action.condition === 'ssh-marker-acked') { if (!sawHeld || !sshCommand) throw new Error('SSH marker ACK must follow trusted marker input during the RDP ACK hold'); sawSshAck = true; }
+      if (action.condition === 'ssh-marker-acked') { if ((scenario === 'ack-hold' && !sawHeld) || (scenario === 'normal' && !rdpAcked) || !sshCommand) throw new Error(scenario === 'normal' ? 'SSH marker ACK must follow trusted marker input and the RDP frame ACK' : 'SSH marker ACK must follow trusted marker input during the RDP ACK hold'); sawSshAck = true; }
       if (action.condition === 'fault-ack-released') { if (!sawHeld || !sawSshAck) throw new Error('RDP ACK release must follow SSH marker ACK while the hold is active'); sawReleased = true; }
-      if (action.condition === 'rdp-frame-acked') { if (!sawReleased) throw new Error('RDP frame ACK must follow the injected ACK release'); rdpAcked = true; }
+      if (action.condition === 'rdp-frame-acked') { if (scenario === 'ack-hold' && !sawReleased) throw new Error('RDP frame ACK must follow the injected ACK release'); if (scenario === 'normal' && !rdpInput) throw new Error('RDP frame ACK must follow trusted RDP input'); rdpAcked = true; }
       if (action.condition === 'rdp-session-closed') { if (!rdpAcked) throw new Error('RDP session close must follow RDP ACK validation'); rdpClosed = true; }
       if (action.condition === 'ssh-session-closed' && !rdpClosed) throw new Error('SSH close wait must follow RDP close wait');
       continue;
     }
     throw new Error('invalid action; only trusted clicks/input, bounded waits, marker command, and named waits are allowed');
   }
-  for (const condition of ['gateway-ready', 'rdp-connected', 'ssh-connected', 'fault-ack-held', 'ssh-marker-acked', 'fault-ack-released', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed']) {
+  for (const condition of requiredConditions) {
   if (!actions.some((action) => action.type === 'wait-for' && action.condition === condition)) throw new Error(`actions file must wait for ${condition}`);
   }
-  if (!sawReleased) throw new Error('actions file must order the injected ACK hold, SSH marker ACK, and ACK release');
+  if (scenario === 'ack-hold' && !sawReleased) throw new Error('actions file must order the injected ACK hold, SSH marker ACK, and ACK release');
   if (!rdpInput) throw new Error('actions file must send trusted RDP keyboard input after both GUI sessions open');
   if (!sshCommand) throw new Error('actions file must send the SSH marker command during the RDP ACK hold');
   return actions;
@@ -511,18 +535,31 @@ export function bindRdpFrameToSession({ validatedFrame, session, observerError }
   return { transferId: frame.transferId.toLowerCase(), sessionId: session.sessionId, generation: session.generation, frameEpoch: String(frame.frameEpoch), frameSequence: String(frame.frameSequence), baseSequence: frame.baseSequence === null ? null : String(frame.baseSequence) };
 }
 
-export function prepareRdpFrameFault({ notification, session, observerError, acceptedInputCount }) {
+export function prepareRdpFrameFault({ notification, session, observerError, designatedInputAccepted }) {
   const n = notification;
   if (observerError || !n || n.type !== 'rdp_frame' || !session || session.kind !== 'rdp' || !session.connected
       || n.session_id !== session.sessionId || String(n.session_generation) !== session.generation || !UUID_RE.test(n.transfer_id ?? '')
       || !/^\d{1,20}$/.test(String(n.frame_epoch)) || !/^\d{1,20}$/.test(String(n.frame_sequence))
       || (n.base_sequence !== null && !/^\d{1,20}$/.test(String(n.base_sequence)))
-      || !Number.isInteger(acceptedInputCount) || acceptedInputCount < 1) return null;
+      || designatedInputAccepted !== true) return null;
   return { transferId: n.transfer_id.toLowerCase(), sessionId: session.sessionId, generation: session.generation, frameEpoch: String(n.frame_epoch), frameSequence: String(n.frame_sequence), baseSequence: n.base_sequence === null ? null : String(n.base_sequence) };
 }
 
 function help() {
-  return `Usage: node browser-stream-fairness-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --rdp-connection-id ID --ssh-connection-id ID --ssh-profile-name NAME --marker MARKER [--browser PATH]\n\nReads only the gateway password from stdin. The private fixture must preseed both exact saved profiles plus the native-keyring credential. Actions use trusted browser input. The only fault is an opt-in, exact-transfer WIRE2 RDP ACK hold capped at 3000 ms; evidence is labeled FAULT_INJECTION and is not normal GUI acceptance.`;
+  return `Usage: node browser-stream-fairness-e2e.mjs --scenario normal|ack-hold --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --actions-file FLOW.json --rdp-connection-id ID --ssh-connection-id ID --ssh-profile-name NAME --marker MARKER [--browser PATH]\n\nReads only the gateway password from stdin. The private fixture must preseed both exact saved profiles plus the native-keyring credential. Actions use trusted browser input. The ack-hold scenario performs an exact-transfer WIRE2 RDP ACK hold capped at 3000 ms and is labeled FAULT_INJECTION; normal records unmodified mixed-session behavior.`;
+}
+
+export function faultHookSourceForScenario(scenario) {
+  if (scenario === 'normal') return null;
+  if (scenario === 'ack-hold') return ackFaultBootstrapSource(HOLD_MS);
+  throw new Error('scenario must be normal or ack-hold');
+}
+
+export function qualificationEvidence(scenario, startedAt = new Date().toISOString()) {
+  if (!['normal', 'ack-hold'].includes(scenario)) throw new Error('scenario must be normal or ack-hold');
+  const evidence = { result: 'RUNNING', scenario, evidenceClass: scenario === 'normal' ? 'NORMAL_MIXED_MODE' : 'FAULT_INJECTION', checks: {}, wire: null, rdp: null, startedAt };
+  if (scenario === 'ack-hold') evidence.faultInjection = { type: 'sequence-safe-single-rdp-ack-hold', delayMs: HOLD_MS, holdCount: 0, releaseCount: 0, forwardedBinaryDuringHold: 0, sshAcksDuringHold: 0, heldAt: null, releasedAt: null, sshMarkerCommandStartedAt: null, originalAckSequence: null, releaseWireSequence: null, transferId: null, sessionId: null, generation: null };
+  return evidence;
 }
 
 function certPin(cert, host) {
@@ -590,7 +627,7 @@ async function main() {
   if (!path.relative(ROOT, config.outDir).startsWith('..')) throw new Error('evidence directory must be outside source tree');
   await mkdir(config.outDir, { mode: 0o700 });
   await chmod(config.outDir, 0o700);
-  const actions = actionsFrom(await readFile(config.actionsFile, 'utf8'));
+  const actions = actionsFrom(await readFile(config.actionsFile, 'utf8'), config.scenario);
   const secret = await readGatewayPassword();
   const tmpBase = process.env.P13_BROWSER_TMPDIR ?? os.tmpdir(); await mkdir(tmpBase, { recursive: true, mode: 0o700 });
   const resolvedTmp = await realpath(tmpBase);
@@ -602,11 +639,11 @@ async function main() {
   const browserArgs = ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-extensions', '--window-size=1280,800', '--force-device-scale-factor=1', `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--remote-allow-origins=*', 'about:blank'];
   if (config.tlsCert) browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${certPin(config.tlsCert, config.base.hostname)}`);
   const browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
-  const evidence = { result: 'RUNNING', evidenceClass: 'FAULT_INJECTION', faultInjection: { type: 'sequence-safe-single-rdp-ack-hold', delayMs: HOLD_MS, holdCount: 0, releaseCount: 0, forwardedBinaryDuringHold: 0, sshAcksDuringHold: 0, heldAt: null, releasedAt: null, sshMarkerCommandStartedAt: null, originalAckSequence: null, releaseWireSequence: null, transferId: null, sessionId: null, generation: null }, checks: {}, wire: null, rdp: null, startedAt: new Date().toISOString() };
+  const evidence = qualificationEvidence(config.scenario);
   let ws = null, cdp = null, wire = observeWire(), rdp = createRdpFairnessObserver({ rdpConnectionId: config.rdpConnectionId, sshConnectionId: config.sshConnectionId });
   let targetMarkerAckAt = null;
   let markerCommandSubmittedAt = null;
-  let activeRequestId = null, targetTransfer = null, pendingTransfer = null, faultArmed = false, candidateError = null, faultScriptId = null;
+  let activeRequestId = null, targetTransfer = null, pendingTransfer = null, candidateError = null, faultScriptId = null;
   const progress = createFailureProgressTracker();
   const transportGate = createWebSocketTransportGate(webSocketOrigin(config.base));
   wire.profileName = config.sshProfileName;
@@ -629,18 +666,15 @@ async function main() {
         rdp.pushText('in', p.response.payloadData);
         const envelopes = Array.isArray(parsed) ? parsed : [parsed];
         const frameNotification = envelopes.find((envelope) => envelope?.notification?.type === 'rdp_frame')?.notification;
-        if (!faultArmed && rdp.counts.rdpInputAccepted > 0 && frameNotification) {
-          const binding = prepareRdpFrameFault({ notification: frameNotification, session: rdp.rdpSession, observerError: rdp.error, acceptedInputCount: rdp.counts.rdpInputAccepted });
-          if (binding) {
-            pendingTransfer = binding;
-            faultArmed = true;
-          }
+        if (!pendingTransfer && rdp.designatedKeyboardAccepted > 0 && frameNotification) {
+          const binding = prepareRdpFrameFault({ notification: frameNotification, session: rdp.rdpSession, observerError: rdp.error, designatedInputAccepted: rdp.designatedKeyboardAccepted > 0 });
+          if (binding) pendingTransfer = binding;
         }
       } else if (p.response.opcode === 2) {
         const bytes = Buffer.from(p.response.payloadData, 'base64');
         try {
           wire.push('in', p.response.payloadData, config.marker); rdp.pushBinary('in', bytes);
-          if (faultArmed && !targetTransfer && rdp.faultCandidate) {
+          if (pendingTransfer && !targetTransfer && rdp.faultCandidate) {
             const binding = bindRdpFrameToSession({ validatedFrame: rdp.faultCandidate, session: rdp.rdpSession, observerError: rdp.error });
             if (!binding || !pendingTransfer || binding.transferId !== pendingTransfer.transferId || binding.sessionId !== pendingTransfer.sessionId || binding.generation !== pendingTransfer.generation || binding.frameEpoch !== pendingTransfer.frameEpoch || binding.frameSequence !== pendingTransfer.frameSequence || rdp.faultCandidate.baseSequence !== pendingTransfer.baseSequence) candidateError = 'completed validated RDP frame did not match the exact provisionally armed notification';
             else targetTransfer = binding;
@@ -660,7 +694,8 @@ async function main() {
       }
     });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Network.enable');
-    faultScriptId = (await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: ackFaultBootstrapSource(HOLD_MS) })).identifier;
+    const faultHookSource = faultHookSourceForScenario(config.scenario);
+    if (faultHookSource) faultScriptId = (await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: faultHookSource })).identifier;
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: config.base.href });
@@ -675,6 +710,13 @@ async function main() {
       'rdp-certificate-pending': () => rdp.hasPendingRdpCertificateChallenge(),
       'rdp-connected': () => rdp.rdpSession?.connected && rdp.rdpSession.connectionId === config.rdpConnectionId,
       'ssh-connected': () => wire.hasTargetConnected() && String(wire.profileConnectionId) === config.sshConnectionId && rdp.sshSession?.connected && rdp.sshSession.connectionId === config.sshConnectionId && wire.targetSessionKey === `${rdp.sshSession.sessionId}:${rdp.sshSession.generation}`,
+      'ssh-marker-acked': () => wire.hasTargetMarkerAck() && Number.isFinite(markerCommandSubmittedAt)
+        && Number.isFinite(targetMarkerAckAt) && targetMarkerAckAt >= markerCommandSubmittedAt,
+      'rdp-frame-acked': () => rdp.hasAckedFrame(targetTransfer?.transferId),
+      'rdp-session-closed': () => rdp.rdpSession?.closed === true,
+      'ssh-session-closed': () => wire.hasTargetSessionClosed(),
+    };
+    if (config.scenario === 'ack-hold') Object.assign(waitConditions, {
       'fault-ack-held': async () => {
         if (candidateError) throw new Error(candidateError);
         if (evidence.faultInjection.armError) throw new Error(evidence.faultInjection.armError);
@@ -701,10 +743,7 @@ async function main() {
         return false;
       },
       'fault-ack-released': async () => { const state = await evaluate(cdp, 'window.__conmanAckFault.snapshot()'); if (state?.error) throw new Error('ACK fault scheduler failed: ' + state.error); return state?.released === true; },
-      'rdp-frame-acked': () => rdp.hasAckedFrame(targetTransfer?.transferId),
-      'rdp-session-closed': () => rdp.rdpSession?.closed === true,
-      'ssh-session-closed': () => wire.hasTargetSessionClosed(),
-    };
+    });
     for (const [actionIndex, action] of actions.entries()) {
       progress.begin(actionIndex, action);
       if (action.type === 'click') await click(cdp, action.x, action.y, action.clickCount ?? 1);
@@ -714,17 +753,23 @@ async function main() {
       else if (action.type === 'ssh-marker-command') {
         await dispatchTrustedAscii(cdp, splitMarkerCommand(config.marker).command, FAIRNESS_ASCII_PACE_MS);
         markerCommandSubmittedAt = Date.now();
-        evidence.faultInjection.sshMarkerCommandStartedAt = new Date(markerCommandSubmittedAt).toISOString();
         await key(cdp, 'ENTER');
+        if (evidence.faultInjection) evidence.faultInjection.sshMarkerCommandStartedAt = new Date(markerCommandSubmittedAt).toISOString();
       }
       else if (action.type === 'rdp-key') {
         if (!rdp.rdpSession?.connected) throw new Error('designated RDP input requires the exact connected RDP session');
         await waitFor(() => { rdp.assertHealthy(); return rdp.pendingInputCount === 0; }, 5000, 'outstanding RDP input replies to drain before designated keyboard input');
-        const configured = await evaluate(cdp, `window.__conmanAckFault.configureRdpSession(${JSON.stringify(rdp.rdpSession.sessionId)},${JSON.stringify(rdp.rdpSession.generation)})`);
-        const gateStarted = configured === true && await evaluate(cdp, 'window.__conmanAckFault.beginInputGate()');
-        if (gateStarted !== true) throw new Error('could not start the bounded designated RDP input gate');
+        targetTransfer = null; pendingTransfer = null; candidateError = null;
+        if (!rdp.beginDesignatedInput()) throw new Error('could not start the one-shot exact designated RDP frame gate');
+        if (config.scenario === 'ack-hold') {
+          const configured = await evaluate(cdp, `window.__conmanAckFault.configureRdpSession(${JSON.stringify(rdp.rdpSession.sessionId)},${JSON.stringify(rdp.rdpSession.generation)})`);
+          const gateStarted = configured === true && await evaluate(cdp, 'window.__conmanAckFault.beginInputGate()');
+          if (gateStarted !== true) throw new Error('could not start the bounded designated RDP input gate');
+        }
+        const acceptedBefore = rdp.counts.rdpInputAccepted;
         await trustedKey(cdp, action.key);
-        await waitFor(() => { rdp.assertHealthy(); return rdp.counts.rdpInputAccepted > 0; }, 5000, 'trusted RDP key input acceptance before ACK fault arming');
+        await waitFor(() => { rdp.assertHealthy(); return rdp.counts.rdpInputAccepted > acceptedBefore && rdp.designatedKeyboardAccepted > 0; }, 5000, 'exact designated RDP key input acceptance');
+        evidence.checks.designatedRdpKeyboardAccepted = true;
       }
       else if (action.type === 'wait-for') await waitFor(async () => { wire.assertHealthy(); rdp.assertHealthy(); return waitConditions[action.condition](); }, action.timeoutMs, action.condition);
       if (action.type === 'wait-for' && action.condition === 'fault-ack-held') evidence.faultInjection.heldAt = new Date().toISOString();
@@ -733,21 +778,42 @@ async function main() {
         evidence.faultInjection = { ...evidence.faultInjection, holdCount: state.holdCount, releaseCount: state.releaseCount, forwardedBinaryDuringHold: state.forwardedBinaryDuringHold, sshAcksDuringHold: state.sshAcksDuringHold, originalAckSequence: state.originalAckSequence, releaseWireSequence: state.releaseWireSequence, heldAt: state.startedAt, releasedAt: state.releasedAt, transferId: targetTransfer?.transferId ?? null, sessionId: targetTransfer?.sessionId ?? null, generation: targetTransfer?.generation ?? null, frameEpoch: targetTransfer?.frameEpoch ?? null, frameSequence: targetTransfer?.frameSequence ?? null };
         if (state.holdCount !== 1 || state.releaseCount !== 1 || state.sshAcksDuringHold < 1 || state.releasedAt - state.startedAt > HOLD_MS + 1000 || state.error || !state.released || state.transferId !== targetTransfer?.transferId.replaceAll('-', '').toLowerCase() || state.sessionId !== targetTransfer?.sessionId.toLowerCase() || state.generation !== targetTransfer?.generation || !evidence.checks.sshContinuedDuringRdpAckHold) throw new Error('exact RDP ACK was not released once within the bounded fault window after SSH progressed during the hold');
       }
+      if (action.type === 'wait-for' && action.condition === 'rdp-frame-acked') evidence.checks.rdpFrameAcknowledged = true;
+      if (action.type === 'wait-for' && action.condition === 'ssh-marker-acked') {
+        evidence.checks.sshMarkerAcknowledged = true;
+        evidence.checks.sshMarkerAckAt = new Date(targetMarkerAckAt).toISOString();
+      }
+      if (action.type === 'wait-for' && action.condition === 'rdp-session-closed') evidence.checks.rdpSessionClosed = true;
+      if (action.type === 'wait-for' && action.condition === 'ssh-session-closed') evidence.checks.sshSessionClosed = true;
     }
     wire.assertHealthy(); rdp.assertHealthy();
-    if (!targetTransfer || !evidence.checks.sshContinuedDuringRdpAckHold || evidence.faultInjection.holdCount !== 1 || evidence.faultInjection.releaseCount !== 1 || evidence.faultInjection.sshAcksDuringHold < 1 || rdp.counts.sessionsClosed.rdp !== 1 || rdp.counts.sessionsClosed.ssh !== 1) throw new Error('single-transfer RDP fault injection, concurrent SSH progress, or exact session closure was not proven');
+    const apiSockets = rdp.evidence().sockets;
+    if (apiSockets.length !== 1 || apiSockets[0].status !== 101 || apiSockets[0].closed) throw new Error('mixed-session qualification did not use one active API WebSocket with a successful 101 handshake');
+    if (config.scenario === 'normal') {
+      if (!targetTransfer || !evidence.checks.designatedRdpKeyboardAccepted || !evidence.checks.rdpFrameAcknowledged
+          || !evidence.checks.sshMarkerAcknowledged || !evidence.checks.rdpSessionClosed || !evidence.checks.sshSessionClosed
+          || rdp.counts.sessionsClosed.rdp !== 1 || rdp.counts.sessionsClosed.ssh !== 1) throw new Error('normal mixed-session RDP frame, SSH marker, or exact session closure was not proven');
+    } else if (!targetTransfer || !evidence.checks.sshContinuedDuringRdpAckHold || evidence.faultInjection.holdCount !== 1
+        || evidence.faultInjection.releaseCount !== 1 || evidence.faultInjection.sshAcksDuringHold < 1
+        || !evidence.checks.rdpFrameAcknowledged || !evidence.checks.sshMarkerAcknowledged
+        || !evidence.checks.rdpSessionClosed || !evidence.checks.sshSessionClosed
+        || rdp.counts.sessionsClosed.rdp !== 1 || rdp.counts.sessionsClosed.ssh !== 1) {
+      throw new Error('single-transfer RDP fault injection, concurrent SSH progress, or exact session closure was not proven');
+    }
     evidence.transport = transportGate.evidence; evidence.wire = { counts: wire.counts, observerError: wire.observerError, targetSessionKey: wire.targetSessionKey, lifecycle: wire.lifecycleEvidence() }; evidence.rdp = rdp.evidence();
     evidence.result = 'PASS'; evidence.completedAt = new Date().toISOString();
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
     evidence.diagnostics = { ...progress.snapshot(rdp.counts.rdpRecords), pendingRdpInputReplies: rdp.pendingInputCount };
-    try {
+    if (config.scenario === 'ack-hold') try {
       const state = await evaluate(cdp, 'window.__conmanAckFault?.snapshot?.()');
       evidence.faultInjection = { ...evidence.faultInjection, ...projectFaultSnapshot(state, targetTransfer) };
     } catch {}
     try { evidence.failureScreenshot = await captureFailureScreenshot(cdp, config.outDir); }
     catch { evidence.failureScreenshot = { status: 'unavailable' }; }
-    try { if (cdp) { const state = await evaluate(cdp, 'window.__conmanAckFault?.flush?.()'); evidence.cleanupAckFlushed = state === true; } } catch { evidence.cleanupAckFlushed = false; }
+    if (config.scenario === 'ack-hold') {
+      try { if (cdp) { const state = await evaluate(cdp, 'window.__conmanAckFault?.flush?.()'); evidence.cleanupAckFlushed = state === true; } } catch { evidence.cleanupAckFlushed = false; }
+    }
     evidence.transport = transportGate.evidence; evidence.wire = { counts: wire.counts, observerError: wire.observerError, targetSessionKey: wire.targetSessionKey, lifecycle: wire.lifecycleEvidence() }; evidence.rdp = rdp.evidence(); process.exitCode = 1;
   } finally {
     secret.gateway = '';

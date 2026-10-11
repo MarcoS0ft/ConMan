@@ -6,7 +6,7 @@ import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, projectFaultSnapshot, splitMarkerCommand, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, faultHookSourceForScenario, keySequence, parseArgs, prepareRdpFrameFault, projectFaultSnapshot, qualificationEvidence, splitMarkerCommand, stopProcess } from './browser-stream-fairness-e2e.mjs';
 import { dispatchTrustedAscii, observeWire } from './browser-ssh-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
@@ -50,8 +50,10 @@ test('CLI requires only fields consumed by the fairness driver', () => {
 });
 
 test('CLI validates the exact bounded split-marker contract before setup', () => {
-  const argsFor = (marker) => ['--base-url', 'http://127.0.0.1:8080/', '--out-dir', '/tmp/fairness-out', '--actions-file', '/tmp/fairness-actions.json', '--rdp-connection-id', '10', '--ssh-connection-id', '20', '--ssh-profile-name', 'SSH Fixture', '--marker', marker];
+  const argsFor = (marker, scenario = 'normal') => ['--scenario', scenario, '--base-url', 'http://127.0.0.1:8080/', '--out-dir', '/tmp/fairness-out', '--actions-file', '/tmp/fairness-actions.json', '--rdp-connection-id', '10', '--ssh-connection-id', '20', '--ssh-profile-name', 'SSH Fixture', '--marker', marker];
   assert.equal(parseArgs(argsFor('P13_FAIRNESS63')).marker, 'P13_FAIRNESS63');
+  assert.equal(parseArgs(argsFor('P13_FAIRNESS63')).scenario, 'normal');
+  assert.throws(() => parseArgs(argsFor('P13_FAIRNESS63', 'anything')), /--scenario must be normal or ack-hold/);
   assert.throws(() => parseArgs(argsFor('1P13FAIRNESS')), /--marker must be 8\.\.16 .*start with a letter/);
   assert.throws(() => parseArgs(argsFor('P13_TOO_LONG_MARKER_VALUE')), /--marker must be 8\.\.16 .*bounded trusted-input budget/);
 });
@@ -235,7 +237,7 @@ function nominatePageCandidate(context, ws, { sessionId = SESSION, generation = 
   ws.dispatchMessage(JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: transferId, session_id: sessionId, session_generation: generation, frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
 }
 
-function actions() {
+function actions(scenario = 'ack-hold') {
   return [
     { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 3000 },
     { type: 'click', x: 200, y: 250 },
@@ -253,12 +255,11 @@ function actions() {
     { type: 'wait-for', condition: 'ssh-connected', timeoutMs: 3000 },
     { type: 'click', x: 10, y: 100 },
     { type: 'rdp-key', key: 'A' },
-    { type: 'wait-for', condition: 'fault-ack-held', timeoutMs: 3000 },
+    ...(scenario === 'ack-hold' ? [{ type: 'wait-for', condition: 'fault-ack-held', timeoutMs: 3000 }] : [{ type: 'wait-for', condition: 'rdp-frame-acked', timeoutMs: 3000 }]),
     { type: 'click', x: 20, y: 100 },
     { type: 'ssh-marker-command' },
     { type: 'wait-for', condition: 'ssh-marker-acked', timeoutMs: 3000 },
-    { type: 'wait-for', condition: 'fault-ack-released', timeoutMs: 3000 },
-    { type: 'wait-for', condition: 'rdp-frame-acked', timeoutMs: 3000 },
+    ...(scenario === 'ack-hold' ? [{ type: 'wait-for', condition: 'fault-ack-released', timeoutMs: 3000 }, { type: 'wait-for', condition: 'rdp-frame-acked', timeoutMs: 3000 }] : []),
     { type: 'click', x: 30, y: 30 },
     { type: 'wait-for', condition: 'rdp-session-closed', timeoutMs: 3000 },
     { type: 'click', x: 40, y: 40 },
@@ -313,6 +314,7 @@ test('observer accepts GUI session commands derived from Rust-validated WIRE2 go
 
 test('notification alone cannot nominate the ACK fault; complete validated CMRF DATA is required', () => {
   const observer = openedObserver();
+  assert.equal(observer.beginDesignatedInput(), true);
   const inputId = '77777777-7777-4777-8777-777777777777';
   observer.pushText('out', JSON.stringify(commandEnvelope({ requestId: inputId, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
   observer.pushText('in', JSON.stringify(replyEnvelope({ requestId: inputId, result: { type: 'session_input_accepted', sequence: '3' } })));
@@ -323,6 +325,35 @@ test('notification alone cannot nominate the ACK fault; complete validated CMRF 
   observer.assertHealthy();
   assert.equal(observer.counts.rdpRecords, 1, 'one inbound RDP DATA record is counted');
   assert.deepEqual(observer.faultCandidate, { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null, faultEligible: true, validated: true });
+});
+
+test('generic post-connect input and a pre-designated frame cannot satisfy the fresh designated frame ACK gate', () => {
+  const observer = openedObserver();
+  const genericRequest = '77777777-7777-4777-8777-777777777777';
+  observer.pushText('out', JSON.stringify(commandEnvelope({ requestId: genericRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  observer.pushText('in', JSON.stringify(replyEnvelope({ requestId: genericRequest, result: { type: 'session_input_accepted', sequence: '3' } })));
+  assert.equal(observer.counts.rdpInputAccepted, 1, 'generic keyboard input is observed but does not open the designated gate');
+  observer.pushText('in', JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: TRANSFER, session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
+  assert.equal(observer.beginDesignatedInput(), true);
+
+  const designatedRequest = '88888888-8888-4888-8888-888888888888';
+  observer.pushText('out', JSON.stringify(commandEnvelope({ requestId: designatedRequest, sessionId: SESSION, generation: '7', command: { type: 'session_input', input: { type: 'rdp', events: [{ type: 'key_down', scancode: 30, extended: false }] } } })));
+  observer.pushText('in', JSON.stringify(replyEnvelope({ requestId: designatedRequest, result: { type: 'session_input_accepted', sequence: '4' } })));
+  assert.equal(observer.designatedKeyboardAccepted, 1);
+  assert.equal(observer.faultCandidate, null, 'old notification cannot become eligible after designated input acceptance');
+
+  const frame = tinyCmrf();
+  observer.pushBinary('in', record({ flag: 1, transfer: TRANSFER, sequence: 0, chunkIndex: 0, chunkCount: 1, totalBytes: frame.length, payload: frame }));
+  observer.pushBinary('out', record({ flag: 4, transfer: TRANSFER, sequence: 0 }));
+  assert.equal(observer.hasAckedFrame(TRANSFER), false, 'ordinary ACK of the old frame cannot satisfy the gate');
+
+  const freshTransfer = UNEXPECTED;
+  observer.pushText('in', JSON.stringify(notificationEnvelope({ type: 'rdp_frame', transfer_id: freshTransfer, session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '19', base_sequence: null })));
+  observer.pushBinary('in', record({ flag: 1, transfer: freshTransfer, epoch: EPOCH, sequence: 1, chunkIndex: 0, chunkCount: 1, totalBytes: frame.length, payload: frame }));
+  assert.equal(observer.faultCandidate?.transferId, freshTransfer);
+  observer.pushBinary('out', record({ flag: 4, transfer: freshTransfer, sequence: 1 }));
+  assert.equal(observer.hasAckedFrame(freshTransfer), true, 'only a new complete frame after designated acceptance can be ACK-qualified');
+  observer.assertHealthy();
 });
 
 test('RDP input and close commands bind exact session tuples; strict replies correlate by request and lease', () => {
@@ -603,40 +634,61 @@ test('frame fault binding requires the validated connected RDP session identity 
 test('a validated session notification can arm a tentative transfer but cannot itself prove the RDP frame', () => {
   const notification = { type: 'rdp_frame', transfer_id: TRANSFER, session_id: SESSION, session_generation: '7', frame_epoch: '2', frame_sequence: '19', base_sequence: null };
   const session = { kind: 'rdp', sessionId: SESSION, generation: '7', connected: true };
-  const provisional = prepareRdpFrameFault({ notification, session, observerError: null, acceptedInputCount: 1 });
+  const provisional = prepareRdpFrameFault({ notification, session, observerError: null, designatedInputAccepted: true });
   assert.deepEqual(provisional, { transferId: TRANSFER, sessionId: SESSION, generation: '7', frameEpoch: '2', frameSequence: '19', baseSequence: null });
   assert.equal(bindRdpFrameToSession({ validatedFrame: provisional, session, observerError: null }), null);
-  assert.equal(prepareRdpFrameFault({ notification, session, observerError: null, acceptedInputCount: 0 }), null);
+  assert.equal(prepareRdpFrameFault({ notification, session, observerError: null, designatedInputAccepted: false }), null);
 });
 
-test('actions require SSH output ACK to complete while the exact RDP ACK remains held and close waits', () => {
-  assert.equal(actionsFrom(JSON.stringify(actions())).length, actions().length);
+test('ack-hold actions require SSH output ACK to complete while the exact RDP ACK remains held and close waits', () => {
+  assert.equal(actionsFrom(JSON.stringify(actions()), 'ack-hold').length, actions().length);
   const alreadyTrustedCertificate = actions().filter((action) => action.condition !== 'rdp-certificate-pending' && action.ms !== 500
     && !(action.type === 'click' && action.x === 800 && action.y === 497));
-  assert.equal(actionsFrom(JSON.stringify(alreadyTrustedCertificate)).length, alreadyTrustedCertificate.length,
+  assert.equal(actionsFrom(JSON.stringify(alreadyTrustedCertificate), 'ack-hold').length, alreadyTrustedCertificate.length,
     'a pre-trusted RDP profile may connect without a certificate prompt');
   const invalid = actions().map((action) => ({ ...action }));
   const sshAck = invalid.findIndex((action) => action.condition === 'ssh-marker-acked');
   invalid.splice(sshAck, 1);
-  assert.throws(() => actionsFrom(JSON.stringify(invalid)), /release must follow SSH marker ACK/);
+  assert.throws(() => actionsFrom(JSON.stringify(invalid), 'ack-hold'), /release must follow SSH marker ACK/);
   const wrongOrder = actions();
   const held = wrongOrder.findIndex((action) => action.condition === 'fault-ack-held');
   const markerAck = wrongOrder.findIndex((action) => action.condition === 'ssh-marker-acked');
   [wrongOrder[held], wrongOrder[markerAck]] = [wrongOrder[markerAck], wrongOrder[held]];
-  assert.throws(() => actionsFrom(JSON.stringify(wrongOrder)), /SSH marker ACK must follow trusted marker input/);
+  assert.throws(() => actionsFrom(JSON.stringify(wrongOrder), 'ack-hold'), /SSH marker ACK must follow trusted marker input/);
   const missingSettle = actions();
   missingSettle.splice(missingSettle.findIndex((action) => action.type === 'wait' && action.ms === 500), 1);
-  assert.throws(() => actionsFrom(JSON.stringify(missingSettle)), /400..1000 ms UI settle wait/);
+  assert.throws(() => actionsFrom(JSON.stringify(missingSettle), 'ack-hold'), /400..1000 ms UI settle wait/);
   const malformedSettle = actions().map((action) => ({ ...action }));
   malformedSettle.find((action) => action.type === 'wait' && action.ms === 500).unexpected = true;
-  assert.throws(() => actionsFrom(JSON.stringify(malformedSettle)), /400..1000 ms UI settle wait/);
+  assert.throws(() => actionsFrom(JSON.stringify(malformedSettle), 'ack-hold'), /400..1000 ms UI settle wait/);
   const malformedOrdinaryWait = actions().map((action) => ({ ...action }));
   malformedOrdinaryWait.splice(1, 0, { type: 'wait', ms: 1000 });
   malformedOrdinaryWait[1].unexpected = true;
-  assert.throws(() => actionsFrom(JSON.stringify(malformedOrdinaryWait)), /invalid action/);
+  assert.throws(() => actionsFrom(JSON.stringify(malformedOrdinaryWait), 'ack-hold'), /invalid action/);
   const missingAccept = actions();
   missingAccept.splice(missingAccept.findIndex((action) => action.condition === 'rdp-connected') - 1, 1);
-  assert.throws(() => actionsFrom(JSON.stringify(missingAccept)), /trusted click after the UI settle wait/);
+  assert.throws(() => actionsFrom(JSON.stringify(missingAccept), 'ack-hold'), /trusted click after the UI settle wait/);
+});
+
+test('normal scenario uses ordinary ACK barriers and never includes a fault hook or fault evidence', () => {
+  const normal = actions('normal');
+  assert.equal(actionsFrom(JSON.stringify(normal), 'normal').length, normal.length);
+  assert.equal(faultHookSourceForScenario('normal'), null, 'normal must not install a fault hook');
+  assert.match(faultHookSourceForScenario('ack-hold'), /__conmanAckFault/);
+  const evidence = qualificationEvidence('normal', '2026-10-11T00:00:00.000Z');
+  assert.equal(evidence.evidenceClass, 'NORMAL_MIXED_MODE');
+  assert.equal('faultInjection' in evidence, false);
+  assert.equal(JSON.stringify(evidence).includes('drop'), false);
+  const held = actions('ack-hold');
+  assert.throws(() => actionsFrom(JSON.stringify(held), 'normal'), /invalid action/,
+    'normal must reject fault-only barriers');
+  const missingRdpAck = normal.filter((action) => action.condition !== 'rdp-frame-acked');
+  assert.throws(() => actionsFrom(JSON.stringify(missingRdpAck), 'normal'), /SSH marker command must follow the required RDP frame ACK barrier/);
+  const beforeRdpAck = normal.map((action) => ({ ...action }));
+  const rdpAck = beforeRdpAck.findIndex((action) => action.condition === 'rdp-frame-acked');
+  const markerCommand = beforeRdpAck.findIndex((action) => action.type === 'ssh-marker-command');
+  [beforeRdpAck[rdpAck], beforeRdpAck[markerCommand]] = [beforeRdpAck[markerCommand], beforeRdpAck[rdpAck]];
+  assert.throws(() => actionsFrom(JSON.stringify(beforeRdpAck), 'normal'), /SSH marker command must follow/);
 });
 
 test('split marker printf emits the exact marker through the shared trusted ASCII dispatcher', async () => {
