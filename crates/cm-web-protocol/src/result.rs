@@ -284,6 +284,7 @@ pub enum CapabilityDto {
     ControlTransfer,
     SecretStore,
     RdpResize,
+    QuickConnectPassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

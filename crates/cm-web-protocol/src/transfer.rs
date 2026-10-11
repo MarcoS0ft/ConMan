@@ -444,6 +444,8 @@ pub enum TransferConsumer {
     RdpClipboardPublish,
     RemoteClipboardOffer,
     SecretPassword,
+    QuickConnectSshPassword,
+    QuickConnectRdpPassword,
     SecretSshKey,
     SecretSshPassphrase,
     WorkspaceSnapshot,
@@ -465,6 +467,14 @@ impl TransferConsumer {
                     TransferKindDto::ClipboardText
                 )
                 | (Self::SecretPassword, TransferKindDto::SecretPassword)
+                | (
+                    Self::QuickConnectSshPassword,
+                    TransferKindDto::SecretPassword
+                )
+                | (
+                    Self::QuickConnectRdpPassword,
+                    TransferKindDto::SecretPassword
+                )
                 | (Self::SecretSshKey, TransferKindDto::SecretSshKey)
                 | (
                     Self::SecretSshPassphrase,
@@ -2009,6 +2019,7 @@ impl TransferRegistry {
             bytes: Zeroizing::new(frame),
             _staging: staging,
             pending,
+            known_secret_upload_cancel_context: None,
             committed: false,
         })
     }
@@ -2032,6 +2043,34 @@ impl TransferRegistry {
         mut record: PreparedTransferRecord,
         now_ms: u64,
     ) -> Result<(), TransferError> {
+        if let Some((expected_gateway_epoch, expected_lease_generation)) =
+            &record.known_secret_upload_cancel_context
+        {
+            let direction = direction_index(record.direction);
+            let socket_state = self
+                .socket(record.socket)
+                .ok_or(TransferError::UnknownConnection)?;
+            if record.record_type != BinaryRecordType::Cancel
+                || record.direction != TransferDirection::BrowserToGateway
+                || socket_state.context.endpoint != TransferEndpoint::Browser
+                || &socket_state.context.gateway_epoch != expected_gateway_epoch
+                || socket_state.context.lease_generation != *expected_lease_generation
+                || self
+                    .find_permit(record.socket, &record.transfer_id)
+                    .is_some()
+                || socket_state.send_seq[direction] != record.record_seq
+                || !socket_state.send_pending[direction].load(Ordering::Relaxed)
+            {
+                return Err(TransferError::AuthorityChanged);
+            }
+            let socket = self.socket_mut(record.socket).expect("socket exists");
+            socket.send_seq[direction] = socket.send_seq[direction]
+                .checked_add(1)
+                .ok_or(TransferError::ProtocolViolation)?;
+            socket.send_pending[direction].store(false, Ordering::Relaxed);
+            record.committed = true;
+            return Ok(());
+        }
         let index = self
             .find_permit(record.socket, &record.transfer_id)
             .ok_or(TransferError::ProtocolViolation)?;
@@ -2170,6 +2209,7 @@ impl TransferRegistry {
             bytes: Zeroizing::new(bytes),
             _staging: staging,
             pending,
+            known_secret_upload_cancel_context: None,
             committed: false,
         })
     }
@@ -2235,6 +2275,77 @@ impl TransferRegistry {
             bytes: Zeroizing::new(bytes),
             _staging: staging,
             pending,
+            known_secret_upload_cancel_context: None,
+            committed: false,
+        })
+    }
+
+    /// Prepare a sessionless SecretPassword CANCEL after its Ready permit was
+    /// revoked locally. The caller must independently verify the Ready lease
+    /// and authority; this helper binds only the healthy current socket
+    /// context and never creates or retains a transfer permit.
+    pub fn prepare_known_secret_upload_cancel(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: CanonicalUuid,
+        expected_gateway_epoch: CanonicalUuid,
+        expected_lease_generation: u64,
+    ) -> Result<PreparedTransferRecord, TransferError> {
+        let socket_state = self
+            .socket(socket)
+            .ok_or(TransferError::UnknownConnection)?;
+        if socket_state.context.endpoint != TransferEndpoint::Browser
+            || socket_state.context.gateway_epoch != expected_gateway_epoch
+            || socket_state.context.lease_generation != expected_lease_generation
+            || expected_lease_generation == 0
+            || self.find_permit(socket, &transfer_id).is_some()
+        {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let direction = TransferDirection::BrowserToGateway;
+        let direction_slot = direction_index(direction);
+        if socket_state.send_pending[direction_slot].load(Ordering::Relaxed) {
+            return Err(TransferError::NotReady);
+        }
+        if socket_state.send_seq[direction_slot] == u32::MAX {
+            return Err(TransferError::ProtocolViolation);
+        }
+        let header = BinaryRecordHeader {
+            kind: TransferKindDto::SecretPassword,
+            record_type: BinaryRecordType::Cancel,
+            record_seq: socket_state.send_seq[direction_slot],
+            gateway_epoch: socket_state.context.gateway_epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+        };
+        let encoded = encode_binary_record_header(&header, &[], direction)
+            .map_err(|_| TransferError::ProtocolViolation)?;
+        let mut staging = self.reserve_frame(socket, encoded.len())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(encoded.len())
+            .map_err(|_| TransferError::AllocationFailed)?;
+        bytes.extend_from_slice(&encoded);
+        staging.resize(bytes.capacity())?;
+        let pending =
+            self.socket(socket).expect("socket exists").send_pending[direction_slot].clone();
+        pending.store(true, Ordering::Relaxed);
+        Ok(PreparedTransferRecord {
+            socket,
+            transfer_id,
+            direction,
+            record_seq: header.record_seq,
+            chunk_index: 0,
+            record_type: BinaryRecordType::Cancel,
+            bytes: Zeroizing::new(bytes),
+            _staging: staging,
+            pending,
+            known_secret_upload_cancel_context: Some((
+                expected_gateway_epoch,
+                expected_lease_generation,
+            )),
             committed: false,
         })
     }
@@ -2674,6 +2785,7 @@ pub struct PreparedTransferRecord {
     bytes: Zeroizing<Vec<u8>>,
     _staging: FrameReservation,
     pending: Arc<AtomicBool>,
+    known_secret_upload_cancel_context: Option<(CanonicalUuid, u64)>,
     committed: bool,
 }
 
@@ -2708,6 +2820,18 @@ mod tests {
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn quick_connect_password_consumers_are_secret_password_and_sessionless() {
+        for consumer in [
+            TransferConsumer::QuickConnectSshPassword,
+            TransferConsumer::QuickConnectRdpPassword,
+        ] {
+            assert!(consumer.accepts(TransferKindDto::SecretPassword));
+            assert!(!consumer.accepts(TransferKindDto::SecretSshKey));
+            assert!(!consumer.requires_session());
         }
     }
 
@@ -2773,6 +2897,89 @@ mod tests {
                 generation: 1,
             }),
         }
+    }
+
+    #[test]
+    fn known_secret_upload_cancel_is_permit_free_and_advances_browser_sequence() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let transfer_id = test_id(0x55);
+        let epoch = test_id(1);
+        let cancel = registry
+            .prepare_known_secret_upload_cancel(socket, transfer_id.clone(), epoch.clone(), 1)
+            .unwrap();
+        let frame = registry.outbound_record_bytes(&cancel);
+        let record = parse_binary_record(frame, TransferDirection::BrowserToGateway).unwrap();
+        assert_eq!(record.header.kind, TransferKindDto::SecretPassword);
+        assert_eq!(record.header.record_type, BinaryRecordType::Cancel);
+        assert_eq!(record.header.record_seq, 0);
+        assert_eq!(record.header.gateway_epoch, epoch);
+        assert_eq!(record.header.transfer_id, transfer_id);
+        assert_eq!(record.header.chunk_index, 0);
+        assert_eq!(record.header.chunk_count, 0);
+        assert_eq!(record.header.total_bytes, 0);
+        assert!(record.payload().is_empty());
+
+        registry.outbound_record_sent(cancel, 1).unwrap();
+        let next = registry
+            .prepare_known_secret_upload_cancel(socket, test_id(0x56), test_id(1), 1)
+            .unwrap();
+        let next = parse_binary_record(
+            registry.outbound_record_bytes(&next),
+            TransferDirection::BrowserToGateway,
+        )
+        .unwrap();
+        assert_eq!(next.header.record_seq, 1);
+    }
+
+    #[test]
+    fn known_secret_upload_cancel_rejects_stale_socket_context() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        assert!(matches!(
+            registry.prepare_known_secret_upload_cancel(socket, test_id(0x57), test_id(2), 1),
+            Err(TransferError::AuthorityChanged)
+        ));
+        assert!(matches!(
+            registry.prepare_known_secret_upload_cancel(socket, test_id(0x58), test_id(1), 2),
+            Err(TransferError::AuthorityChanged)
+        ));
+        let gateway_socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        assert!(matches!(
+            registry.prepare_known_secret_upload_cancel(
+                gateway_socket,
+                test_id(0x59),
+                test_id(1),
+                1
+            ),
+            Err(TransferError::AuthorityChanged)
+        ));
+    }
+
+    #[test]
+    fn known_secret_upload_cancel_never_bypasses_a_registered_permit() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let transfer_id = test_id(0x5a);
+        registry
+            .register_permit(
+                socket,
+                TransferPermit {
+                    transfer_id: transfer_id.clone(),
+                    kind: TransferKindDto::SecretPassword,
+                    direction: TransferDirection::BrowserToGateway,
+                    consumer: TransferConsumer::QuickConnectSshPassword,
+                    request_id: Some(test_id(0x5b)),
+                    lease_generation: 1,
+                    session: None,
+                },
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.prepare_known_secret_upload_cancel(socket, transfer_id, test_id(1), 1),
+            Err(TransferError::AuthorityChanged)
+        ));
     }
 
     fn test_clipboard_offer_permit(transfer_id: u128) -> TransferPermit {

@@ -312,9 +312,41 @@ pub enum RdpClipboardSnapshotDto {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)] // Preserve the direct typed DTO shape; wire size is independently capped.
 pub enum SessionTargetDto {
-    Saved { connection_id: DecimalI64 },
-    QuickConnect { connection: ConnectionDto },
+    Saved {
+        connection_id: DecimalI64,
+    },
+    QuickConnect {
+        target: QuickConnectTargetDto,
+        auth: QuickConnectAuthDto,
+    },
     GatewayTerminal {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuickConnectTargetDto {
+    Ssh {
+        host: String,
+        port: u16,
+        username: String,
+    },
+    Rdp {
+        host: String,
+        port: u16,
+        username: String,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        domain: RequiredNullable<String>,
+        width: u16,
+        height: u16,
+        color_depth: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuickConnectAuthDto {
+    SshPassword { transfer_id: CanonicalUuid },
+    RdpPassword { transfer_id: CanonicalUuid },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -709,9 +741,9 @@ fn validate_command(command: &CommandDto) -> Result<(), crate::ProtocolError> {
         C::Mutate { operation } => validate_mutation(operation),
         C::ImportPreview { filename, .. } => check_string(filename, 255),
         C::OpenSession {
-            target: SessionTargetDto::QuickConnect { connection },
+            target: SessionTargetDto::QuickConnect { target, auth },
             ..
-        } => validate_connection(connection),
+        } => validate_quick_connect(target, auth),
         C::SessionInput { input, .. } => validate_session_input(input),
         C::SearchTerminal { query, .. } => check_string(query, 4096),
         C::ResyncRdpFrame {
@@ -732,6 +764,58 @@ fn validate_command(command: &CommandDto) -> Result<(), crate::ProtocolError> {
         } => check_array(transfer_ids, 32),
         _ => Ok(()),
     }
+}
+
+fn validate_quick_connect(
+    target: &QuickConnectTargetDto,
+    auth: &QuickConnectAuthDto,
+) -> Result<(), crate::ProtocolError> {
+    let paired = matches!(
+        (target, auth),
+        (
+            QuickConnectTargetDto::Ssh { .. },
+            QuickConnectAuthDto::SshPassword { .. }
+        ) | (
+            QuickConnectTargetDto::Rdp { .. },
+            QuickConnectAuthDto::RdpPassword { .. }
+        )
+    );
+    if !paired {
+        return Err(crate::ProtocolError::InvalidRequest);
+    }
+    match target {
+        QuickConnectTargetDto::Ssh {
+            host,
+            port,
+            username,
+        } => {
+            check_string(host, 253)?;
+            check_string(username, 256)?;
+            if host.is_empty() || *port == 0 {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+        }
+        QuickConnectTargetDto::Rdp {
+            host,
+            port,
+            username,
+            domain,
+            width,
+            height,
+            ..
+        } => {
+            check_string(host, 253)?;
+            check_string(username, 256)?;
+            if let Some(domain) = &domain.0 {
+                check_string(domain, 256)?;
+            }
+            if host.is_empty() || *port == 0 {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            validate_rdp_dimensions(u32::from(*width), u32::from(*height))?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_rdp_dimensions(width: u32, height: u32) -> Result<(), crate::ProtocolError> {
@@ -1073,6 +1157,43 @@ mod tests {
             envelope(None, None, 1, 2).validate(),
             Err(crate::ProtocolError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn quick_connect_requires_closed_matching_target_and_password_auth() {
+        let ssh = QuickConnectTargetDto::Ssh {
+            host: "host.invalid".into(),
+            port: 22,
+            username: "operator".into(),
+        };
+        let ssh_auth = QuickConnectAuthDto::SshPassword {
+            transfer_id: CanonicalUuid(uuid::Uuid::from_u128(9)),
+        };
+        assert_eq!(validate_quick_connect(&ssh, &ssh_auth), Ok(()));
+        assert_eq!(
+            validate_quick_connect(
+                &ssh,
+                &QuickConnectAuthDto::RdpPassword {
+                    transfer_id: CanonicalUuid(uuid::Uuid::from_u128(9)),
+                }
+            ),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            validate_quick_connect(
+                &QuickConnectTargetDto::Ssh {
+                    host: String::new(),
+                    port: 22,
+                    username: "operator".into(),
+                },
+                &ssh_auth,
+            ),
+            Err(crate::ProtocolError::InvalidRequest)
+        );
+        assert!(serde_json::from_str::<QuickConnectTargetDto>(
+            r#"{"type":"ssh","host":"host.invalid","port":22,"username":"operator","name":"persisted"}"#
+        )
+        .is_err());
     }
 
     #[test]
