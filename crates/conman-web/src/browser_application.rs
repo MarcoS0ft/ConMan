@@ -218,10 +218,21 @@ pub(crate) fn calculate_rdp_resize_target(
     if !raw_width.is_finite() || !raw_height.is_finite() || raw_width <= 0.0 || raw_height <= 0.0 {
         return None;
     }
+    // DisplayControl accepts monitor widths in even pixels. Normalize the
+    // physical width before deriving the common scale so an odd source width
+    // does not unnecessarily shrink the height at the 1920px cap.
+    let physical_width = raw_width.round().max(2.0);
+    let physical_width = if physical_width.rem_euclid(2.0) != 0.0 {
+        physical_width - 1.0
+    } else {
+        physical_width
+    };
     let scale = 1.0_f64
-        .min(MAX_RDP_RESIZE_WIDTH / raw_width)
+        .min(MAX_RDP_RESIZE_WIDTH / physical_width)
         .min(MAX_RDP_RESIZE_HEIGHT / raw_height);
-    let mut width = (raw_width * scale).round().clamp(2.0, MAX_RDP_RESIZE_WIDTH) as u32;
+    let mut width = (physical_width * scale)
+        .round()
+        .clamp(2.0, MAX_RDP_RESIZE_WIDTH) as u32;
     // MS-RDPEDISP requires an even monitor width. Normalize here so the
     // browser's admitted target matches the dimensions the native encoder
     // places on the wire instead of letting that layer silently adjust it.
@@ -5419,6 +5430,18 @@ mod tests {
         assert_eq!(calculate_rdp_resize_target(0.01, 10.0, 1.0), Some((2, 10)));
         assert_eq!(
             calculate_rdp_resize_target(1920.0, 1080.0, 1.0),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(1921.0, 1080.0, 1.0),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(960.25, 540.0, 2.0),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            calculate_rdp_resize_target(640.4, 360.0, 3.0),
             Some((1920, 1080))
         );
         assert_eq!(
