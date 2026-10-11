@@ -1,5 +1,6 @@
 import {
   authenticateMessage,
+  classifyAuthenticatedWireFailure,
   closeClientPolicy,
   handleAuthenticatedDisconnect,
   secureSocketUrl,
@@ -221,6 +222,7 @@ async function authenticate(manifest) {
             }
           } catch (error) {
             if (isWinitControlFlow(error)) return;
+            console.error(`ConMan browser wire validation failed: ${classifyAuthenticatedWireFailure(error)}`);
             closeClientPolicy(socket);
             showFailure("The authenticated gateway session ended because its data could not be validated.");
           }

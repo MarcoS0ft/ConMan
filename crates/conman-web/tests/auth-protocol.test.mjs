@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   authenticateMessage,
+  classifyAuthenticatedWireFailure,
   closeClientPolicy,
   handleAuthenticatedDisconnect,
   secureSocketUrl,
@@ -49,6 +50,29 @@ const bootstrap = {
   },
   control_state: "read_only_other_browser",
 };
+
+test("authenticated WIRE failures map exact WASM messages to fixed content-free labels", () => {
+  assert.equal(classifyAuthenticatedWireFailure("The terminal surface snapshot is malformed."), "terminal_snapshot_malformed");
+  assert.equal(classifyAuthenticatedWireFailure(new Error("The RDP surface is not valid for this session.")), "rdp_surface_session_invalid");
+  assert.equal(classifyAuthenticatedWireFailure("The terminal decode budget is exhausted."), "terminal_decode_budget_exhausted");
+  assert.equal(classifyAuthenticatedWireFailure("The terminal surface could not be presented."), "terminal_surface_presentation_failed");
+  assert.equal(classifyAuthenticatedWireFailure("The RDP surface binding is stale."), "rdp_surface_binding_stale");
+});
+
+test("authenticated WIRE failure classification never returns caller-controlled error details", () => {
+  const secret = "owner-password=do-not-log";
+  const hostile = [
+    `The terminal surface snapshot is malformed. ${secret}`,
+    new Error(`The terminal surface snapshot is malformed. ${secret}`),
+    { message: `The terminal surface snapshot is malformed. ${secret}`, stack: secret },
+    new Error("unclassified WASM failure"),
+    null,
+    new Proxy(new Error(secret), { getOwnPropertyDescriptor: () => { throw new Error(secret); } }),
+  ];
+  const labels = hostile.map(classifyAuthenticatedWireFailure);
+  assert.deepEqual(labels, ["unknown", "unknown", "unknown", "unknown", "unknown", "unknown"]);
+  assert.equal(JSON.stringify(labels).includes(secret), false);
+});
 
 test("login and ticket responses require exact WIRE1 fields and matching identity", () => {
   assert.equal(validateLoginResponse({ csrf_token: "b".repeat(64), ...manifest }, manifest), "b".repeat(64));

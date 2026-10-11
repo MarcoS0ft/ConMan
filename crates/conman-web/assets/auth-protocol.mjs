@@ -13,6 +13,64 @@ const FAILURE_KINDS = new Set([
   "setup", "authentication", "trust_rejected", "destination_denied", "timeout",
   "disconnected", "resource_limit", "cancelled",
 ]);
+const AUTHENTICATED_WIRE_FAILURES = new Map([
+  ["The RDP surface could not be recovered.", "rdp_surface_recovery_failed"],
+  ["The gateway transfer record exceeds its size limit.", "transfer_record_too_large"],
+  ["The authenticated browser transport is unavailable.", "transport_unavailable"],
+  ["The gateway transfer record is invalid.", "transfer_record_invalid"],
+  ["The terminal stream budget is exhausted.", "terminal_stream_budget_exhausted"],
+  ["The RDP stream budget is exhausted.", "rdp_stream_budget_exhausted"],
+  ["The clipboard stream budget is exhausted.", "clipboard_stream_budget_exhausted"],
+  ["The gateway transfer could not be accepted.", "transfer_rejected"],
+  ["An RDP surface arrived before the workspace.", "rdp_surface_before_workspace"],
+  ["The RDP surface binding is stale.", "rdp_surface_binding_stale"],
+  ["The RDP decode budget is exhausted.", "rdp_decode_budget_exhausted"],
+  ["The RDP surface is not valid for this session.", "rdp_surface_session_invalid"],
+  ["The RDP surface could not be presented.", "rdp_surface_presentation_failed"],
+  ["A terminal surface arrived before the workspace.", "terminal_surface_before_workspace"],
+  ["The terminal surface binding is stale.", "terminal_surface_binding_stale"],
+  ["The terminal decode budget is exhausted.", "terminal_decode_budget_exhausted"],
+  ["The terminal surface snapshot is malformed.", "terminal_snapshot_malformed"],
+  ["The terminal surface is not valid for this session.", "terminal_surface_session_invalid"],
+  ["The terminal surface could not be presented.", "terminal_surface_presentation_failed"],
+  ["A clipboard offer arrived before the workspace.", "clipboard_offer_before_workspace"],
+  ["The clipboard offer binding is stale.", "clipboard_offer_binding_stale"],
+  ["The clipboard offer could not be retained.", "clipboard_offer_retention_failed"],
+  ["The gateway transfer acknowledgement could not be prepared.", "transfer_ack_prepare_failed"],
+  ["The gateway transfer acknowledgement could not be sent.", "transfer_ack_send_failed"],
+  ["The gateway transfer acknowledgement failed.", "transfer_ack_failed"],
+  ["The gateway transfer handoff failed.", "transfer_handoff_failed"],
+  ["The clipboard offer handoff has no exact session binding.", "clipboard_handoff_binding_missing"],
+  ["The clipboard offer handoff authority changed.", "clipboard_handoff_authority_changed"],
+  ["The gateway transfer authority changed.", "transfer_authority_changed"],
+  ["The initial workspace transfer did not match its permit.", "workspace_transfer_permit_mismatch"],
+  ["The gateway workspace snapshot is invalid.", "workspace_snapshot_invalid"],
+  ["The refreshed workspace snapshot is invalid.", "workspace_snapshot_invalid"],
+  ["The gateway control message exceeds its size limit.", "control_message_too_large"],
+  ["Gateway authority changed; reconnect to continue.", "gateway_authority_changed"],
+  ["The gateway application became unavailable.", "gateway_application_unavailable"],
+  ["Gateway control changed during startup; reconnect to continue.", "gateway_control_changed_during_startup"],
+  ["The authenticated workspace is not ready.", "workspace_not_ready"],
+  ["The gateway control message is invalid.", "control_message_invalid"],
+]);
+
+function authenticatedWireMessage(error) {
+  if (typeof error === "string") return error;
+  if (!(error instanceof Error)) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(error, "message");
+  return descriptor && Object.hasOwn(descriptor, "value") && typeof descriptor.value === "string"
+    ? descriptor.value
+    : null;
+}
+
+export function classifyAuthenticatedWireFailure(error) {
+  try {
+    const message = authenticatedWireMessage(error);
+    return (message && AUTHENTICATED_WIRE_FAILURES.get(message)) || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
 
 function boundedDto(value, keys) {
   return hasExactKeys(value, keys);
