@@ -37,7 +37,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   keyboard/pointer input afterward, initial pane sizing, and fresh reopen.
 - Browser RDP text clipboard with explicit Paste text and Copy offered text
   actions, a 1 MiB UTF-8 limit, and exact session/control ownership checks.
-  Live Chromium qualification remains pending.
+  Chromium passed visible Windows paste and exact browser clipboard readback
+  for one session with origin clipboard permissions and paced fixture input.
 
 ### Fixed
 

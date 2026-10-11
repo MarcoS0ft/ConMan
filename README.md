@@ -32,7 +32,9 @@ scale after DisplayControl becomes ready, within 1920 × 1080. Chromium passed
 pane-size and display-scale changes with acknowledged native frames and visible
 input afterward, initial pane sizing, and fresh reopen.
 Browser RDP text clipboard uses explicit Paste text and Copy offered text
-actions and is undergoing Chromium qualification. SSH-key credential editing
+actions with a 1 MiB UTF-8 limit. Chromium passed a bidirectional round trip
+with visible Windows Notepad delivery and exact browser clipboard readback
+using origin clipboard permissions and paced fixture input. SSH-key credential editing
 is not supported in the browser. Chromium qualification passed the saved
 password workflow, including an RDP connection using the created credential.
 See the [browser build and test guide](spikes/p13-browser-tools/README.md)
