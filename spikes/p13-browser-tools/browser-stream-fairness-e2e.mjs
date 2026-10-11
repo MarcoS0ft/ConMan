@@ -65,6 +65,7 @@ export async function captureFailureScreenshot(cdp, outDir) {
 export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) {
   const expected = new Map([['rdp', String(rdpConnectionId)], ['ssh', String(sshConnectionId)]]);
   const opens = new Map(), sessions = new Map(), inputs = new Map(), closeRequests = new Map();
+  const earlyRdpCertificateSessionKeys = new Set();
   const notifications = new Map(), transfers = new Map(), validFrames = new Map();
   const sockets = new Map();
   const counts = { opened: { rdp: 0, ssh: 0 }, connected: { rdp: 0, ssh: 0 }, rdpNotifications: 0, rdpRecords: 0, rdpAcks: 0, rdpInputSent: 0, rdpInputAccepted: 0, sessionsClosed: { rdp: 0, ssh: 0 } };
@@ -120,10 +121,29 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
         if (!result || result.kind !== open.kind || !UUID_RE.test(result.id ?? '') || !/^\d{1,20}$/.test(String(result.generation))) return fail('GUI session result did not match its exact configured profile kind');
         const key = `${result.id}/${String(result.generation)}`;
         if (sessions.size >= 2 || sessions.has(key) || [...sessions.values()].some((item) => item.kind === open.kind)) return fail('more than one RDP or SSH session opened');
-        sessions.set(key, { sessionId: result.id, generation: String(result.generation), kind: open.kind, connectionId: open.connectionId, connected: result.status?.type === 'connected', closed: false });
+        sessions.set(key, { sessionId: result.id, generation: String(result.generation), kind: open.kind, connectionId: open.connectionId, connected: result.status?.type === 'connected', closed: false, rdpCertificatePending: open.kind === 'rdp' && open.connectionId === expected.get('rdp') && earlyRdpCertificateSessionKeys.has(key) });
+        if (open.kind === 'rdp') earlyRdpCertificateSessionKeys.clear();
         counts.opened[open.kind]++;
       }
       const n = envelope.notification;
+      if (direction === 'in' && n?.type === 'challenge_issued' && n.challenge?.kind?.type === 'rdp_certificate') {
+        const challenge = n.challenge;
+        const sessionId = challenge.session_id;
+        const generation = String(challenge.session_generation);
+        if (UUID_RE.test(sessionId ?? '') && /^\d{1,20}$/.test(generation) && BigInt(generation) > 0n
+            && UUID_RE.test(challenge.challenge_id ?? '') && Number.isInteger(challenge.remaining_ms) && challenge.remaining_ms >= 1 && challenge.remaining_ms <= 120000) {
+          const key = `${sessionId}/${generation}`;
+          const session = sessions.get(key);
+          if (session?.kind === 'rdp' && session.connectionId === expected.get('rdp') && !session.closed) {
+            session.rdpCertificatePending = true;
+          } else if ([...opens.values()].some((open) => open.kind === 'rdp' && open.connectionId === expected.get('rdp'))
+              && earlyRdpCertificateSessionKeys.size < 8) {
+            // A ChallengeIssued can precede SessionOpened. Keep only the session tuple,
+            // bounded to the single configured RDP open; never retain challenge content.
+            earlyRdpCertificateSessionKeys.add(key);
+          }
+        }
+      }
       if (direction === 'in' && n?.type === 'session_changed') {
         const session = sessionFor(n.session_id, n.session_generation);
         if (session) {
@@ -177,6 +197,10 @@ export function createRdpFairnessObserver({ rdpConnectionId, sshConnectionId }) 
     get controlled() { return controlled; },
     get rdpSession() { return [...sessions.values()].find((session) => session.kind === 'rdp') ?? null; },
     get sshSession() { return [...sessions.values()].find((session) => session.kind === 'ssh') ?? null; },
+    hasPendingRdpCertificateChallenge() {
+      return [...sessions.values()].some((session) => session.kind === 'rdp'
+        && session.connectionId === expected.get('rdp') && !session.closed && session.rdpCertificatePending);
+    },
     get faultCandidate() { return nextFaultCandidate ? { ...nextFaultCandidate } : null; },
     socketCreated(requestId, socketUrl, expectedOrigin) {
       if (error) return;
@@ -286,20 +310,33 @@ export function parseArgs(argv) {
 export function actionsFrom(text) {
   const actions = JSON.parse(text);
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 32) throw new Error('actions file must have 1..32 steps');
-  const conditions = new Set(['gateway-ready', 'rdp-connected', 'ssh-connected', 'fault-ack-held', 'ssh-marker-acked', 'fault-ack-released', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed']);
+  const conditions = new Set(['gateway-ready', 'rdp-certificate-pending', 'rdp-connected', 'ssh-connected', 'fault-ack-held', 'ssh-marker-acked', 'fault-ack-released', 'rdp-frame-acked', 'rdp-session-closed', 'ssh-session-closed']);
   let gatewayReady = false, rdpConnected = false, rdpInput = false, sshConnected = false;
+  let rdpCertificateWaited = false, waitingForRdpCertificateClick = false, rdpCertificateSettleWaited = false, rdpCertificateClickSeen = false;
   let sawHeld = false, sawSshAck = false, sawReleased = false, sshCommand = false, rdpAcked = false, rdpClosed = false;
   for (const action of actions) {
     if (!action || typeof action !== 'object') throw new Error('invalid action');
     const keys = Object.keys(action);
+    if (waitingForRdpCertificateClick) {
+      if (!rdpCertificateSettleWaited) {
+        if (action.type !== 'wait' || keys.length !== 2 || !keys.every((key) => ['type', 'ms'].includes(key))
+            || !Number.isInteger(action.ms) || action.ms < 400 || action.ms > 1000) throw new Error('RDP certificate acceptance must follow a 400..1000 ms UI settle wait');
+        rdpCertificateSettleWaited = true;
+        continue;
+      }
+      if (action.type !== 'click') throw new Error('RDP certificate acceptance must use a trusted click after the UI settle wait');
+      waitingForRdpCertificateClick = false;
+      rdpCertificateClickSeen = true;
+    }
     if (action.type === 'click' && keys.every((key) => ['type', 'x', 'y', 'clickCount'].includes(key)) && Number.isFinite(action.x) && action.x >= 0 && action.x <= 10000 && Number.isFinite(action.y) && action.y >= 0 && action.y <= 10000 && [1, 2].includes(action.clickCount ?? 1)) continue;
-    if (action.type === 'key' && keys.every((key) => ['type', 'key'].includes(key)) && ['ENTER', 'TAB', 'ESCAPE'].includes(action.key)) continue;
+    if (action.type === 'key' && keys.every((key) => ['type', 'key'].includes(key)) && ['ENTER', 'TAB', 'ESCAPE', 'DOWNARROW'].includes(action.key)) continue;
     if (action.type === 'rdp-key' && keys.every((key) => ['type', 'key'].includes(key)) && typeof action.key === 'string' && /^[A-Za-z0-9]$/.test(action.key)) { if (!rdpConnected || !sshConnected || rdpInput) throw new Error('RDP trusted input must occur once after both GUI sessions open'); rdpInput = true; continue; }
-    if (action.type === 'wait' && Number.isInteger(action.ms) && action.ms >= 50 && action.ms <= 10000) continue;
+    if (action.type === 'wait' && keys.length === 2 && keys.every((key) => ['type', 'ms'].includes(key)) && Number.isInteger(action.ms) && action.ms >= 50 && action.ms <= 10000) continue;
     if (action.type === 'ssh-marker-command' && keys.length === 1) { if (!sawHeld || !sshConnected || sshCommand) throw new Error('SSH marker command must be trusted input after both GUI sessions open and during the RDP ACK hold'); sshCommand = true; continue; }
     if (action.type === 'wait-for' && keys.every((key) => ['type', 'condition', 'timeoutMs'].includes(key)) && conditions.has(action.condition) && Number.isInteger(action.timeoutMs) && action.timeoutMs >= 1000 && action.timeoutMs <= 60000) {
       if (action.condition === 'gateway-ready') gatewayReady = true;
-      if (action.condition === 'rdp-connected') { if (!gatewayReady) throw new Error('RDP GUI open must follow the authenticated gateway'); rdpConnected = true; }
+      if (action.condition === 'rdp-certificate-pending') { if (!gatewayReady || rdpConnected || rdpCertificateWaited) throw new Error('RDP certificate wait must follow gateway readiness and precede the RDP connected wait'); rdpCertificateWaited = true; waitingForRdpCertificateClick = true; }
+      if (action.condition === 'rdp-connected') { if (!gatewayReady || (rdpCertificateWaited && (!rdpCertificateClickSeen || waitingForRdpCertificateClick))) throw new Error('RDP GUI open must follow the trusted certificate decision'); rdpConnected = true; }
       if (action.condition === 'ssh-connected') { if (!rdpConnected) throw new Error('SSH GUI open must follow RDP GUI open'); sshConnected = true; }
       if (action.condition === 'fault-ack-held') { if (!rdpInput || !sshConnected) throw new Error('RDP ACK hold must follow both GUI sessions and RDP input'); sawHeld = true; }
       if (action.condition === 'ssh-marker-acked') { if (!sawHeld || !sshCommand) throw new Error('SSH marker ACK must follow trusted marker input during the RDP ACK hold'); sawSshAck = true; }
@@ -545,6 +582,7 @@ async function main() {
     evidence.checks.loginAndWorkspace = true;
     const waitConditions = {
       'gateway-ready': () => wire.counts.wsResponses === 1 && rdp.controlled,
+      'rdp-certificate-pending': () => rdp.hasPendingRdpCertificateChallenge(),
       'rdp-connected': () => rdp.rdpSession?.connected && rdp.rdpSession.connectionId === config.rdpConnectionId,
       'ssh-connected': () => wire.hasTargetConnected() && String(wire.profileConnectionId) === config.sshConnectionId && rdp.sshSession?.connected && rdp.sshSession.connectionId === config.sshConnectionId && wire.targetSessionKey === `${rdp.sshSession.sessionId}:${rdp.sshSession.generation}`,
       'fault-ack-held': async () => {
@@ -633,11 +671,16 @@ async function main() {
   }
 }
 
+export function keySequence(name) {
+  const keys = { ENTER: ['Enter', 'Enter', 13], TAB: ['Tab', 'Tab', 9], ESCAPE: ['Escape', 'Escape', 27], DOWNARROW: ['ArrowDown', 'ArrowDown', 40] };
+  const spec = keys[name];
+  if (!spec) throw new Error('unsupported trusted key');
+  const [key, code, windowsVirtualKeyCode] = spec;
+  return ['keyDown', 'keyUp'].map((type) => ({ type, key, code, windowsVirtualKeyCode }));
+}
+
 async function key(cdp, name) {
-  const keys = { ENTER: ['Enter', 'Enter', 13], TAB: ['Tab', 'Tab', 9], ESCAPE: ['Escape', 'Escape', 27] };
-  const [key, code, windowsVirtualKeyCode] = keys[name];
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+  for (const event of keySequence(name)) await cdp.send('Input.dispatchKeyEvent', event);
 }
 
 async function trustedKey(cdp, char) {

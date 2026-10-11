@@ -648,9 +648,14 @@ The run then requires the released RDP ACK and exact GUI closure of both session
 Run `node browser-stream-fairness-e2e.mjs --help` for fixture arguments. The
 private action file must wait for both sessions before `rdp-key`, then perform
 `ssh-marker-command` and wait for `ssh-marker-acked` during `fault-ack-held`.
-Use measured tab/profile coordinates and a fresh evidence directory. The gateway
-password is read from stdin. Chromium shutdown is verified before deleting its
-private profile. Evidence is explicitly labeled `FAULT_INJECTION`: this checks
+If the RDP profile may need certificate approval, optionally wait for
+`rdp-certificate-pending`, wait 400–1000 ms for the prompt to settle, then accept
+with a trusted `click` before waiting for `rdp-connected`. Omit that sequence for
+a profile whose certificate is already trusted. `DOWNARROW` is a trusted key
+event for normal GUI navigation: it focuses the connection tree and selects the
+profile rows before Enter opens them. Use measured tab/profile coordinates and
+a fresh evidence directory. The gateway password is read from stdin. Chromium
+shutdown is verified before deleting its private profile. Evidence is explicitly labeled `FAULT_INJECTION`: this checks
 protocol fairness under a bounded ACK stall, not normal GUI acceptance, staging
 allocation limits, sustained throughput or the resource soak.
 

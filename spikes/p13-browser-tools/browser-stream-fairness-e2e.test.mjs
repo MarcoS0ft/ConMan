@@ -6,7 +6,7 @@ import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
+import { ackFaultBootstrapSource, actionsFrom, bindRdpFrameToSession, captureFailureScreenshot, createFailureProgressTracker, createRdpFairnessObserver, exactRdpAck, keySequence, parseArgs, prepareRdpFrameFault, stopProcess } from './browser-stream-fairness-e2e.mjs';
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const TRANSFER = '33333333-3333-4333-8333-333333333333';
@@ -176,9 +176,18 @@ function pageHook(delayMs = 3000) {
 function actions() {
   return [
     { type: 'wait-for', condition: 'gateway-ready', timeoutMs: 3000 },
-    { type: 'click', x: 10, y: 10, clickCount: 2 },
+    { type: 'click', x: 200, y: 250 },
+    { type: 'key', key: 'DOWNARROW' },
+    { type: 'key', key: 'DOWNARROW' },
+    { type: 'key', key: 'ENTER' },
+    { type: 'wait-for', condition: 'rdp-certificate-pending', timeoutMs: 3000 },
+    { type: 'wait', ms: 500 },
+    { type: 'click', x: 800, y: 497 },
     { type: 'wait-for', condition: 'rdp-connected', timeoutMs: 3000 },
-    { type: 'click', x: 20, y: 20, clickCount: 2 },
+    { type: 'click', x: 200, y: 250 },
+    { type: 'key', key: 'DOWNARROW' },
+    { type: 'key', key: 'DOWNARROW' },
+    { type: 'key', key: 'ENTER' },
     { type: 'wait-for', condition: 'ssh-connected', timeoutMs: 3000 },
     { type: 'click', x: 10, y: 100 },
     { type: 'rdp-key', key: 'A' },
@@ -423,6 +432,10 @@ test('a validated session notification can arm a tentative transfer but cannot i
 
 test('actions require SSH output ACK to complete while the exact RDP ACK remains held and close waits', () => {
   assert.equal(actionsFrom(JSON.stringify(actions())).length, actions().length);
+  const alreadyTrustedCertificate = actions().filter((action) => action.condition !== 'rdp-certificate-pending' && action.ms !== 500
+    && !(action.type === 'click' && action.x === 800 && action.y === 497));
+  assert.equal(actionsFrom(JSON.stringify(alreadyTrustedCertificate)).length, alreadyTrustedCertificate.length,
+    'a pre-trusted RDP profile may connect without a certificate prompt');
   const invalid = actions().map((action) => ({ ...action }));
   const sshAck = invalid.findIndex((action) => action.condition === 'ssh-marker-acked');
   invalid.splice(sshAck, 1);
@@ -432,4 +445,47 @@ test('actions require SSH output ACK to complete while the exact RDP ACK remains
   const markerAck = wrongOrder.findIndex((action) => action.condition === 'ssh-marker-acked');
   [wrongOrder[held], wrongOrder[markerAck]] = [wrongOrder[markerAck], wrongOrder[held]];
   assert.throws(() => actionsFrom(JSON.stringify(wrongOrder)), /SSH marker ACK must follow trusted marker input/);
+  const missingSettle = actions();
+  missingSettle.splice(missingSettle.findIndex((action) => action.type === 'wait' && action.ms === 500), 1);
+  assert.throws(() => actionsFrom(JSON.stringify(missingSettle)), /400..1000 ms UI settle wait/);
+  const malformedSettle = actions().map((action) => ({ ...action }));
+  malformedSettle.find((action) => action.type === 'wait' && action.ms === 500).unexpected = true;
+  assert.throws(() => actionsFrom(JSON.stringify(malformedSettle)), /400..1000 ms UI settle wait/);
+  const malformedOrdinaryWait = actions().map((action) => ({ ...action }));
+  malformedOrdinaryWait.splice(1, 0, { type: 'wait', ms: 1000 });
+  malformedOrdinaryWait[1].unexpected = true;
+  assert.throws(() => actionsFrom(JSON.stringify(malformedOrdinaryWait)), /invalid action/);
+  const missingAccept = actions();
+  missingAccept.splice(missingAccept.findIndex((action) => action.condition === 'rdp-connected') - 1, 1);
+  assert.throws(() => actionsFrom(JSON.stringify(missingAccept)), /trusted click after the UI settle wait/);
+});
+
+test('Down Arrow action dispatches trusted browser key-down and key-up events', () => {
+  assert.deepEqual(keySequence('DOWNARROW'), [
+    { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+    { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  ]);
+  assert.throws(() => keySequence('UNKNOWN'), /unsupported trusted key/);
+});
+
+test('RDP certificate wait attaches only the exact configured session tuple, including an early challenge', () => {
+  const observer = createRdpFairnessObserver({ rdpConnectionId: '10', sshConnectionId: '20' });
+  observer.pushText('in', JSON.stringify(bootstrapDto()));
+  const requestId = '55555555-5555-4555-8555-555555555555';
+  observer.pushText('out', JSON.stringify(commandEnvelope({ requestId, command: { type: 'open_session', target: { type: 'saved', connection_id: '10' }, size: { rows: 24, cols: 80 } } })));
+  const challenge = (sessionId) => notificationEnvelope({ type: 'challenge_issued', challenge: {
+    challenge_id: '77777777-7777-4777-8777-777777777777', session_id: sessionId, session_generation: '7', remaining_ms: 120000,
+    kind: { type: 'rdp_certificate', host: 'must-not-be-retained.example', fingerprint: 'must-not-be-retained-fingerprint', changed: false },
+  } });
+  observer.pushText('in', JSON.stringify(challenge(OTHER)));
+  assert.equal(observer.hasPendingRdpCertificateChallenge(), false, 'an unrelated early tuple cannot satisfy the configured RDP wait');
+  observer.pushText('in', JSON.stringify(challenge(SESSION)));
+  assert.equal(observer.hasPendingRdpCertificateChallenge(), false, 'early challenge remains unattached until exact SessionOpened');
+  observer.pushText('in', JSON.stringify(replyEnvelope({ requestId, result: { type: 'session_opened', value: { id: SESSION, generation: '7', kind: 'rdp', status: { type: 'connecting' }, rdp_resize_ready: false } } })));
+  assert.equal(observer.hasPendingRdpCertificateChallenge(), true, 'early challenge attaches to the exact returned RDP tuple');
+  observer.pushText('in', JSON.stringify(challenge(OTHER)));
+  assert.equal(observer.hasPendingRdpCertificateChallenge(), true, 'a different session tuple cannot replace the configured RDP challenge');
+  const evidence = JSON.stringify({ counts: observer.counts, sessions: [observer.rdpSession] });
+  assert.equal(evidence.includes('must-not-be-retained'), false, 'challenge host and fingerprint are not retained in evidence');
+  assert.equal(evidence.includes('77777777-7777-4777-8777-777777777777'), false, 'challenge ID is not retained in evidence');
 });
