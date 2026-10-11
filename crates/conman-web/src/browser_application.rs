@@ -155,6 +155,27 @@ fn validate_browser_clipboard_text(
     Ok(())
 }
 
+/// Validate the post-ACK handoff for a remote clipboard offer against the
+/// exact session binding captured before ACK. Remote offers are session-bound;
+/// validating them with `None` would incorrectly reject every valid offer.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn validate_remote_clipboard_offer_handoff(
+    transfers: &TransferRegistry,
+    completed: cm_web_protocol::CompletedTransfer,
+    transfer_id: &CanonicalUuid,
+    session: &TransferSessionBinding,
+) -> Result<cm_web_protocol::ValidatedCompletedTransfer, cm_web_protocol::TransferError> {
+    let validated = transfers.validate_completed(completed, Some(session))?;
+    if validated.transfer_id() != transfer_id
+        || validated.kind() != TransferKindDto::ClipboardText
+        || validated.consumer() != TransferConsumer::RemoteClipboardOffer
+        || validated.request_id().is_some()
+    {
+        return Err(cm_web_protocol::TransferError::ProtocolViolation);
+    }
+    Ok(validated)
+}
+
 fn clipboard_copy_reservation_bytes(rust_capacity: usize, utf16_units: usize) -> Option<usize> {
     rust_capacity
         .checked_add(utf16_units.checked_mul(std::mem::size_of::<u16>())?)
@@ -5162,8 +5183,8 @@ mod tests {
         CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, ClipboardAuthorityKey,
         ClipboardTextError, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
         PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
-        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, TransferSocketId, WireAdapterError,
-        calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
+        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState, TransferSocketId,
+        WireAdapterError, calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
         clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
         secret_ref_id, validate_browser_clipboard_text, validate_rdp_frame_header, wire_command,
         workspace_transfer_matches,
@@ -6984,6 +7005,123 @@ mod tests {
                 transfer_id,
             },
         }
+    }
+
+    #[test]
+    fn remote_clipboard_offer_ack_handoff_preserves_exact_session_correlation() {
+        let wire_session = idempotency_id();
+        let epoch = idempotency_id();
+        let transfer_id = idempotency_id();
+        let fixture = test_rdp_application(wire_session.clone(), epoch.clone());
+        {
+            let mut shared = fixture.app.shared.borrow_mut();
+            shared.text_clipboard_available = true;
+            shared.clipboard_max_bytes = MAX_CLIPBOARD_TEXT_BYTES;
+            shared.control = cm_core::application::ApplicationControl::ControlledByThisApplication;
+            shared
+                .rdp_resize_states
+                .insert(cm_core::SessionId(7), RdpResizeState::new(4, true, true));
+        }
+        fixture
+            .app
+            .receive_notification(NotificationEnvelope {
+                gateway_epoch: epoch.clone(),
+                lease_generation: DecimalU64(3),
+                notification: NotificationDto::RemoteClipboardOfferedText {
+                    session_id: wire_session.clone(),
+                    session_generation: DecimalU64(4),
+                    revision: DecimalU64(1),
+                    transfer_id: transfer_id.clone(),
+                },
+            })
+            .unwrap();
+        let payload = b"REMOTE_CLIPBOARD_FIXTURE";
+        fixture
+            .app
+            .reserve_clipboard_payload(&transfer_id, payload.len())
+            .unwrap();
+        let header = cm_web_protocol::BinaryRecordHeader {
+            kind: TransferKindDto::ClipboardText,
+            record_type: BinaryRecordType::Data { final_chunk: true },
+            record_seq: 0,
+            gateway_epoch: epoch.clone(),
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            total_bytes: payload.len() as u32,
+        };
+        let mut record = cm_web_protocol::encode_binary_record_header(
+            &header,
+            payload,
+            TransferDirection::GatewayToBrowser,
+        )
+        .unwrap()
+        .to_vec();
+        record.extend_from_slice(payload);
+        assert_eq!(
+            fixture.transfers.borrow_mut().receive_binary(
+                fixture.socket,
+                TransferDirection::GatewayToBrowser,
+                &mut record,
+                1,
+            ),
+            Ok(cm_web_protocol::TransferProgress::AckRequired)
+        );
+        let session = fixture.app.clipboard_offer_binding(&transfer_id).unwrap();
+        fixture
+            .transfers
+            .borrow()
+            .inspect_clipboard_offer(
+                fixture.socket,
+                &transfer_id,
+                &epoch,
+                3,
+                &session,
+                2,
+                |bytes, _capacity| {
+                    fixture
+                        .app
+                        .complete_clipboard_offer(&transfer_id, bytes)
+                        .map_err(|_| cm_web_protocol::TransferError::ProtocolViolation)
+                },
+            )
+            .unwrap();
+
+        let mut registry = fixture.transfers.borrow_mut();
+        let ack = registry
+            .prepare_ack(fixture.socket, transfer_id.clone(), 3)
+            .unwrap();
+        let ack_bytes = registry.outbound_record_bytes(&ack).to_vec();
+        fixture
+            .transport
+            .sent_binary
+            .borrow_mut()
+            .push(ack_bytes.clone());
+        registry.outbound_record_sent(ack, 3).unwrap();
+        assert_eq!(
+            parse_binary_record(&ack_bytes, TransferDirection::BrowserToGateway)
+                .unwrap()
+                .header
+                .record_type,
+            BinaryRecordType::Ack
+        );
+        let completed = registry
+            .acknowledge_received(fixture.socket, transfer_id.clone(), 3)
+            .unwrap();
+        let validated = super::validate_remote_clipboard_offer_handoff(
+            &registry,
+            completed,
+            &transfer_id,
+            &session,
+        )
+        .unwrap();
+        assert_eq!(validated.transfer_id(), &transfer_id);
+        assert_eq!(validated.kind(), TransferKindDto::ClipboardText);
+        assert_eq!(validated.consumer(), TransferConsumer::RemoteClipboardOffer);
+        assert_eq!(validated.request_id(), None);
+        assert_eq!(validated.as_bytes(), payload);
+        drop(validated);
+        assert_eq!(registry.usage().pending_handoffs, 0);
     }
 
     fn receive_terminal_bytes(

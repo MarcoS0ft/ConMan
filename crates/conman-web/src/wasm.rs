@@ -428,6 +428,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             return Ok(false);
         }
         if progress == TransferProgress::AckRequired {
+            let mut clipboard_session = None;
             if header.kind == TransferKindDto::RdpFrame {
                 let app = runtime
                     .application
@@ -630,6 +631,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                         transport.close();
                         js_error("The clipboard offer binding is stale.")
                     })?;
+                clipboard_session = Some(session.clone());
                 let installed = runtime.transfers.borrow().inspect_clipboard_offer(
                     runtime.socket,
                     &header.transfer_id,
@@ -667,6 +669,23 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             let completed = registry
                 .acknowledge_received(runtime.socket, header.transfer_id.clone(), sent_now_ms)
                 .map_err(|_| js_error("The gateway transfer handoff failed."))?;
+            if header.kind == TransferKindDto::ClipboardText {
+                let session = clipboard_session.as_ref().ok_or_else(|| {
+                    js_error("The clipboard offer handoff has no exact session binding.")
+                })?;
+                drop(
+                    crate::browser_application::validate_remote_clipboard_offer_handoff(
+                        &registry,
+                        completed,
+                        &header.transfer_id,
+                        session,
+                    )
+                    .map_err(|_| js_error("The clipboard offer handoff authority changed."))?,
+                );
+                // The clipboard offer was already retained before ACK. Its
+                // completed transfer must not enter workspace snapshot routing.
+                return Ok(runtime.application.is_some());
+            }
             let validated = registry
                 .validate_completed(completed, None)
                 .map_err(|_| js_error("The gateway transfer authority changed."))?;

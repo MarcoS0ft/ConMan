@@ -41,6 +41,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Preserve the exact session binding when completing a browser RDP clipboard
+  offer after its ACK, avoiding a connection close before Copy offered text.
 - Return the clipboard-specific admission result for browser RDP paste so the
   browser can correlate the accepted upload without a protocol error.
 - Register browser RDP clipboard paste transfers once when upload readiness
