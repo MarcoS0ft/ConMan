@@ -80,6 +80,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Accept validated SSH and RDP Quick Connect password uploads at the protocol
+  handoff instead of rejecting their consumer type as revoked authority.
 - Wire the browser Quick Connect button to open its connection form.
 
 - Validate browser startup against manifest schema 2 in both JavaScript and WebAssembly.

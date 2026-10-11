@@ -3341,9 +3341,6 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         if let Some(guard) = dispatch_guard
             && let Err(failure) = guard.validate()
         {
-            if quick_connect.is_some() && failure == DispatchFailure::NotController {
-                eprintln!("CONMAN_QC_STAGE=dispatch_guard_rejected");
-            }
             if let Some(open) = quick_connect.as_ref() {
                 let _ = self.cancel_reserved_quick_connect(open.reservation_id, key);
             }
@@ -3600,9 +3597,6 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 return;
             }
             if let Err(failure) = reservation_guard.validate() {
-                if failure == DispatchFailure::NotController {
-                    eprintln!("CONMAN_QC_STAGE=reservation_guard_rejected");
-                }
                 let _ = self
                     .delivery_source
                     .cancel_reserved_open_session(service_reservation);

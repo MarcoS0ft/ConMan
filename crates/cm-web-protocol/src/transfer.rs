@@ -866,7 +866,12 @@ impl ValidatedCompletedTransfer {
     pub fn into_secret_payload(self) -> Result<TransferPayload, TransferError> {
         if self.transfer.context.direction != TransferDirection::BrowserToGateway
             || self.transfer.kind != TransferKindDto::SecretPassword
-            || self.transfer.consumer != TransferConsumer::SecretPassword
+            || !matches!(
+                self.transfer.consumer,
+                TransferConsumer::SecretPassword
+                    | TransferConsumer::QuickConnectSshPassword
+                    | TransferConsumer::QuickConnectRdpPassword
+            )
             || self.transfer.request_id.is_none()
         {
             return Err(TransferError::InvalidPermit);

@@ -4113,11 +4113,6 @@ async fn handle_quick_connect_upload_data(
         || control_state != ControlStateDto::ControlledByThisBrowser
         || upload.is_expired(Instant::now())
     {
-        if current_lease != upload.lease_generation
-            || control_state != ControlStateDto::ControlledByThisBrowser
-        {
-            eprintln!("CONMAN_QC_STAGE=upload_preflight_rejected");
-        }
         let _ = state
             .bridge
             .cancel_reserved_quick_connect(upload.owner_key, upload.reservation_id)

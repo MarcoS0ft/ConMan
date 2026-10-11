@@ -722,19 +722,23 @@ fn failed_cancel_write_releases_all_credits_only_on_the_failed_socket() {
     assert_eq!(registry.usage().reserved_transfer_bytes, other_socket_bytes);
 }
 
-#[test]
-fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
-    let (mut registry, socket) = registry();
-    let id = uuid(12);
+fn complete_secret_upload(
+    registry: &mut TransferRegistry,
+    socket: cm_web_protocol::TransferSocketId,
+    transfer_id: u128,
+    kind: TransferKindDto,
+    consumer: TransferConsumer,
+) -> (cm_web_protocol::ValidatedCompletedTransfer, Vec<u8>) {
+    let id = uuid(transfer_id);
     registry
         .register_permit(
             socket,
             TransferPermit {
                 transfer_id: id.clone(),
-                kind: TransferKindDto::SecretPassword,
+                kind,
                 direction: TransferDirection::BrowserToGateway,
-                consumer: TransferConsumer::SecretPassword,
-                request_id: Some(uuid(100_012)),
+                consumer,
+                request_id: Some(uuid(100_000 + transfer_id)),
                 lease_generation: 1,
                 session: None,
             },
@@ -742,7 +746,7 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
         )
         .unwrap();
     let mut secret_frame = frame(
-        TransferKindDto::SecretPassword,
+        kind,
         BinaryRecordType::Data { final_chunk: true },
         TransferDirection::BrowserToGateway,
         0,
@@ -761,28 +765,66 @@ fn secret_transport_buffer_is_wiped_and_completed_owner_is_redacted() {
         ),
         Ok(TransferProgress::AckRequired)
     );
-    assert!(secret_frame.iter().all(|byte| *byte == 0));
     let ack = registry.prepare_ack(socket, id.clone(), 1).unwrap();
     registry.outbound_record_sent(ack, 2).unwrap();
     let completed = registry.acknowledge_received(socket, id, 2).unwrap();
-    let completed = registry.validate_completed(completed, None).unwrap();
-    assert_eq!(completed.as_bytes(), b"pw");
-    let allocation = completed.as_bytes().as_ptr();
-    assert_eq!(completed.request_id(), Some(&uuid(100_012)));
-    let diagnostics = format!("{completed:?}");
-    assert!(!diagnostics.contains("pw"));
-    assert!(diagnostics.contains("redacted"));
-    let payload = completed.into_secret_payload().unwrap();
-    assert_eq!(payload.as_bytes().as_ptr(), allocation);
-    assert_eq!(registry.usage().reserved_transfer_bytes, 2);
-    assert_eq!(registry.usage().pending_handoffs, 1);
-    let (bytes, retention) = payload.into_secret_parts();
-    assert_eq!(bytes.as_ptr(), allocation);
-    assert_eq!(bytes.as_slice(), b"pw");
-    assert!(retention.is_some());
-    drop(retention);
-    assert_eq!(registry.usage().reserved_transfer_bytes, 0);
-    assert_eq!(registry.usage().pending_handoffs, 0);
+    (
+        registry.validate_completed(completed, None).unwrap(),
+        secret_frame,
+    )
+}
+
+#[test]
+fn secret_upload_consumers_move_zeroizing_bytes_and_keep_exact_retention() {
+    for (index, consumer) in [
+        TransferConsumer::SecretPassword,
+        TransferConsumer::QuickConnectSshPassword,
+        TransferConsumer::QuickConnectRdpPassword,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let transfer_id = 12 + index as u128;
+        let (mut registry, socket) = registry();
+        let (completed, secret_frame) = complete_secret_upload(
+            &mut registry,
+            socket,
+            transfer_id,
+            TransferKindDto::SecretPassword,
+            consumer,
+        );
+        assert!(secret_frame.iter().all(|byte| *byte == 0));
+        assert_eq!(completed.as_bytes(), b"pw");
+        let allocation = completed.as_bytes().as_ptr();
+        assert_eq!(completed.request_id(), Some(&uuid(100_000 + transfer_id)));
+        let diagnostics = format!("{completed:?}");
+        assert!(!diagnostics.contains("pw"));
+        assert!(diagnostics.contains("redacted"));
+        let payload = completed.into_secret_payload().unwrap();
+        assert_eq!(payload.as_bytes().as_ptr(), allocation);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 2);
+        assert_eq!(registry.usage().pending_handoffs, 1);
+        let (bytes, retention) = payload.into_secret_parts();
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(bytes.as_slice(), b"pw");
+        assert!(retention.is_some());
+        drop(retention);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+        assert_eq!(registry.usage().pending_handoffs, 0);
+    }
+
+    let (mut registry, socket) = registry();
+    let (wrong_kind, _) = complete_secret_upload(
+        &mut registry,
+        socket,
+        20,
+        TransferKindDto::SecretSshKey,
+        TransferConsumer::SecretSshKey,
+    );
+    assert_eq!(
+        wrong_kind.into_secret_payload().unwrap_err(),
+        cm_web_protocol::TransferError::InvalidPermit
+    );
 }
 
 #[test]
