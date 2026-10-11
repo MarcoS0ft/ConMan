@@ -7873,3 +7873,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod generated_rdp_properties;
