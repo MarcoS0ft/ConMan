@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Cdp, click, evaluate, keyboardFocusAllowed, readGatewayPassword, spkiPin, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
+import { Cdp, click, evaluate, keyboardFocusAllowed, readGatewayPassword, spkiPin, trustedAsciiKeyEvents, trustedKeyEvents, waitFor } from './browser-rdp-e2e.mjs';
 import { createClipboardObserver } from './browser-clipboard-observer.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -114,6 +114,14 @@ async function assertClickTarget(cdp, purpose, x, y) {
   if (!valid) throw new Error(`Measured ${purpose} coordinate does not hit its visible target`);
 }
 
+async function typeTrustedAscii(cdp, text) {
+  if (typeof text !== 'string' || text.length < 1 || text.length > 96 || !/^[A-Za-z0-9_-]+$/.test(text)) throw new Error('RDP text must be a bounded non-secret ASCII fixture token');
+  for (const char of text) {
+    for (const event of trustedAsciiKeyEvents(char)) await cdp.send('Input.dispatchKeyEvent', event);
+    await delay(35);
+  }
+}
+
 async function runActions(cdp, actions, observer, secrets, config, evidence) {
   const waitCondition = (condition) => {
     observer.assertHealthy();
@@ -156,7 +164,7 @@ async function runActions(cdp, actions, observer, secrets, config, evidence) {
     } else if (action.type === 'text') {
       await assertCanvasKeyboard(cdp, 'TEXT');
       const value = action.value === 'notepad' ? 'notepad' : action.value === 'paste-marker' ? config.pasteMarker : config.remoteMarker;
-      await cdp.send('Input.insertText', { text: value });
+      await typeTrustedAscii(cdp, value);
     } else if (action.type === 'seed-browser-clipboard') {
       const encoded = JSON.stringify(config.pasteMarker);
       const seeded = await evaluate(cdp, `(async()=>{await navigator.clipboard.writeText(${encoded});return await navigator.clipboard.readText()===${encoded}})()`);

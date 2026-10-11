@@ -162,6 +162,33 @@ export function trustedKeyEvents(key) {
   return null;
 }
 
+// One printable US-keyboard character for paths that target a focused RDP
+// canvas. Send one character per trusted key pair so the RDP physical-key
+// mapper does not collapse a multi-character Slint text event to its first key.
+export function trustedAsciiKeyEvents(char) {
+  if (typeof char !== 'string' || [...char].length !== 1 || !/^[A-Za-z0-9_-]$/.test(char)) {
+    throw new Error('Trusted ASCII input accepts one letter, digit, hyphen, or underscore');
+  }
+  let key, code, unmodifiedText, windowsVirtualKeyCode, modifiers = 0;
+  if (/^[A-Za-z]$/.test(char)) {
+    const upper = char.toUpperCase();
+    key = char; code = `Key${upper}`; unmodifiedText = char.toLowerCase(); windowsVirtualKeyCode = upper.charCodeAt(0);
+    if (char === upper) modifiers = 8;
+  } else if (/^[0-9]$/.test(char)) {
+    key = char; code = `Digit${char}`; unmodifiedText = char; windowsVirtualKeyCode = char.charCodeAt(0);
+  } else {
+    key = char; code = 'Minus'; unmodifiedText = '-'; windowsVirtualKeyCode = 189;
+    if (char === '_') modifiers = 8;
+  }
+  const shift = modifiers === 8;
+  return [
+    ...(shift ? [{ type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 }] : []),
+    { type: 'keyDown', key, code, text: char, unmodifiedText, modifiers, windowsVirtualKeyCode },
+    { type: 'keyUp', key, code, modifiers, windowsVirtualKeyCode },
+    ...(shift ? [{ type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 }] : []),
+  ];
+}
+
 export function isSlintImeInput({ activeTag, activeType, nextSiblingIsCanvas, inputAutocapitalize, inputPosition, inputZIndex, inputOpacity, inputVisibility }) {
   return activeTag === 'input' && activeType === null && nextSiblingIsCanvas === true && inputAutocapitalize === 'none' && inputPosition === 'absolute' && inputZIndex === '-1' && inputOpacity === '0' && inputVisibility === 'visible';
 }

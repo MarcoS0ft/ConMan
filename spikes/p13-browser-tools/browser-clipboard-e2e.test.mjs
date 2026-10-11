@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { actionsFrom, parseArgs } from './browser-clipboard-e2e.mjs';
-import { trustedKeyEvents } from './browser-rdp-e2e.mjs';
+import { trustedAsciiKeyEvents, trustedKeyEvents } from './browser-rdp-e2e.mjs';
 
 const actionFixture = () => [
   { type: 'click', purpose: 'password-field', x: 500, y: 200 },
@@ -73,4 +73,27 @@ test('trusted RDP keys include Win+R and clipboard chords with modifier-down/up 
     assert.equal(events[0].key, 'Control'); assert.equal(events[0].type, 'rawKeyDown');
     assert.equal(events.at(-1).key, 'Control'); assert.equal(events.at(-1).type, 'keyUp');
   }
+});
+
+test('trusted printable fixture input sends bounded keyDown/keyUp events instead of DOM text insertion', () => {
+  assert.deepEqual(trustedAsciiKeyEvents('n'), [
+    { type: 'keyDown', key: 'n', code: 'KeyN', text: 'n', unmodifiedText: 'n', modifiers: 0, windowsVirtualKeyCode: 78 },
+    { type: 'keyUp', key: 'n', code: 'KeyN', modifiers: 0, windowsVirtualKeyCode: 78 },
+  ]);
+  assert.deepEqual(trustedAsciiKeyEvents('R'), [
+    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 },
+    { type: 'keyDown', key: 'R', code: 'KeyR', text: 'R', unmodifiedText: 'r', modifiers: 8, windowsVirtualKeyCode: 82 },
+    { type: 'keyUp', key: 'R', code: 'KeyR', modifiers: 8, windowsVirtualKeyCode: 82 },
+    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 },
+  ]);
+  assert.deepEqual(trustedAsciiKeyEvents('7')[0], { type: 'keyDown', key: '7', code: 'Digit7', text: '7', unmodifiedText: '7', modifiers: 0, windowsVirtualKeyCode: 55 });
+  assert.deepEqual(trustedAsciiKeyEvents('_'), [
+    { type: 'rawKeyDown', key: 'Shift', code: 'ShiftLeft', modifiers: 8, windowsVirtualKeyCode: 16 },
+    { type: 'keyDown', key: '_', code: 'Minus', text: '_', unmodifiedText: '-', modifiers: 8, windowsVirtualKeyCode: 189 },
+    { type: 'keyUp', key: '_', code: 'Minus', modifiers: 8, windowsVirtualKeyCode: 189 },
+    { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0, windowsVirtualKeyCode: 16 },
+  ]);
+  assert.deepEqual(trustedAsciiKeyEvents('-')[0], { type: 'keyDown', key: '-', code: 'Minus', text: '-', unmodifiedText: '-', modifiers: 0, windowsVirtualKeyCode: 189 });
+  assert.equal(trustedAsciiKeyEvents('-').some((event) => event.key === 'Shift'), false);
+  for (const invalid of ['', 'ab', ' ', ';', 'é', '\n']) assert.throws(() => trustedAsciiKeyEvents(invalid), /Trusted ASCII input/);
 });
