@@ -648,6 +648,15 @@ no clipboard contents, byte counts, hashes, destinations or session identifiers.
 These counters describe protocol stages and do not establish visible clipboard
 delivery. Keep diagnostic stderr with the task-owned qualification evidence.
 
+For native resize diagnosis, set `CONMAN_RDP_RESIZE_DIAGNOSTICS=1` on the
+headless gateway. Each RDP session reports its first admitted resize once on
+stderr, with dimensions and fixed encode, write and frame outcomes. The probe
+waits up to 30 seconds for a changed-size published frame; same-size frames
+keep that window open. Session teardown also completes the record. It includes
+no destination, session identity, protocol payload or raw error text. A socket
+write or observed server activation does not establish the requested resize;
+qualification still requires the exact acknowledged framebuffer dimensions.
+
 ## Native RDP redirect rejection fixture
 
 The [scripted active peer](../../crates/cm-session/src/rdp/tests/redirect_peer.rs)

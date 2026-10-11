@@ -123,6 +123,9 @@ use cm_core::RdpClipboardCommand;
 mod cursor;
 use cursor::CursorMailbox;
 
+mod resize_diagnostics;
+use resize_diagnostics::ResizeDiagnostics;
+
 const MAX_CLIPBOARD_STAGING_BYTES: usize = std::mem::size_of::<String>() + 1024 * 1024;
 const MAX_CLIPBOARD_RESPONSE_PDU_BYTES: usize = 2 * 1024 * 1024 + 10;
 const MAX_CLIPBOARD_RESPONSE_SCRATCH_BYTES: usize = MAX_CLIPBOARD_RESPONSE_PDU_BYTES + 8;
@@ -1682,6 +1685,7 @@ where
     let mut image_has_content = false;
     // B9: fire-once guard so `ttff_ms` is logged exactly once.
     let mut first_frame_logged = false;
+    let mut resize_diagnostics = ResizeDiagnostics::new();
     let mut clipboard_buffers = ClipboardEncodeBuffers::new();
     // Start with the server-confirmed desktop size, so the UI's first settled
     // geometry callback does not send a no-op DisplayControl request.
@@ -1695,6 +1699,8 @@ where
     loop {
         tokio::select! {
             _ = clipboard_tick.tick() => {
+                resize_diagnostics.tick(std::time::Instant::now());
+                resize_diagnostics.emit_if_complete();
                 if let Some(backend) = active_stage
                     .get_svc_processor_mut::<CliprdrClient>()
                     .and_then(|client| client.downcast_backend_mut::<ClipboardBackend>())
@@ -1740,6 +1746,7 @@ where
                     framebuffer_limits,
                     cursor,
                     status,
+                    &mut resize_diagnostics,
                 )
                 .await?
                 {
@@ -1765,6 +1772,7 @@ where
                             framebuffer_limits,
                             cursor,
                             status,
+                            &mut resize_diagnostics,
                         )
                         .await?
                         {
@@ -1784,16 +1792,23 @@ where
                             cm_core::SessionCommand::Input(SessionInput::Rdp(events)) => Some(RdpCmd::Input(events)),
                             cm_core::SessionCommand::Input(SessionInput::RdpClipboard(command)) => Some(RdpCmd::Clipboard(command, retention)),
                             cm_core::SessionCommand::ResizePixels { width, height } => {
+                                let observe_resize = resize_diagnostics.begin(
+                                    (width, height),
+                                    (u32::from(image.width()), u32::from(image.height())),
+                                    std::time::Instant::now(),
+                                );
+                                resize_diagnostics.emit_if_complete();
                                 handle_admitted_resize(
-                                    width,
-                                    height,
+                                    (width, height),
                                     framebuffer_limits,
                                     framed,
                                     active_stage,
                                     &mut last_resize_target,
                                     status,
+                                    observe_resize.then_some(&mut resize_diagnostics),
                                 )
                                 .await?;
+                                resize_diagnostics.emit_if_complete();
                                 None
                             }
                             _ => unreachable!("backend validates command kind before admission"),
@@ -1846,6 +1861,7 @@ async fn process_active_stage_pdu<S>(
     framebuffer_limits: RdpFramebufferLimits,
     cursor: &CursorMailbox,
     status: &Arc<Mutex<SessionStatus>>,
+    resize_diagnostics: &mut ResizeDiagnostics,
 ) -> Result<PduOutcome, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
@@ -1922,7 +1938,13 @@ where
                     "rdp: first frame rendered"
                 );
             }
-            publish_frame(image, frame_tx, stream_staging, framebuffer_limits, status)?;
+            if publish_frame(image, frame_tx, stream_staging, framebuffer_limits, status)? {
+                resize_diagnostics.frame(
+                    (u32::from(image.width()), u32::from(image.height())),
+                    std::time::Instant::now(),
+                );
+                resize_diagnostics.emit_if_complete();
+            }
         }
     }
 
@@ -2336,36 +2358,63 @@ where
 }
 
 async fn handle_admitted_resize<S>(
-    width: u32,
-    height: u32,
+    requested: (u32, u32),
     framebuffer_limits: RdpFramebufferLimits,
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     last_resize_target: &mut (u32, u32),
     status: &Arc<Mutex<SessionStatus>>,
+    mut diagnostics: Option<&mut ResizeDiagnostics>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
 {
     use ironrdp_tokio::FramedWrite as _;
+    let (width, height) = requested;
     if validate_resize_dimensions(width, height, framebuffer_limits).is_err() {
+        if let Some(diagnostics) = diagnostics.as_deref_mut() {
+            diagnostics.encode_error();
+        }
         set_status(status, SessionStatus::ResourceLimit);
         return Err("RDP resize exceeds the configured framebuffer limit".to_owned());
     }
-    let requested = (width, height);
     if !is_new_resize_target(*last_resize_target, requested) {
+        if let Some(diagnostics) = diagnostics.as_deref_mut() {
+            diagnostics.dedup();
+        }
         return Ok(());
     }
     match active_stage.encode_resize(width, height, None, None) {
         Some(Ok(data)) => {
-            framed
-                .write_all(&data)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                diagnostics.encoded(data.len());
+                diagnostics.write_pending();
+            }
+            match framed.write_all(&data).await {
+                Ok(()) => {
+                    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                        diagnostics.write_ok();
+                    }
+                }
+                Err(error) => {
+                    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                        diagnostics.write_error();
+                    }
+                    return Err(error.to_string());
+                }
+            }
             *last_resize_target = requested;
         }
-        Some(Err(error)) => return Err(error.to_string()),
+        Some(Err(error)) => {
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                diagnostics.encode_error();
+            }
+            return Err(error.to_string());
+        }
         None => {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.unavailable();
+            }
             return Err(
                 "DisplayControl reported ready but the admitted resize could not be encoded"
                     .to_owned(),
@@ -2454,6 +2503,7 @@ async fn reactivate_session<S>(
     framebuffer_limits: RdpFramebufferLimits,
     cursor: &CursorMailbox,
     status: &Arc<Mutex<SessionStatus>>,
+    resize_diagnostics: &mut ResizeDiagnostics,
 ) -> Result<ReactivationOutcome, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin,
@@ -2480,6 +2530,7 @@ where
             framebuffer_limits,
             cursor,
             status,
+            resize_diagnostics,
         )
         .await?
         {
@@ -2520,6 +2571,14 @@ where
             pointer_software_rendering,
         } = cas.connection_activation_state()
         {
+            resize_diagnostics.server_finalized(
+                (
+                    u32::from(desktop_size.width),
+                    u32::from(desktop_size.height),
+                ),
+                std::time::Instant::now(),
+            );
+            resize_diagnostics.emit_if_complete();
             // §4: in-place mutation via the existing public setters - no
             // `ActiveStage` rebuild, `static_channels` untouched.
             active_stage.set_share_id(share_id);
@@ -2641,7 +2700,7 @@ fn publish_frame(
     budget: &StreamStagingBudget,
     framebuffer_limits: RdpFramebufferLimits,
     status: &Arc<Mutex<SessionStatus>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     validate_framebuffer_size(image.width(), image.height(), framebuffer_limits).map_err(|_| {
         set_status(status, SessionStatus::ResourceLimit);
         "RDP framebuffer exceeds configured dimension limit".to_owned()
@@ -2680,8 +2739,7 @@ fn publish_frame(
         },
         credit,
     );
-    let _ = tx.publish(update);
-    Ok(())
+    Ok(tx.publish(update).is_ok())
 }
 
 // Unit tests
