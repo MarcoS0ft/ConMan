@@ -42,6 +42,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   credits; they do not measure total process RSS.
 - Browser Request control action for reclaiming an inactive gateway connection
   after reload and sign-in, before opening a fresh saved session.
+- Chromium qualification passed group and SSH Agent-profile creation, editing
+  and deletion, plus preference persistence through gateway restart and
+  restoration. The isolated workspace ended with no saved rows or recovery
+  references; password-bearing connection deletion still needs separate qualification.
 - Browser RDP session support through the headless gateway, with certificate
   decisions, bounded keyframe and delta delivery, and keyboard and pointer input.
   Up to two RDP sessions share the eight-session limit, with independent resize
