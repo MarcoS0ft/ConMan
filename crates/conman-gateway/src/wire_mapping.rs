@@ -424,8 +424,15 @@ fn map_command_inner(
                 }
                 cm_web_protocol::ChallengeResponseDto::Cancel {} => ChallengeResponse::Cancel,
                 cm_web_protocol::ChallengeResponseDto::Password { .. }
-                | cm_web_protocol::ChallengeResponseDto::PrivateKey { .. }
-                | cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { .. } => {
+                | cm_web_protocol::ChallengeResponseDto::PrivateKey { .. } => {
+                    return Err(unavailable(Capability::SecretStore));
+                }
+                cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { transfer_ids }
+                    if transfer_ids.is_empty() =>
+                {
+                    ChallengeResponse::KeyboardInteractive(Vec::new())
+                }
+                cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { .. } => {
                     return Err(unavailable(Capability::SecretStore));
                 }
             };
@@ -2758,6 +2765,30 @@ mod tests {
                 challenge_id: ChallengeId(123),
                 response: ChallengeResponse::AcceptSshHostKey,
             }
+        ));
+
+        let mut empty_keyboard_interactive = envelope(CommandDto::RespondChallenge {
+            challenge_id: uuid(91),
+            response: cm_web_protocol::ChallengeResponseDto::KeyboardInteractive {
+                transfer_ids: Vec::new(),
+            },
+        });
+        empty_keyboard_interactive.expected_revision = RequiredNullable(None);
+        empty_keyboard_interactive.idempotency_id = RequiredNullable(None);
+        empty_keyboard_interactive.session_id = RequiredNullable(Some(uuid(88)));
+        empty_keyboard_interactive.session_generation = RequiredNullable(Some(DecimalU64(7)));
+        let mut ctx = context(ControlStateDto::ControlledByThisBrowser);
+        ctx.resolved_session = Some(resolved_session());
+        ctx.challenge_id = Some(ChallengeId(125));
+        let mapped = map_command(empty_keyboard_interactive, ctx)
+            .expect("zero-prompt keyboard-interactive challenge maps directly");
+        assert!(matches!(
+            mapped.command,
+            AppCommand::RespondChallenge {
+                challenge_id: ChallengeId(125),
+                response: ChallengeResponse::KeyboardInteractive(ref answers),
+                ..
+            } if answers.is_empty()
         ));
 
         let mut rdp_challenge = envelope(CommandDto::RespondChallenge {

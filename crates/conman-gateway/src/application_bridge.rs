@@ -4350,6 +4350,12 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     owner,
                     &challenge_id,
                     challenge.challenge_id,
+                    match &challenge.kind {
+                        cm_core::application::ChallengeKind::KeyboardInteractive(prompts) => {
+                            Some(prompts.len())
+                        }
+                        _ => None,
+                    },
                 );
                 if challenge_registration == Err(crate::session_registry::RegistryError::Inactive) {
                     // A retained session has no live prompt authority. Drop

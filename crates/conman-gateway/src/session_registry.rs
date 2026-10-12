@@ -68,6 +68,7 @@ pub(crate) enum RegistryError {
 struct ChallengeBinding {
     wire_id: Uuid,
     core_id: ChallengeId,
+    keyboard_interactive_prompt_count: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +502,7 @@ impl SessionRegistry {
         owner: SessionOwner,
         wire_id: &CanonicalUuid,
         core_id: ChallengeId,
+        keyboard_interactive_prompt_count: Option<usize>,
     ) -> Result<(), RegistryError> {
         if self.entries.iter().flatten().any(|entry| {
             entry
@@ -524,11 +526,43 @@ impl SessionRegistry {
         if entry.challenge.is_some() {
             return Err(RegistryError::ChallengeExists);
         }
+        let keyboard_interactive_prompt_count = match keyboard_interactive_prompt_count {
+            Some(count) if count <= 32 => Some(count as u8),
+            Some(_) => return Err(RegistryError::Inactive),
+            None => None,
+        };
         entry.challenge = Some(ChallengeBinding {
             wire_id: wire_id.0,
             core_id,
+            keyboard_interactive_prompt_count,
         });
         Ok(())
+    }
+
+    pub(crate) fn keyboard_interactive_prompt_count(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        owner: SessionOwner,
+        wire_id: &CanonicalUuid,
+    ) -> Result<Option<usize>, RegistryError> {
+        let entry = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+            .ok_or(RegistryError::NotFound)?;
+        if entry.owner != owner {
+            return Err(RegistryError::WrongOwner);
+        }
+        if !entry.accepts_input {
+            return Err(RegistryError::Inactive);
+        }
+        entry
+            .challenge
+            .filter(|challenge| challenge.wire_id == wire_id.0)
+            .map(|challenge| challenge.keyboard_interactive_prompt_count.map(usize::from))
+            .ok_or(RegistryError::NotFound)
     }
 
     /// Logical close/failure revokes input and challenge authority immediately;
@@ -763,7 +797,7 @@ mod tests {
             )
             .unwrap();
         registry
-            .register_challenge(SessionId(9), 12, original, &uuid(10), ChallengeId(10))
+            .register_challenge(SessionId(9), 12, original, &uuid(10), ChallengeId(10), None)
             .unwrap();
         let now = Instant::now();
         let retained = registry.retain_transport_loss(original, now);
@@ -1070,8 +1104,19 @@ mod tests {
             )
             .expect("session");
         registry
-            .register_challenge(SessionId(4), 6, owner(), &challenge_wire, ChallengeId(88))
+            .register_challenge(
+                SessionId(4),
+                6,
+                owner(),
+                &challenge_wire,
+                ChallengeId(88),
+                Some(2),
+            )
             .expect("issued challenge");
+        assert_eq!(
+            registry.keyboard_interactive_prompt_count(SessionId(4), 6, owner(), &challenge_wire),
+            Ok(Some(2))
+        );
         assert_eq!(
             registry.resolve_challenge(SessionId(4), 6, owner(), &challenge_wire),
             Ok(ChallengeId(88))
@@ -1105,12 +1150,13 @@ mod tests {
                     ..owner()
                 },
                 &uuid(3),
-                ChallengeId(89)
+                ChallengeId(89),
+                None
             ),
             Err(RegistryError::WrongOwner)
         );
         assert_eq!(
-            registry.register_challenge(SessionId(4), 6, owner(), &uuid(3), ChallengeId(89)),
+            registry.register_challenge(SessionId(4), 6, owner(), &uuid(3), ChallengeId(89), None),
             Err(RegistryError::ChallengeExists)
         );
         assert_eq!(

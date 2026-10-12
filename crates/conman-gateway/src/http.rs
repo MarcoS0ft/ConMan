@@ -286,6 +286,41 @@ struct PendingImportUpload {
     expires_at: Instant,
 }
 
+struct PendingKeyboardInteractive {
+    envelope: CommandEnvelope,
+    transfer_ids: Vec<CanonicalUuid>,
+    next_index: usize,
+    answers: Vec<cm_core::Secret>,
+    total_bytes: usize,
+    session: TransferSessionBinding,
+    session_check: SessionDispatchCheck,
+    challenge_id: cm_core::application::ChallengeId,
+    lease_generation: u64,
+    expires_at: Instant,
+}
+
+impl PendingKeyboardInteractive {
+    fn current_transfer_id(&self) -> Option<&CanonicalUuid> {
+        self.transfer_ids.get(self.next_index)
+    }
+
+    fn permit(&self) -> Option<TransferPermit> {
+        Some(TransferPermit {
+            transfer_id: self.current_transfer_id()?.clone(),
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::KeyboardInteractiveAnswer,
+            request_id: Some(self.envelope.request_id.clone()),
+            lease_generation: self.lease_generation,
+            session: Some(self.session.clone()),
+        })
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
 struct ImportUploadRequest {
     request_id: CanonicalUuid,
     transfer_id: CanonicalUuid,
@@ -1397,6 +1432,7 @@ async fn websocket_session_inner(
     let mut workspace_send_order = VecDeque::with_capacity(cm_web_protocol::MAX_CONNECTION_PERMITS);
     let mut secret_uploads: HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload> =
         HashMap::with_capacity(crate::secret_upload::MAX_PENDING_PER_SOCKET);
+    let mut pending_keyboard_interactive: Option<PendingKeyboardInteractive> = None;
     let mut quick_connect_uploads: HashMap<
         CanonicalUuid,
         crate::secret_upload::PendingQuickConnectUpload,
@@ -1438,6 +1474,18 @@ async fn websocket_session_inner(
                     continue;
                 }
                 force_close_sessions = true;
+                if let Some(pending) = pending_keyboard_interactive.take() {
+                    if let Some(transfer_id) = pending.current_transfer_id() {
+                        let _ = state.transfers.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cancel_keyboard_interactive_permit(transfer_socket, transfer_id, monotonic_ms());
+                    }
+                    let _ = send_wire_reply(
+                        &mut socket, &pending.envelope.request_id, &state.gateway_epoch,
+                        pending.lease_generation, None,
+                        Some(wire_error(WireErrorCode::LeaseRevoked, "request authority is no longer valid")),
+                    ).await;
+                }
                 // Retire Quick Connect ownership while the old generation is
                 // still the socket's current owner. The bridge owns the
                 // reservation table and queued open tickets, so revoke there
@@ -1601,6 +1649,7 @@ async fn websocket_session_inner(
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut pending_keyboard_interactive,
                     &mut quick_connect_uploads,
                     &mut import_preview,
                     &mut pending_import_upload,
@@ -1636,7 +1685,7 @@ async fn websocket_session_inner(
                             Ok(TransferProgress::AcceptedChunk { .. }) => {
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: false }, kind)) = parsed else { break; };
                                 let accepted = match kind {
-                                    TransferKindDto::SecretPassword => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind) || quick_connect_uploads.contains_key(&transfer_id),
+                                    TransferKindDto::SecretPassword => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind) || quick_connect_uploads.contains_key(&transfer_id) || pending_keyboard_interactive.as_ref().is_some_and(|pending| pending.current_transfer_id() == Some(&transfer_id)),
                                     TransferKindDto::SecretSshKey => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind),
                                     TransferKindDto::Import => pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
                                     TransferKindDto::ClipboardText => pending_text_paste.as_ref().is_some_and(|pending| pending.transfer_id() == &transfer_id),
@@ -1651,7 +1700,12 @@ async fn websocket_session_inner(
                                 let Some((transfer_id, BinaryRecordType::Data { final_chunk: true }, kind)) = parsed else { break; };
                                 let handled = match kind {
                                     TransferKindDto::SecretPassword | TransferKindDto::SecretSshKey => {
-                                        if quick_connect_uploads.contains_key(&transfer_id) {
+                                        if pending_keyboard_interactive.as_ref().is_some_and(|pending| pending.current_transfer_id() == Some(&transfer_id)) {
+                                            handle_keyboard_interactive_answer_data(
+                                                &mut socket, &state, &authority, &authenticated_socket,
+                                                transfer_socket, &mut pending_keyboard_interactive, transfer_id,
+                                            ).await
+                                        } else if quick_connect_uploads.contains_key(&transfer_id) {
                                             handle_quick_connect_upload_data(
                                                 &mut socket, &state, &authority, &authenticated_socket,
                                                 transfer_socket, &mut quick_connect_uploads, transfer_id,
@@ -1792,6 +1846,14 @@ async fn websocket_session_inner(
                             Ok(TransferProgress::LateCancelIgnored) => continue,
                             Ok(TransferProgress::Cancelled) => {
                                 let Some((transfer_id, BinaryRecordType::Cancel, _)) = parsed else { break; };
+                                if pending_keyboard_interactive.as_ref().is_some_and(|pending| pending.current_transfer_id() == Some(&transfer_id)) {
+                                    if let Some(pending) = pending_keyboard_interactive.take()
+                                        && !send_wire_reply(&mut socket, &pending.envelope.request_id,
+                                            &state.gateway_epoch, pending.lease_generation, None,
+                                            Some(wire_error(WireErrorCode::InvalidRequest, "challenge response was cancelled"))).await
+                                    { break; }
+                                    continue;
+                                }
                                 if pending_text_paste.as_ref().is_some_and(|pending| pending.transfer_id() == &transfer_id) {
                                     let pending = pending_text_paste.take().expect("matched pending paste");
                                     if !send_wire_reply(
@@ -1954,6 +2016,47 @@ async fn websocket_session_inner(
             }
             _ = maintenance.tick() => {
                 control_messages_since_media = 0;
+                if pending_keyboard_interactive.as_ref().is_some_and(|pending| pending.is_expired(Instant::now()))
+                    && let Some(pending) = pending_keyboard_interactive.take()
+                {
+                    if let Some(transfer_id) = pending.current_transfer_id() {
+                        let _ = state.transfers.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cancel_keyboard_interactive_permit(transfer_socket, transfer_id, monotonic_ms());
+                    }
+                    if !send_wire_reply(&mut socket, &pending.envelope.request_id, &state.gateway_epoch,
+                        pending.lease_generation, None,
+                        Some(wire_error(WireErrorCode::ResourceLimit, "challenge response expired"))).await
+                    { break; }
+                }
+                let invalid_keyboard_pending = pending_keyboard_interactive.as_ref().and_then(|pending| {
+                    let context = ExternalDispatchContext {
+                        auth: state.auth.clone(),
+                        lease: Arc::clone(&state.lease),
+                        sessions: state.bridge.session_registry(),
+                        auth_session_id: authority.auth_session_id,
+                        socket_instance: authority.socket_instance,
+                        expected_generation: pending.lease_generation,
+                        socket_live: Arc::clone(&authenticated_socket),
+                        owner_required: true,
+                        session_check: Some(pending.session_check.clone()),
+                    };
+                    validate_external_dispatch(&context).err()
+                });
+                if let Some(failure) = invalid_keyboard_pending
+                    && let Some(pending) = pending_keyboard_interactive.take()
+                {
+                    if let Some(transfer_id) = pending.current_transfer_id() {
+                        let _ = state.transfers.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cancel_keyboard_interactive_permit(transfer_socket, transfer_id, monotonic_ms());
+                    }
+                    if !send_wire_reply(
+                        &mut socket, &pending.envelope.request_id, &state.gateway_epoch,
+                        pending.lease_generation, None,
+                        Some(wire_error(dispatch_failure_code(failure), "challenge response authority is no longer valid")),
+                    ).await { break; }
+                }
                 if pending_import_upload.as_ref().is_some_and(|pending| pending.is_expired(Instant::now()))
                     && let Some(pending) = pending_import_upload.take()
                 {
@@ -2377,6 +2480,7 @@ async fn handle_command_text(
     workspace_transfers: &mut HashMap<CanonicalUuid, PendingWorkspaceTransfer>,
     workspace_send_order: &mut VecDeque<CanonicalUuid>,
     secret_uploads: &mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
+    pending_keyboard_interactive: &mut Option<PendingKeyboardInteractive>,
     quick_connect_uploads: &mut HashMap<
         CanonicalUuid,
         crate::secret_upload::PendingQuickConnectUpload,
@@ -2443,6 +2547,64 @@ async fn handle_command_text(
             Some(error),
         )
         .await;
+    }
+    if let Some(pending) = pending_keyboard_interactive.as_ref() {
+        let matching_cancel = matches!(
+            (&envelope.command, &pending.session_check.challenge),
+            (
+                cm_web_protocol::CommandDto::RespondChallenge {
+                    challenge_id,
+                    response: cm_web_protocol::ChallengeResponseDto::Cancel {},
+                },
+                Some((expected, _)),
+            ) if challenge_id == expected
+                && envelope.session_id.0.as_ref() == Some(&pending.session.session_id)
+                && envelope.session_generation.0
+                    == Some(DecimalU64(pending.session.generation))
+        );
+        if matching_cancel {
+            if let Some(pending) = pending_keyboard_interactive.take() {
+                if let Some(transfer_id) = pending.current_transfer_id() {
+                    let _ = state
+                        .transfers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_keyboard_interactive_permit(
+                            transfer_socket,
+                            transfer_id,
+                            monotonic_ms(),
+                        );
+                }
+                if !send_wire_reply(
+                    socket,
+                    &pending.envelope.request_id,
+                    &state.gateway_epoch,
+                    pending.lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::InvalidRequest,
+                        "challenge answer upload was cancelled",
+                    )),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+        } else {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::RateLimited,
+                    "a challenge response is already pending",
+                )),
+            )
+            .await;
+        }
     }
     if let cm_web_protocol::CommandDto::ImportPreview {
         format,
@@ -2536,6 +2698,7 @@ async fn handle_command_text(
     }
     let mut resolved_session = None;
     let mut resolved_challenge_id = None;
+    let mut keyboard_prompt_count = None;
     let mut session_dispatch_check = None;
     let mut retired_close = None;
     if command_has_session(&envelope.command) {
@@ -2643,6 +2806,17 @@ async fn handle_command_text(
                 .await;
             };
             resolved_challenge_id = Some(core_challenge_id);
+            keyboard_prompt_count = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keyboard_interactive_prompt_count(
+                    resolved.core_id,
+                    resolved.generation,
+                    owner,
+                    challenge_id,
+                )
+                .ok()
+                .flatten();
             session_dispatch_check = Some(SessionDispatchCheck {
                 wire_session_id: session_id.clone(),
                 generation: session_generation.0,
@@ -2675,6 +2849,125 @@ async fn handle_command_text(
                 )),
             )
             .await;
+        }
+    }
+    if let cm_web_protocol::CommandDto::RespondChallenge {
+        response: cm_web_protocol::ChallengeResponseDto::KeyboardInteractive { transfer_ids },
+        ..
+    } = &envelope.command
+    {
+        if pending_keyboard_interactive.is_some() {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::RateLimited,
+                    "a challenge response is already pending",
+                )),
+            )
+            .await;
+        }
+        if keyboard_prompt_count != Some(transfer_ids.len()) {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::InvalidRequest,
+                    "challenge answer count does not match prompt count",
+                )),
+            )
+            .await;
+        }
+        if !transfer_ids.is_empty() {
+            let answer_transfer_ids = transfer_ids.clone();
+            let (Some(session_check), Some(challenge_id), Some(wire_session_id), Some(generation)) = (
+                session_dispatch_check,
+                resolved_challenge_id,
+                envelope.session_id.0.clone(),
+                envelope.session_generation.0,
+            ) else {
+                return false;
+            };
+            let pending = PendingKeyboardInteractive {
+                envelope,
+                transfer_ids: answer_transfer_ids.clone(),
+                next_index: 0,
+                answers: Vec::with_capacity(answer_transfer_ids.len()),
+                total_bytes: 0,
+                session: TransferSessionBinding {
+                    session_id: wire_session_id,
+                    generation: generation.0,
+                },
+                session_check,
+                challenge_id,
+                lease_generation,
+                expires_at: Instant::now() + Duration::from_millis(cm_web_protocol::PERMIT_TTL_MS),
+            };
+            let context = ExternalDispatchContext {
+                auth: state.auth.clone(),
+                lease: Arc::clone(&state.lease),
+                sessions: state.bridge.session_registry(),
+                auth_session_id: authority.auth_session_id,
+                socket_instance: authority.socket_instance,
+                expected_generation: pending.lease_generation,
+                socket_live: Arc::clone(authenticated_socket),
+                owner_required: true,
+                session_check: Some(pending.session_check.clone()),
+            };
+            if let Err(failure) = validate_external_dispatch(&context) {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    pending.lease_generation,
+                    None,
+                    Some(wire_error(
+                        dispatch_failure_code(failure),
+                        "challenge response authority is no longer valid",
+                    )),
+                )
+                .await;
+            }
+            if let Some(permit) = pending.permit() {
+                if state
+                    .transfers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .register_permit(transfer_socket, permit, monotonic_ms())
+                    .is_err()
+                {
+                    return send_wire_reply(
+                        socket,
+                        &request_id,
+                        &state.gateway_epoch,
+                        lease_generation,
+                        None,
+                        Some(wire_error(
+                            WireErrorCode::ResourceLimit,
+                            "challenge answer transfer is unavailable",
+                        )),
+                    )
+                    .await;
+                }
+            }
+            if !send_keyboard_interactive_ready(
+                socket,
+                state,
+                &pending,
+                answer_transfer_ids[0].clone(),
+            )
+            .await
+            {
+                return false;
+            }
+            *pending_keyboard_interactive = Some(pending);
+            return true;
         }
     }
     let text_paste_opening = match &envelope.command {
@@ -4496,6 +4789,263 @@ async fn handle_secret_upload_data(
             .await;
         }
     };
+    send_mutation_submission(socket, state, authority, request_id, submission).await
+}
+
+async fn send_keyboard_interactive_ready(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    pending: &PendingKeyboardInteractive,
+    transfer_id: CanonicalUuid,
+) -> bool {
+    let Some(notification) = crate::wire_mapping::map_secret_upload_ready(
+        pending.envelope.request_id.clone(),
+        transfer_id,
+        TransferKindDto::SecretPassword,
+    ) else {
+        return false;
+    };
+    let envelope = NotificationEnvelope {
+        gateway_epoch: state.gateway_epoch.clone(),
+        lease_generation: DecimalU64(pending.lease_generation),
+        notification,
+    };
+    let Some(text) = encode_json_bounded(&envelope, cm_web_protocol::MAX_CONTROL_JSON_BYTES) else {
+        return false;
+    };
+    send_ws_message(socket, Message::Text(text.into()))
+        .await
+        .is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_keyboard_interactive_answer_data(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    authority: &SocketAuthority,
+    authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
+    transfer_socket: cm_web_protocol::TransferSocketId,
+    pending_slot: &mut Option<PendingKeyboardInteractive>,
+    transfer_id: CanonicalUuid,
+) -> bool {
+    let Some(mut pending) = pending_slot.take() else {
+        return false;
+    };
+    if pending.current_transfer_id() != Some(&transfer_id) {
+        *pending_slot = Some(pending);
+        return false;
+    }
+    let request_id = pending.envelope.request_id.clone();
+    let fail = |code, message| wire_error(code, message);
+    if pending.is_expired(Instant::now())
+        || authority.current_context().0 != pending.lease_generation
+    {
+        if let Some(active_id) = pending.current_transfer_id() {
+            let _ = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_keyboard_interactive_permit(transfer_socket, active_id, monotonic_ms());
+        }
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            authority.current_context().0,
+            None,
+            Some(fail(
+                WireErrorCode::LeaseRevoked,
+                "challenge response authority expired",
+            )),
+        )
+        .await;
+    }
+    let dispatch_check = pending.session_check.clone();
+    let context = ExternalDispatchContext {
+        auth: state.auth.clone(),
+        lease: Arc::clone(&state.lease),
+        sessions: state.bridge.session_registry(),
+        auth_session_id: authority.auth_session_id,
+        socket_instance: authority.socket_instance,
+        expected_generation: pending.lease_generation,
+        socket_live: Arc::clone(authenticated_socket),
+        owner_required: true,
+        session_check: Some(dispatch_check),
+    };
+    if let Err(failure) = validate_external_dispatch(&context) {
+        if let Some(active_id) = pending.current_transfer_id() {
+            let _ = state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_keyboard_interactive_permit(transfer_socket, active_id, monotonic_ms());
+        }
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            pending.lease_generation,
+            None,
+            Some(fail(
+                dispatch_failure_code(failure),
+                "challenge response authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+    let (ack, ack_bytes) = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ack = match transfers.prepare_ack(transfer_socket, transfer_id.clone(), monotonic_ms())
+        {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let bytes = Bytes::copy_from_slice(transfers.outbound_record_bytes(&ack));
+        (ack, bytes)
+    };
+    if send_ws_message(socket, Message::Binary(ack_bytes))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let completed = {
+        let mut transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transfers.outbound_record_sent(ack, monotonic_ms()).is_err() {
+            return false;
+        }
+        match transfers.acknowledge_received(transfer_socket, transfer_id.clone(), monotonic_ms()) {
+            Ok(v) => v,
+            Err(_) => return false,
+        }
+    };
+    let validated = {
+        let transfers = state
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transfers.validate_completed(completed, Some(&pending.session))
+    };
+    let validated = match validated {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if validated.transfer_id() != &transfer_id
+        || validated.request_id() != Some(&request_id)
+        || validated.kind() != TransferKindDto::SecretPassword
+        || validated.consumer() != TransferConsumer::KeyboardInteractiveAnswer
+    {
+        return false;
+    }
+    let payload = match validated.into_secret_payload() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let (bytes, retention) = payload.into_secret_parts();
+    let Some(total_bytes) = pending.total_bytes.checked_add(bytes.len()) else {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            pending.lease_generation,
+            None,
+            Some(fail(
+                WireErrorCode::ResourceLimit,
+                "challenge answer payload exceeds its limit",
+            )),
+        )
+        .await;
+    };
+    if total_bytes > 2 * 1024 * 1024 || std::str::from_utf8(bytes.as_slice()).is_err() {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            pending.lease_generation,
+            None,
+            Some(fail(
+                WireErrorCode::InvalidRequest,
+                "challenge answer is invalid",
+            )),
+        )
+        .await;
+    }
+    pending.total_bytes = total_bytes;
+    pending
+        .answers
+        .push(cm_core::Secret::new_with_retention(bytes, retention));
+    pending.next_index += 1;
+    if let Some(next_id) = pending.current_transfer_id().cloned() {
+        if let Some(permit) = pending.permit()
+            && state
+                .transfers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register_permit(transfer_socket, permit, monotonic_ms())
+                .is_err()
+        {
+            return false;
+        }
+        if !send_keyboard_interactive_ready(socket, state, &pending, next_id).await {
+            return false;
+        }
+        *pending_slot = Some(pending);
+        return true;
+    }
+    if let Err(failure) = validate_external_dispatch(&context) {
+        return send_wire_reply(
+            socket,
+            &request_id,
+            &state.gateway_epoch,
+            pending.lease_generation,
+            None,
+            Some(fail(
+                dispatch_failure_code(failure),
+                "challenge response authority is no longer valid",
+            )),
+        )
+        .await;
+    }
+    let key = RequestOwnerKey::wire(
+        state.bridge_epoch,
+        authority.socket_instance,
+        authority.auth_session_id,
+        pending.lease_generation,
+        request_id.0,
+    );
+    let command = AppCommand::RespondChallenge {
+        session_id: pending.session_check.core_session_id,
+        session_generation: pending.session.generation,
+        challenge_id: pending.challenge_id,
+        response: cm_core::application::ChallengeResponse::KeyboardInteractive(pending.answers),
+    };
+    let submission =
+        match state
+            .bridge
+            .try_admit_guarded(key, command, external_dispatch_guard(context))
+        {
+            Ok(v) => v,
+            Err(error) => {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    pending.lease_generation,
+                    None,
+                    Some(wire_error(
+                        admission_error_code(error),
+                        "challenge response could not be admitted",
+                    )),
+                )
+                .await;
+            }
+        };
     send_mutation_submission(socket, state, authority, request_id, submission).await
 }
 
@@ -10796,6 +11346,7 @@ mod authority_tests {
             let mut workspace_transfers = HashMap::new();
             let mut workspace_send_order = VecDeque::new();
             let mut secret_uploads = HashMap::new();
+            let mut pending_keyboard_interactive = None;
             let mut quick_connect_uploads = HashMap::new();
             let mut import_preview = ImportPreviewSlot::default();
             let mut pending_import_upload = None;
@@ -10812,6 +11363,7 @@ mod authority_tests {
                     &mut workspace_transfers,
                     &mut workspace_send_order,
                     &mut secret_uploads,
+                    &mut pending_keyboard_interactive,
                     &mut quick_connect_uploads,
                     &mut import_preview,
                     &mut pending_import_upload,
@@ -11408,6 +11960,7 @@ mod authority_tests {
                     owner,
                     &challenge_wire_id,
                     cm_core::application::ChallengeId(55),
+                    None,
                 )
                 .unwrap();
         }

@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
     rc::Rc,
     sync::Arc,
@@ -42,6 +42,7 @@ const CANCELLED_SECRET_UPLOAD_TTL_MS: u64 = 30_000;
 // active challenge per exact session generation; its separate 17-entry
 // generation history is not retained by this browser active-state map.
 const MAX_ACTIVE_CHALLENGES: usize = 8;
+const MAX_KEYBOARD_INTERACTIVE_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 const PENDING_TERMINAL_OWNER_BYTES: usize = std::mem::size_of::<PendingTerminalSurface>();
 pub(crate) const PRESENTED_TERMINAL_OWNER_BYTES: usize =
     std::mem::size_of::<PresentedTerminalSurface>();
@@ -380,6 +381,8 @@ struct PendingRequest {
     session_id: Option<CanonicalUuid>,
     session_generation: Option<u64>,
     challenge_id: Option<CanonicalUuid>,
+    keyboard_interactive_answer: bool,
+    challenge_retired: bool,
     lease_generation: u64,
 }
 
@@ -735,6 +738,37 @@ struct PendingSecretUpload {
     kind: TransferKindDto,
 }
 
+#[derive(Clone)]
+struct ChallengeBinding {
+    local_id: ChallengeId,
+    session_id: CanonicalUuid,
+    generation: u64,
+    keyboard_prompt_count: Option<usize>,
+    expires_ms: u64,
+}
+
+struct PendingKeyboardInteractiveUpload {
+    challenge_id: CanonicalUuid,
+    local_challenge_id: ChallengeId,
+    session_id: CanonicalUuid,
+    local_session_id: SessionId,
+    session_generation: u64,
+    socket: TransferSocketId,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    created_ms: u64,
+    expires_ms: u64,
+    transfer_ids: VecDeque<CanonicalUuid>,
+    answers: VecDeque<cm_core::Secret>,
+}
+
+struct KeyboardInteractiveSubmission {
+    session_id: SessionId,
+    session_generation: u64,
+    challenge_id: ChallengeId,
+    answers: Vec<cm_core::Secret>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretUploadPurpose {
     CredentialMutation,
@@ -773,7 +807,8 @@ struct Shared {
     surface_ready_sessions: HashSet<CanonicalUuid>,
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
-    challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
+    challenge_ids: HashMap<CanonicalUuid, ChallengeBinding>,
+    keyboard_interactive_uploads: HashMap<CanonicalUuid, PendingKeyboardInteractiveUpload>,
     terminal_surfaces: HashMap<CanonicalUuid, PendingTerminalSurface>,
     presented_terminal_surfaces: HashMap<CanonicalUuid, PresentedTerminalSurface>,
     last_surface_sequence: HashMap<CanonicalUuid, (u64, u64)>,
@@ -918,6 +953,7 @@ impl BrowserApplication {
                 close_only_session_ids,
                 rdp_session_ids,
                 challenge_ids: HashMap::new(),
+                keyboard_interactive_uploads: HashMap::new(),
                 terminal_surfaces: HashMap::new(),
                 presented_terminal_surfaces: HashMap::new(),
                 last_surface_sequence: HashMap::new(),
@@ -1024,13 +1060,23 @@ impl BrowserApplication {
     }
 
     pub(crate) fn suspend_for_reconnect(&self) {
-        let pending = {
+        let (pending, retired_challenges) = {
             let mut shared = self.shared.borrow_mut();
             shared.closed = true;
             shared.control = ApplicationControl::ReadOnlyOtherApplication;
-            shared
+            let retired_challenges = shared
+                .by_wire_id
+                .iter()
+                .filter(|(wire_id, request)| {
+                    request.challenge_retired
+                        || shared.keyboard_interactive_uploads.contains_key(*wire_id)
+                })
+                .map(|(_, request)| request.local_id)
+                .collect::<HashSet<_>>();
+            let pending = shared
                 .by_wire_id
                 .values()
+                .filter(|request| !retired_challenges.contains(&request.local_id))
                 .map(|request| request.local_id)
                 .chain(
                     shared
@@ -1038,8 +1084,12 @@ impl BrowserApplication {
                         .values()
                         .map(|request| request.local_id),
                 )
-                .collect::<HashSet<_>>()
+                .collect::<HashSet<_>>();
+            (pending, retired_challenges)
         };
+        for request_id in retired_challenges {
+            self.finish_request(request_id, Ok(AppResult::ChallengeResponded));
+        }
         for request_id in pending {
             self.finish_request(request_id, Err(AppError::TransportUncertain { request_id }));
         }
@@ -1053,15 +1103,12 @@ impl BrowserApplication {
         shared.clipboard_offer_transfers.clear();
         shared.clipboard_writes.clear();
         shared.challenge_ids.clear();
+        shared.keyboard_interactive_uploads.clear();
         shared.import_export.prepare_for_reconnect();
     }
 
     pub(crate) fn current_session_ids(&self) -> HashMap<CanonicalUuid, (SessionId, u64)> {
         self.shared.borrow().session_ids.clone()
-    }
-
-    pub(crate) fn workspace_revision(&self) -> WorkspaceRevision {
-        self.shared.borrow().workspace_revision
     }
 
     pub(crate) fn surfaces_presented(&self) -> bool {
@@ -3249,6 +3296,11 @@ impl BrowserApplication {
         }
         .ok_or(WireAdapterError::UnknownRequest)?;
 
+        if pending.challenge_retired {
+            self.finish_request(pending.local_id, Ok(AppResult::ChallengeResponded));
+            return Ok(());
+        }
+
         let current_generation = self.shared.borrow().lease_generation;
         let generation_matches = match pending.kind {
             PendingKind::RequestControl => reply.lease_generation.0 >= pending.lease_generation,
@@ -3403,11 +3455,9 @@ impl BrowserApplication {
                 let session = application_mapping::session_dto(&value, local_id)
                     .map_err(|_| WireAdapterError::InvalidControlMessage)?;
                 if previous_generation != value.generation.0 {
-                    shared
-                        .challenge_ids
-                        .retain(|_, (_, wire_session, generation)| {
-                            wire_session != &value.id || *generation == value.generation.0
-                        });
+                    shared.challenge_ids.retain(|_, binding| {
+                        binding.session_id != value.id || binding.generation == value.generation.0
+                    });
                     retire_terminal_surfaces(&mut shared, &value.id);
                     self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
                     retain_rdp_baseline_for_retirement(&mut shared, &value.id);
@@ -3476,11 +3526,9 @@ impl BrowserApplication {
                         shared.rdp_session_ids.remove(&wire_id);
                         retain_rdp_baseline_for_retirement(&mut shared, &wire_id);
                         shared.rdp_dimensions.remove(&wire_id);
-                        shared
-                            .challenge_ids
-                            .retain(|_, (_, session, active_generation)| {
-                                session != &wire_id || *active_generation != generation
-                            });
+                        shared.challenge_ids.retain(|_, binding| {
+                            binding.session_id != wire_id || binding.generation != generation
+                        });
                         retire_terminal_surfaces(&mut shared, &wire_id);
                         self.retire_rdp_surfaces_for_session(&mut shared, &wire_id);
                     }
@@ -3672,11 +3720,28 @@ impl BrowserApplication {
                     .challenge_id
                     .ok_or(WireAdapterError::InvalidControlMessage)?;
                 let mut shared = self.shared.borrow_mut();
-                let Some((_, session_id, generation)) = shared.challenge_ids.get(&wire_id) else {
+                let Some(binding) = shared.challenge_ids.get(&wire_id).cloned() else {
                     return Err(WireAdapterError::StaleConnection);
                 };
-                if pending.session_id.as_ref() != Some(session_id)
-                    || pending.session_generation != Some(*generation)
+                if pending.session_id.as_ref() != Some(&binding.session_id)
+                    || pending.session_generation != Some(binding.generation)
+                {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                let upload = shared.keyboard_interactive_uploads.remove(&_wire_id);
+                if pending.keyboard_interactive_answer != upload.is_some() {
+                    return Err(WireAdapterError::StaleConnection);
+                }
+                if let Some(upload) = upload
+                    && (upload.challenge_id != wire_id
+                        || upload.local_challenge_id != binding.local_id
+                        || upload.session_id != binding.session_id
+                        || upload.session_generation != binding.generation
+                        || upload.socket != self.socket.get()
+                        || upload.gateway_epoch != shared.gateway_epoch
+                        || upload.lease_generation != shared.lease_generation
+                        || !upload.answers.is_empty()
+                        || !upload.transfer_ids.is_empty())
                 {
                     return Err(WireAdapterError::StaleConnection);
                 }
@@ -3698,6 +3763,23 @@ impl BrowserApplication {
             kind,
         } = &envelope.notification
         {
+            let keyboard_interactive_ready = {
+                let shared = self.shared.borrow();
+                shared.keyboard_interactive_uploads.contains_key(request_id)
+                    || shared
+                        .keyboard_interactive_uploads
+                        .values()
+                        .any(|upload| upload.transfer_ids.contains(transfer_id))
+            };
+            if keyboard_interactive_ready {
+                return self.send_keyboard_interactive_answer(
+                    request_id.clone(),
+                    transfer_id.clone(),
+                    *kind,
+                    envelope.gateway_epoch.clone(),
+                    envelope.lease_generation.0,
+                );
+            }
             let candidate = {
                 let mut shared = self.shared.borrow_mut();
                 prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
@@ -3919,7 +4001,7 @@ impl BrowserApplication {
                     shared.rdp_dimensions.remove(&session_id);
                     shared
                         .challenge_ids
-                        .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+                        .retain(|_, binding| binding.session_id != session_id);
                     retire_terminal_surfaces(&mut shared, &session_id);
                     self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
                 }
@@ -3953,7 +4035,7 @@ impl BrowserApplication {
                 shared.rdp_dimensions.remove(&session_id);
                 shared
                     .challenge_ids
-                    .retain(|_, (_, wire_session, _)| wire_session != &session_id);
+                    .retain(|_, binding| binding.session_id != session_id);
                 retire_terminal_surfaces(&mut shared, &session_id);
                 self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
             }
@@ -4081,14 +4163,10 @@ impl BrowserApplication {
                 if generation != challenge.session_generation.0 {
                     return Err(WireAdapterError::StaleConnection);
                 }
-                let generation_already_active =
-                    shared
-                        .challenge_ids
-                        .values()
-                        .any(|(_, session, active_generation)| {
-                            session == &challenge.session_id
-                                && *active_generation == challenge.session_generation.0
-                        });
+                let generation_already_active = shared.challenge_ids.values().any(|binding| {
+                    binding.session_id == challenge.session_id
+                        && binding.generation == challenge.session_generation.0
+                });
                 if shared.challenge_ids.contains_key(&challenge.challenge_id)
                     || shared.challenge_ids.len() >= MAX_ACTIVE_CHALLENGES
                     || generation_already_active
@@ -4096,13 +4174,29 @@ impl BrowserApplication {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 let challenge_id = ChallengeId(shared.next_challenge_id);
+                let keyboard_prompt_count = match &challenge.kind {
+                    cm_web_protocol::ChallengeKindDto::KeyboardInteractive { prompts } => {
+                        Some(prompts.len())
+                    }
+                    _ => None,
+                };
+                let expires_ms = self
+                    .transport
+                    .now_ms()
+                    .saturating_add(u64::from(challenge.remaining_ms));
                 shared.next_challenge_id = shared
                     .next_challenge_id
                     .checked_add(1)
                     .ok_or(WireAdapterError::MailboxFailure)?;
                 shared.challenge_ids.insert(
                     challenge.challenge_id,
-                    (challenge_id, challenge.session_id, generation),
+                    ChallengeBinding {
+                        local_id: challenge_id,
+                        session_id: challenge.session_id,
+                        generation,
+                        keyboard_prompt_count,
+                        expires_ms,
+                    },
                 );
                 let _ = shared
                     .mailbox
@@ -4123,24 +4217,36 @@ impl BrowserApplication {
             } => {
                 let (local_session, generation) = session_binding(&shared.session_ids, &session_id)
                     .ok_or(WireAdapterError::StaleConnection)?;
-                let Some((local_challenge, bound_session, bound_generation)) =
-                    shared.challenge_ids.get(&challenge_id).cloned()
-                else {
+                let Some(binding) = shared.challenge_ids.get(&challenge_id).cloned() else {
                     return Err(WireAdapterError::StaleConnection);
                 };
                 if generation != session_generation.0
-                    || bound_session != session_id
-                    || bound_generation != generation
+                    || binding.session_id != session_id
+                    || binding.generation != generation
                 {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 shared.challenge_ids.remove(&challenge_id);
+                let retired_requests = shared
+                    .keyboard_interactive_uploads
+                    .iter()
+                    .filter(|(_, upload)| upload.challenge_id == challenge_id)
+                    .map(|(request_id, _)| request_id.clone())
+                    .collect::<Vec<_>>();
+                for request_id in retired_requests {
+                    if let Some(request) = shared.by_wire_id.get_mut(&request_id) {
+                        request.challenge_retired = true;
+                    }
+                }
+                shared
+                    .keyboard_interactive_uploads
+                    .retain(|_, upload| upload.challenge_id != challenge_id);
                 let _ = shared
                     .mailbox
                     .enqueue_notification(AppNotification::ChallengeCancelled {
                         session_id: local_session,
                         session_generation: generation,
-                        challenge_id: local_challenge,
+                        challenge_id: binding.local_id,
                     });
             }
             NotificationDto::ControlChanged { control } => {
@@ -4151,6 +4257,17 @@ impl BrowserApplication {
                     for state in shared.rdp_resize_states.values_mut() {
                         state.clear_authority();
                     }
+                    let retired_requests = shared
+                        .keyboard_interactive_uploads
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for request_id in retired_requests {
+                        if let Some(request) = shared.by_wire_id.get_mut(&request_id) {
+                            request.challenge_retired = true;
+                        }
+                    }
+                    shared.keyboard_interactive_uploads.clear();
                 }
                 if envelope.lease_generation.0 > shared.lease_generation {
                     shared.lease_generation = envelope.lease_generation.0;
@@ -4521,6 +4638,164 @@ impl BrowserApplication {
         Ok(())
     }
 
+    fn send_keyboard_interactive_answer(
+        &self,
+        request_id: CanonicalUuid,
+        transfer_id: CanonicalUuid,
+        kind: TransferKindDto,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+    ) -> Result<(), WireAdapterError> {
+        let now_ms = self.transport.now_ms();
+        let (answer, captured) = {
+            let mut shared = self.shared.borrow_mut();
+            let valid = shared
+                .keyboard_interactive_uploads
+                .get(&request_id)
+                .is_some_and(|upload| {
+                    let request_valid = shared.by_wire_id.get(&request_id).is_some_and(|request| {
+                        request.challenge_id.as_ref() == Some(&upload.challenge_id)
+                            && request.session_id.as_ref() == Some(&upload.session_id)
+                            && request.session_generation == Some(upload.session_generation)
+                            && request.lease_generation == upload.lease_generation
+                    });
+                    let challenge_valid = shared
+                        .challenge_ids
+                        .get(&upload.challenge_id)
+                        .is_some_and(|binding| {
+                            binding.local_id == upload.local_challenge_id
+                                && binding.session_id == upload.session_id
+                                && binding.generation == upload.session_generation
+                                && binding.expires_ms > now_ms
+                        });
+                    let session_valid = shared.session_ids.get(&upload.session_id).is_some_and(
+                        |(local, generation)| {
+                            *local == upload.local_session_id
+                                && *generation == upload.session_generation
+                        },
+                    );
+                    self.transport.ready()
+                        && self.socket.get() == upload.socket
+                        && shared.gateway_epoch == upload.gateway_epoch
+                        && shared.gateway_epoch == gateway_epoch
+                        && shared.lease_generation == upload.lease_generation
+                        && shared.lease_generation == lease_generation
+                        && shared.control == ApplicationControl::ControlledByThisApplication
+                        && upload.expires_ms > now_ms
+                        && upload.created_ms <= now_ms
+                        && upload.transfer_ids.front() == Some(&transfer_id)
+                        && kind == TransferKindDto::SecretPassword
+                        && request_valid
+                        && challenge_valid
+                        && session_valid
+                        && !upload.answers.is_empty()
+                });
+            if !valid {
+                shared.keyboard_interactive_uploads.remove(&request_id);
+                drop(shared);
+                let _ = self
+                    .transfers
+                    .borrow_mut()
+                    .close_connection(self.socket.get(), now_ms);
+                self.transport.close();
+                return Err(WireAdapterError::StaleConnection);
+            }
+            let upload = shared
+                .keyboard_interactive_uploads
+                .get_mut(&request_id)
+                .ok_or(WireAdapterError::UnknownRequest)?;
+            let _next_transfer = upload
+                .transfer_ids
+                .pop_front()
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            let answer = upload
+                .answers
+                .pop_front()
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            (
+                answer,
+                TransferSessionBinding {
+                    session_id: upload.session_id.clone(),
+                    generation: upload.session_generation,
+                },
+            )
+        };
+
+        let (bytes, retention) = answer.into_transfer_parts();
+        let payload = cm_web_protocol::TransferPayload::from_secret_parts(bytes, retention);
+        let permit = TransferPermit {
+            transfer_id: transfer_id.clone(),
+            kind,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::KeyboardInteractiveAnswer,
+            request_id: Some(request_id.clone()),
+            lease_generation,
+            session: Some(captured),
+        };
+        let mut transfers = self.transfers.borrow_mut();
+        if transfers
+            .queue_secret_outbound(self.socket.get(), permit, payload, now_ms)
+            .is_err()
+        {
+            let _ = transfers.close_connection(self.socket.get(), now_ms);
+            drop(transfers);
+            self.shared
+                .borrow_mut()
+                .keyboard_interactive_uploads
+                .remove(&request_id);
+            self.transport.close();
+            return Err(WireAdapterError::InvalidTransfer);
+        }
+        loop {
+            let record = match transfers.prepare_outbound_record(
+                self.socket.get(),
+                transfer_id.clone(),
+                self.transport.now_ms(),
+            ) {
+                Ok(record) => record,
+                Err(cm_web_protocol::TransferError::NotReady) => break,
+                Err(_) => {
+                    let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
+                    drop(transfers);
+                    self.shared
+                        .borrow_mut()
+                        .keyboard_interactive_uploads
+                        .remove(&request_id);
+                    self.transport.close();
+                    return Err(WireAdapterError::InvalidTransfer);
+                }
+            };
+            if !self
+                .transport
+                .send_binary(transfers.outbound_record_bytes(&record))
+            {
+                let _ = transfers.outbound_record_failed(record, self.transport.now_ms());
+                let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
+                drop(transfers);
+                self.shared
+                    .borrow_mut()
+                    .keyboard_interactive_uploads
+                    .remove(&request_id);
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+            if transfers
+                .outbound_record_sent(record, self.transport.now_ms())
+                .is_err()
+            {
+                let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
+                drop(transfers);
+                self.shared
+                    .borrow_mut()
+                    .keyboard_interactive_uploads
+                    .remove(&request_id);
+                self.transport.close();
+                return Err(WireAdapterError::InvalidTransfer);
+            }
+        }
+        Ok(())
+    }
+
     fn send_cancelled_secret_upload(
         &self,
         cancelled: CancelledSecretUpload,
@@ -4727,6 +5002,7 @@ impl BrowserApplication {
                         tombstone_overflow = true;
                     }
                 }
+                shared.keyboard_interactive_uploads.remove(&wire_id);
                 shared.clipboard_uploads.remove(&wire_id);
                 shared
                     .workspace_transfers
@@ -4814,6 +5090,8 @@ impl BrowserApplication {
     }
 
     fn submit_network(&self, id: RequestId, command: AppCommand) {
+        let (command, keyboard_interactive) = take_keyboard_interactive_answers(command);
+        let keyboard_interactive_answer = keyboard_interactive.is_some();
         {
             let mut shared = self.shared.borrow_mut();
             prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
@@ -4868,6 +5146,7 @@ impl BrowserApplication {
             secret_store_available,
             quick_connect_uploads_blocked,
             search_available,
+            has_keyboard_interactive_upload,
         ) = {
             let shared = self.shared.borrow();
             (
@@ -4883,6 +5162,7 @@ impl BrowserApplication {
                 shared.secret_store_available,
                 shared.quick_connect_uploads_blocked,
                 shared.search_available,
+                !shared.keyboard_interactive_uploads.is_empty(),
             )
         };
         if matches!(
@@ -4943,6 +5223,64 @@ impl BrowserApplication {
         if is_quick_connect && control != ApplicationControl::ControlledByThisApplication {
             self.finish_request(id, Err(AppError::NotController));
             return;
+        }
+        let mut challenge_transfer_ids = Vec::new();
+        if let Some(submission) = &keyboard_interactive {
+            if control != ApplicationControl::ControlledByThisApplication {
+                self.finish_request(id, Err(AppError::NotController));
+                return;
+            }
+            if has_keyboard_interactive_upload {
+                self.finish_request(id, Err(AppError::ResourceLimit));
+                return;
+            }
+            let challenge = challenge_ids.iter().find_map(|(wire, binding)| {
+                (binding.local_id == submission.challenge_id).then_some((wire.clone(), binding))
+            });
+            let Some((wire_challenge, binding)) = challenge else {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            };
+            let current_session = session_ids.get(&binding.session_id);
+            if binding.keyboard_prompt_count != Some(submission.answers.len())
+                || binding.expires_ms <= self.transport.now_ms()
+                || current_session != Some(&(submission.session_id, submission.session_generation))
+                || binding.generation != submission.session_generation
+            {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            }
+            let mut raw_bytes = 0usize;
+            for answer in &submission.answers {
+                let answer_len = answer.expose().len();
+                raw_bytes = match raw_bytes.checked_add(answer_len) {
+                    Some(total)
+                        if answer_len <= cm_web_protocol::MAX_SECRET_BYTES
+                            && total <= MAX_KEYBOARD_INTERACTIVE_ANSWER_BYTES =>
+                    {
+                        total
+                    }
+                    _ => {
+                        self.finish_request(id, Err(AppError::ResourceLimit));
+                        return;
+                    }
+                };
+            }
+            let mut unique_ids = HashSet::with_capacity(submission.answers.len());
+            for _ in 0..submission.answers.len() {
+                let Some(transfer_id) = self.transport.random_uuid() else {
+                    self.finish_request(id, Err(AppError::ResourceLimit));
+                    return;
+                };
+                if !unique_ids.insert(transfer_id.clone()) {
+                    self.finish_request(id, Err(AppError::ResourceLimit));
+                    return;
+                }
+                challenge_transfer_ids.push(transfer_id);
+            }
+            // Keep the binding alive through mapping; it is revalidated before
+            // every individual answer is handed to the transfer registry.
+            let _ = wire_challenge;
         }
         let wire_id = match self.transport.random_uuid() {
             Some(value) => value,
@@ -5011,6 +5349,7 @@ impl BrowserApplication {
             &session_ids,
             &challenge_ids,
             upload_transfer_id.clone(),
+            &challenge_transfer_ids,
         ) {
             Ok(mapped) => mapped,
             Err(error) => {
@@ -5100,7 +5439,9 @@ impl BrowserApplication {
                 outcome_for,
                 session_id: envelope.session_id.0.clone(),
                 session_generation: envelope.session_generation.0.map(|generation| generation.0),
-                challenge_id: mapped_challenge_id,
+                challenge_id: mapped_challenge_id.clone(),
+                keyboard_interactive_answer,
+                challenge_retired: false,
                 lease_generation: lease,
             },
         );
@@ -5126,6 +5467,50 @@ impl BrowserApplication {
                         .unwrap_or(TransferKindDto::SecretPassword),
                 },
             );
+        }
+        if let Some(submission) = keyboard_interactive {
+            let Some(challenge_id) = mapped_challenge_id.clone() else {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            };
+            let Some(binding) = challenge_ids.get(&challenge_id) else {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            };
+            let Some((local_session_id, generation)) =
+                session_ids.get(&binding.session_id).copied()
+            else {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            };
+            if local_session_id != submission.session_id
+                || generation != submission.session_generation
+                || binding.generation != generation
+                || binding.keyboard_prompt_count != Some(submission.answers.len())
+            {
+                self.finish_request(id, Err(AppError::StaleSession));
+                return;
+            }
+            self.shared
+                .borrow_mut()
+                .keyboard_interactive_uploads
+                .insert(
+                    wire_id.clone(),
+                    PendingKeyboardInteractiveUpload {
+                        challenge_id,
+                        local_challenge_id: binding.local_id,
+                        session_id: binding.session_id.clone(),
+                        local_session_id,
+                        session_generation: generation,
+                        socket: self.socket.get(),
+                        gateway_epoch: envelope.gateway_epoch.clone(),
+                        lease_generation: lease,
+                        created_ms: self.transport.now_ms(),
+                        expires_ms: binding.expires_ms,
+                        transfer_ids: challenge_transfer_ids.into(),
+                        answers: submission.answers.into(),
+                    },
+                );
         }
         if let Some(text) = clipboard_upload {
             let (local_session_id, generation, target) =
@@ -5427,12 +5812,42 @@ extern "C" {
     fn browser_console_error(message: &str);
 }
 
+fn take_keyboard_interactive_answers(
+    command: AppCommand,
+) -> (AppCommand, Option<KeyboardInteractiveSubmission>) {
+    match command {
+        AppCommand::RespondChallenge {
+            session_id,
+            session_generation,
+            challenge_id,
+            response: cm_core::ChallengeResponse::KeyboardInteractive(answers),
+        } => (
+            AppCommand::RespondChallenge {
+                session_id,
+                session_generation,
+                challenge_id,
+                // The answer bytes remain owned by the pending transfer state;
+                // the ordinary control command carries only transfer IDs.
+                response: cm_core::ChallengeResponse::KeyboardInteractive(Vec::new()),
+            },
+            Some(KeyboardInteractiveSubmission {
+                session_id,
+                session_generation,
+                challenge_id,
+                answers,
+            }),
+        ),
+        command => (command, None),
+    }
+}
+
 fn wire_command(
     command: AppCommand,
     outcomes: &HashMap<RequestId, CanonicalUuid>,
     session_ids: &HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
-    challenge_ids: &HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
+    challenge_ids: &HashMap<CanonicalUuid, ChallengeBinding>,
     secret_transfer_id: Option<CanonicalUuid>,
+    challenge_transfer_ids: &[CanonicalUuid],
 ) -> Result<MappedCommand, AppError> {
     let mut session_id = None;
     let mut session_generation = None;
@@ -5788,13 +6203,14 @@ fn wire_command(
             response,
         } => {
             map_session(local, generation)?;
-            let (wire_challenge, bound_session, bound_generation) = challenge_ids
+            let (wire_challenge, binding) = challenge_ids
                 .iter()
-                .find_map(|(wire, (id, session, generation))| {
-                    (*id == local_challenge).then_some((wire.clone(), session.clone(), *generation))
+                .find_map(|(wire, binding)| {
+                    (binding.local_id == local_challenge).then_some((wire.clone(), binding))
                 })
                 .ok_or(AppError::StaleSession)?;
-            if Some(&bound_session) != session_id.as_ref() || bound_generation != generation {
+            if Some(&binding.session_id) != session_id.as_ref() || binding.generation != generation
+            {
                 return Err(AppError::StaleSession);
             }
             use cm_core::ChallengeResponse as R;
@@ -5808,7 +6224,20 @@ fn wire_command(
                     cm_web_protocol::ChallengeResponseDto::RejectRdpCertificate {}
                 }
                 R::Cancel => cm_web_protocol::ChallengeResponseDto::Cancel {},
-                R::Password(_) | R::PrivateKey { .. } | R::KeyboardInteractive(_) => {
+                R::KeyboardInteractive(_) => {
+                    if binding.keyboard_prompt_count != Some(challenge_transfer_ids.len())
+                        || challenge_transfer_ids.iter().collect::<HashSet<_>>().len()
+                            != challenge_transfer_ids.len()
+                    {
+                        return Err(AppError::Validation {
+                            field: AppField::Credential,
+                        });
+                    }
+                    cm_web_protocol::ChallengeResponseDto::KeyboardInteractive {
+                        transfer_ids: challenge_transfer_ids.to_vec(),
+                    }
+                }
+                R::Password(_) | R::PrivateKey { .. } => {
                     return Err(AppError::CapabilityUnavailable {
                         capability: Capability::SecretStore,
                     });
@@ -6826,6 +7255,8 @@ mod tests {
             session_id: Some(session_wire),
             session_generation: Some(4),
             challenge_id: None,
+            keyboard_interactive_answer: false,
+            challenge_retired: false,
             lease_generation: 3,
         };
         let page = || ResultDto::TerminalSearch {
@@ -7058,6 +7489,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -7194,6 +7626,7 @@ mod tests {
             &sessions,
             &HashMap::new(),
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -7214,7 +7647,8 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
-                None
+                None,
+                &[],
             ),
             Err(AppError::StaleSession)
         ));
@@ -7227,7 +7661,8 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &HashMap::new(),
-                None
+                None,
+                &[],
             ),
             Err(AppError::StaleSession)
         ));
@@ -7361,6 +7796,7 @@ mod tests {
                 &sessions,
                 &HashMap::new(),
                 None,
+                &[],
             )
             .unwrap()
         };
@@ -7496,6 +7932,7 @@ mod tests {
                 &sessions,
                 &HashMap::new(),
                 None,
+                &[],
             )
         };
         assert!(matches!(
@@ -7595,7 +8032,13 @@ mod tests {
         let sessions = HashMap::from([(wire_session.clone(), (local_session, 4))]);
         let challenges = HashMap::from([(
             wire_challenge.clone(),
-            (local_challenge, wire_session.clone(), 4),
+            ChallengeBinding {
+                local_id: local_challenge,
+                session_id: wire_session.clone(),
+                generation: 4,
+                keyboard_prompt_count: None,
+                expires_ms: u64::MAX,
+            },
         )]);
         let mapped = wire_command(
             AppCommand::RespondChallenge {
@@ -7608,6 +8051,7 @@ mod tests {
             &sessions,
             &challenges,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(mapped.session_id, Some(wire_session));
@@ -7626,7 +8070,8 @@ mod tests {
                 &HashMap::new(),
                 &sessions,
                 &challenges,
-                None
+                None,
+                &[],
             ),
             Err(AppError::StaleSession)
         ));
@@ -8822,6 +9267,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             Some(transfer_id.clone()),
+            &[],
         )
         .unwrap();
         let json = serde_json::to_vec(&mapped.command).unwrap();
@@ -10004,6 +10450,8 @@ mod tests {
             session_id: Some(wire_session),
             session_generation: Some(4),
             challenge_id: None,
+            keyboard_interactive_answer: false,
+            challenge_retired: false,
             lease_generation: 3,
         };
         assert_eq!(

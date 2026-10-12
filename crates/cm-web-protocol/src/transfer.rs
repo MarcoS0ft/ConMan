@@ -443,6 +443,7 @@ pub enum TransferConsumer {
     ClipboardPaste,
     RdpClipboardPublish,
     RemoteClipboardOffer,
+    KeyboardInteractiveAnswer,
     SecretPassword,
     QuickConnectSshPassword,
     QuickConnectRdpPassword,
@@ -467,6 +468,10 @@ impl TransferConsumer {
                     TransferKindDto::ClipboardText
                 )
                 | (Self::SecretPassword, TransferKindDto::SecretPassword)
+                | (
+                    Self::KeyboardInteractiveAnswer,
+                    TransferKindDto::SecretPassword
+                )
                 | (
                     Self::QuickConnectSshPassword,
                     TransferKindDto::SecretPassword
@@ -493,6 +498,7 @@ impl TransferConsumer {
                 | Self::ClipboardPaste
                 | Self::RdpClipboardPublish
                 | Self::RemoteClipboardOffer
+                | Self::KeyboardInteractiveAnswer
                 | Self::TerminalSurface
                 | Self::RdpSurface
         )
@@ -900,6 +906,7 @@ impl ValidatedCompletedTransfer {
                     TransferConsumer::SecretPassword
                         | TransferConsumer::QuickConnectSshPassword
                         | TransferConsumer::QuickConnectRdpPassword
+                        | TransferConsumer::KeyboardInteractiveAnswer
                 ) | (
                     TransferKindDto::SecretSshKey,
                     TransferConsumer::SecretSshKey
@@ -1622,6 +1629,31 @@ impl TransferRegistry {
             .ok_or(TransferError::PermitLimit)?;
         self.permits[slot] = Some(PermitEntry::new(socket, permit, now_ms));
         Ok(())
+    }
+
+    /// Revoke the one active browser answer permit when its challenge is
+    /// cancelled or its socket-local answer sequence expires. This is limited
+    /// to the dedicated session-bound keyboard-interactive lane.
+    pub fn cancel_keyboard_interactive_permit(
+        &mut self,
+        socket: TransferSocketId,
+        transfer_id: &CanonicalUuid,
+        now_ms: u64,
+    ) -> Result<(), TransferError> {
+        let index = self
+            .find_permit(socket, transfer_id)
+            .ok_or(TransferError::ProtocolViolation)?;
+        let entry = self.permits[index]
+            .as_ref()
+            .ok_or(TransferError::ProtocolViolation)?;
+        if entry.permit.consumer != TransferConsumer::KeyboardInteractiveAnswer
+            || entry.permit.direction != TransferDirection::BrowserToGateway
+            || entry.permit.session.is_none()
+            || entry.state == PermitState::CompleteAwaitingAck
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        self.release_permit(index, now_ms)
     }
 
     /// Validate and accept one complete WebSocket binary message. The completed
@@ -2921,6 +2953,43 @@ mod tests {
             assert!(!consumer.accepts(TransferKindDto::SecretSshKey));
             assert!(!consumer.requires_session());
         }
+    }
+
+    #[test]
+    fn keyboard_interactive_answers_are_session_bound_secret_passwords() {
+        assert!(
+            TransferConsumer::KeyboardInteractiveAnswer.accepts(TransferKindDto::SecretPassword)
+        );
+        assert!(
+            !TransferConsumer::KeyboardInteractiveAnswer.accepts(TransferKindDto::SecretSshKey)
+        );
+        assert!(TransferConsumer::KeyboardInteractiveAnswer.requires_session());
+    }
+
+    #[test]
+    fn keyboard_interactive_permit_can_be_revoked_without_affecting_other_lanes() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Browser);
+        let permit = TransferPermit {
+            transfer_id: test_id(701),
+            kind: TransferKindDto::SecretPassword,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::KeyboardInteractiveAnswer,
+            request_id: Some(test_id(702)),
+            lease_generation: 1,
+            session: Some(TransferSessionBinding {
+                session_id: test_id(703),
+                generation: 4,
+            }),
+        };
+        registry.register_permit(socket, permit, 10).unwrap();
+        registry
+            .cancel_keyboard_interactive_permit(socket, &test_id(701), 11)
+            .unwrap();
+        assert_eq!(
+            registry.cancel_keyboard_interactive_permit(socket, &test_id(701), 12),
+            Err(TransferError::ProtocolViolation)
+        );
     }
 
     #[test]
