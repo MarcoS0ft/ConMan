@@ -78,12 +78,15 @@ Caddy, a minimal site is:
 
 ```caddyfile
 connections.example.com {
+    @browser_assets path / /assets/*
+    encode @browser_assets gzip
     reverse_proxy 127.0.0.1:39080
 }
 ```
 
-Use the same hostname in `external_origin`. Caddy forwards the browser `Host`
-and `Origin` and handles WebSocket upgrades through `reverse_proxy`. Keep the
+Compression reduces the initial browser download; only the static browser routes
+are matched. Use the same hostname in `external_origin`. Caddy forwards the
+browser `Host` and `Origin` and handles WebSocket upgrades through `reverse_proxy`. Keep the
 gateway listener on loopback; do not publish port 39080 directly.
 
 ## Start and stop
