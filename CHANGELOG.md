@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Keep WebSocket upgrade responses compatible with HTTPS reverse proxies while
+  closing ordinary HTTP connections after their response.
+
 - Keep sequential SSH authentication prompts when the next challenge arrives
   before the previous response acknowledgement.
 

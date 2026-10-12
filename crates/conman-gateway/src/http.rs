@@ -798,7 +798,7 @@ pub(crate) async fn serve_listener(
                 tasks.spawn(async move {
                     let io = TokioIo::new(stream);
                     let mut builder = http1::Builder::new();
-                    builder.keep_alive(false).max_headers(MAX_HEADER_COUNT).max_header_size(MAX_HEADER_BUFFER)
+                    builder.keep_alive(true).max_headers(MAX_HEADER_COUNT).max_header_size(MAX_HEADER_BUFFER)
                         .max_buf_size(MAX_HEADER_BUFFER)
                         .header_read_timeout(Duration::from_secs(5))
                         .timer(hyper_util::rt::TokioTimer::new());
@@ -854,10 +854,13 @@ async fn validate_host_origin(
                 == Some(state.external_origin.as_ref())
     };
     if !host_allowed || !origin_allowed {
-        return error_response(StatusCode::FORBIDDEN, "origin_denied");
+        return apply_connection_policy(error_response(StatusCode::FORBIDDEN, "origin_denied"));
     }
     let Ok(_request_permit) = Arc::clone(&state.requests).try_acquire_owned() else {
-        return error_response(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+        return apply_connection_policy(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ));
     };
     let path = request.uri().path().to_owned();
     let is_index = path == "/";
@@ -871,6 +874,7 @@ async fn validate_host_origin(
         Ok(response) => response,
         Err(_) => error_response(StatusCode::GATEWAY_TIMEOUT, "rate_limited"),
     };
+    apply_connection_policy_in_place(&mut response);
     response.headers_mut().insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -912,6 +916,19 @@ async fn validate_host_origin(
         frame
     });
     Response::from_parts(parts, Body::new(body))
+}
+
+fn apply_connection_policy(mut response: Response) -> Response {
+    apply_connection_policy_in_place(&mut response);
+    response
+}
+
+fn apply_connection_policy_in_place(response: &mut Response) {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
 }
 
 #[derive(Serialize)]
@@ -11022,8 +11039,13 @@ mod authority_tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let app = TestApplication(Rc::new(RefCell::new(ApplicationMailbox::default())));
         let (bridge, _owner) = crate::application_bridge::bridge_channel(11, app).unwrap();
+        let auth = test_auth();
+        let login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
         let state = HttpState {
-            auth: test_auth(),
+            auth,
             package: Arc::new(VerifiedPackage::test_package()),
             external_origin: Arc::from("https://localhost:19443"),
             external_authority: Arc::from("localhost:19443"),
@@ -11046,16 +11068,80 @@ mod authority_tests {
         };
         let connections = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
         let server = tokio::spawn(serve_listener(listener, state, shutdown_rx, connections));
+
+        let address_copy = address;
+        let cookie = login.cookie.clone();
+        let handshake = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address_copy).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "GET /api/v1/ws HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {SESSION_COOKIE_NAME}={cookie}\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            let mut byte = [0u8; 1];
+            while !response.ends_with(b"\r\n\r\n") {
+                assert!(response.len() < 16 * 1024);
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+                response.push(byte[0]);
+            }
+            String::from_utf8(response).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(handshake.starts_with("HTTP/1.1 101"), "{handshake}");
+        let connection = handshake
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("connection: ")
+                    .or_else(|| line.strip_prefix("Connection: "))
+            })
+            .expect("101 Connection header");
+        assert!(
+            connection
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        );
+        assert!(
+            !connection
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        );
+
+        let address_copy = address;
+        let denied = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(address_copy).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "GET /api/v1/manifest HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://attacker.example\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            String::from_utf8(response).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        assert!(
+            denied
+                .to_ascii_lowercase()
+                .contains("connection: close\r\n"),
+            "{denied}"
+        );
+
         let address_copy = address;
         let first = tokio::task::spawn_blocking(move || {
             let mut stream = TcpStream::connect(address_copy).unwrap();
-            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nConnection: close\r\n\r\n").unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\n\r\n").unwrap();
             let mut response = Vec::new();
             stream.read_to_end(&mut response).unwrap();
             response
         }).await.unwrap();
         let first = String::from_utf8(first).unwrap();
         assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(
+            first.to_ascii_lowercase().contains("connection: close\r\n"),
+            "{first}"
+        );
         assert!(
             first
                 .to_ascii_lowercase()
@@ -11074,13 +11160,21 @@ mod authority_tests {
         let address_copy = address;
         let second = tokio::task::spawn_blocking(move || {
             let mut stream = TcpStream::connect(address_copy).unwrap();
-            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n").unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "GET /assets/bootstrap.js HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nIf-None-Match: {etag}\r\n\r\n").unwrap();
             let mut response = Vec::new();
             stream.read_to_end(&mut response).unwrap();
             response
         }).await.unwrap();
         let second = String::from_utf8(second).unwrap();
         assert!(second.starts_with("HTTP/1.1 304"), "{second}");
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("connection: close\r\n"),
+            "{second}"
+        );
         assert!(
             second
                 .to_ascii_lowercase()
@@ -11091,15 +11185,18 @@ mod authority_tests {
         let address_copy = address;
         let query = tokio::task::spawn_blocking(move || {
             let mut stream = TcpStream::connect(address_copy).unwrap();
-            write!(stream, "GET /assets/bootstrap.js?v=1 HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\nConnection: close\r\n\r\n").unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "GET /assets/bootstrap.js?v=1 HTTP/1.1\r\nHost: localhost:19443\r\nOrigin: https://localhost:19443\r\n\r\n").unwrap();
             let mut response = Vec::new();
             stream.read_to_end(&mut response).unwrap();
             response
         }).await.unwrap();
+        let query = String::from_utf8(query).unwrap();
+        assert!(query.starts_with("HTTP/1.1 404"), "{query}");
         assert!(
-            String::from_utf8(query)
-                .unwrap()
-                .starts_with("HTTP/1.1 404")
+            query.to_ascii_lowercase().contains("connection: close\r\n"),
+            "{query}"
         );
         let _ = shutdown_tx.send(true);
         server.await.unwrap().unwrap();
