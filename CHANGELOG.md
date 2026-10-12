@@ -26,6 +26,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Draggable pane dividers in native and browser split sessions.
+- Saved connection references in session snapshots, restoring profile names in
+  browser tabs after refresh.
+
 - Explicit Keyboard Interactive authentication for saved SSH profiles, using
   the profile username and server prompts without stored credentials.
 - Browser keyboard-interactive SSH challenge responses through bounded,

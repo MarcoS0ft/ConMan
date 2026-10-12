@@ -31,7 +31,9 @@ covers saved SSH connections and up to two RDP sessions using saved
 password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
 qualification remains pending. Sessions have independent tabs, background frame
-updates and authentication prompts; closing one preserves the others.
+updates and authentication prompts; closing one preserves the others. Split
+dividers adjust pane sizes. Restored saved sessions use their connection names
+when those profiles remain in the workspace.
 Browser Quick Connect supports SSH and RDP passwords when the gateway advertises
 the corresponding capabilities. It opens a temporary session without saving a
 connection or writing the password to the operating-system credential store.
@@ -65,7 +67,7 @@ browser profiles. Saved SSH profiles also offer Keyboard Interactive
 authentication: enter the SSH username and answer the server prompts when connecting.
 This mode uses Prompt credentials and does not read a saved password. Chromium
 answered two masked prompts and executed a command in a real Bash terminal.
-First-connection host-key-to-authentication prompt sequencing is being qualified.
+First-connection host-key acceptance followed by the authentication prompts also passed.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI supports bounded saved Password and unencrypted SSH-key
@@ -81,7 +83,9 @@ within 1920 × 1080. Chromium passed
 pane-size and display-scale changes with acknowledged native frames and visible
 input afterward, initial pane sizing, and fresh reopen.
 Browser RDP text clipboard uses explicit Paste text and Copy offered text
-actions with a 1 MiB UTF-8 limit. Chromium passed a bidirectional round trip
+actions with a 1 MiB UTF-8 limit. Choose Paste text to send the browser clipboard,
+then press Ctrl+V in the remote application. To copy back, copy in the remote
+application and choose Copy offered text. Chromium passed a bidirectional round trip
 with visible Windows Notepad delivery and exact browser clipboard readback
 using origin clipboard permissions and paced fixture input. Chromium qualification
 passed the saved password workflow, including an RDP connection using the created credential.
