@@ -64,11 +64,11 @@ by Reference in the connection profile. Inline credentials are unavailable in
 browser profiles.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
-The browser UI also supports bounded saved Password credential creation,
-replacement, clearing, and deletion, plus unencrypted SSH-key creation, replacement
-and clearing. Chromium connected to a real SSH destination with a browser-managed
+The browser UI supports bounded saved Password and unencrypted SSH-key
+credential creation, replacement, clearing, and deletion. Chromium connected to a real SSH destination with a browser-managed
 key, duplicated the saved profile and restored both sessions after page refresh.
-Passphrase-protected key editing remains unavailable. These operations
+SSH-key deletion removed both the workspace credential and its OS-store secret.
+Passphrase-protected key editing and deletion remain unavailable. These operations
 use the headless gateway's operating-system credential store; on Linux, the
 gateway needs durable private state and an available, unlocked Secret Service
 provider. Browser RDP pixel resizing follows the active pane's size and display

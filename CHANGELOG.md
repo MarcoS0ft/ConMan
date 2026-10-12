@@ -19,6 +19,12 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Browser keyboard-interactive SSH challenge responses through bounded,
+  session-bound secret uploads with exact prompt order and challenge authority.
+- Confirmed deletion of populated groups whose connections use saved credentials,
+  inheritance or prompts, without deleting credential objects or OS-store secrets.
+  Connections with inline secrets or pending secret recovery need individual cleanup.
+
 - Browser deletion of unencrypted SSH-key credentials through the existing
   recoverable, exact-purpose secret-store transaction. Encrypted-key editing
   and deletion remain unavailable.
@@ -106,6 +112,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   for one session with origin clipboard permissions and paced fixture input.
 
 ### Fixed
+
+- Restore the selected Dark or Light appearance after browser reload.
+- Let imported Prompt profiles explicitly choose a saved credential in the
+  browser connection editor.
 
 - Saved SSH public-key profiles resolve their selected or inherited key credential
   before persistence, preventing invalid references from blocking workspace loading.
