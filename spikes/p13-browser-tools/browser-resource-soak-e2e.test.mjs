@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { assertNoBrowserDiagnostics, assertSoakHealth, canonicalRdpSessionIdentity, canonicalSshSessionIdentity, commandFor, createLineReader, csrfFromLoginResponse, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
+import { assertNoBrowserDiagnostics, assertSoakHealth, canonicalRdpSessionIdentity, canonicalSshSessionIdentity, commandFor, createLineReader, createTransportDiagnostics, csrfFromLoginResponse, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
 import { asciiKeyboardStroke, dispatchTrustedAscii } from './browser-ssh-e2e.mjs';
 
 function fixture() {
@@ -140,6 +140,115 @@ test('post-logout diagnostics still fail teardown after all sessions are closed'
   assert.throws(() => assertNoBrowserDiagnostics({ runtimeExceptions: 1, logErrors: 0 }), /browser runtime or console error/);
   assert.throws(() => assertNoBrowserDiagnostics({ runtimeExceptions: 0, logErrors: 1 }), /browser runtime or console error/);
   assert.doesNotThrow(() => assertNoBrowserDiagnostics({ runtimeExceptions: 0, logErrors: 0 }));
+});
+
+function resumeDiagnostics() {
+  const diagnostics = createTransportDiagnostics('wss://gateway.test');
+  const runtime = { logErrors: 1, expectedResume401LogErrors: 0, unexpectedResume401Responses: 0, unexpectedResumeRequests: 0 };
+  const url = 'https://gateway.test/api/v1/session/resume';
+  const frameId = 'main-frame';
+  const mainFrame = (loaderId) => diagnostics.observeMainFrame({ frame: { id: frameId, loaderId } });
+  const request = (requestId, loaderId, requestUrl = url) => diagnostics.observeRequest({
+    requestId, frameId, loaderId, request: { url: requestUrl, method: 'POST' },
+  });
+  const login = (loaderId) => request(`login-${loaderId}`, loaderId, 'https://gateway.test/api/v1/login');
+  const error = (requestId) => diagnostics.observeLogError({
+    source: 'network', url, networkRequestId: requestId,
+  }, runtime);
+  const response = (requestId, status = 401) => diagnostics.observeResponse({
+    requestId, response: { url, status },
+  }, runtime);
+  return { diagnostics, runtime, mainFrame, request, login, error, response };
+}
+
+test('resume startup 401 is suppressed only for its exact main-loader request', () => {
+  const value = resumeDiagnostics();
+  value.mainFrame('startup-loader');
+  value.request('startup-resume', 'startup-loader');
+  value.response('startup-resume');
+  value.error('startup-resume');
+  assert.equal(value.runtime.logErrors, 0);
+  assert.equal(value.runtime.expectedResume401LogErrors, 1);
+});
+
+test('one post-logout recovery 401 is correlated to the old main loader', () => {
+  const value = resumeDiagnostics();
+  value.mainFrame('old-loader');
+  value.login('old-loader');
+  assert.equal(value.diagnostics.armExpectedLogoutResume(), true);
+  value.request('logout-recovery', 'old-loader');
+  value.error('logout-recovery');
+  value.response('logout-recovery');
+  assert.equal(value.runtime.logErrors, 0);
+  assert.equal(value.runtime.expectedResume401LogErrors, 1);
+});
+
+test('one explicit reload 401 is correlated to its new main loader', () => {
+  const value = resumeDiagnostics();
+  value.mainFrame('old-loader');
+  value.login('old-loader');
+  assert.equal(value.diagnostics.armExpectedLogoutResume(), true);
+  value.request('logout-recovery', 'old-loader');
+  assert.equal(value.diagnostics.armExpectedExplicitReload(), true);
+  value.mainFrame('reload-loader');
+  value.request('reload-resume', 'reload-loader');
+  value.response('reload-resume');
+  value.error('reload-resume');
+  assert.equal(value.runtime.logErrors, 0);
+  assert.equal(value.runtime.expectedResume401LogErrors, 1);
+});
+
+test('startup, logout recovery, and explicit reload allowances do not admit a fourth 401', () => {
+  const value = resumeDiagnostics();
+  value.mainFrame('startup-loader');
+  value.request('startup-resume', 'startup-loader');
+  value.response('startup-resume');
+  value.error('startup-resume');
+  value.login('old-loader');
+  value.mainFrame('old-loader');
+  assert.equal(value.diagnostics.armExpectedLogoutResume(), true);
+  value.request('logout-recovery', 'old-loader');
+  value.response('logout-recovery');
+  value.error('logout-recovery');
+  assert.equal(value.diagnostics.armExpectedExplicitReload(), true);
+  value.mainFrame('reload-loader');
+  value.request('reload-resume', 'reload-loader');
+  value.response('reload-resume');
+  value.error('reload-resume');
+  value.request('fourth-resume', 'reload-loader');
+  value.response('fourth-resume');
+  assert.equal(value.runtime.unexpectedResume401Responses, 1);
+  assert.throws(() => assertNoBrowserDiagnostics(value.runtime), /browser runtime or console error/);
+});
+
+test('resume errors remain fatal without exact request correlation or an exact 401', () => {
+  const unmatched = resumeDiagnostics();
+  unmatched.mainFrame('startup-loader');
+  unmatched.request('startup-resume', 'startup-loader');
+  unmatched.error('different-request');
+  unmatched.response('startup-resume');
+  assert.equal(unmatched.runtime.logErrors, 1);
+  assert.equal(unmatched.runtime.expectedResume401LogErrors, 0);
+
+  const non401 = resumeDiagnostics();
+  non401.mainFrame('startup-loader');
+  non401.request('startup-resume', 'startup-loader');
+  non401.error('startup-resume');
+  non401.response('startup-resume', 403);
+  assert.equal(non401.runtime.logErrors, 1);
+  assert.equal(non401.runtime.expectedResume401LogErrors, 0);
+
+  const otherEndpoint = resumeDiagnostics();
+  otherEndpoint.mainFrame('startup-loader');
+  otherEndpoint.request('startup-resume', 'startup-loader');
+  otherEndpoint.error('startup-resume');
+  otherEndpoint.response('startup-resume');
+  otherEndpoint.runtime.logErrors++;
+  otherEndpoint.diagnostics.observeLogError({
+    source: 'network', url: 'https://gateway.test/api/v1/session/other', networkRequestId: 'startup-resume',
+  }, otherEndpoint.runtime);
+  assert.equal(otherEndpoint.runtime.logErrors, 1);
+  assert.equal(otherEndpoint.runtime.expectedResume401LogErrors, 1);
 });
 
 test('soak health gate rejects failed, disconnected, or exited state for every exact session', () => {

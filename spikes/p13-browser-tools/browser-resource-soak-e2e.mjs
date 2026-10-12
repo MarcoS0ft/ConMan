@@ -72,7 +72,10 @@ export function assertSoakHealth({ observer, clipboard, keys, fixture, wires, ru
 }
 
 export function assertNoBrowserDiagnostics(runtimeDiagnostics) {
-  if (runtimeDiagnostics.runtimeExceptions || runtimeDiagnostics.logErrors) throw new Error('browser runtime or console error occurred');
+  if (runtimeDiagnostics.runtimeExceptions || runtimeDiagnostics.logErrors
+      || runtimeDiagnostics.unexpectedResume401Responses || runtimeDiagnostics.unexpectedResumeRequests) {
+    throw new Error('browser runtime or console error occurred');
+  }
 }
 
 export async function waitUntilHealthy(targetMs, healthCheck, { now = () => performance.now(), pause = sleep, intervalMs = 250 } = {}) {
@@ -149,7 +152,7 @@ function safeNetworkUrl(value) {
   }
 }
 
-function createTransportDiagnostics(expectedOrigin) {
+export function createTransportDiagnostics(expectedOrigin) {
   const httpOrigin = expectedOrigin.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
   const resumeUrl = new URL('/api/v1/session/resume', httpOrigin).href;
   const state = {
@@ -160,8 +163,16 @@ function createTransportDiagnostics(expectedOrigin) {
     logErrors: 0, expectedResume401LogErrors: 0, sockets: [], logSources: [],
   };
   const resumeRequests = new Map();
+  let mainFrameId = null;
+  let mainLoaderId = null;
   let loginStarted = false;
-  let logoutResumeArmed = false;
+  let logoutRecoveryArmed = false;
+  let logoutLoaderId = null;
+  let explicitReloadArmed = false;
+  let explicitReloadLoaderId = null;
+  let startupResumeCount = 0;
+  let logoutRecoveryCount = 0;
+  let explicitReloadCount = 0;
   const bump = (value) => Math.min(1_000_000, value + 1);
   const observeSocket = (url, accepted) => {
     state.created = bump(state.created);
@@ -186,15 +197,15 @@ function createTransportDiagnostics(expectedOrigin) {
   const observeLogError = (entry, runtimeDiagnostics) => {
     state.logErrors = bump(state.logErrors);
     const safe = entry?.url ? safeNetworkUrl(entry.url) : { origin: null, path: null };
-    const request = entry?.source === 'network' && entry?.url === resumeUrl
-      ? [...resumeRequests.values()].find((candidate) => candidate.phase === (loginStarted ? 'logout' : 'startup') && !candidate.logSeen)
+    const requestId = typeof entry?.networkRequestId === 'string' ? entry.networkRequestId : null;
+    const request = entry?.source === 'network' && entry?.url === resumeUrl && requestId
+      ? resumeRequests.get(requestId)
       : null;
     if (request) {
+      if (request.logSeen) return;
       request.logSeen = true;
       if (request.verified) {
-        state.expectedResume401LogErrors = bump(state.expectedResume401LogErrors);
-        runtimeDiagnostics.expectedResume401LogErrors = bump(runtimeDiagnostics.expectedResume401LogErrors ?? 0);
-        runtimeDiagnostics.logErrors = Math.max(0, runtimeDiagnostics.logErrors - 1);
+        creditExpectedResumeLog(request, runtimeDiagnostics);
       } else {
         request.logPending = true;
       }
@@ -204,34 +215,80 @@ function createTransportDiagnostics(expectedOrigin) {
       state.logSources.push({ source: sources.has(entry?.source) ? entry.source : 'other', ...safe });
     }
   };
-  const observeRequest = (event) => {
-    if (event.request?.url === new URL('/api/v1/login', httpOrigin).href && event.request?.method === 'POST') loginStarted = true;
-    if (!loginStarted && resumeRequests.size === 0 && event.request?.url === resumeUrl
-        && event.request?.method === 'POST' && !event.redirectResponse) {
-      resumeRequests.set(event.requestId, { phase: 'startup', logPending: false, logSeen: false, verified: false });
-    } else if (logoutResumeArmed && event.request?.url === resumeUrl && event.request?.method === 'POST') {
-      logoutResumeArmed = false;
-      resumeRequests.set(event.requestId, { phase: 'logout', logPending: false, logSeen: false, verified: false, redirected: !!event.redirectResponse });
+  const creditExpectedResumeLog = (request, runtimeDiagnostics) => {
+    if (request.credited || !request.verified || !request.logSeen) return;
+    request.credited = true;
+    state.expectedResume401LogErrors = bump(state.expectedResume401LogErrors);
+    runtimeDiagnostics.expectedResume401LogErrors = bump(runtimeDiagnostics.expectedResume401LogErrors ?? 0);
+    runtimeDiagnostics.logErrors = Math.max(0, runtimeDiagnostics.logErrors - 1);
+  };
+  const observeMainFrame = (event) => {
+    const frame = event?.frame;
+    if (!frame || frame.parentId) return;
+    if (explicitReloadArmed && typeof frame.loaderId === 'string' && frame.loaderId
+        && frame.loaderId !== logoutLoaderId && explicitReloadLoaderId === null) {
+      explicitReloadLoaderId = frame.loaderId;
     }
+    mainFrameId = frame.id;
+    if (typeof frame.loaderId === 'string' && frame.loaderId) mainLoaderId = frame.loaderId;
+  };
+  const observeRequest = (event, runtimeDiagnostics) => {
+    if (event.request?.url === new URL('/api/v1/login', httpOrigin).href && event.request?.method === 'POST') loginStarted = true;
+    if (event.redirectResponse) {
+      const redirected = resumeRequests.get(event.requestId);
+      if (redirected) redirected.redirected = true;
+      return;
+    }
+    if (event.request?.url !== resumeUrl || event.request?.method !== 'POST' || !event.requestId) return;
+    if (resumeRequests.has(event.requestId)) return;
+    if (resumeRequests.size >= 4) {
+      state.unexpectedResumeRequests = bump(state.unexpectedResumeRequests ?? 0);
+      if (runtimeDiagnostics) runtimeDiagnostics.unexpectedResumeRequests = bump(runtimeDiagnostics.unexpectedResumeRequests ?? 0);
+      return;
+    }
+    let phase = null;
+    const exactMainLoader = event.frameId === mainFrameId && !!event.loaderId && event.loaderId === mainLoaderId;
+    if (exactMainLoader && !event.redirectResponse && !loginStarted && startupResumeCount === 0) {
+      startupResumeCount++;
+      phase = 'startup';
+    } else if (exactMainLoader && !event.redirectResponse && logoutRecoveryArmed && logoutRecoveryCount === 0 && event.loaderId === logoutLoaderId) {
+      logoutRecoveryCount++;
+      phase = 'logout-recovery';
+    } else if (exactMainLoader && !event.redirectResponse && explicitReloadArmed && explicitReloadCount === 0
+        && explicitReloadLoaderId && event.loaderId === explicitReloadLoaderId) {
+      explicitReloadCount++;
+      phase = 'explicit-reload';
+    }
+    resumeRequests.set(event.requestId, { phase, logPending: false, logSeen: false, verified: false, redirected: !!event.redirectResponse, credited: false });
   };
   const observeResponse = (event, runtimeDiagnostics) => {
     const request = resumeRequests.get(event.requestId);
     if (!request) return;
     const response = event.response;
+    if (!request.phase) {
+      if (!request.redirected && response?.url === resumeUrl && response?.status === 401) {
+        state.unexpectedResume401Responses = bump(state.unexpectedResume401Responses ?? 0);
+        runtimeDiagnostics.unexpectedResume401Responses = bump(runtimeDiagnostics.unexpectedResume401Responses ?? 0);
+      }
+      resumeRequests.delete(event.requestId);
+      return;
+    }
     const verified = !request.redirected && response?.url === resumeUrl && response?.status === 401;
     request.verified = verified;
-    if (verified && request.logPending && request.logSeen) {
-      state.expectedResume401LogErrors = bump(state.expectedResume401LogErrors);
-      runtimeDiagnostics.expectedResume401LogErrors = bump(runtimeDiagnostics.expectedResume401LogErrors ?? 0);
-      runtimeDiagnostics.logErrors = Math.max(0, runtimeDiagnostics.logErrors - 1);
-    }
+    if (verified && request.logPending && request.logSeen) creditExpectedResumeLog(request, runtimeDiagnostics);
     if (!verified) request.logPending = false;
   };
   return { state, observeSocket, observeHandshake, observeFrame, observeLogError,
-    observeRequest, observeResponse,
+    observeRequest, observeResponse, observeMainFrame,
     armExpectedLogoutResume() {
-      if (!loginStarted || logoutResumeArmed || [...resumeRequests.values()].some((request) => request.phase === 'logout')) return false;
-      logoutResumeArmed = true;
+      if (!loginStarted || logoutRecoveryArmed || explicitReloadArmed || !mainFrameId || !mainLoaderId) return false;
+      logoutLoaderId = mainLoaderId;
+      logoutRecoveryArmed = true;
+      return true;
+    },
+    armExpectedExplicitReload() {
+      if (!logoutRecoveryArmed || explicitReloadArmed || !logoutLoaderId) return false;
+      explicitReloadArmed = true;
       return true;
     },
     observeClosed() { state.closed = bump(state.closed); }, snapshot() { return JSON.parse(JSON.stringify(state)); } };
@@ -606,8 +663,10 @@ async function logoutAfterLedgerRead({ cdp, csrfCapture, origin, transportDiagno
     throw new Error('same-origin gateway logout did not return HTTP 200 or 204');
   }
   if (!transportDiagnostics?.armExpectedLogoutResume()) throw new Error('post-logout resume 401 expectation could not be armed');
-  await cdp.send('Page.reload', { ignoreCache: false });
   await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='login-required'`), 30000, 'gateway logout and browser session cleanup');
+  if (!transportDiagnostics.armExpectedExplicitReload()) throw new Error('explicit-reload resume 401 expectation could not be armed');
+  await cdp.send('Page.reload', { ignoreCache: false });
+  await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='login-required'`), 30000, 'explicit reload and browser session cleanup');
 }
 
 async function captureFailureScreenshot(cdp, outDir) {
@@ -684,7 +743,8 @@ async function main() {
     sessions: {}, observerInstances: 6, observerBufferScope: 'six independent bounded WIRE observers; measured process RSS includes their duplicate work',
     nativeRetirementEvidence: 'must be verified from packaged gateway teardown summary after logout; session close replies alone are insufficient',
     startedAt: new Date().toISOString(), resourceReviewRequired: true, visualReviewRequired: true };
-  const runtimeDiagnostics = { runtimeExceptions: 0, logErrors: 0, expectedResume401LogErrors: 0 };
+  const runtimeDiagnostics = { runtimeExceptions: 0, logErrors: 0, expectedResume401LogErrors: 0,
+    unexpectedResume401Responses: 0, unexpectedResumeRequests: 0 };
   const increment = (key) => { runtimeDiagnostics[key] = Math.min(1_000_000, runtimeDiagnostics[key] + 1); };
   const reader = createLineReader(process.stdin);
   let browser, ws, cdp, keys, csrfCapture, transportDiagnostics;
@@ -703,8 +763,9 @@ async function main() {
     });
     const socketOrigin = webSocketOrigin(args.base);
     transportDiagnostics = createTransportDiagnostics(socketOrigin);
-    cdp.on('Network.requestWillBeSent', (event) => transportDiagnostics.observeRequest(event));
+    cdp.on('Network.requestWillBeSent', (event) => transportDiagnostics.observeRequest(event, runtimeDiagnostics));
     cdp.on('Network.responseReceived', (event) => transportDiagnostics.observeResponse(event, runtimeDiagnostics));
+    cdp.on('Page.frameNavigated', (event) => transportDiagnostics.observeMainFrame(event));
     cdp.on('Network.webSocketCreated', (p) => {
       const rdpAccepted = rdpObserver.socketCreated(p.requestId, p.url, socketOrigin);
       const clipboardAccepted = clipboard.socketCreated(p.requestId, p.url, socketOrigin);
