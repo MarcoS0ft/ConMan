@@ -21,23 +21,28 @@ const COMMAND_DIAGNOSTIC_TYPES = new Set(['open_session', 'close_session']);
 const COMMAND_SUCCESS_TYPES = new Set(['session_opened', 'session_closed']);
 const COMMAND_ERROR_CODES = new Set(['invalid_request', 'unsupported_schema', 'build_mismatch', 'auth_failed', 'unauthenticated', 'origin_denied', 'csrf_denied', 'ticket_invalid', 'rate_limited', 'lease_revoked', 'stale_epoch', 'stale_session', 'revision_conflict', 'duplicate_operation_mismatch', 'operation_cache_full', 'outcome_unknown', 'not_found', 'validation_failed', 'policy_denied', 'capability_unavailable', 'persistence_failed', 'secret_store_unavailable', 'secret_write_failed', 'secret_compensation_failed', 'import_too_large', 'import_invalid', 'preview_expired', 'queue_full', 'resource_limit', 'challenge_expired', 'challenge_already_answered', 'session_failed', 'service_stopping', 'transport_lost', 'revision_exhausted', 'internal_contract_error', 'internal_error']);
 const SESSION_FAILURE_REASONS = new Set(['setup', 'authentication', 'trust_rejected', 'destination_denied', 'timeout', 'disconnected', 'resource_limit', 'cancelled']);
-const BOOTSTRAP_CAPABILITIES = new Set(['ssh', 'telnet', 'rdp', 'gateway_terminal', 'saved_credentials', 'import', 'export', 'text_clipboard', 'search', 'control_transfer', 'secret_store', 'rdp_resize']);
+const BOOTSTRAP_CAPABILITIES = new Set(['ssh', 'telnet', 'rdp', 'gateway_terminal', 'saved_credentials', 'import', 'export', 'text_clipboard', 'search', 'control_transfer', 'secret_store', 'rdp_resize', 'quick_connect_password']);
 const SESSION_KINDS = new Set(['rdp', 'ssh', 'telnet', 'gateway_terminal']);
 const SESSION_STATUSES = new Set(['connecting', 'connected', 'disconnected', 'exited', 'failed']);
 function validBootstrap(value) {
-  if (!value || typeof value !== 'object' || typeof value.build_id !== 'string' || !value.build_id.length || !Number.isInteger(value.schema) || !UUID_RE.test(value.gateway_epoch ?? '') || decimal(value.lease_generation) === null || !UUID_RE.test(value.workspace_transfer_id ?? '')) return false;
+  if (!value || typeof value !== 'object' || typeof value.build_id !== 'string' || !value.build_id.length || value.schema !== 2 || !UUID_RE.test(value.gateway_epoch ?? '') || decimal(value.lease_generation) === null || !UUID_RE.test(value.workspace_transfer_id ?? '')) return false;
   if (!Array.isArray(value.capabilities) || value.capabilities.length > BOOTSTRAP_CAPABILITIES.size || value.capabilities.some((cap) => typeof cap !== 'string' || !BOOTSTRAP_CAPABILITIES.has(cap)) || new Set(value.capabilities).size !== value.capabilities.length) return false;
   if (!Array.isArray(value.sessions) || value.sessions.length > 8) return false;
   return value.sessions.every((session) => validSessionDto(session));
 }
 function validSessionDto(value) {
-  if (!value || typeof value !== 'object' || Object.keys(value).length !== 5 || !UUID_RE.test(value.id ?? '') || decimal(value.generation) === null || !SESSION_KINDS.has(value.kind) || typeof value.rdp_resize_ready !== 'boolean') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 6 || !UUID_RE.test(value.id ?? '') || decimal(value.generation) === null || !SESSION_KINDS.has(value.kind) || !validSavedConnectionId(value.saved_connection_id) || typeof value.rdp_resize_ready !== 'boolean') return false;
   if (value.rdp_resize_ready && value.kind !== 'rdp') return false;
   const status = value.status;
   if (!status || typeof status !== 'object' || !SESSION_STATUSES.has(status.type)) return false;
   if (status.type === 'exited') return Object.keys(status).length === 3 && typeof status.success === 'boolean' && Number.isInteger(status.code) && status.code >= 0 && status.code <= 0xffffffff;
   if (status.type === 'failed') return Object.keys(status).length === 2 && SESSION_FAILURE_REASONS.has(status.reason);
   return Object.keys(status).length === 1;
+}
+function validSavedConnectionId(value) {
+  if (value === null) return true;
+  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+    && (value.length < 19 || (value.length === 19 && value <= '9223372036854775807'));
 }
 
 export class SafeCommandDiagnostics {
@@ -366,7 +371,7 @@ export function createRdpObserver({ profiles } = {}) {
       const textOrdinal = ++wireOrdinal;
       if (direction === 'out' && activeRequestId !== null && !authenticated) {
         const auth = Array.isArray(root) ? root[0] : root;
-        if (typeof auth?.ticket === 'string' && auth.ticket.length >= 32 && typeof auth.build_id === 'string' && Number.isInteger(auth.schema)) authRequestSent = true;
+        if (typeof auth?.ticket === 'string' && auth.ticket.length >= 32 && typeof auth.build_id === 'string' && auth.schema === 2) authRequestSent = true;
       }
       if (direction === 'in' && activeRequestId !== null && !authenticated) {
         const bootstrap = (Array.isArray(root) ? root : [root]).find((value) => value?.bootstrap)?.bootstrap;
