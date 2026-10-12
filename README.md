@@ -30,7 +30,10 @@ the desktop application does not need to run alongside it. Initial web support
 covers saved SSH connections and up to two RDP sessions using saved
 password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
-qualification remains pending. Sessions have independent tabs, background frame
+was verified in Chromium against two distinct Windows destinations: keyboard input,
+resizing, text clipboard, and closing one session while its sibling remained
+active all passed. Broad performance and soak testing, plus cross-browser
+qualification, remain pending. Sessions have independent tabs, background frame
 updates and authentication prompts; closing one preserves the others. Split
 dividers adjust pane sizes. Restored saved sessions use their connection names
 when those profiles remain in the workspace.
