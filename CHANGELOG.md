@@ -28,8 +28,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
   Packaged Chromium SSH interruption and refresh restored the same native PTY;
   a mixed SSH/RDP interruption restored both sessions and accepted fresh input.
 - Browser saved-session split placement, per-pane RDP geometry and unencrypted
-  SSH-key credential creation, replacement and clearing. Packaged live verification
-  remains pending; passphrase-protected key editing remains unavailable.
+  SSH-key credential creation, replacement and clearing. Packaged Chromium passed
+  actual SSH-key authentication, profile duplication and page-refresh recovery;
+  passphrase-protected key editing remains unavailable.
 - Bounded terminal-history search with revision-bound pages, cancellation and
   explicit retry after stale, expired or limited results. Native Copy All uses
   a separate bounded export. Browser search is enabled for SSH and Telnet
