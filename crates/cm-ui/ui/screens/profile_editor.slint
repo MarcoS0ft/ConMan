@@ -319,17 +319,12 @@ export component ProfileEditor inherits Rectangle {
                 }
 
                 // ── Credential ─────────────────────────────────────────
-                // group"), "Inline" (username/password +domain-for-RDP typed
-                // directly on this connection, stored in the OS keychain
-                // exposing "Prompt" here yet - there is no connect-time
-                // password-prompt UX to route into (SSH-agent returns early,
-                // kbd-interactive is server-driven, RDP always required a
-                // password), so a selectable Prompt mode would surface a
-                // confusing "no credential assigned" error at connect time.
-                // `CredentialSource::Prompt` stays in the model and
-                // `cred_mode_fields`/`credential_source_from_form` (cm-ui,
-                // controller/tree_ctl.rs) still handle it correctly - it's
-                // just unreachable from this selector until the connect-time
+                // Reference uses a saved credential or group inheritance;
+                // Inline stores username/password on this connection.
+                // Browser mode keeps imported Prompt sources intact, but it
+                // cannot collect a password at connect time. The browser
+                // editor therefore offers an explicit switch to a saved
+                // credential without silently changing the imported source.
                 if root.form.kind != 2 : VerticalLayout {
                     spacing: Theme.space-2;
                     Text {
@@ -355,8 +350,26 @@ export component ProfileEditor inherits Rectangle {
                         }
                     }
 
+                    if root.browser-mode && root.form.cred-mode == 2 : VerticalLayout {
+                        spacing: Theme.space-2;
+                        Text {
+                            text: "This profile has no saved credential. Choose one to connect in the browser.";
+                            color: Theme.color-text-secondary;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            wrap: word-wrap;
+                        }
+                        SecondaryButton {
+                            text: "Use saved credential";
+                            clicked => {
+                                root.form.cred-mode = 0;
+                                root.form-edited();
+                            }
+                        }
+                    }
+
                     if root.browser-mode && root.form.cred-mode == 0 : Text {
-                        text: "Select a saved credential from Reference. Create Password credentials in Credentials.";
+                        text: "Create passwords or SSH keys in Credentials.";
                         color: Theme.color-text-disabled;
                         font-size: Theme.font-xs;
                         font-family: Theme.font-family;
@@ -427,9 +440,8 @@ export component ProfileEditor inherits Rectangle {
                         }
                     }
 
-                    // No cred-mode == 2 (Prompt) branch here - see the
-                    // section doc comment above; the mode isn't selectable
-                    // from this control yet.
+                    // Browser Prompt profiles use the explicit rebind action
+                    // above; no connect-time password entry is offered here.
                 }
 
                 Rectangle { vertical-stretch: 1; min-height: 0px; }

@@ -17,6 +17,11 @@ pub(super) fn install_preferences(
         ThemeMode::Light => 1,
         ThemeMode::System => 2,
     });
+    match value.theme {
+        ThemeMode::Dark => ui.set_dark_mode(true),
+        ThemeMode::Light => ui.set_dark_mode(false),
+        ThemeMode::System => {}
+    }
     ui.set_density(match value.density {
         Density::Compact => 0,
         Density::Cosy => 1,
