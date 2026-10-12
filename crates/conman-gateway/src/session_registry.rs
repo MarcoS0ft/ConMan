@@ -72,6 +72,9 @@ struct ChallengeBinding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConsumedChallengeBinding(ChallengeBinding);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionBinding {
     wire_id: Uuid,
     core_id: SessionId,
@@ -491,6 +494,69 @@ impl SessionRegistry {
             .filter(|challenge| challenge.wire_id == wire_id.0)
             .map(|challenge| challenge.core_id)
             .ok_or(RegistryError::NotFound)
+    }
+
+    /// Remove the exact current challenge after its validated response is
+    /// admitted to the application service. The returned binding can be
+    /// restored if service admission fails synchronously.
+    pub(crate) fn consume_challenge_for_response(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        owner: SessionOwner,
+        challenge_id: ChallengeId,
+    ) -> Result<ConsumedChallengeBinding, RegistryError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.core_id == session_id && entry.generation == generation)
+            .ok_or(RegistryError::NotFound)?;
+        if entry.owner != owner {
+            return Err(RegistryError::WrongOwner);
+        }
+        if !entry.accepts_input {
+            return Err(RegistryError::Inactive);
+        }
+        let challenge = entry.challenge.ok_or(RegistryError::NotFound)?;
+        if challenge.core_id != challenge_id {
+            return Err(RegistryError::NotFound);
+        }
+        entry.challenge = None;
+        Ok(ConsumedChallengeBinding(challenge))
+    }
+
+    /// Restore a consumed challenge only when the exact active owner/session
+    /// still has an empty challenge slot.
+    pub(crate) fn restore_challenge_after_failed_dispatch(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        owner: SessionOwner,
+        consumed: ConsumedChallengeBinding,
+    ) -> bool {
+        let Some(index) = self.entries.iter().position(|slot| {
+            slot.is_some_and(|entry| entry.core_id == session_id && entry.generation == generation)
+        }) else {
+            return false;
+        };
+        let binding = consumed.0;
+        if self.entries.iter().flatten().any(|other| {
+            other.core_id != session_id
+                && other
+                    .challenge
+                    .is_some_and(|challenge| challenge.wire_id == binding.wire_id)
+        }) {
+            return false;
+        }
+        let Some(entry) = self.entries[index].as_mut() else {
+            return false;
+        };
+        if entry.owner != owner || !entry.accepts_input || entry.challenge.is_some() {
+            return false;
+        }
+        entry.challenge = Some(binding);
+        true
     }
 
     /// A challenge is addressable only after Core actually issued it and only
@@ -1085,6 +1151,102 @@ mod tests {
         assert_eq!(
             registry.lookup_retired_close(&wire, 4, owner()),
             Err(RegistryError::NotFound)
+        );
+    }
+
+    #[test]
+    fn validated_response_retires_challenge_before_next_issue() {
+        let mut registry = SessionRegistry::new();
+        let session_wire = uuid(30);
+        let old_challenge_wire = uuid(31);
+        let next_challenge_wire = uuid(32);
+        registry
+            .register_with_rdp_resize_ready(
+                &session_wire,
+                SessionId(30),
+                4,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
+            .expect("session");
+        registry
+            .register_challenge(
+                SessionId(30),
+                4,
+                owner(),
+                &old_challenge_wire,
+                ChallengeId(31),
+                None,
+            )
+            .expect("first challenge");
+
+        let consumed = registry
+            .consume_challenge_for_response(SessionId(30), 4, owner(), ChallengeId(31))
+            .expect("validated response consumes exact challenge");
+        assert_eq!(
+            registry.resolve_challenge(SessionId(30), 4, owner(), &old_challenge_wire),
+            Err(RegistryError::NotFound)
+        );
+        registry
+            .register_challenge(
+                SessionId(30),
+                4,
+                owner(),
+                &next_challenge_wire,
+                ChallengeId(32),
+                None,
+            )
+            .expect("next challenge can be issued before response reply");
+        assert!(!registry.restore_challenge_after_failed_dispatch(
+            SessionId(30),
+            4,
+            owner(),
+            consumed,
+        ));
+        assert_eq!(
+            registry.resolve_challenge(SessionId(30), 4, owner(), &next_challenge_wire),
+            Ok(ChallengeId(32))
+        );
+    }
+
+    #[test]
+    fn failed_response_admission_restores_the_same_challenge_when_slot_is_empty() {
+        let mut registry = SessionRegistry::new();
+        let session_wire = uuid(40);
+        let challenge_wire = uuid(41);
+        registry
+            .register_with_rdp_resize_ready(
+                &session_wire,
+                SessionId(40),
+                5,
+                owner(),
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
+            .expect("session");
+        registry
+            .register_challenge(
+                SessionId(40),
+                5,
+                owner(),
+                &challenge_wire,
+                ChallengeId(41),
+                None,
+            )
+            .expect("challenge");
+        let consumed = registry
+            .consume_challenge_for_response(SessionId(40), 5, owner(), ChallengeId(41))
+            .expect("consume before service admission");
+        assert!(registry.restore_challenge_after_failed_dispatch(
+            SessionId(40),
+            5,
+            owner(),
+            consumed,
+        ));
+        assert_eq!(
+            registry.resolve_challenge(SessionId(40), 5, owner(), &challenge_wire),
+            Ok(ChallengeId(41))
         );
     }
 

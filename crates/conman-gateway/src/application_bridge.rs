@@ -1865,11 +1865,20 @@ struct PendingRequest {
     state: PendingState,
     session: Option<(SessionId, u64)>,
     closing_session: Option<(SessionId, u64, cm_web_protocol::CanonicalUuid)>,
+    responded_challenge: Option<PendingChallengeResponse>,
     quick_connect_ticket: Option<OpenSessionTicket>,
     _credit: RequestCredit,
     _result_reservation: ByteReservation,
     _frame_reservation: SlotReservation,
     reply: mpsc::Sender<BridgeResponse>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingChallengeResponse {
+    session_id: SessionId,
+    generation: u64,
+    owner: SessionOwner,
+    consumed: crate::session_registry::ConsumedChallengeBinding,
 }
 
 struct OpenSessionTicket {
@@ -3629,6 +3638,55 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
             ));
             return;
         }
+        // A validated response consumes its exact alias before the application
+        // service can publish the next challenge. Completion handling is too
+        // late because notification delivery is pumped before request replies.
+        let mut consumed_challenge = None;
+        if quick_connect.is_none()
+            && let AppCommand::RespondChallenge {
+                session_id,
+                session_generation,
+                challenge_id,
+                ..
+            } = &command
+        {
+            let Some(owner) = key.session_owner() else {
+                delivery_live.store(false, Ordering::Release);
+                let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                    DispatchFailure::StaleSession,
+                )));
+                drop((
+                    credit,
+                    command_reservation,
+                    result_reservation,
+                    frame_reservation,
+                ));
+                return;
+            };
+            match lock(&self.sessions).consume_challenge_for_response(
+                *session_id,
+                *session_generation,
+                owner,
+                *challenge_id,
+            ) {
+                Ok(consumed) => {
+                    consumed_challenge = Some((*session_id, *session_generation, owner, consumed))
+                }
+                Err(_) => {
+                    delivery_live.store(false, Ordering::Release);
+                    let _ = reply.try_send(BridgeResponse::Rejected(Rejection::Dispatch(
+                        DispatchFailure::StaleSession,
+                    )));
+                    drop((
+                        credit,
+                        command_reservation,
+                        result_reservation,
+                        frame_reservation,
+                    ));
+                    return;
+                }
+            }
+        }
         let (submitted, quick_connect_ticket) = if let Some(open) = quick_connect {
             let Some(reservation) = self.quick_connect_reservations.remove(&open.reservation_id)
             else {
@@ -3743,6 +3801,14 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         state: PendingState::C1Accepted,
                         session: None,
                         closing_session,
+                        responded_challenge: consumed_challenge.map(
+                            |(session_id, generation, owner, consumed)| PendingChallengeResponse {
+                                session_id,
+                                generation,
+                                owner,
+                                consumed,
+                            },
+                        ),
                         quick_connect_ticket,
                         _credit: credit,
                         _result_reservation: result_reservation,
@@ -3756,6 +3822,11 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                 report.requests_submitted += 1;
             }
             Err(error) => {
+                if let Some((session_id, generation, owner, consumed)) = consumed_challenge {
+                    let _ = lock(&self.sessions).restore_challenge_after_failed_dispatch(
+                        session_id, generation, owner, consumed,
+                    );
+                }
                 if let Some(previous) = close_ack_previous
                     && let Some((session_id, generation, wire_id)) = closing_session.as_ref()
                 {
@@ -3958,6 +4029,24 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     self.clear_preopen_cancellations_after_open_completions();
                     return;
                 };
+
+                let challenge_response_remains_retryable = matches!(
+                    &result,
+                    Err(AppError::Validation { .. } | AppError::ResourceLimit)
+                );
+                if challenge_response_remains_retryable
+                    && let Some(challenge) = pending.responded_challenge.take()
+                {
+                    // These Core errors occur before consuming the active
+                    // challenge. Restore only if no newer challenge has
+                    // occupied this exact session slot.
+                    let _ = lock(&self.sessions).restore_challenge_after_failed_dispatch(
+                        challenge.session_id,
+                        challenge.generation,
+                        challenge.owner,
+                        challenge.consumed,
+                    );
+                }
 
                 pending.state = PendingState::Writing;
                 let response = BridgeResponse::Completed {
