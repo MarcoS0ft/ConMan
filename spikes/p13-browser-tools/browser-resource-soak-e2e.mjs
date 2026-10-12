@@ -14,6 +14,7 @@ import {
   captureScreenshotHash, dispatchAscii, dispatchChord,
   dispatchEnter, focusCanvas, parseArgs as parseTwoRdpArgs, pointClick,
   prepareTwoRdpSessions, qualifySession, coordinatesFrom as rdpCoordinatesFrom,
+  RDP_CLIPBOARD_FIXTURE_MARKERS,
 } from './browser-rdp-two-session-e2e.mjs';
 import { createRdpObserver } from './browser-rdp-observer.mjs';
 import { createClipboardObserver } from './browser-clipboard-observer.mjs';
@@ -30,10 +31,6 @@ const RESOURCE_LIMITS = Object.freeze({ gatewayRssBytes: 768 * 1024 * 1024,
   browserStagingBytes: 128 * 1024 * 1024,
   sampleIntervalSeconds: 5, driftWindowSeconds: 300, driftAbsoluteBytes: 32 * 1024 * 1024,
   driftRelative: 0.2 });
-const RDP_CLIPBOARD_MARKERS = {
-  a: { paste: 'P13_SOAK_RDP_A_PASTE', remote: 'P13_SOAK_RDP_A_REMOTE' },
-  b: { paste: 'P13_SOAK_RDP_B_PASTE', remote: 'P13_SOAK_RDP_B_REMOTE' },
-};
 const ID_RE = /^[1-9]\d{0,18}$/;
 const LABEL_RE = /^[a-f]$/;
 const MARKER_RE = /^[A-Z0-9_-]{1,20}$/;
@@ -95,9 +92,9 @@ function point(value) {
 export function fixtureFrom(text) {
   let value;
   try { value = JSON.parse(text); } catch { throw new Error('SSH fixture must be valid JSON'); }
-  if (!exactKeys(value, ['profiles', 'logout']) || !Array.isArray(value.profiles)
-      || value.profiles.length !== PROFILE_COUNT || !point(value.logout)) {
-    throw new Error('SSH fixture must contain exactly six profiles and one logout point');
+  if (!exactKeys(value, ['profiles']) || !Array.isArray(value.profiles)
+      || value.profiles.length !== PROFILE_COUNT) {
+    throw new Error('SSH fixture must contain exactly six profiles');
   }
   const labels = new Set(), connections = new Set(), names = new Set(), prefixes = new Set();
   const profiles = value.profiles.map((profile) => {
@@ -119,7 +116,67 @@ export function fixtureFrom(text) {
     return { ...profile, expectedHost: host };
   });
   if ([...labels].sort().join('') !== 'abcdef') throw new Error('SSH fixture labels must be a through f');
-  return { profiles, logout: value.logout };
+  return { profiles };
+}
+
+export function csrfFromLoginResponse(body, manifest) {
+  if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > 1024) {
+    throw new Error('same-origin login response exceeded its fixed bound');
+  }
+  let value;
+  try { value = JSON.parse(body); } catch { throw new Error('same-origin login response was invalid'); }
+  if (!exactKeys(value, ['csrf_token', 'build_id', 'schema'])
+      || typeof manifest?.build_id !== 'string' || !Number.isInteger(manifest?.schema)
+      || value.build_id !== manifest.build_id || value.schema !== manifest.schema
+      || typeof value.csrf_token !== 'string' || !/^[0-9a-f]{64}$/.test(value.csrf_token)) {
+    throw new Error('same-origin login response did not match the current manifest');
+  }
+  return value.csrf_token;
+}
+
+function captureLoginCsrf(cdp, origin) {
+  const loginUrl = new URL('/api/v1/login', origin).href;
+  const requests = new Set(), responses = new Set();
+  let token = null, failed = false, seen = false;
+  cdp.on('Network.requestWillBeSent', (event) => {
+    if (event.request?.url !== loginUrl || event.request?.method !== 'POST') return;
+    if (seen || event.redirectResponse) { failed = true; token = null; return; }
+    seen = true;
+    requests.add(event.requestId);
+  });
+  cdp.on('Network.responseReceived', (event) => {
+    if (!requests.has(event.requestId)) return;
+    requests.delete(event.requestId);
+    const response = event.response;
+    const contentLength = Object.entries(response?.headers ?? {}).find(([name]) => name.toLowerCase() === 'content-length')?.[1];
+    const boundedLength = contentLength === undefined || (typeof contentLength === 'string'
+      && /^(0|[1-9]\d{0,3})$/.test(contentLength) && Number(contentLength) <= 1024);
+    if (response?.url !== loginUrl || response.status !== 200 || response.mimeType !== 'application/json' || !boundedLength) {
+      failed = true; token = null; return;
+    }
+    responses.add(event.requestId);
+  });
+  cdp.on('Network.loadingFinished', (event) => {
+    if (!responses.delete(event.requestId)) return;
+    void (async () => {
+      const result = await cdp.send('Network.getResponseBody', { requestId: event.requestId });
+      let body = result?.base64Encoded === true
+        ? new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(result.body ?? '', 'base64'))
+        : result?.body;
+      const manifest = await evaluate(cdp, 'window.__conmanManifest');
+      const capturedToken = csrfFromLoginResponse(body, manifest);
+      body = '';
+      if (failed || token !== null) { failed = true; token = null; return; }
+      token = capturedToken;
+    })().catch(() => { failed = true; token = null; });
+  });
+  cdp.on('Network.loadingFailed', (event) => {
+    if (requests.delete(event.requestId) || responses.delete(event.requestId)) { failed = true; token = null; }
+  });
+  return {
+    value() { if (failed || !seen || token === null) throw new Error('same-origin login CSRF capture was unavailable'); return token; },
+    clear() { token = null; failed = true; },
+  };
 }
 
 export function parseArgs(argv) {
@@ -408,8 +465,18 @@ async function readBrowserStagingLedger(cdp) {
   }).catch(()=>({available:false,peakBytes:null,usedBytes:null}))`);
 }
 
-async function logoutAfterLedgerRead({ cdp, fixture }) {
-  await pointClick(cdp, fixture.logout);
+async function logoutAfterLedgerRead({ cdp, csrfCapture, origin }) {
+  const token = csrfCapture.value();
+  let result;
+  try {
+    result = await evaluate(cdp, `(async()=>{const r=await fetch('/api/v1/logout',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers:{'X-CSRF-Token':${JSON.stringify(token)}}});return {status:r.status,redirected:r.redirected,url:r.url,origin:new URL(r.url).origin}})()`);
+  } finally {
+    csrfCapture.clear();
+  }
+  if (!result || ![200, 204].includes(result.status) || result.redirected || result.origin !== origin) {
+    throw new Error('same-origin gateway logout did not return HTTP 200 or 204');
+  }
+  await cdp.send('Page.reload', { ignoreCache: false });
   await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='login-required'`), 30000, 'gateway logout and browser session cleanup');
 }
 
@@ -454,8 +521,8 @@ async function main() {
   const rdpObserver = createRdpObserver({ profiles: args.profiles });
   const clipboard = createClipboardObserver({ profiles: args.profiles.map((profile, i) => ({
     connectionId: profile.connectionId,
-    pasteMarker: RDP_CLIPBOARD_MARKERS[i ? 'b' : 'a'].paste,
-    remoteMarker: RDP_CLIPBOARD_MARKERS[i ? 'b' : 'a'].remote,
+    pasteMarker: RDP_CLIPBOARD_FIXTURE_MARKERS[i ? 'b' : 'a'].paste,
+    remoteMarker: RDP_CLIPBOARD_FIXTURE_MARKERS[i ? 'b' : 'a'].remote,
   })) });
   const wires = fixture.profiles.map((profile) => { const wire = observeWire(); wire.profileName = profile.profileName; return wire; });
   for (let i = 0; i < fixture.profiles.length; i++) activeMarkers[i] = commandFor(fixture.profiles[i], 0).output;
@@ -469,7 +536,7 @@ async function main() {
   const runtimeDiagnostics = { runtimeExceptions: 0, logErrors: 0 };
   const increment = (key) => { runtimeDiagnostics[key] = Math.min(1_000_000, runtimeDiagnostics[key] + 1); };
   const reader = createLineReader(process.stdin);
-  let browser, ws, cdp, keys;
+  let browser, ws, cdp, keys, csrfCapture;
   try {
     browser = spawn(args.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
     const port = await waitForDevTools(browser, profileDir);
@@ -514,6 +581,7 @@ async function main() {
       }
     });
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable'); await cdp.send('Log.enable'); await cdp.send('Network.enable');
+    csrfCapture = captureLoginCsrf(cdp, args.base.origin);
     await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: args.base.href });
@@ -541,7 +609,7 @@ async function main() {
       evidence.browserStagingAfterSessionClose.withinFrozenLimit = evidence.browserStagingAfterSessionClose.peakBytes <= RESOURCE_LIMITS.browserStagingBytes
         && evidence.browserStagingAfterSessionClose.usedBytes <= RESOURCE_LIMITS.browserStagingBytes;
     }
-    await logoutAfterLedgerRead({ cdp, fixture });
+    await logoutAfterLedgerRead({ cdp, csrfCapture, origin: args.base.origin });
     assertNoBrowserDiagnostics(runtimeDiagnostics);
     for (const wire of wires) wire.assertHealthy();
     rdpObserver.assertHealthy(); clipboard.assertHealthy();
@@ -562,6 +630,7 @@ async function main() {
   } finally {
     reader.close();
     secrets.gateway = '';
+    csrfCapture?.clear();
     if (cdp) { try { cdp.close(); ws.close(); } catch {} }
     let removeProfile = true;
     if (browser) {

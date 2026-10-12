@@ -14,10 +14,10 @@ import { stopProcess } from './browser-stream-fairness-e2e.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const FIXTURE_MARKERS = {
+export const RDP_CLIPBOARD_FIXTURE_MARKERS = Object.freeze({
   a: { paste: 'TWO_RDP_A_PASTE_01', remote: 'TWO_RDP_A_REMOTE_01' },
   b: { paste: 'TWO_RDP_B_PASTE_01', remote: 'TWO_RDP_B_REMOTE_01' },
-};
+});
 const COORDINATES = ['passwordField', 'login', 'profileA', 'profileB', 'certificateA', 'certificateB', 'tabA', 'tabB', 'canvasA', 'canvasB', 'pasteMenu', 'pasteText', 'copyMenu', 'copyOffered', 'closeA', 'closeB'];
 const VIEWPORTS = ['a', 'b'];
 
@@ -118,12 +118,33 @@ export async function waitForDrainedInput(cdp, clipboardObserver, sessionKey, be
     && clipboardObserver.sessionEvidence(sessionKey)?.counts.sessionInputAccepted > beforeAccepted, 10000, 'exact accepted RDP input');
 }
 
+async function grantClipboardPermissions(cdp) {
+  const origin = await evaluate(cdp, 'location.origin');
+  let parsed;
+  try { parsed = new URL(origin); } catch { throw new Error('clipboard permission origin was invalid'); }
+  if (parsed.origin !== origin || parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('clipboard permissions require the exact secure page origin');
+  }
+  await cdp.send('Browser.grantPermissions', {
+    origin,
+    permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+  });
+}
+
+async function seedBrowserClipboard(cdp, marker, failureLabel) {
+  await grantClipboardPermissions(cdp);
+  await evaluate(cdp, `(async()=>{await navigator.clipboard.writeText(${JSON.stringify(marker)});return true})()`);
+  await grantClipboardPermissions(cdp);
+  const matched = await evaluate(cdp, `(async()=>await navigator.clipboard.readText()===${JSON.stringify(marker)})()`);
+  if (matched !== true) throw new Error(failureLabel);
+}
+
 async function qualifyPostCloseClipboardA({ cdp, coords, observer, clipboard, outDir, evidence, key }) {
-  const fixture = FIXTURE_MARKERS.a;
+  const fixture = RDP_CLIPBOARD_FIXTURE_MARKERS.a;
   const beforePaste = clipboard.sessionEvidence(key)?.paste;
   const beforePasteAckCount = clipboard.sessionEvidence(key)?.counts.pasteAck ?? 0;
-  const seeded = await evaluate(cdp, `(async()=>{await navigator.clipboard.writeText(${JSON.stringify(fixture.paste)});return await navigator.clipboard.readText()===${JSON.stringify(fixture.paste)}})()`);
-  if (seeded !== true) throw new Error('profile A post-close origin-scoped clipboard seed failed');
+  await seedBrowserClipboard(cdp, fixture.paste, 'profile A post-close origin-scoped clipboard seed failed');
+  await grantClipboardPermissions(cdp);
   await pointClick(cdp, coords.pasteMenu);
   const pasteArm = clipboard.armPaste(key);
   await pointClick(cdp, coords.pasteText);
@@ -160,8 +181,10 @@ async function qualifyPostCloseClipboardA({ cdp, coords, observer, clipboard, ou
   if (!freshRemote || freshRemote.transferId === beforeRemote?.transferId || freshRemote.matchesFixtureMarker !== true) {
     throw new Error('profile A post-close remote clipboard did not produce a fresh ACKed offer');
   }
+  await grantClipboardPermissions(cdp);
   await pointClick(cdp, coords.copyMenu);
   await pointClick(cdp, coords.copyOffered);
+  await grantClipboardPermissions(cdp);
   const readback = await waitFor(() => evaluate(cdp, `(async()=>await navigator.clipboard.readText()===${JSON.stringify(fixture.remote)})()`), 15_000, 'profile A post-close exact browser clipboard readback');
   if (readback !== true) throw new Error('profile A post-close browser clipboard readback did not match its fixture marker');
   const copyHash = await screenshot(cdp, outDir, 'session-a-post-close-clipboard-copy');
@@ -210,9 +233,9 @@ export async function qualifySession({ label, key, cdp, coords, rdp, clipboard, 
   evidence.sessions[label].resize = { admission: rdp.resizeAdmission(key), frame: { epoch: resizeFrame.epoch, sequence: resizeFrame.sequence, width: resizeFrame.width, height: resizeFrame.height, acked: true } };
 
   if (!rdp.supportsCapability('text_clipboard')) throw new Error('TextClipboard capability was not advertised for qualification');
-  const fixture = FIXTURE_MARKERS[label];
-  const seeded = await evaluate(cdp, `(async()=>{await navigator.clipboard.writeText(${JSON.stringify(fixture.paste)});return await navigator.clipboard.readText()===${JSON.stringify(fixture.paste)}})()`);
-  if (seeded !== true) throw new Error(`${label} origin-scoped clipboard seed failed`);
+  const fixture = RDP_CLIPBOARD_FIXTURE_MARKERS[label];
+  await seedBrowserClipboard(cdp, fixture.paste, `${label} origin-scoped clipboard seed failed`);
+  await grantClipboardPermissions(cdp);
   await pointClick(cdp, coords.pasteMenu);
   clipboard.armPaste(key);
   await pointClick(cdp, coords.pasteText);
@@ -230,8 +253,10 @@ export async function qualifySession({ label, key, cdp, coords, rdp, clipboard, 
   clipboard.armRemoteCopy(key);
   await chordAndDrain(cdp, clipboard, key, 'CTRL+C');
   await waitFor(() => clipboard.hasRemoteTransferAcked(key), 45_000, `${label} remote clipboard transfer ACK`);
+  await grantClipboardPermissions(cdp);
   await pointClick(cdp, coords.copyMenu);
   await pointClick(cdp, coords.copyOffered);
+  await grantClipboardPermissions(cdp);
   const readback = await waitFor(() => evaluate(cdp, `(async()=>await navigator.clipboard.readText()===${JSON.stringify(fixture.remote)})()`), 15_000, `${label} browser clipboard readback`);
   if (readback !== true) throw new Error(`${label} browser clipboard readback did not match its fixture marker`);
   evidence.sessions[label].clipboardCopy = { transferAcked: true, readbackMatched: true };
@@ -310,7 +335,7 @@ async function main() {
   if (config.tlsCert) browserArgs.splice(1, 0, `--ignore-certificate-errors-spki-list=${spkiPin(config.tlsCert, config.base.hostname)}`);
   const evidence = { result: 'RUNNING', baseOrigin: config.base.origin, browserVersion: null, profiles: config.profiles.map(({ connectionId, expectedHost }) => ({ connectionId, expectedHost })), sessions: {}, checks: {}, screenshots: {}, startedAt: new Date().toISOString(), visualReviewRequired: true };
   const observer = createRdpObserver({ profiles: config.profiles });
-  const clipboardObserver = createClipboardObserver({ profiles: config.profiles.map((profile, index) => ({ connectionId: profile.connectionId, pasteMarker: FIXTURE_MARKERS[index ? 'b' : 'a'].paste, remoteMarker: FIXTURE_MARKERS[index ? 'b' : 'a'].remote })) });
+  const clipboardObserver = createClipboardObserver({ profiles: config.profiles.map((profile, index) => ({ connectionId: profile.connectionId, pasteMarker: RDP_CLIPBOARD_FIXTURE_MARKERS[index ? 'b' : 'a'].paste, remoteMarker: RDP_CLIPBOARD_FIXTURE_MARKERS[index ? 'b' : 'a'].remote })) });
   let browser, ws, cdp;
   try {
     browser = spawn(config.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });

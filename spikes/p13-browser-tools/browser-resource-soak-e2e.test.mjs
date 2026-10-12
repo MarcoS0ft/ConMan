@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { assertNoBrowserDiagnostics, assertSoakHealth, canonicalRdpSessionIdentity, canonicalSshSessionIdentity, commandFor, createLineReader, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
+import { assertNoBrowserDiagnostics, assertSoakHealth, canonicalRdpSessionIdentity, canonicalSshSessionIdentity, commandFor, createLineReader, csrfFromLoginResponse, fixtureFrom, parseArgs, waitForGo, waitUntilHealthy } from './browser-resource-soak-e2e.mjs';
 import { asciiKeyboardStroke, dispatchTrustedAscii } from './browser-ssh-e2e.mjs';
 
 function fixture() {
   return {
-    logout: { x: 12, y: 14 },
     profiles: ['a', 'b', 'c', 'd', 'e', 'f'].map((label, index) => ({
       label, connectionId: String(index + 1),
       expectedHost: `ssh-${label}.example.test`, profileName: `profile-${label}`,
@@ -27,6 +26,20 @@ test('SSH fixture fixes six distinct exact-session targets and rejects identity 
   assert.equal(fixtureFrom(JSON.stringify(sameHost)).profiles.length, 6);
   const missing = fixture(); missing.profiles.pop();
   assert.throws(() => fixtureFrom(JSON.stringify(missing)), /exactly six/);
+  assert.throws(() => fixtureFrom(JSON.stringify({ ...fixture(), logout: { x: 1, y: 2 } })), /exactly six profiles/);
+});
+
+test('logout CSRF extraction accepts only the bounded current-manifest login response shape', () => {
+  const manifest = { build_id: 'a'.repeat(64), schema: 2 };
+  const token = 'b'.repeat(64);
+  assert.equal(csrfFromLoginResponse(JSON.stringify({ csrf_token: token, build_id: manifest.build_id, schema: manifest.schema }), manifest), token);
+  for (const value of [
+    { csrf_token: token, build_id: manifest.build_id, schema: manifest.schema, extra: true },
+    { csrf_token: token.toUpperCase(), build_id: manifest.build_id, schema: manifest.schema },
+    { csrf_token: token, build_id: 'c'.repeat(64), schema: manifest.schema },
+    { csrf_token: token, build_id: manifest.build_id, schema: manifest.schema + 1 },
+  ]) assert.throws(() => csrfFromLoginResponse(JSON.stringify(value), manifest), /current manifest/);
+  assert.throws(() => csrfFromLoginResponse('x'.repeat(1025), manifest), /fixed bound/);
 });
 
 test('cross-protocol uniqueness compares validated RDP slash and SSH colon session tuples', () => {
