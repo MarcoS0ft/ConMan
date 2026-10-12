@@ -295,6 +295,8 @@ pub struct ApplicationUiController {
     _ui: slint::Weak<AppWindow>,
     _toast_model: Rc<VecModel<ToastEntry>>,
     preferences_observer: Option<PreferencesObserver>,
+    bootstrap_request: Option<RequestId>,
+    bootstrap_completed: bool,
     first_poll_started: bool,
 }
 
@@ -361,6 +363,8 @@ pub fn attach_application_ui(
         _ui: window.as_weak(),
         _toast_model: toast_model,
         preferences_observer: None,
+        bootstrap_request: Some(bootstrap_id),
+        bootstrap_completed: false,
         first_poll_started: false,
     })
 }
@@ -471,6 +475,35 @@ fn wire_toast_dismissed(ui: &AppWindow, toast_model: &Rc<VecModel<ToastEntry>>) 
 }
 
 impl ApplicationUiController {
+    /// Stop presenting surfaces from the previous gateway connection while
+    /// retaining the window, session identities, titles, and pane layout.
+    pub fn suspend_for_reconnect(&mut self) {
+        sessions::suspend_for_reconnect(&self._ui, &self.state);
+        let mut state = self.state.borrow_mut();
+        state
+            .pending
+            .retain(|_, action| !matches!(action, PendingUiAction::Bootstrap));
+        self.bootstrap_request = None;
+        self.bootstrap_completed = false;
+        state.bootstrap_completed_request = None;
+    }
+
+    /// Request an authoritative roster after the replacement workspace
+    /// snapshot has been admitted by the browser transport.
+    pub fn request_bootstrap(&mut self) -> Result<(), SubmitError> {
+        let request = self._config.application.submit(AppCommand::Bootstrap)?;
+        {
+            let mut state = self.state.borrow_mut();
+            state
+                .pending
+                .insert(request, PendingUiAction::Bootstrap);
+            state.bootstrap_completed_request = None;
+        }
+        self.bootstrap_request = Some(request);
+        self.bootstrap_completed = false;
+        Ok(())
+    }
+
     /// Register one observer for authoritative common preference installs.
     /// Registration is closed when the first poll begins so bootstrap results
     /// cannot be applied before native projection is ready.
@@ -495,6 +528,25 @@ impl ApplicationUiController {
             &self._ui,
             self.preferences_observer.as_deref(),
         );
+        if let Some(request) = self.bootstrap_request {
+            let state = self.state.borrow();
+            if !state.pending.contains_key(&request) {
+                self.bootstrap_request = None;
+                if state.bootstrap_completed_request == Some(request) {
+                    let bootstrap_sessions = state
+                        .bootstrap
+                        .as_ref()
+                        .map(|value| value.sessions.clone());
+                    drop(state);
+                    if let (Some(ui), Some(bootstrap)) =
+                        (self._ui.upgrade(), bootstrap_sessions)
+                    {
+                        sessions::reconcile_bootstrap_roster(&ui, &self.state, &bootstrap);
+                        self.bootstrap_completed = true;
+                    }
+                }
+            }
+        }
         if let Some(ui) = self._ui.upgrade() {
             events::consume_browser_import_refresh(&ui, &self.state);
             browser_clipboard::refresh(&ui, &self.state);
@@ -509,6 +561,12 @@ impl ApplicationUiController {
     /// Current revision, useful to diagnostics and focused controller tests.
     pub fn workspace_revision(&self) -> Option<cm_core::application::WorkspaceRevision> {
         self.state.borrow().revision
+    }
+
+    /// True only after this controller's current Bootstrap request completed
+    /// successfully and the resulting roster was reconciled.
+    pub fn bootstrap_completed(&self) -> bool {
+        self.bootstrap_completed
     }
 
     pub fn pending_requests(&self) -> usize {

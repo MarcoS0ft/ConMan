@@ -283,6 +283,7 @@ fn verify_startup_bootstrap(service: &mut NativeApplicationService) -> Result<()
                     ),
                     delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
                     session_wire_id: None,
+                    session_aliases: Vec::new(),
                     original_request_id: wire_uuid_from_random()
                         .map_err(|_| "gateway identity could not be initialized".to_owned())?,
                 },
@@ -380,6 +381,7 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
                 prepare_guarded_workspace(&workspace, destination_policy, provider_staging_budget)
             },
         )?;
+        owner.bridge.set_retention_auth_manager(auth.clone());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = HttpState {
             auth: auth.clone(),

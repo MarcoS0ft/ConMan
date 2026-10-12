@@ -108,6 +108,10 @@ pub(crate) struct UiState {
     pub toast_model: Rc<VecModel<ToastEntry>>,
     pub toast_next_id: i32,
     pub bootstrap: Option<BootstrapDto>,
+    /// Request ID of the latest Bootstrap result installed by the event pump.
+    /// Consumers can distinguish a fresh completion from an older retained
+    /// bootstrap snapshot during reconnect.
+    pub bootstrap_completed_request: Option<RequestId>,
     pub control: Option<ApplicationControl>,
     pub authority_observed: bool,
     pub authority_latched_closed: bool,
@@ -164,6 +168,7 @@ impl UiState {
             toast_model,
             toast_next_id: 1,
             bootstrap: None,
+            bootstrap_completed_request: None,
             control: None,
             authority_observed: false,
             authority_latched_closed: false,

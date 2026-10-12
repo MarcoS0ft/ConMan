@@ -418,6 +418,23 @@ impl AuthManager {
         Ok(session.id)
     }
 
+    /// Refresh the idle timeout and rotate CSRF for an existing cookie session
+    /// without changing its stable authentication identity.
+    pub fn resume_session(&self, cookie_value: &str) -> Result<Zeroizing<String>, AuthError> {
+        let cookie = OpaqueToken::from_hex(cookie_value).ok_or(AuthError::Unauthorized)?;
+        let csrf = OpaqueToken::random()?;
+        let now = self.inner.clock.now();
+        let mut state = mutex(&self.inner.state);
+        self.revoke_expired_locked(&mut state, now);
+        let session = state
+            .sessions
+            .get_mut(&cookie)
+            .ok_or(AuthError::Unauthorized)?;
+        session.last_seen = now;
+        session.csrf = csrf.clone();
+        Ok(Zeroizing::new(csrf.to_hex()))
+    }
+
     pub fn issue_ticket(&self, cookie_value: &str, csrf_value: &str) -> Result<String, AuthError> {
         let cookie = OpaqueToken::from_hex(cookie_value).ok_or(AuthError::Unauthorized)?;
         let csrf = OpaqueToken::from_hex(csrf_value).ok_or(AuthError::InvalidCsrf)?;
@@ -1248,6 +1265,56 @@ mod tests {
                 .await
                 .unwrap_err(),
             AuthError::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_resume_rotates_csrf_without_replacing_auth_identity() {
+        let manager = AuthManager::new(test_verifier());
+        let login = manager
+            .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+            .await
+            .expect("login");
+        let before = manager
+            .authenticate_http_session(&login.cookie, Some(&login.csrf_token), true)
+            .expect("login identity");
+
+        let csrf = manager
+            .resume_session(&login.cookie)
+            .expect("cookie resumes active session");
+        assert_eq!(csrf.len(), TOKEN_HEX_BYTES);
+        assert_ne!(csrf.as_str(), login.csrf_token);
+        let after = manager
+            .authenticate_http_session(&login.cookie, Some(&csrf), true)
+            .expect("rotated csrf authenticates");
+
+        assert_eq!(before, after);
+        assert_eq!(
+            manager.authenticate_http_session(
+                &login.cookie,
+                Some(&login.csrf_token),
+                true,
+            ),
+            Err(AuthError::InvalidCsrf)
+        );
+        manager
+            .issue_ticket(&login.cookie, &csrf)
+            .expect("resumed session can issue a websocket ticket");
+    }
+
+    #[tokio::test]
+    async fn cookie_resume_rejects_expired_session() {
+        let clock = Arc::new(TestClock::new());
+        let manager = AuthManager::with_clock(test_verifier(), clock.clone());
+        let login = manager
+            .login(OWNER_USERNAME, "correct horse".to_owned(), None)
+            .await
+            .expect("login");
+        clock.advance(SESSION_IDLE_TIMEOUT);
+
+        assert_eq!(
+            manager.resume_session(&login.cookie).err(),
+            Some(AuthError::Unauthorized)
         );
     }
 

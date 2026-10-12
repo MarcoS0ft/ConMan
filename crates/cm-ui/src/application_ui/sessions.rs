@@ -362,6 +362,232 @@ pub(super) fn connected_rdp_clipboard_key(
     })
 }
 
+pub(super) fn suspend_for_reconnect(ui: &slint::Weak<AppWindow>, shared: &SharedUiState) {
+    let (terminal, rdp) = {
+        let mut state = shared.borrow_mut();
+        let mut terminal = Vec::new();
+        let mut rdp = Vec::new();
+        let mut suspend = |view: &mut SessionView| {
+            view.surface_valid = false;
+            view.status = "reconnecting".to_owned();
+            view.latest_resize_request = None;
+            view.last_accepted_resize_request = None;
+            view.frame = None;
+            if let Some(snapshot) = view.latest.take() {
+                terminal.push((view.key, snapshot));
+            }
+            if let Some(surface) = view.rdp_frame.take() {
+                rdp.push((view.key, surface.source));
+            }
+        };
+        if let Some(view) = state.sessions.current.as_mut() {
+            suspend(view);
+        }
+        for view in state.sessions.background.values_mut() {
+            suspend(view);
+        }
+        state.sessions.challenge = None;
+        state.sessions.pending_challenges.clear();
+        state.sessions.early_status.clear();
+        state.sessions.pressed_rdp_keys.clear();
+        state.sessions.rdp_pointer_capture = None;
+        state.sessions.terminal_search = TerminalSearchUiState::default();
+        (terminal, rdp)
+    };
+    if let Some(ui) = ui.upgrade() {
+        ui.set_frame(Image::default());
+        ui.set_rdp_frame(Image::default());
+        ui.set_rdp_active(false);
+        // Drop the Slint model's image references before retiring the
+        // presentation snapshots below. Rebuild from the now-empty SessionView
+        // frames so the split slots, identities, and reconnecting chrome stay
+        // visible while no stale surface image remains mounted.
+        ui.set_pane_cells(ModelRc::from(Rc::new(
+            VecModel::<crate::PaneCell>::default(),
+        )));
+        rebuild_browser_pane_cells(&ui, shared);
+        clear_challenge_ui(&ui);
+        ui.set_terminal_search_open(false);
+    }
+    let state = shared.borrow();
+    for (key, snapshot) in terminal {
+        state
+            .terminal_presentation_observer
+            .retired(key.id, key.generation, snapshot);
+    }
+    for (key, frame) in rdp {
+        state
+            .rdp_presentation_observer
+            .retired(key.id, key.generation, frame);
+    }
+    if let Some(observer) = state.rdp_geometry_observer.as_ref() {
+        observer.invalidated();
+    }
+}
+
+pub(super) fn reconcile_bootstrap_roster(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    sessions: &[cm_core::application::SessionDto],
+) {
+    let scale = ui.window().scale_factor();
+    let (retired, active_index) = {
+        let mut state = shared.borrow_mut();
+        let current_key = state.sessions.current.as_ref().map(|view| view.key);
+        let mut views = std::mem::take(&mut state.sessions.background);
+        if let Some(current) = state.sessions.current.take() {
+            views.insert(current.key, current);
+        }
+        let mut desired = HashSet::with_capacity(sessions.len());
+        let mut ordered_keys = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let key = SessionKey {
+                id: session.id,
+                generation: session.generation,
+            };
+            if !desired.insert(key) {
+                continue;
+            }
+            ordered_keys.push(key);
+            let view = views.remove(&key).unwrap_or_else(|| {
+                let title = match session.kind {
+                    ConnectionKind::Ssh => "SSH session",
+                    ConnectionKind::Rdp => "RDP session",
+                    ConnectionKind::Telnet => "Telnet session",
+                    ConnectionKind::LocalTerminal => "Terminal session",
+                };
+                SessionView {
+                    key,
+                    title: title.to_owned(),
+                    kind: session.kind,
+                    status: status_text(session.status).to_owned(),
+                    renderer: TerminalRenderer::new(14.0, scale, TerminalTheme::dark()),
+                    latest: None,
+                    frame: None,
+                    rdp_frame: None,
+                    latest_resize_request: None,
+                    last_accepted_resize_request: None,
+                    size: INITIAL_SIZE,
+                    target_pixels: (0, 0),
+                    requested_viewport: 0,
+                    surface_valid: false,
+                    surface_serial: 0,
+                    selection: crate::selection::PaneSelectionState::default(),
+                }
+            });
+            let mut view = view;
+            view.kind = session.kind;
+            view.status = status_text(session.status).to_owned();
+            view.surface_valid = false;
+            state.sessions.background.insert(key, view);
+        }
+
+        let retired = views.into_values().collect::<Vec<_>>();
+        state.sessions.pane_groups.retain(|_, group| {
+            group.panes.retain(|key| desired.contains(key));
+            if group.panes.is_empty() {
+                false
+            } else {
+                group.focused = group.focused.min(group.panes.len() - 1);
+                if group.panes.len() == 1 {
+                    group.split_axis = None;
+                }
+                true
+            }
+        });
+        let live_groups = state
+            .sessions
+            .pane_groups
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        state
+            .sessions
+            .tab_order
+            .retain(|id| live_groups.contains(id));
+
+        let grouped = state
+            .sessions
+            .pane_groups
+            .values()
+            .flat_map(|group| group.panes.iter().copied())
+            .collect::<HashSet<_>>();
+        let used_rows = ui
+            .get_tabs()
+            .iter()
+            .map(|row| row.id)
+            .collect::<HashSet<_>>();
+        for key in ordered_keys
+            .iter()
+            .copied()
+            .filter(|key| !grouped.contains(key))
+        {
+            let row_id = state.sessions.allocate_tab_row_id(&used_rows);
+            state.sessions.insert_single_tab(key, row_id);
+        }
+
+        let selected = current_key
+            .filter(|key| desired.contains(key))
+            .or_else(|| state.sessions.key_at(0));
+        if let Some(key) = selected {
+            state.sessions.current = state.sessions.background.remove(&key);
+        }
+        (
+            retired,
+            selected.and_then(|key| state.sessions.tab_index_for_key(key)),
+        )
+    };
+
+    for view in retired {
+        retire_view(ui, shared, view, false);
+    }
+
+    let rows = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .tab_order
+            .iter()
+            .filter_map(|id| {
+                let group = state.sessions.pane_groups.get(id)?;
+                let key = *group.panes.get(group.focused)?;
+                let view = state.sessions.view(key)?;
+                Some(TabItem {
+                    title: view.title.clone().into(),
+                    id: group.row_id,
+                    status: view.status.clone().into(),
+                    image: Image::default(),
+                    pane_count: group.panes.len() as i32,
+                    is_home: false,
+                    can_duplicate: false,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+    if let Some(index) = active_index {
+        ui.set_active_tab(index as i32);
+    }
+    let current = shared.borrow();
+    if let Some(view) = current.sessions.current.as_ref() {
+        ui.set_frame(Image::default());
+        ui.set_rdp_frame(Image::default());
+        ui.set_rdp_active(view.kind == ConnectionKind::Rdp);
+        ui.set_session_identity(view.title.clone().into());
+        ui.set_session_status(view.status.clone().into());
+        ui.set_overlay_connecting(view.status == "connecting");
+        ui.set_overlay_error(view.status == "error");
+        set_rdp_surface_key(ui, view.key);
+    } else {
+        ui.set_frame(Image::default());
+        ui.set_rdp_frame(Image::default());
+        ui.set_rdp_active(false);
+    }
+    drop(current);
+    rebuild_browser_pane_cells(ui, shared);
+    refresh_session_actions(ui, shared);
+}
+
 impl SessionUiState {
     fn view(&self, key: SessionKey) -> Option<&SessionView> {
         self.current
@@ -559,6 +785,7 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     h,
                     frame,
                     is_rdp: view.kind == ConnectionKind::Rdp,
+                    status: view.status.clone().into(),
                     cursor: crate::RemoteCursor::default(),
                     scrollback_len,
                     scroll_offset,
@@ -1311,7 +1538,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.on_pointer({
         let shared = shared.clone();
         let weak = ui.as_weak();
-        move |button, kind, x, y, mods| {
+        move |button, kind, x, y, mods, surface_width, surface_height| {
             let Some(ui) = weak.upgrade() else { return };
             let now = LocalInstant::now();
             let copy_on_select = ui.get_settings_copy_on_select();
@@ -1325,19 +1552,11 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     return;
                 };
                 let key = view.key;
-                let scale = ui.window().scale_factor();
-                let scale = if scale.is_finite() && scale > 0.0 {
-                    scale
-                } else {
-                    1.0
-                };
-                let surface_width = view.target_pixels.0 as f32 / scale;
-                let surface_height = view.target_pixels.1 as f32 / scale;
                 let (row, col) = if surface_width > 0.0 && surface_height > 0.0 {
                     view.renderer
-                        .cell_at_surface(x, y, surface_width, surface_height)
+                        .cell_at_surface(x, y, surface_width as f32, surface_height as f32)
                 } else {
-                    view.renderer.cell_at(x * scale, y * scale)
+                    view.renderer.cell_at(x, y)
                 };
                 let snapshot = view.latest.as_deref();
                 let mouse_tracking = snapshot.is_some_and(|snapshot| snapshot.mouse_tracking);
@@ -1964,14 +2183,9 @@ fn start_terminal_search(ui: &AppWindow, shared: &SharedUiState, query: String) 
         query,
         direction: TerminalSearchDirection::Forward,
         from: TerminalSearchCursor {
-            // Continue forward from the viewport the user opened Find on.
-            // This keeps Start tied to the exact revision-bearing snapshot
-            // captured above instead of silently jumping to retained line 0.
-            absolute_line: u64::from(
-                snapshot
-                    .scrollback_len
-                    .saturating_sub(snapshot.scroll_offset),
-            ),
+            // Search the retained history from its first line on initial Find.
+            // The captured revision still pins this request to the current snapshot.
+            absolute_line: 0,
             column: 0,
             owner_content_revision: revision,
         },
@@ -7044,7 +7258,10 @@ mod tests {
                 assert_eq!(session_id, key.id);
                 assert_eq!(session_generation, key.generation);
                 assert_eq!(query, "needle");
-                assert_eq!(from.absolute_line, 10, "start is anchored to captured view");
+                assert_eq!(
+                    from.absolute_line, 0,
+                    "initial Find starts at retained history"
+                );
                 assert_eq!(from.column, 0);
                 assert_eq!(from.owner_content_revision, revision);
                 assert_eq!(search_id.0[6] >> 4, 4, "search identifiers are UUID v4");
@@ -8095,7 +8312,7 @@ mod tests {
         assert_eq!(ui.get_kbd_prompts().row_count(), 0);
 
         ui.invoke_key_input("x".into(), 0, 0);
-        ui.invoke_pointer(1, 1, 1.0, 1.0, 0);
+        ui.invoke_pointer(1, 1, 1.0, 1.0, 0, 640.0, 480.0);
         ui.invoke_kbd_submit();
         assert!(app.0.borrow_mut().take_command().is_none());
 
@@ -8496,7 +8713,7 @@ mod tests {
             matches!(command, AppCommand::SessionInput { session_id, session_generation, .. } if session_id == key.id && session_generation == key.generation)
         );
 
-        ui.invoke_pointer(1, 1, 1.0, 1.0, 0);
+        ui.invoke_pointer(1, 1, 1.0, 1.0, 0, 640.0, 480.0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SessionInput {

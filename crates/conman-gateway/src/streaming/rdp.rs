@@ -179,6 +179,14 @@ impl RdpFrameProducer {
             .map_err(Into::into)
     }
 
+    pub(crate) fn reset_for_reconnect(&mut self) -> Result<(), RdpStreamError> {
+        self.state.reset_for_reconnect().map_err(Into::into)
+    }
+
+    pub(crate) fn can_reset_for_reconnect(&self) -> bool {
+        self.state.can_reset_for_reconnect()
+    }
+
     /// Request a keyframe for the exact currently offered epoch/sequence.
     /// Mismatched or superseded tuples are stale and leave producer state
     /// untouched; duplicate requests share the already queued keyframe.
@@ -783,6 +791,48 @@ mod tests {
             Ok(RdpResyncOutcome::Stale)
         );
         drop(retry);
+    }
+
+    #[test]
+    fn reconnect_replays_latest_native_frame_as_a_fresh_keyframe() {
+        let budget = StreamStagingBudget::with_limit(40 * 1024 * 1024);
+        let mut producer = RdpFrameProducer::new(SessionId(31), 6, budget.clone());
+        let now = Instant::now();
+        let source = frame(0x5a);
+        producer
+            .offer(
+                6,
+                Arc::clone(&source),
+                Some(source_credit(&budget, &source)),
+                now,
+            )
+            .unwrap();
+        drop(source);
+        let old = prepared(&mut producer, now);
+        let old_epoch = old.metadata.epoch;
+        assert_eq!(
+            producer
+                .acknowledge(old.metadata, now + std::time::Duration::from_millis(1))
+                .unwrap(),
+            RdpAckResult::Accepted
+        );
+        drop(old);
+
+        producer.reset_for_reconnect().unwrap();
+        let replacement = prepared(&mut producer, now + std::time::Duration::from_millis(34));
+        let parsed = parse_rdp_frame(replacement.payload.as_bytes()).unwrap();
+        assert_eq!(parsed.header().stream_epoch, old_epoch + 1);
+        assert_eq!(parsed.header().frame_sequence, 1);
+        assert_eq!(parsed.header().base_sequence, None);
+        let rect = parsed.rectangles().next().unwrap();
+        let mut decoder = png::Decoder::new(Cursor::new(rect.png));
+        decoder.set_transformations(png::Transformations::IDENTITY);
+        let mut reader = decoder.read_info().unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!((info.width, info.height), (64, 64));
+        assert!(decoded.chunks_exact(4).all(|pixel| pixel == [0x5a; 4]));
+        drop(replacement);
     }
 
     #[test]

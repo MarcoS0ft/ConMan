@@ -5,9 +5,11 @@
 use cm_core::ConnectionKind;
 use cm_core::application::{ChallengeId, SessionId};
 use cm_web_protocol::CanonicalUuid;
+use std::time::Instant;
 use uuid::Uuid;
 
 pub(crate) const MAX_LIVE_SESSION_BINDINGS: usize = 8;
+pub(crate) const SESSION_RETAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_RETIRED_CLOSE_RECEIPTS: usize = MAX_LIVE_SESSION_BINDINGS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,31 @@ pub(crate) struct ResolvedSession {
     pub(crate) accepts_input: bool,
     pub(crate) rdp_resize_ready: bool,
     pub(crate) kind: ConnectionKind,
+}
+
+/// The bounded, owner-scoped wire identity needed to reconnect an existing
+/// native session without exposing Core identifiers to the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionAlias {
+    pub(crate) wire_id: Uuid,
+    pub(crate) core_id: SessionId,
+    pub(crate) generation: u64,
+    pub(crate) owner: SessionOwner,
+    pub(crate) kind: ConnectionKind,
+    pub(crate) rdp_resize_ready: bool,
+}
+
+impl From<SessionBinding> for SessionAlias {
+    fn from(entry: SessionBinding) -> Self {
+        Self {
+            wire_id: entry.wire_id,
+            core_id: entry.core_id,
+            generation: entry.generation,
+            owner: entry.owner,
+            kind: entry.kind,
+            rdp_resize_ready: entry.rdp_resize_ready,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +83,7 @@ struct SessionBinding {
     close_acknowledgeable: bool,
     close_ack_consumed: bool,
     retain_close_receipt: bool,
+    retained_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +152,7 @@ impl SessionRegistry {
             close_acknowledgeable: false,
             close_ack_consumed: false,
             retain_close_receipt: true,
+            retained_until: None,
         });
         Ok(())
     }
@@ -172,7 +201,7 @@ impl SessionRegistry {
             .flatten()
             .find(|entry| entry.core_id == session_id && entry.generation == generation)
             .ok_or(RegistryError::NotFound)?;
-        if !entry.accepts_input {
+        if !entry.accepts_input && entry.retained_until.is_none() {
             return Err(RegistryError::Inactive);
         }
         if entry.rdp_resize_ready {
@@ -223,7 +252,183 @@ impl SessionRegistry {
             .map(|entry| CanonicalUuid(entry.wire_id))
     }
 
-    pub(crate) fn sessions_for_owner(
+    /// Revoke the disconnected socket's command/challenge authority while
+    /// preserving its bounded native-session aliases for the fixed grace.
+    pub(crate) fn retain_transport_loss(
+        &mut self,
+        owner: SessionOwner,
+        now: Instant,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let until = now + SESSION_RETAIN_GRACE;
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        let mut next = 0;
+        for entry in self.entries.iter_mut().flatten().filter(|entry| {
+            entry.owner == owner && entry.accepts_input && entry.retained_until.is_none()
+        }) {
+            entry.accepts_input = false;
+            entry.challenge = None;
+            entry.close_acknowledgeable = false;
+            entry.close_ack_consumed = false;
+            entry.retain_close_receipt = false;
+            entry.retained_until = Some(until);
+            aliases[next] = Some(SessionAlias::from(*entry));
+            next += 1;
+        }
+        aliases
+    }
+
+    /// Atomically transfer only same-authentication-session bindings whose
+    /// transport-loss grace remains open. Call while the lease mutex is held
+    /// and before exposing the replacement socket's bootstrap.
+    pub(crate) fn reattach_retained(
+        &mut self,
+        auth_session_id: Uuid,
+        new_owner: SessionOwner,
+        now: Instant,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        let mut next = 0;
+        for entry in self.entries.iter_mut().flatten().filter(|entry| {
+            entry.owner.auth_session_id == auth_session_id
+                && new_owner.auth_session_id == auth_session_id
+                && entry.retained_until.is_some_and(|until| now < until)
+        }) {
+            entry.owner = new_owner;
+            entry.accepts_input = true;
+            entry.challenge = None;
+            entry.close_acknowledgeable = false;
+            entry.close_ack_consumed = false;
+            entry.retain_close_receipt = true;
+            entry.retained_until = None;
+            aliases[next] = Some(SessionAlias::from(*entry));
+            next += 1;
+        }
+        aliases
+    }
+
+    pub(crate) fn preview_reattach_retained(
+        &self,
+        auth_session_id: Uuid,
+        new_owner: SessionOwner,
+        now: Instant,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        for (index, entry) in self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry.owner.auth_session_id == auth_session_id
+                    && new_owner.auth_session_id == auth_session_id
+                    && entry.retained_until.is_some_and(|until| now < until)
+            })
+            .enumerate()
+        {
+            let mut alias = SessionAlias::from(*entry);
+            alias.owner = new_owner;
+            aliases[index] = Some(alias);
+        }
+        aliases
+    }
+
+    /// Return expired retained aliases for exact native cancellation. Entries
+    /// stay registered until the native reaper confirms retirement.
+    pub(crate) fn expire_retained(
+        &mut self,
+        now: Instant,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        let mut next = 0;
+        for entry in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|entry| entry.retained_until.is_some_and(|until| now >= until))
+        {
+            entry.retained_until = None;
+            entry.accepts_input = false;
+            entry.challenge = None;
+            entry.retain_close_receipt = false;
+            aliases[next] = Some(SessionAlias::from(*entry));
+            next += 1;
+        }
+        aliases
+    }
+
+    /// Return the bounded set of distinct authentication identities that
+    /// currently own retained sessions. This does not refresh deadlines.
+    pub(crate) fn retained_auth_sessions(&self) -> [Option<Uuid>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut auth_sessions = [None; MAX_LIVE_SESSION_BINDINGS];
+        let mut next = 0;
+        for auth_session_id in self
+            .entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.retained_until.map(|_| entry.owner.auth_session_id))
+        {
+            if auth_sessions[..next].contains(&Some(auth_session_id)) {
+                continue;
+            }
+            auth_sessions[next] = Some(auth_session_id);
+            next += 1;
+        }
+        auth_sessions
+    }
+
+    /// Revoke retained sessions for one exact authentication identity.
+    pub(crate) fn revoke_retained_auth(
+        &mut self,
+        auth_session_id: Uuid,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        let mut next = 0;
+        for entry in self.entries.iter_mut().flatten().filter(|entry| {
+            entry.owner.auth_session_id == auth_session_id && entry.retained_until.is_some()
+        }) {
+            entry.retained_until = None;
+            entry.accepts_input = false;
+            entry.challenge = None;
+            entry.retain_close_receipt = false;
+            aliases[next] = Some(SessionAlias::from(*entry));
+            next += 1;
+        }
+        aliases
+    }
+
+    /// Enumerate only aliases belonging to this exact current socket lease.
+    pub(crate) fn bindings_for_owner(
+        &self,
+        owner: SessionOwner,
+    ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
+        let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
+        for (index, entry) in self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|entry| entry.owner == owner && entry.accepts_input)
+            .enumerate()
+        {
+            aliases[index] = Some(SessionAlias::from(*entry));
+        }
+        aliases
+    }
+
+    pub(crate) fn is_retained_session(
+        &self,
+        owner: SessionOwner,
+        session_id: SessionId,
+        generation: u64,
+    ) -> bool {
+        self.entries.iter().flatten().any(|entry| {
+            entry.owner == owner
+                && entry.core_id == session_id
+                && entry.generation == generation
+                && entry.retained_until.is_some()
+                && !entry.accepts_input
+        })
+    }
+
+    pub(crate) fn unretained_sessions_for_owner(
         &self,
         owner: SessionOwner,
     ) -> [Option<(SessionId, u64)>; MAX_LIVE_SESSION_BINDINGS] {
@@ -232,7 +437,7 @@ impl SessionRegistry {
             .entries
             .iter()
             .flatten()
-            .filter(|entry| entry.owner == owner)
+            .filter(|entry| entry.owner == owner && entry.retained_until.is_none())
             .enumerate()
         {
             result[next] = Some((entry.core_id, entry.generation));
@@ -339,6 +544,7 @@ impl SessionRegistry {
         };
         entry.accepts_input = false;
         entry.challenge = None;
+        entry.retained_until = None;
         true
     }
 
@@ -527,6 +733,7 @@ impl SessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn uuid(value: u128) -> CanonicalUuid {
         CanonicalUuid(Uuid::from_u128(value))
@@ -538,6 +745,164 @@ mod tests {
             socket_instance: 12,
             lease_generation: 7,
         }
+    }
+
+    #[test]
+    fn retained_bindings_revoke_old_owner_and_rebind_only_before_deadline() {
+        let mut registry = SessionRegistry::new();
+        let wire = uuid(9);
+        let original = owner();
+        registry
+            .register_with_rdp_resize_ready(
+                &wire,
+                SessionId(9),
+                12,
+                original,
+                cm_core::ConnectionKind::Rdp,
+                true,
+            )
+            .unwrap();
+        registry
+            .register_challenge(SessionId(9), 12, original, &uuid(10), ChallengeId(10))
+            .unwrap();
+        let now = Instant::now();
+        let retained = registry.retain_transport_loss(original, now);
+        assert_eq!(retained[0].map(|entry| entry.core_id), Some(SessionId(9)));
+        assert_eq!(
+            registry.resolve(&wire, 12, original, true),
+            Err(RegistryError::Inactive)
+        );
+        assert_eq!(
+            registry.resolve_challenge(SessionId(9), 12, original, &uuid(10)),
+            Err(RegistryError::Inactive)
+        );
+
+        let new_owner = SessionOwner {
+            socket_instance: original.socket_instance + 1,
+            lease_generation: original.lease_generation + 1,
+            ..original
+        };
+        assert!(
+            registry
+                .reattach_retained(
+                    Uuid::from_u128(102),
+                    new_owner,
+                    now + Duration::from_secs(1)
+                )
+                .iter()
+                .all(Option::is_none)
+        );
+        let rebound = registry.reattach_retained(
+            original.auth_session_id,
+            new_owner,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(rebound[0].map(|entry| entry.wire_id), Some(wire.0));
+        assert_eq!(rebound[0].map(|entry| entry.core_id), Some(SessionId(9)));
+        assert_eq!(rebound[0].map(|entry| entry.generation), Some(12));
+        assert_eq!(rebound[0].map(|entry| entry.rdp_resize_ready), Some(true));
+        assert_eq!(
+            registry.resolve(&wire, 12, original, true),
+            Err(RegistryError::WrongOwner)
+        );
+        assert!(registry.resolve(&wire, 12, new_owner, true).is_ok());
+    }
+
+    #[test]
+    fn retained_bindings_expire_at_the_exact_sixty_second_boundary() {
+        let mut registry = SessionRegistry::new();
+        let wire = uuid(11);
+        let original = owner();
+        registry
+            .register_with_rdp_resize_ready(
+                &wire,
+                SessionId(11),
+                3,
+                original,
+                cm_core::ConnectionKind::Ssh,
+                false,
+            )
+            .unwrap();
+        let now = Instant::now();
+        registry.retain_transport_loss(original, now);
+        assert!(
+            registry
+                .reattach_retained(
+                    original.auth_session_id,
+                    SessionOwner {
+                        socket_instance: original.socket_instance + 1,
+                        ..original
+                    },
+                    now + SESSION_RETAIN_GRACE,
+                )
+                .iter()
+                .all(Option::is_none)
+        );
+        let expired = registry.expire_retained(now + SESSION_RETAIN_GRACE);
+        assert_eq!(expired[0].map(|entry| entry.core_id), Some(SessionId(11)));
+        assert!(
+            registry
+                .expire_retained(now + SESSION_RETAIN_GRACE + Duration::from_secs(1))
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn revoked_auth_clears_only_its_retained_aliases() {
+        let mut registry = SessionRegistry::new();
+        let first_owner = owner();
+        let other_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(200),
+            ..owner()
+        };
+        for (wire, session, owner) in [
+            (uuid(21), SessionId(21), first_owner),
+            (uuid(22), SessionId(22), other_owner),
+        ] {
+            registry
+                .register_with_rdp_resize_ready(
+                    &wire,
+                    session,
+                    1,
+                    owner,
+                    cm_core::ConnectionKind::Ssh,
+                    false,
+                )
+                .unwrap();
+            registry.retain_transport_loss(owner, Instant::now());
+        }
+
+        let revoked = registry.revoke_retained_auth(first_owner.auth_session_id);
+        assert_eq!(revoked[0].map(|alias| alias.core_id), Some(SessionId(21)));
+        assert!(revoked[1..].iter().all(Option::is_none));
+        assert_eq!(
+            registry.retained_auth_sessions(),
+            [
+                Some(other_owner.auth_session_id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        assert!(
+            registry
+                .reattach_retained(
+                    first_owner.auth_session_id,
+                    SessionOwner {
+                        socket_instance: 99,
+                        lease_generation: 99,
+                        ..first_owner
+                    },
+                    Instant::now(),
+                )
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]

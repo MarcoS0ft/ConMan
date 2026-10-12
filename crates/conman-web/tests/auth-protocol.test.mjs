@@ -5,7 +5,7 @@ import {
   authenticateMessage,
   classifyAuthenticatedWireFailure,
   closeClientPolicy,
-  handleAuthenticatedDisconnect,
+  handleAuthenticatedSocketLoss,
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
@@ -195,11 +195,11 @@ test("browser policy close uses a code accepted by WebSocket.close", () => {
   assert.equal(actualCode, 4008);
 });
 
-test("authenticated disconnect shows the shell, disables the canvas, and requires reload", () => {
+test("authenticated socket loss retains the app for recovery and disables the canvas", () => {
   const attributes = new Map();
-  let socketClosedCalls = 0;
+  let socketLostCalls = 0;
   const ui = {
-    wasmApplication: { socket_closed() { socketClosedCalls += 1; } },
+    wasmApplication: { socket_lost() { socketLostCalls += 1; } },
     windowObject: { __conmanWireSocket: {} },
     documentElement: { dataset: {} },
     startup: { hidden: true },
@@ -213,15 +213,15 @@ test("authenticated disconnect shows the shell, disables the canvas, and require
     },
   };
 
-  handleAuthenticatedDisconnect(ui);
+  handleAuthenticatedSocketLoss(ui);
 
-  assert.equal(socketClosedCalls, 1);
+  assert.equal(socketLostCalls, 1);
   assert.equal(ui.windowObject.__conmanWireSocket, undefined);
-  assert.equal(ui.documentElement.dataset.browserState, "disconnected");
+  assert.equal(ui.documentElement.dataset.browserState, "reconnecting");
   assert.equal(ui.startup.hidden, false);
-  assert.equal(ui.status.textContent, "Gateway connection closed.");
-  assert.match(ui.detail.textContent, /Reload the application/);
-  assert.equal(ui.reloadButton.hidden, false);
+  assert.equal(ui.status.textContent, "Gateway connection interrupted.");
+  assert.match(ui.detail.textContent, /same session/);
+  assert.equal(ui.reloadButton.hidden, true);
   assert.equal(ui.loginForm.hidden, true);
   assert.equal(ui.canvas.inert, true);
   assert.equal(attributes.get("aria-hidden"), "true");

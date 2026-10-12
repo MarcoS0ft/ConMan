@@ -28,6 +28,7 @@ pub(super) struct ImportPayloadRetention {
 pub(super) struct ImportExportState {
     observer: Option<Rc<dyn cm_ui::BrowserImportExportUiObserver>>,
     operation: Option<Operation>,
+    query_commit_now: bool,
     cancelled_request: Option<CancelledRequest>,
     retired_read: Option<RetiredSelection>,
 }
@@ -296,6 +297,7 @@ impl ImportExportState {
     pub(super) fn clear(&mut self) {
         self.retire_selection_reservation();
         self.operation = None;
+        self.query_commit_now = false;
         self.publish();
     }
 
@@ -318,6 +320,31 @@ impl ImportExportState {
             self.publish();
         } else {
             self.clear();
+        }
+    }
+
+    /// Retire socket-bound import/export work for a browser reconnect while
+    /// keeping an accepted import commit's idempotency key available for an
+    /// outcome query under the new gateway authority. A query already in
+    /// flight is converted back to its commit so it can be queried again.
+    pub(super) fn prepare_for_reconnect(&mut self) {
+        let operation = self.operation.take();
+        let commit = match operation {
+            Some(Operation::Committing(commit)) => Some(commit),
+            Some(Operation::ResolvingCommitOutcome(query)) => Some(query.commit),
+            other => {
+                self.operation = other;
+                self.clear();
+                None
+            }
+        };
+        self.cancelled_request = None;
+        if let Some(commit) = commit {
+            self.operation = Some(Operation::Committing(commit));
+            self.query_commit_now = true;
+            self.publish();
+        } else {
+            self.query_commit_now = false;
         }
     }
 
@@ -427,7 +454,7 @@ impl ImportExportState {
         gateway_epoch: CanonicalUuid,
         lease_generation: u64,
     ) -> Option<CommandEnvelope> {
-        let timed_out = matches!(
+        let timed_out = self.query_commit_now || matches!(
             self.operation.as_ref(),
             Some(Operation::Committing(commit))
                 if now_ms.saturating_sub(commit.started_ms) >= PREVIEW_TTL_MS
@@ -438,6 +465,7 @@ impl ImportExportState {
         let Some(Operation::Committing(commit)) = self.operation.take() else {
             unreachable!();
         };
+        self.query_commit_now = false;
         let envelope = CommandEnvelope {
             request_id: request_id.clone(),
             gateway_epoch: gateway_epoch.clone(),
@@ -997,11 +1025,11 @@ impl BrowserApplication {
         };
         let mut transfers = self.transfers.borrow_mut();
         transfers
-            .queue_outbound_owned(self.socket, permit, payload, now_ms)
+            .queue_outbound_owned(self.socket.get(), permit, payload, now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         loop {
             let record = match transfers.prepare_outbound_record(
-                self.socket,
+                self.socket.get(),
                 transfer_id.clone(),
                 self.transport.now_ms(),
             ) {
@@ -1040,11 +1068,11 @@ impl BrowserApplication {
             session: None,
         };
         transfers
-            .register_permit(self.socket, permit, self.transport.now_ms())
+            .register_permit(self.socket.get(), permit, self.transport.now_ms())
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         let cancel = transfers
             .prepare_cancel(
-                self.socket,
+                self.socket.get(),
                 transfer_id,
                 TransferDirection::BrowserToGateway,
             )
@@ -1065,7 +1093,7 @@ impl BrowserApplication {
         let mut transfers = self.transfers.borrow_mut();
         let cancel = transfers
             .prepare_cancel(
-                self.socket,
+                self.socket.get(),
                 transfer_id,
                 TransferDirection::BrowserToGateway,
             )
@@ -1209,7 +1237,7 @@ impl BrowserApplication {
                 };
                 self.transfers
                     .borrow_mut()
-                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .register_permit(self.socket.get(), permit, self.transport.now_ms())
                     .map_err(|_| WireAdapterError::InvalidTransfer)?;
                 drop(shared);
                 self.send_registered_cancel(transfer_id)?;
@@ -1317,7 +1345,7 @@ impl BrowserApplication {
                 };
                 self.transfers
                     .borrow_mut()
-                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .register_permit(self.socket.get(), permit, self.transport.now_ms())
                     .map_err(|_| WireAdapterError::InvalidTransfer)?;
                 shared.import_export.operation = Some(Operation::ExportReceiving(ExportSlot {
                     request_id: pending.request_id,
@@ -1489,33 +1517,36 @@ impl BrowserApplication {
     pub(crate) fn expire_import_export(&self, now_ms: u64) {
         let query = {
             let mut shared = self.shared.borrow_mut();
-            let timed_out_commit = matches!(
-                shared.import_export.operation.as_ref(),
-                Some(Operation::Committing(commit))
-                    if now_ms.saturating_sub(commit.started_ms) >= PREVIEW_TTL_MS
-            );
-            if timed_out_commit {
-                let request_id = self.transport.random_uuid();
-                let gateway_epoch = shared.gateway_epoch.clone();
-                let lease_generation = shared.lease_generation;
-                let envelope = request_id.and_then(|request_id| {
-                    shared.import_export.begin_commit_outcome_query(
-                        now_ms,
-                        request_id,
-                        gateway_epoch,
-                        lease_generation,
-                    )
-                });
-                if let Some(envelope) = envelope {
-                    Some(envelope)
+            let query_requested = shared.import_export.query_commit_now
+                || matches!(
+                    shared.import_export.operation.as_ref(),
+                    Some(Operation::Committing(commit))
+                        if now_ms.saturating_sub(commit.started_ms) >= PREVIEW_TTL_MS
+                );
+            let query_allowed = !shared.closed
+                && shared.control
+                    == cm_core::application::ApplicationControl::ControlledByThisApplication;
+            if query_requested && query_allowed {
+                if let Some(request_id) = self.transport.random_uuid() {
+                    let gateway_epoch = shared.gateway_epoch.clone();
+                    let lease_generation = shared.lease_generation;
+                    shared
+                        .import_export
+                        .begin_commit_outcome_query(
+                            now_ms,
+                            request_id,
+                            gateway_epoch,
+                            lease_generation,
+                        )
                 } else {
-                    shared.import_export.operation = None;
-                    shared.import_export.publish_failure(
-                        cm_ui::BrowserImportExportOperation::Import,
-                        cm_ui::BrowserImportExportFailure::OutcomeUncertain,
-                    );
                     None
                 }
+            } else if query_requested {
+                // The old authority is fenced while reconnecting. Keep the
+                // commit and its query flag until fresh authenticated control
+                // is installed; never send its outcome query on the lost
+                // socket or under a read-only lease.
+                None
             } else {
                 shared.import_export.expired(now_ms);
                 None

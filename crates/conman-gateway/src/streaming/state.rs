@@ -556,6 +556,42 @@ impl FrameState {
         Ok(())
     }
 
+    /// Invalidate every ACK tuple from the previous socket and force the next
+    /// delivery to be a keyframe in a fresh stream epoch. Preserve the latest
+    /// source available from the live offer, in-flight candidate, or ACKed
+    /// baseline so a quiet session can immediately replay its current frame.
+    pub(super) fn reset_for_reconnect(&mut self) -> Result<(), StreamError> {
+        self.ensure_open()?;
+        if self.latest.is_none() {
+            self.latest = self
+                .candidate
+                .take()
+                .map(|candidate| candidate.frame)
+                .or_else(|| self.baseline.take().map(|baseline| baseline.frame));
+        } else {
+            self.candidate.take();
+            self.baseline.take();
+        }
+        let Some(epoch) = self.epoch.checked_add(1) else {
+            self.closed = true;
+            return Err(StreamError::EpochExhausted);
+        };
+        self.epoch = epoch;
+        self.next_sequence = Some(1);
+        self.force_keyframe = true;
+        self.baseline = None;
+        self.last_ack = None;
+        self.last_emit = None;
+        self.payload_lease = None;
+        self.pending_resync = None;
+        self.resync_failures = 0;
+        Ok(())
+    }
+
+    pub(super) fn can_reset_for_reconnect(&self) -> bool {
+        !self.closed && self.epoch.checked_add(1).is_some()
+    }
+
     fn abort_and_resync_inner(&mut self, count_failure: bool) -> bool {
         if let Some(candidate) = self.candidate.take() {
             self.pending_resync = Some((candidate.epoch, candidate.sequence));

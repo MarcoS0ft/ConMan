@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::session_registry::SessionOwner;
+use crate::session_registry::{SessionAlias, SessionOwner};
 use cm_core::application::NotificationDelivery;
 use cm_core::{
     AppNotification, Cell, Color, CursorShape as CoreCursorShape, GridSnapshot, SessionId,
@@ -182,6 +182,44 @@ impl TerminalStreamRegistry {
             latest: None,
         });
         Ok(())
+    }
+
+    /// Transfer an existing stream to the new exact socket lease. Old in-flight
+    /// ACK state is discarded; the bounded latest surface is retained for the
+    /// replacement owner to send under a fresh transfer.
+    pub(crate) fn rebind_retained(
+        &mut self,
+        alias: SessionAlias,
+    ) -> Result<(), TerminalStreamError> {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref().is_some_and(|slot| {
+                    slot.session_id == alias.core_id
+                        && slot.key.wire_session_id.0 == alias.wire_id
+                        && slot.key.session_generation == alias.generation
+                        && slot.key.auth_session_id == alias.owner.auth_session_id
+                })
+            })
+            .ok_or(TerminalStreamError::UnknownSession)?;
+        let slot = self.slots[index].as_mut().expect("found occupied slot");
+        slot.key.socket_instance = alias.owner.socket_instance;
+        slot.key.lease_generation = alias.owner.lease_generation;
+        slot.in_flight = None;
+        slot.closed = false;
+        slot.failures = 0;
+        Ok(())
+    }
+
+    pub(crate) fn can_rebind_retained(&self, alias: SessionAlias) -> bool {
+        self.slots.iter().flatten().any(|slot| {
+            slot.session_id == alias.core_id
+                && slot.key.wire_session_id.0 == alias.wire_id
+                && slot.key.session_generation == alias.generation
+                && slot.key.auth_session_id == alias.owner.auth_session_id
+                && !slot.closed
+        })
     }
 
     /// Retain a full surface from the exact native generation. There is one

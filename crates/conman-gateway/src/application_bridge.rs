@@ -15,9 +15,9 @@ use std::{
     time::Instant,
 };
 
-use crate::auth::AuthSessionId;
+use crate::auth::{AuthManager, AuthSessionId};
 use crate::secret_upload::QuickConnectReservationId;
-use crate::session_registry::{SessionOwner, SessionRegistry};
+use crate::session_registry::{SessionAlias, SessionOwner, SessionRegistry};
 use crate::streaming::{
     rdp::{
         RdpAckResult, RdpFrameMetadata, RdpFrameProducer, RdpPrepareOutcome, RdpResyncOutcome,
@@ -711,6 +711,7 @@ pub(crate) struct BridgeSender {
     closed: Arc<AtomicBool>,
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
+    retention_auth: Arc<Mutex<Option<AuthManager>>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
     synthetic_notification_pool: BytePool,
     native_session_cancellations: Arc<NativeSessionCancellationQueue>,
@@ -967,6 +968,49 @@ impl BridgeSender {
 
     pub(crate) fn session_registry(&self) -> Arc<Mutex<SessionRegistry>> {
         Arc::clone(&self.sessions)
+    }
+
+    pub(crate) fn retain_transport_loss(
+        &self,
+        owner: SessionOwner,
+        now: std::time::Instant,
+        auth: AuthManager,
+    ) -> [Option<crate::session_registry::SessionAlias>;
+        crate::session_registry::MAX_LIVE_SESSION_BINDINGS] {
+        self.set_retention_auth_manager(auth);
+        let mut sessions = lock(&self.sessions);
+        let retained = sessions.retain_transport_loss(owner, now);
+        if retained.iter().any(Option::is_some) {
+            sessions.purge_close_receipts_for_owner(owner);
+        }
+        retained
+    }
+
+    pub(crate) fn set_retention_auth_manager(&self, auth: AuthManager) {
+        *lock(&self.retention_auth) = Some(auth);
+    }
+
+    /// Revoke retained sessions immediately after authenticated logout. The
+    /// bounded native cancellation queue is serviced by the existing owner.
+    pub(crate) fn revoke_retained_auth(&self, auth_session_id: Uuid) -> bool {
+        let aliases = lock(&self.sessions).revoke_retained_auth(auth_session_id);
+        let mut queued_any = false;
+        for alias in aliases.into_iter().flatten() {
+            if self.native_session_cancellations.request(
+                alias.owner,
+                alias.core_id,
+                alias.generation,
+                NativeSessionRecoveryAction::Cancel,
+            ) {
+                lock(&self.sessions).invalidate(alias.core_id, alias.generation);
+                lock(&self.sessions).mark_close_acknowledgeable(alias.core_id, alias.generation);
+                queued_any = true;
+            }
+        }
+        if queued_any {
+            self.wake.notify_one();
+        }
+        queued_any
     }
 
     /// Queue one exact native session cancellation for the owner thread. The
@@ -1888,6 +1932,7 @@ pub(crate) struct BridgeOwner<A: ApplicationDeliverySource> {
     closed: Arc<AtomicBool>,
     idempotency: Arc<Mutex<IdempotencyTable>>,
     sessions: Arc<Mutex<SessionRegistry>>,
+    retention_auth: Arc<Mutex<Option<AuthManager>>>,
     notification_writers: Arc<Mutex<NotificationWriters>>,
     native_session_cancellations: Arc<NativeSessionCancellationQueue>,
     terminal_stream: Arc<Mutex<TerminalStreamRegistry>>,
@@ -2265,6 +2310,33 @@ impl RdpFrameStreamRegistry {
         self.close(key)
     }
 
+    pub(crate) fn rebind_retained(&mut self, alias: SessionAlias) -> Result<(), RdpStreamError> {
+        let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {
+            slot.core_session_id == alias.core_id
+                && slot.key.wire_session_id.0 == alias.wire_id
+                && slot.key.session_generation == alias.generation
+                && slot.key.auth_session_id == alias.owner.auth_session_id
+        }) else {
+            return Err(RdpStreamError::StaleGeneration);
+        };
+        slot.producer.reset_for_reconnect()?;
+        slot.inflight = None;
+        drop(slot.inflight_receipt.take());
+        slot.key.socket_instance = alias.owner.socket_instance;
+        slot.key.lease_generation = alias.owner.lease_generation;
+        Ok(())
+    }
+
+    pub(crate) fn can_rebind_retained(&self, alias: SessionAlias) -> bool {
+        self.slots.iter().flatten().any(|slot| {
+            slot.core_session_id == alias.core_id
+                && slot.key.wire_session_id.0 == alias.wire_id
+                && slot.key.session_generation == alias.generation
+                && slot.key.auth_session_id == alias.owner.auth_session_id
+                && slot.producer.can_reset_for_reconnect()
+        })
+    }
+
     pub(crate) fn timeout_for_owner(
         &mut self,
         owner: SessionOwner,
@@ -2459,6 +2531,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
     let wake = Arc::new(Notify::new());
     let idempotency = Arc::new(Mutex::new(IdempotencyTable::new()));
     let sessions = Arc::new(Mutex::new(SessionRegistry::new()));
+    let retention_auth = Arc::new(Mutex::new(None));
     let notification_writers = Arc::new(Mutex::new(NotificationWriters::new()));
     let synthetic_notification_pool = BytePool::new(
         SYNTHETIC_NOTIFICATION_BYTES * MAX_NOTIFICATION_WRITERS * NOTIFICATION_QUEUE_CAPACITY,
@@ -2480,6 +2553,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             closed: Arc::clone(&closed),
             idempotency: Arc::clone(&idempotency),
             sessions: Arc::clone(&sessions),
+            retention_auth: Arc::clone(&retention_auth),
             notification_writers: Arc::clone(&notification_writers),
             synthetic_notification_pool,
             native_session_cancellations: Arc::clone(&native_session_cancellations),
@@ -2496,6 +2570,7 @@ pub(crate) fn bridge_channel_with_streams<A: ApplicationDeliverySource>(
             closed,
             idempotency,
             sessions,
+            retention_auth,
             notification_writers,
             native_session_cancellations,
             terminal_stream,
@@ -3011,6 +3086,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     /// retain every event while Notify coalesces arbitrarily many wakeups.
     pub(crate) fn process_wake_turn(&mut self) -> usize {
         self.expire_quick_connect_reservations(Instant::now());
+        self.expire_retained_sessions(std::time::Instant::now());
         self.poll_gate_retirements();
         self.poll_quick_connect_cancellations();
         let mut processed = 0;
@@ -3033,10 +3109,12 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         }
                     }
                 };
+                let writer_available = lock(&self.notification_writers)
+                    .sender(cancellation.owner)
+                    .is_some();
                 if owner_matches
-                    && lock(&self.notification_writers)
-                        .sender(cancellation.owner)
-                        .is_some()
+                    && (cancellation.action == NativeSessionRecoveryAction::Cancel
+                        || writer_available)
                 {
                     match cancellation.action {
                         NativeSessionRecoveryAction::Cancel => {
@@ -3110,6 +3188,7 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
 
     pub(crate) fn pump_after(&mut self, service_report: PumpReport) -> BridgePumpReport {
         self.expire_quick_connect_reservations(Instant::now());
+        self.expire_retained_sessions(std::time::Instant::now());
         self.poll_gate_retirements();
         self.poll_quick_connect_cancellations();
         self.cancel_sessions_for_closed_writers();
@@ -3140,10 +3219,12 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                         }
                     }
                 };
+                let writer_available = lock(&self.notification_writers)
+                    .sender(cancellation.owner)
+                    .is_some();
                 if owner_matches
-                    && lock(&self.notification_writers)
-                        .sender(cancellation.owner)
-                        .is_some()
+                    && (cancellation.action == NativeSessionRecoveryAction::Cancel
+                        || writer_available)
                 {
                     match cancellation.action {
                         NativeSessionRecoveryAction::Cancel => {
@@ -4070,11 +4151,33 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
     fn cancel_sessions_for_closed_writers(&mut self) {
         let closed = lock(&self.notification_writers).take_closed();
         for owner in closed.into_iter().flatten() {
-            let sessions = lock(&self.sessions).sessions_for_owner(owner);
+            let sessions = lock(&self.sessions).unretained_sessions_for_owner(owner);
             for (session_id, generation) in sessions.into_iter().flatten() {
                 self.cancel_session(session_id, generation);
             }
             lock(&self.sessions).purge_close_receipts_for_owner(owner);
+        }
+    }
+
+    fn expire_retained_sessions(&mut self, now: std::time::Instant) {
+        let expired = lock(&self.sessions).expire_retained(now);
+        for alias in expired.into_iter().flatten() {
+            self.cancel_session(alias.core_id, alias.generation);
+        }
+
+        let auth_manager = lock(&self.retention_auth).clone();
+        let Some(auth_manager) = auth_manager else {
+            return;
+        };
+        let retained_auth = lock(&self.sessions).retained_auth_sessions();
+        for auth_session_id in retained_auth.into_iter().flatten() {
+            if auth_manager.is_session_active(AuthSessionId::from_uuid(auth_session_id)) {
+                continue;
+            }
+            let revoked = lock(&self.sessions).revoke_retained_auth(auth_session_id);
+            for alias in revoked.into_iter().flatten() {
+                self.cancel_session(alias.core_id, alias.generation);
+            }
         }
     }
 
@@ -4240,16 +4343,20 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
                     self.cancel_session(challenge.session_id, challenge.session_generation);
                     return;
                 };
-                if lock(&self.sessions)
-                    .register_challenge(
-                        challenge.session_id,
-                        challenge.session_generation,
-                        owner,
-                        &challenge_id,
-                        challenge.challenge_id,
-                    )
-                    .is_err()
-                {
+                let challenge_registration = lock(&self.sessions).register_challenge(
+                    challenge.session_id,
+                    challenge.session_generation,
+                    owner,
+                    &challenge_id,
+                    challenge.challenge_id,
+                );
+                if challenge_registration == Err(crate::session_registry::RegistryError::Inactive) {
+                    // A retained session has no live prompt authority. Drop
+                    // this notification instead of replaying the prompt or
+                    // treating normal native progress as a session failure.
+                    return;
+                }
+                if challenge_registration.is_err() {
                     self.cancel_session(challenge.session_id, challenge.session_generation);
                     return;
                 }
@@ -4354,7 +4461,20 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         let sender = lock(&self.notification_writers).sender(owner);
         let Some(sender) = sender else {
             if let Some((session_id, generation)) = session_to_cancel {
-                self.cancel_session(session_id, generation);
+                let retained =
+                    lock(&self.sessions).is_retained_session(owner, session_id, generation);
+                if retained {
+                    if matches!(
+                        delivery.notification(),
+                        AppNotification::SurfaceResyncRequired { .. }
+                    ) {
+                        let _ = self
+                            .delivery_source
+                            .request_surface_resync(session_id, generation);
+                    }
+                } else {
+                    self.cancel_session(session_id, generation);
+                }
             }
             return;
         };
@@ -4369,7 +4489,11 @@ impl<A: ApplicationDeliverySource> BridgeOwner<A> {
         if let Err(error) = sender.try_send(queued) {
             drop(error.into_inner());
             if let Some((session_id, generation)) = session_to_cancel {
-                self.cancel_session(session_id, generation);
+                let retained =
+                    lock(&self.sessions).is_retained_session(owner, session_id, generation);
+                if !retained {
+                    self.cancel_session(session_id, generation);
+                }
             }
         }
     }

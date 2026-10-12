@@ -5,7 +5,7 @@
 //! bounded mailbox events. The shared UI root owns the sole 16 ms poll.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io::Cursor,
     rc::Rc,
@@ -755,6 +755,7 @@ struct Shared {
     rdp_resize_available: bool,
     search_available: bool,
     session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+    surface_ready_sessions: HashSet<CanonicalUuid>,
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
     challenge_ids: HashMap<CanonicalUuid, (ChallengeId, CanonicalUuid, u64)>,
@@ -798,14 +799,14 @@ pub(crate) struct BrowserApplication {
     shared: RefCell<Shared>,
     transport: Rc<dyn BrowserTransport>,
     transfers: Rc<RefCell<TransferRegistry>>,
-    socket: TransferSocketId,
+    socket: Cell<TransferSocketId>,
 }
 
 impl std::fmt::Debug for BrowserApplication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("BrowserApplication")
-            .field("socket", &self.socket)
+            .field("socket", &self.socket.get())
             .field("pending", &self.shared.borrow().by_wire_id.len())
             .finish_non_exhaustive()
     }
@@ -826,6 +827,19 @@ impl BrowserApplication {
         socket: TransferSocketId,
         stream_budget: StreamStagingBudget,
     ) -> Rc<Self> {
+        let surface_ready_sessions = bootstrap
+            .sessions
+            .iter()
+            .filter(|session| session.status == cm_core::ApplicationSessionStatus::Connected)
+            .filter_map(|session| {
+                session_ids
+                    .iter()
+                    .find_map(|(wire_id, (local_id, generation))| {
+                        (*local_id == session.id && *generation == session.generation)
+                            .then_some(wire_id.clone())
+                    })
+            })
+            .collect();
         let next_session_id = session_ids
             .values()
             .map(|(id, _)| id.0)
@@ -885,6 +899,7 @@ impl BrowserApplication {
                 rdp_resize_available: bootstrap.capabilities.contains(&Capability::RdpResize),
                 search_available: bootstrap.capabilities.contains(&Capability::Search),
                 session_ids,
+                surface_ready_sessions,
                 close_only_session_ids,
                 rdp_session_ids,
                 challenge_ids: HashMap::new(),
@@ -924,7 +939,136 @@ impl BrowserApplication {
             }),
             transport,
             transfers,
+            socket: Cell::new(socket),
+        })
+    }
+
+    /// Fence the old authority and rebuild all browser-owned adapter state
+    /// around the authenticated reconnect roster without replacing the C1
+    /// application object retained by the UI controller.
+    pub(crate) fn reset_for_reconnect(
+        &self,
+        bootstrap: cm_core::application::BootstrapDto,
+        session_ids: HashMap<CanonicalUuid, (cm_core::SessionId, u64)>,
+        rdp_session_ids: HashSet<CanonicalUuid>,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+        socket: TransferSocketId,
+    ) -> Result<(), SubmitError> {
+        let pending = {
+            let shared = self.shared.borrow();
+            shared
+                .by_wire_id
+                .values()
+                .map(|request| request.local_id)
+                .chain(
+                    shared
+                        .workspace_transfers
+                        .values()
+                        .map(|request| request.local_id),
+                )
+                .collect::<HashSet<_>>()
+        };
+        for request_id in pending {
+            self.finish_request(request_id, Err(AppError::TransportUncertain { request_id }));
+        }
+
+        let stream_budget = self.shared.borrow().stream_budget.clone();
+        let replacement = Self::new(
+            bootstrap,
+            session_ids,
+            rdp_session_ids,
+            gateway_epoch,
+            lease_generation,
+            self.transport.clone(),
+            self.transfers.clone(),
             socket,
+            stream_budget,
+        );
+        let replacement = Rc::try_unwrap(replacement).map_err(|_| SubmitError::ResourceLimit)?;
+        let (mailbox, clipboard_observer, import_export) = {
+            let mut previous = self.shared.borrow_mut();
+            (
+                std::mem::take(&mut previous.mailbox),
+                previous.clipboard_observer.take(),
+                std::mem::take(&mut previous.import_export),
+            )
+        };
+        let mut replacement_shared = replacement.shared.into_inner();
+        replacement_shared.mailbox = mailbox;
+        replacement_shared.clipboard_observer = clipboard_observer;
+        replacement_shared.import_export = import_export;
+        *self.shared.borrow_mut() = replacement_shared;
+        self.socket.set(socket);
+        Ok(())
+    }
+
+    pub(crate) fn suspend_for_reconnect(&self) {
+        let pending = {
+            let mut shared = self.shared.borrow_mut();
+            shared.closed = true;
+            shared.control = ApplicationControl::ReadOnlyOtherApplication;
+            shared
+                .by_wire_id
+                .values()
+                .map(|request| request.local_id)
+                .chain(
+                    shared
+                        .workspace_transfers
+                        .values()
+                        .map(|request| request.local_id),
+                )
+                .collect::<HashSet<_>>()
+        };
+        for request_id in pending {
+            self.finish_request(request_id, Err(AppError::TransportUncertain { request_id }));
+        }
+        let mut shared = self.shared.borrow_mut();
+        shared.secret_uploads.clear();
+        shared.cancelled_secret_uploads.clear();
+        shared.clipboard_paste = None;
+        shared.clipboard_ready_requests.clear();
+        shared.clipboard_uploads.clear();
+        shared.clipboard_offers.clear();
+        shared.clipboard_offer_transfers.clear();
+        shared.clipboard_writes.clear();
+        shared.challenge_ids.clear();
+        shared.import_export.prepare_for_reconnect();
+    }
+
+    pub(crate) fn current_session_ids(&self) -> HashMap<CanonicalUuid, (SessionId, u64)> {
+        self.shared.borrow().session_ids.clone()
+    }
+
+    pub(crate) fn workspace_revision(&self) -> WorkspaceRevision {
+        self.shared.borrow().workspace_revision
+    }
+
+    pub(crate) fn surfaces_presented(&self) -> bool {
+        let shared = self.shared.borrow();
+        shared.surface_ready_sessions.iter().all(|wire_id| {
+            if shared.rdp_session_ids.contains(wire_id) {
+                shared.rdp_baselines.get(wire_id).is_some_and(|surface| {
+                    shared
+                        .session_ids
+                        .get(wire_id)
+                        .is_some_and(|(id, generation)| {
+                            *id == surface.local_session_id && *generation == surface.generation
+                        })
+                })
+            } else {
+                shared
+                    .presented_terminal_surfaces
+                    .get(wire_id)
+                    .is_some_and(|surface| {
+                        shared
+                            .session_ids
+                            .get(wire_id)
+                            .is_some_and(|(id, generation)| {
+                                *id == surface.local_session_id && *generation == surface.generation
+                            })
+                    })
+            }
         })
     }
 
@@ -960,7 +1104,7 @@ impl BrowserApplication {
             return None;
         }
         Some(ClipboardAuthorityKey {
-            socket: self.socket,
+            socket: self.socket.get(),
             gateway_epoch: shared.gateway_epoch.clone(),
             lease_generation: shared.lease_generation,
             session_id,
@@ -1084,7 +1228,7 @@ impl BrowserApplication {
                 return Err(WireAdapterError::StaleConnection);
             }
             let authority = ClipboardAuthorityKey {
-                socket: self.socket,
+                socket: self.socket.get(),
                 gateway_epoch: gateway_epoch.clone(),
                 lease_generation,
                 session_id: local_session_id,
@@ -1125,7 +1269,7 @@ impl BrowserApplication {
         let now_ms = self.transport.now_ms();
         self.transfers
             .borrow_mut()
-            .register_permit(self.socket, permit, now_ms)
+            .register_permit(self.socket.get(), permit, now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
 
         let discard = {
@@ -1158,7 +1302,7 @@ impl BrowserApplication {
             let mut transfers = self.transfers.borrow_mut();
             let cancel = transfers
                 .prepare_cancel(
-                    self.socket,
+                    self.socket.get(),
                     transfer_id,
                     TransferDirection::GatewayToBrowser,
                 )
@@ -1178,7 +1322,7 @@ impl BrowserApplication {
             for older_id in older_transfers {
                 let mut transfers = self.transfers.borrow_mut();
                 if let Ok(cancel) = transfers.prepare_cancel(
-                    self.socket,
+                    self.socket.get(),
                     older_id,
                     TransferDirection::GatewayToBrowser,
                 ) {
@@ -2358,7 +2502,7 @@ impl BrowserApplication {
         self.transfers
             .borrow()
             .inspect_rdp_surface(
-                self.socket,
+                self.socket.get(),
                 &transfer_id,
                 &epoch,
                 lease,
@@ -2370,7 +2514,11 @@ impl BrowserApplication {
 
         let mut transfers = self.transfers.borrow_mut();
         let ack = transfers
-            .prepare_ack(self.socket, transfer_id.clone(), self.transport.now_ms())
+            .prepare_ack(
+                self.socket.get(),
+                transfer_id.clone(),
+                self.transport.now_ms(),
+            )
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         if !self
             .transport
@@ -2383,7 +2531,7 @@ impl BrowserApplication {
             .outbound_record_sent(ack, sent_now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         let completed = transfers
-            .acknowledge_received(self.socket, transfer_id.clone(), sent_now_ms)
+            .acknowledge_received(self.socket.get(), transfer_id.clone(), sent_now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         let validated = transfers
             .validate_completed(completed, Some(&binding))
@@ -2485,7 +2633,7 @@ impl BrowserApplication {
         let _ = self
             .transfers
             .borrow_mut()
-            .close_connection(self.socket, self.transport.now_ms());
+            .close_connection(self.socket.get(), self.transport.now_ms());
         let mut shared = self.shared.borrow_mut();
         let transfers = shared.rdp_surfaces.keys().cloned().collect::<Vec<_>>();
         for transfer_id in transfers {
@@ -2510,7 +2658,7 @@ impl BrowserApplication {
         for transfer_id in transfers {
             let mut registry = self.transfers.borrow_mut();
             if let Ok(cancel) = registry.prepare_cancel(
-                self.socket,
+                self.socket.get(),
                 transfer_id.clone(),
                 TransferDirection::BrowserToGateway,
             ) {
@@ -2523,13 +2671,14 @@ impl BrowserApplication {
                         .is_err()
                     {
                         self.transport.close();
-                        let _ = registry.close_connection(self.socket, self.transport.now_ms());
+                        let _ =
+                            registry.close_connection(self.socket.get(), self.transport.now_ms());
                         connection_closed = true;
                     }
                 } else {
                     let _ = registry.outbound_record_failed(cancel, self.transport.now_ms());
                     self.transport.close();
-                    let _ = registry.close_connection(self.socket, self.transport.now_ms());
+                    let _ = registry.close_connection(self.socket.get(), self.transport.now_ms());
                     connection_closed = true;
                 }
             }
@@ -2570,7 +2719,7 @@ impl BrowserApplication {
         let mut transfers = self.transfers.borrow_mut();
         let cancel = transfers
             .prepare_cancel(
-                self.socket,
+                self.socket.get(),
                 transfer_id.clone(),
                 TransferDirection::BrowserToGateway,
             )
@@ -2672,7 +2821,7 @@ impl BrowserApplication {
         let _ = self
             .transfers
             .borrow_mut()
-            .close_connection(self.socket, self.transport.now_ms());
+            .close_connection(self.socket.get(), self.transport.now_ms());
         let mut shared = self.shared.borrow_mut();
         let presented = shared
             .presented_terminal_surfaces
@@ -2799,7 +2948,7 @@ impl BrowserApplication {
             let transfers = self.transfers.borrow();
             transfers
                 .inspect_terminal_surface(
-                    self.socket,
+                    self.socket.get(),
                     &transfer_id,
                     &epoch,
                     lease,
@@ -2817,7 +2966,7 @@ impl BrowserApplication {
         let mut transfers = self.transfers.borrow_mut();
         let prepare_now_ms = self.transport.now_ms();
         let ack = transfers
-            .prepare_ack(self.socket, transfer_id.clone(), prepare_now_ms)
+            .prepare_ack(self.socket.get(), transfer_id.clone(), prepare_now_ms)
             .map_err(|_| {
                 TerminalPresentationAckFailure::new(
                     TerminalPresentationAckStage::PrepareAck,
@@ -2843,7 +2992,7 @@ impl BrowserApplication {
                 )
             })?;
         let completed = transfers
-            .acknowledge_received(self.socket, transfer_id.clone(), sent_now_ms)
+            .acknowledge_received(self.socket.get(), transfer_id.clone(), sent_now_ms)
             .map_err(|_| {
                 TerminalPresentationAckFailure::new(
                     TerminalPresentationAckStage::ConsumerComplete,
@@ -2984,7 +3133,7 @@ impl BrowserApplication {
             };
             self.transfers
                 .borrow_mut()
-                .register_permit(self.socket, permit, self.transport.now_ms())
+                .register_permit(self.socket.get(), permit, self.transport.now_ms())
                 .map_err(|_| WireAdapterError::InvalidTransfer)?;
             self.shared.borrow_mut().workspace_transfers.insert(
                 transfer_id,
@@ -3385,7 +3534,7 @@ impl BrowserApplication {
                     || cancelled.transfer_id != *transfer_id
                     || cancelled.gateway_epoch != envelope.gateway_epoch
                     || cancelled.lease_generation != envelope.lease_generation.0
-                    || cancelled.socket != self.socket
+                    || cancelled.socket != self.socket.get()
                     || cancelled.kind != *kind
                     || cancelled.kind != TransferKindDto::SecretPassword
                     || cancelled.purpose != SecretUploadPurpose::QuickConnect
@@ -3393,7 +3542,7 @@ impl BrowserApplication {
                     let _ = self
                         .transfers
                         .borrow_mut()
-                        .close_connection(self.socket, self.transport.now_ms());
+                        .close_connection(self.socket.get(), self.transport.now_ms());
                     self.transport.close();
                     return Err(WireAdapterError::StaleConnection);
                 }
@@ -3508,13 +3657,13 @@ impl BrowserApplication {
                 if self
                     .transfers
                     .borrow_mut()
-                    .update_context(self.socket, context, self.transport.now_ms())
+                    .update_context(self.socket.get(), context, self.transport.now_ms())
                     .is_err()
                 {
                     let _ = self
                         .transfers
                         .borrow_mut()
-                        .close_connection(self.socket, self.transport.now_ms());
+                        .close_connection(self.socket.get(), self.transport.now_ms());
                     self.transport.close();
                     return Err(WireAdapterError::StaleConnection);
                 }
@@ -3661,7 +3810,7 @@ impl BrowserApplication {
                 };
                 self.transfers
                     .borrow_mut()
-                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .register_permit(self.socket.get(), permit, self.transport.now_ms())
                     .map_err(|_| WireAdapterError::InvalidTransfer)?;
                 shared
                     .last_surface_sequence
@@ -3722,7 +3871,7 @@ impl BrowserApplication {
                 };
                 self.transfers
                     .borrow_mut()
-                    .register_permit(self.socket, permit, self.transport.now_ms())
+                    .register_permit(self.socket.get(), permit, self.transport.now_ms())
                     .map_err(|_| WireAdapterError::InvalidTransfer)?;
                 shared.rdp_surfaces.insert(
                     transfer_id,
@@ -3976,11 +4125,11 @@ impl BrowserApplication {
             // ordinary DATA path registers atomically inside
             // `queue_outbound_owned` below.
             transfers
-                .register_permit(self.socket, permit.clone(), now_ms)
+                .register_permit(self.socket.get(), permit.clone(), now_ms)
                 .map_err(|_| WireAdapterError::InvalidTransfer)?;
             let cancel = transfers
                 .prepare_cancel(
-                    self.socket,
+                    self.socket.get(),
                     transfer_id,
                     TransferDirection::BrowserToGateway,
                 )
@@ -4015,18 +4164,18 @@ impl BrowserApplication {
         let payload =
             cm_web_protocol::TransferPayload::new_with_retention(bytes, Box::new(retention));
         transfers
-            .queue_outbound_owned(self.socket, permit, payload, now_ms)
+            .queue_outbound_owned(self.socket.get(), permit, payload, now_ms)
             .map_err(|_| WireAdapterError::InvalidTransfer)?;
         loop {
             let record = match transfers.prepare_outbound_record(
-                self.socket,
+                self.socket.get(),
                 transfer_id.clone(),
                 self.transport.now_ms(),
             ) {
                 Ok(record) => record,
                 Err(cm_web_protocol::TransferError::NotReady) => break,
                 Err(_) => {
-                    let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                    let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
                     self.transport.close();
                     return Err(WireAdapterError::InvalidTransfer);
                 }
@@ -4043,7 +4192,7 @@ impl BrowserApplication {
                 .outbound_record_sent(record, self.transport.now_ms())
                 .is_err()
             {
-                let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
                 self.transport.close();
                 return Err(WireAdapterError::InvalidTransfer);
             }
@@ -4087,7 +4236,7 @@ impl BrowserApplication {
                 let _ = self
                     .transfers
                     .borrow_mut()
-                    .close_connection(self.socket, now_ms);
+                    .close_connection(self.socket.get(), now_ms);
                 self.transport.close();
                 return Err(WireAdapterError::StaleConnection);
             }
@@ -4116,23 +4265,23 @@ impl BrowserApplication {
         let now_ms = self.transport.now_ms();
         let mut transfers = self.transfers.borrow_mut();
         if transfers
-            .queue_secret_outbound(self.socket, outbound_permit, payload, now_ms)
+            .queue_secret_outbound(self.socket.get(), outbound_permit, payload, now_ms)
             .is_err()
         {
-            let _ = transfers.close_connection(self.socket, now_ms);
+            let _ = transfers.close_connection(self.socket.get(), now_ms);
             self.transport.close();
             return Err(WireAdapterError::InvalidTransfer);
         }
         loop {
             let record = match transfers.prepare_outbound_record(
-                self.socket,
+                self.socket.get(),
                 transfer_id.clone(),
                 self.transport.now_ms(),
             ) {
                 Ok(record) => record,
                 Err(cm_web_protocol::TransferError::NotReady) => break,
                 Err(_) => {
-                    let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                    let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
                     self.transport.close();
                     return Err(WireAdapterError::InvalidTransfer);
                 }
@@ -4149,7 +4298,7 @@ impl BrowserApplication {
                 .outbound_record_sent(record, self.transport.now_ms())
                 .is_err()
             {
-                let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+                let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
                 self.transport.close();
                 return Err(WireAdapterError::InvalidTransfer);
             }
@@ -4165,28 +4314,28 @@ impl BrowserApplication {
             let shared = self.shared.borrow();
             (shared.gateway_epoch.clone(), shared.lease_generation)
         };
-        if cancelled.socket != self.socket
+        if cancelled.socket != self.socket.get()
             || cancelled.gateway_epoch != gateway_epoch
             || !self.transport.ready()
         {
             let _ = self
                 .transfers
                 .borrow_mut()
-                .close_connection(self.socket, self.transport.now_ms());
+                .close_connection(self.socket.get(), self.transport.now_ms());
             self.transport.close();
             return Err(WireAdapterError::StaleConnection);
         }
         let now_ms = self.transport.now_ms();
         let mut transfers = self.transfers.borrow_mut();
         let record = match transfers.prepare_known_secret_upload_cancel(
-            self.socket,
+            self.socket.get(),
             cancelled.transfer_id.clone(),
             gateway_epoch,
             lease_generation,
         ) {
             Ok(record) => record,
             Err(_) => {
-                let _ = transfers.close_connection(self.socket, now_ms);
+                let _ = transfers.close_connection(self.socket.get(), now_ms);
                 drop(transfers);
                 self.transport.close();
                 return Err(WireAdapterError::InvalidTransfer);
@@ -4205,7 +4354,7 @@ impl BrowserApplication {
             .outbound_record_sent(record, self.transport.now_ms())
             .is_err()
         {
-            let _ = transfers.close_connection(self.socket, self.transport.now_ms());
+            let _ = transfers.close_connection(self.socket.get(), self.transport.now_ms());
             drop(transfers);
             self.transport.close();
             return Err(WireAdapterError::InvalidTransfer);
@@ -4334,7 +4483,7 @@ impl BrowserApplication {
                                 transfer_id: upload.transfer_id,
                                 gateway_epoch: upload.gateway_epoch,
                                 lease_generation: upload.lease_generation,
-                                socket: self.socket,
+                                socket: self.socket.get(),
                                 kind: TransferKindDto::SecretPassword,
                                 purpose: upload.purpose,
                                 cancelled_ms: now_ms,
@@ -4813,7 +4962,7 @@ impl Application for BrowserApplication {
                 if !pending.ready
                     || !pending.matches_authority(
                         &ClipboardAuthorityKey {
-                            socket: self.socket,
+                            socket: self.socket.get(),
                             gateway_epoch: shared.gateway_epoch.clone(),
                             lease_generation: shared.lease_generation,
                             session_id: *session_id,
@@ -7341,6 +7490,46 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_reset_keeps_application_handle_and_settles_old_work_uncertain() {
+        let epoch = idempotency_id();
+        let fixture = test_application(idempotency_id(), epoch.clone());
+        let app = fixture.app.clone();
+        let request = app.submit(AppCommand::ListWorkspace).unwrap();
+        fixture
+            .transfers
+            .borrow_mut()
+            .close_connection(fixture.socket, 0)
+            .unwrap();
+        let replacement_epoch = idempotency_id();
+        let socket = fixture
+            .transfers
+            .borrow_mut()
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: replacement_epoch.clone(),
+                lease_generation: 4,
+            })
+            .unwrap();
+        let bootstrap = app.shared.borrow().initial_bootstrap.clone().unwrap();
+        app.reset_for_reconnect(
+            bootstrap,
+            HashMap::new(),
+            HashSet::new(),
+            replacement_epoch,
+            4,
+            socket,
+        )
+        .unwrap();
+
+        assert!(Rc::ptr_eq(&app, &fixture.app));
+        assert_eq!(app.shared.borrow().by_wire_id.len(), 0);
+        assert!(matches!(app.try_recv(), Some(AppEvent::Completed {
+            request_id,
+            result: Err(AppError::TransportUncertain { request_id: uncertain }),
+        }) if request_id == request && uncertain == request));
+    }
+
+    #[test]
     fn rdp_geometry_diagnostic_is_opt_in_and_matches_exact_presented_baseline() {
         let wire_id = idempotency_id();
         let fixture = test_rdp_application(wire_id.clone(), idempotency_id());
@@ -8503,6 +8692,7 @@ mod tests {
     #[test]
     fn password_keep_and_unused_ssh_intents_remain_metadata_only() {
         let (intent, owner) = super::credential_secret_to_wire(
+            cm_core::CredentialKind::Password,
             cm_core::CredentialSecretIntent {
                 password: cm_core::SecretChange::Keep,
                 ssh_key: cm_core::SecretChange::Clear,

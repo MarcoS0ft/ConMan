@@ -2,7 +2,7 @@ import {
   authenticateMessage,
   classifyAuthenticatedWireFailure,
   closeClientPolicy,
-  handleAuthenticatedDisconnect,
+  handleAuthenticatedSocketLoss,
   secureSocketUrl,
   validateAuthenticated,
   validateLoginResponse,
@@ -17,6 +17,11 @@ const loginForm = document.querySelector("#login-form");
 const passwordNode = document.querySelector("#gateway-password");
 const loginButton = document.querySelector("#login-button");
 let wasmApplication;
+let eventLoopStarted = false;
+let recoveryRunning = false;
+let currentSocket;
+let freshIdentityAfterRecovery = false;
+let readinessTimer;
 // The package assembler substitutes its content-derived P13.5 identity here
 // before the immutable bundle is served. There is intentionally no dev value.
 const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";
@@ -47,11 +52,14 @@ function showLogin(message = "Sign in to the gateway to load your workspace.") {
   passwordNode.focus();
 }
 
-function showAuthenticatedWaiting() {
+function showAuthenticatedWaiting({ previousSessionsEnded = false } = {}) {
   document.documentElement.dataset.browserState = "authenticated-loading";
   statusNode.textContent = "Gateway authentication succeeded.";
-  detailNode.textContent = "Waiting for the complete authenticated workspace snapshot.";
+  detailNode.textContent = previousSessionsEnded
+    ? "Your previous sessions ended with the expired login. Reconnect to destinations manually after the new workspace loads."
+    : "Waiting for the complete authenticated workspace snapshot.";
   loginForm.hidden = true;
+  startReadinessPolling();
 }
 
 function isWinitControlFlow(error) {
@@ -108,10 +116,10 @@ function requireSameOriginJson(response) {
   }
 }
 
-async function authenticate(manifest) {
+async function authenticate(manifest, { mode = "password", recovering = false } = {}) {
   let password = passwordNode.value;
-  passwordNode.value = "";
-  if (new TextEncoder().encode(password).byteLength > 256) {
+  if (mode === "password") passwordNode.value = "";
+  if (mode === "password" && new TextEncoder().encode(password).byteLength > 256) {
     password = "";
     showLogin("The password must be 256 UTF-8 bytes or fewer.");
     return;
@@ -120,19 +128,39 @@ async function authenticate(manifest) {
   let csrfToken;
   let socket;
   let socketAuthenticated = false;
+  let createdSession = mode === "password";
+  const reusingRuntime = recovering || (mode === "password" && freshIdentityAfterRecovery);
   try {
-    statusNode.textContent = "Authenticating with the gateway…";
+    statusNode.textContent = mode === "resume" ? "Restoring the gateway session…" : "Authenticating with the gateway…";
     detailNode.textContent = "";
-    const loginBody = JSON.stringify({ build_id: manifest.build_id, schema: manifest.schema, password });
-    password = "";
-    const loginResponse = await fetch("/api/v1/login", {
-      method: "POST",
-      credentials: "same-origin",
-      cache: "no-store",
-      redirect: "error",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: loginBody,
-    });
+    let loginResponse;
+    if (mode === "resume") {
+      loginResponse = await fetch("/api/v1/session/resume", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (loginResponse.status === 401) {
+        if (recovering) throw Object.assign(new Error("The saved gateway session is no longer active."), { authRequired: true });
+        showLogin();
+        return;
+      }
+    } else {
+      const loginBody = JSON.stringify({ build_id: manifest.build_id, schema: manifest.schema, password });
+      password = "";
+      loginResponse = await fetch("/api/v1/login", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: loginBody,
+        signal: AbortSignal.timeout(10000),
+      });
+    }
     requireSameOriginJson(loginResponse);
     const login = await readBoundedJson(loginResponse, 1024);
     csrfToken = validateLoginResponse(login, manifest);
@@ -148,6 +176,7 @@ async function authenticate(manifest) {
         "X-CSRF-Token": csrfToken,
       },
       body: JSON.stringify({ build_id: manifest.build_id, schema: manifest.schema }),
+      signal: AbortSignal.timeout(10000),
     });
     requireSameOriginJson(ticketResponse);
     const ticketDto = await readBoundedJson(ticketResponse, 1024);
@@ -155,7 +184,7 @@ async function authenticate(manifest) {
 
     if (!wasmApplication) throw new Error("The browser application bundle is unavailable.");
 
-    statusNode.textContent = "Opening the authenticated gateway connection…";
+    statusNode.textContent = recovering ? "Reconnecting to the gateway…" : "Opening the authenticated gateway connection…";
     const socketUrl = secureSocketUrl(location.href);
     socket = new WebSocket(socketUrl);
     socket.binaryType = "arraybuffer";
@@ -179,12 +208,15 @@ async function authenticate(manifest) {
             try {
               const response = JSON.parse(event.data);
               validateAuthenticated(response, manifest);
-              wasmApplication.accept_authenticated(event.data);
+              if (reusingRuntime) wasmApplication.begin_reconnect(event.data);
+              else wasmApplication.accept_authenticated(event.data);
               authenticated = true;
               socketAuthenticated = true;
+              currentSocket = socket;
               window.__conmanWireSocket = socket;
               csrfToken = undefined;
-              showAuthenticatedWaiting();
+              showAuthenticatedWaiting({ previousSessionsEnded: mode === "password" && freshIdentityAfterRecovery });
+              if (mode === "password") freshIdentityAfterRecovery = false;
               resolve();
             } catch {
               reject(new Error("Gateway authentication failed. Check the gateway and try again."));
@@ -197,28 +229,14 @@ async function authenticate(manifest) {
             if (typeof event.data === "string") {
               if (new TextEncoder().encode(event.data).byteLength > 1024 * 1024) throw new Error("message too large");
               wasmApplication.receive_text(event.data);
+              activateWhenReady();
               return;
             }
             if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > 1024 * 1024) {
               throw new Error("invalid binary message");
             }
-            const mounted = wasmApplication.receive_binary(new Uint8Array(event.data));
-            if (mounted && document.documentElement.dataset.browserState === "authenticated-loading") {
-              document.querySelector("#browser-startup").hidden = true;
-              const canvas = document.querySelector("#canvas");
-              canvas.inert = false;
-              canvas.removeAttribute("aria-hidden");
-              document.documentElement.dataset.browserState = "workspace-ready";
-              queueMicrotask(() => {
-                try {
-                  wasmApplication.start_event_loop();
-                } catch (error) {
-                  if (!isWinitControlFlow(error)) {
-                    showFailure("The browser workspace event loop could not start.");
-                  }
-                }
-              });
-            }
+            wasmApplication.receive_binary(new Uint8Array(event.data));
+            activateWhenReady();
           } catch (error) {
             if (isWinitControlFlow(error)) return;
             console.error(`ConMan browser wire validation failed: ${classifyAuthenticatedWireFailure(error)}`);
@@ -238,17 +256,22 @@ async function authenticate(manifest) {
         clearTimeout(connectTimer);
         clearTimeout(firstMessageTimer);
         if (authenticated) {
-          handleAuthenticatedDisconnect({
-            wasmApplication,
-            windowObject: window,
-            documentElement: document.documentElement,
-            startup: document.querySelector("#browser-startup"),
-            status: statusNode,
-            detail: detailNode,
-            reloadButton,
-            loginForm,
-            canvas: document.querySelector("#canvas"),
-          });
+          if (currentSocket === socket) {
+            currentSocket = undefined;
+            stopReadinessPolling();
+            handleAuthenticatedSocketLoss({
+              wasmApplication,
+              windowObject: window,
+              documentElement: document.documentElement,
+              startup: document.querySelector("#browser-startup"),
+              status: statusNode,
+              detail: detailNode,
+              reloadButton,
+              loginForm,
+              canvas: document.querySelector("#canvas"),
+            });
+            startRecovery();
+          }
         } else {
           reject(new Error("Gateway authentication failed. Check the gateway and try again."));
         }
@@ -261,7 +284,7 @@ async function authenticate(manifest) {
     }, { once: true });
   } catch (error) {
     closeClientPolicy(socket);
-    if (csrfToken && !socketAuthenticated) {
+    if (createdSession && csrfToken && !socketAuthenticated) {
       const logoutSignal = AbortSignal.timeout(2000);
       try {
         await fetch("/api/v1/logout", {
@@ -277,10 +300,88 @@ async function authenticate(manifest) {
       }
     }
     csrfToken = undefined;
-    showLogin(error instanceof Error ? error.message : "Gateway authentication failed. Check the gateway and try again.");
+    if (recovering) throw error;
+    if (mode === "resume" && error?.authRequired) showLogin();
+    else if (mode === "resume") showFailure("The gateway session could not be restored. Check the connection and retry.");
+    else showLogin(error instanceof Error ? error.message : "Gateway authentication failed. Check the gateway and try again.");
   } finally {
     loginButton.disabled = false;
   }
+}
+
+function activateWhenReady() {
+  if (!wasmApplication?.reconnect_ready?.()) return;
+  stopReadinessPolling();
+  document.querySelector("#browser-startup").hidden = true;
+  const canvas = document.querySelector("#canvas");
+  canvas.inert = false;
+  canvas.removeAttribute("aria-hidden");
+  document.documentElement.dataset.browserState = "workspace-ready";
+  if (!eventLoopStarted) {
+    eventLoopStarted = true;
+    queueMicrotask(() => {
+      try {
+        wasmApplication.start_event_loop();
+      } catch (error) {
+        if (!isWinitControlFlow(error)) showFailure("The browser workspace event loop could not start.");
+      }
+    });
+  }
+}
+
+function startReadinessPolling() {
+  if (readinessTimer !== undefined) return;
+  readinessTimer = setInterval(activateWhenReady, 16);
+}
+
+function stopReadinessPolling() {
+  if (readinessTimer === undefined) return;
+  clearInterval(readinessTimer);
+  readinessTimer = undefined;
+}
+
+function startRecovery() {
+  if (recoveryRunning) return;
+  recoveryRunning = true;
+  const canvas = document.querySelector("#canvas");
+  canvas.inert = true;
+  canvas.setAttribute("aria-hidden", "true");
+  document.querySelector("#browser-startup").hidden = false;
+  document.documentElement.dataset.browserState = "reconnecting";
+  statusNode.textContent = "Gateway connection interrupted.";
+  detailNode.textContent = "Restoring the same session. Workspace actions remain disabled until its current state is confirmed.";
+  loginForm.hidden = true;
+  void (async () => {
+    const deadline = Date.now() + 60_000;
+    let delay = 500;
+    try {
+      while (Date.now() < deadline) {
+        try {
+          await authenticate(window.__conmanManifest, { mode: "resume", recovering: true });
+        } catch (error) {
+          if (error?.authRequired) {
+            freshIdentityAfterRecovery = true;
+            showLogin("Your gateway session expired. Sign in to start a new session.");
+            return;
+          }
+        }
+        while (currentSocket && Date.now() < deadline && document.documentElement.dataset.browserState !== "workspace-ready") {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        if (document.documentElement.dataset.browserState === "workspace-ready") return;
+        if (currentSocket) {
+          closeClientPolicy(currentSocket);
+          currentSocket = undefined;
+          window.__conmanWireSocket = undefined;
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(0, deadline - Date.now()))));
+        delay = Math.min(delay * 2, 5000);
+      }
+      showFailure("The gateway session could not be restored within one minute. Retry or sign in again.");
+    } finally {
+      recoveryRunning = false;
+    }
+  })();
 }
 
 function observeCanvas(canvas) {
@@ -365,7 +466,7 @@ async function start() {
   loginForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (loginButton.disabled) return;
-    void authenticate(window.__conmanManifest);
+    void authenticate(window.__conmanManifest, { mode: "password" });
   });
 
   const canvasObserver = new MutationObserver(() => {
@@ -381,7 +482,7 @@ async function start() {
     await wasm.default();
     wasm.prepare(manifest.build_id, manifest.schema);
     wasmApplication = wasm;
-    showLogin();
+    void authenticate(manifest, { mode: "resume" });
   } catch (error) {
     if (isWinitControlFlow(error)) {
       document.querySelectorAll("canvas").forEach(makeCanvasInert);

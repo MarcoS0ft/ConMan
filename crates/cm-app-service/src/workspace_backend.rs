@@ -1187,9 +1187,20 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
             | AppCommand::CancelTerminalSearch { .. } => Err(AppError::SessionFailed {
                 reason: cm_core::application::SessionFailureKind::Setup,
             }),
-            AppCommand::DetachSession { .. } | AppCommand::AttachSession { .. } => {
-                Err(unavailable(Capability::ControlTransfer))
-            }
+            AppCommand::DetachSession {
+                session_id,
+                session_generation,
+            } => self.detach_session(SessionKey {
+                id: session_id,
+                generation: session_generation,
+            }),
+            AppCommand::AttachSession {
+                session_id,
+                session_generation,
+            } => self.attach_session(SessionKey {
+                id: session_id,
+                generation: session_generation,
+            }),
             AppCommand::ClipboardPasteText {
                 session_id,
                 session_generation,
@@ -2248,6 +2259,34 @@ impl WorkspaceCommandBackend {
         Ok(AppResult::SessionClosed)
     }
 
+    fn session_dto(&self, key: SessionKey) -> Result<cm_core::application::SessionDto, AppError> {
+        let status = self.actor.status(key).ok_or(AppError::StaleSession)?;
+        if !self.sessions.contains(&Some(key)) {
+            return Err(AppError::StaleSession);
+        }
+        let rdp_resize_ready = self.actor.rdp_resize_ready(key).unwrap_or(false);
+        Ok(cm_core::application::SessionDto {
+            id: key.id,
+            generation: key.generation,
+            kind: if self.rdp_state(key).is_some() {
+                ConnectionKind::Rdp
+            } else {
+                ConnectionKind::Ssh
+            },
+            status: status_to_application(status),
+            rdp_resize_ready,
+        })
+    }
+
+    fn detach_session(&self, key: SessionKey) -> Result<AppResult, AppError> {
+        self.session_dto(key)?;
+        Ok(AppResult::SessionDetached)
+    }
+
+    fn attach_session(&self, key: SessionKey) -> Result<AppResult, AppError> {
+        Ok(AppResult::SessionAttached(self.session_dto(key)?))
+    }
+
     fn try_set_rdp_clipboard_active(&mut self, key: SessionKey, active: bool) -> bool {
         if self.rdp_state(key).is_none() || !self.sessions.contains(&Some(key)) {
             return false;
@@ -2544,7 +2583,12 @@ impl WorkspaceCommandBackend {
             capabilities.push(Capability::SecretStore);
             capabilities.push(Capability::SavedCredentials);
         }
-        let sessions = Vec::new();
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .flatten()
+            .filter_map(|key| self.session_dto(*key).ok())
+            .collect();
         let recovery_required = self
             .secret_access
             .unresolved_recovery_refs()
@@ -10640,6 +10684,57 @@ mod tests {
             Ok(AppResult::SessionOpened(_))
         ));
         assert_eq!(ssh_calls.load(Ordering::Relaxed), 1);
+        let bootstrap = ssh_backend
+            .execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::Bootstrap,
+                OpenSessionExecutionContext::default(),
+            )
+            .unwrap();
+        let AppResult::Bootstrap(bootstrap) = bootstrap else {
+            panic!("expected bootstrap")
+        };
+        let session = bootstrap.sessions.first().expect("active session listed");
+        assert_eq!(session.id, ssh_allocation.session_id);
+        assert_eq!(session.generation, ssh_allocation.generation);
+        assert_eq!(session.kind, ConnectionKind::Ssh);
+        assert!(matches!(
+            ssh_backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::AttachSession {
+                    session_id: session.id,
+                    session_generation: session.generation,
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Ok(AppResult::SessionAttached(_))
+        ));
+        assert!(matches!(
+            ssh_backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::DetachSession {
+                    session_id: session.id,
+                    session_generation: session.generation,
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Ok(AppResult::SessionDetached)
+        ));
+        assert_eq!(
+            ssh_backend.execute(
+                request_ids(1)[0],
+                None,
+                AppCommand::AttachSession {
+                    session_id: session.id,
+                    session_generation: session.generation + 1,
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Err(AppError::StaleSession)
+        );
         assert!(
             ssh_backend
                 .repository

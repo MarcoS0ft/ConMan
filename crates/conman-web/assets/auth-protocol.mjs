@@ -228,10 +228,10 @@ export function closeClientPolicy(socket) {
   socket?.close(CLIENT_POLICY_CLOSE_CODE);
 }
 
-// The mounted Slint canvas and its controller belong to one authenticated
-// socket. Once that socket closes, keep the page on the visible shell and
-// require a reload before a new authentication lifecycle can be created.
-export function handleAuthenticatedDisconnect({
+// A socket loss keeps the mounted Slint controller for same-session recovery,
+// but disables input until the rebound workspace and all retained surfaces
+// have been reconciled.
+export function handleAuthenticatedSocketLoss({
   wasmApplication,
   windowObject,
   documentElement,
@@ -242,17 +242,13 @@ export function handleAuthenticatedDisconnect({
   loginForm,
   canvas,
 }) {
-  try {
-    wasmApplication.socket_closed();
-  } catch {
-    // The transport is already terminal; the page still fails closed.
-  }
+  try { wasmApplication.socket_lost(); } catch { /* Keep the page inert and recoverable. */ }
   windowObject.__conmanWireSocket = undefined;
-  documentElement.dataset.browserState = "disconnected";
+  documentElement.dataset.browserState = "reconnecting";
   startup.hidden = false;
-  status.textContent = "Gateway connection closed.";
-  detail.textContent = "Reload the application to sign in again. Accepted changes are never replayed.";
-  reloadButton.hidden = false;
+  status.textContent = "Gateway connection interrupted.";
+  detail.textContent = "Restoring the same session. Workspace actions remain disabled until its current state is confirmed.";
+  reloadButton.hidden = true;
   loginForm.hidden = true;
   canvas.inert = true;
   canvas.setAttribute("aria-hidden", "true");

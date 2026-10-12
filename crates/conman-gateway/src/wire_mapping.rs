@@ -6,7 +6,7 @@
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 
-use crate::session_registry::ResolvedSession;
+use crate::session_registry::{ResolvedSession, SessionAlias};
 use cm_core::application::{
     AppCommand, AppError, AppField, AppResult, ApplicationControl, ApplicationSessionStatus,
     BundledFont, Capability, ChallengeId, ChallengeKind, ChallengeResponse, CredentialSecretIntent,
@@ -478,8 +478,19 @@ fn map_command_inner(
                 offset,
             }
         }
-        CommandDto::DetachSession {} | CommandDto::AttachSession {} => {
-            return Err(unavailable(Capability::ControlTransfer));
+        CommandDto::DetachSession {} => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::DetachSession {
+                session_id: session.core_id,
+                session_generation: session.generation,
+            }
+        }
+        CommandDto::AttachSession {} => {
+            let session = require_session(context.resolved_session)?;
+            AppCommand::AttachSession {
+                session_id: session.core_id,
+                session_generation: session.generation,
+            }
         }
     };
 
@@ -903,6 +914,10 @@ pub(crate) struct ResultContext {
     pub transfer_id: Option<CanonicalUuid>,
     pub delivery: ResultDelivery,
     pub session_wire_id: Option<CanonicalUuid>,
+    /// Exact owner bindings from SessionRegistry. Bootstrap projects only these
+    /// aliases after matching each one to the native snapshot by ID, generation,
+    /// and kind.
+    pub session_aliases: Vec<SessionAlias>,
     pub original_request_id: CanonicalUuid,
 }
 
@@ -943,11 +958,11 @@ pub(crate) fn map_result(
             // underlying native application is still owned by this process.
             // Do not let socket-local authority conceal a C1 ownership change.
             if value.control != ApplicationControl::ControlledByThisApplication
-                || !value.sessions.is_empty()
                 || value.workspace.revision != value.workspace_revision
             {
                 return Err(MappingError::InternalContract);
             }
+            let sessions = project_sessions(&value.sessions, &context.session_aliases)?;
             let revision = value.workspace_revision.0;
             let payload = serialize_workspace(value.workspace)?;
             let mut capabilities: Vec<_> =
@@ -966,7 +981,7 @@ pub(crate) fn map_result(
                 capabilities,
                 workspace_transfer_id: transfer_id.clone(),
                 preferences: map_preferences_to_wire(value.preferences),
-                sessions: Vec::new(),
+                sessions,
                 limits: map_limits(value.limits),
                 control_state: context.control_state,
             };
@@ -1096,20 +1111,7 @@ pub(crate) fn map_result(
                 .session_wire_id
                 .ok_or(MappingError::InternalContract)?;
             MappedResult::Inline(ResultDto::SessionOpened {
-                value: cm_web_protocol::SessionDto {
-                    id,
-                    generation: DecimalU64(value.generation),
-                    kind: match value.kind {
-                        ConnectionKind::Rdp => cm_web_protocol::SessionKindDto::Rdp,
-                        ConnectionKind::Ssh => cm_web_protocol::SessionKindDto::Ssh,
-                        ConnectionKind::Telnet => cm_web_protocol::SessionKindDto::Telnet,
-                        ConnectionKind::LocalTerminal => {
-                            cm_web_protocol::SessionKindDto::GatewayTerminal
-                        }
-                    },
-                    status: session_status_to_wire(value.status),
-                    rdp_resize_ready: value.rdp_resize_ready,
-                },
+                value: session_to_wire(value, id),
             })
         }
         A::SessionClosed => MappedResult::Inline(ResultDto::SessionClosed {}),
@@ -1181,14 +1183,68 @@ pub(crate) fn map_result(
                 _ => MappingError::InternalContract,
             });
         }
-        A::SessionAttached(_) | A::SessionDetached => {
-            return Err(unavailable(Capability::ControlTransfer));
+        A::SessionAttached(value) => {
+            let id = context
+                .session_wire_id
+                .ok_or(MappingError::InternalContract)?;
+            MappedResult::Inline(ResultDto::SessionAttached {
+                value: session_to_wire(value, id),
+            })
         }
+        A::SessionDetached => MappedResult::Inline(ResultDto::SessionDetached {}),
         A::ClipboardAccepted { sequence } => MappedResult::Inline(ResultDto::ClipboardAccepted {
             sequence: DecimalU64(sequence),
         }),
         A::ChallengeResponded => MappedResult::Inline(ResultDto::ChallengeResponded {}),
     })
+}
+
+fn session_to_wire(
+    value: cm_core::application::SessionDto,
+    id: CanonicalUuid,
+) -> cm_web_protocol::SessionDto {
+    cm_web_protocol::SessionDto {
+        id,
+        generation: DecimalU64(value.generation),
+        kind: match value.kind {
+            ConnectionKind::Rdp => cm_web_protocol::SessionKindDto::Rdp,
+            ConnectionKind::Ssh => cm_web_protocol::SessionKindDto::Ssh,
+            ConnectionKind::Telnet => cm_web_protocol::SessionKindDto::Telnet,
+            ConnectionKind::LocalTerminal => cm_web_protocol::SessionKindDto::GatewayTerminal,
+        },
+        status: session_status_to_wire(value.status),
+        rdp_resize_ready: value.rdp_resize_ready,
+    }
+}
+
+fn project_sessions(
+    native: &[cm_core::application::SessionDto],
+    aliases: &[SessionAlias],
+) -> Result<Vec<cm_web_protocol::SessionDto>, MappingError> {
+    if aliases.len() > crate::session_registry::MAX_LIVE_SESSION_BINDINGS {
+        return Err(MappingError::InternalContract);
+    }
+    let mut projected = Vec::with_capacity(aliases.len());
+    for (index, alias) in aliases.iter().enumerate() {
+        if aliases[..index].iter().any(|prior| {
+            prior.wire_id == alias.wire_id
+                || (prior.core_id == alias.core_id && prior.generation == alias.generation)
+        }) {
+            return Err(MappingError::InternalContract);
+        }
+        let mut matches = native.iter().filter(|session| {
+            session.id == alias.core_id && session.generation == alias.generation
+        });
+        let session = matches.next().ok_or(MappingError::InternalContract)?;
+        if matches.next().is_some() || session.kind != alias.kind {
+            return Err(MappingError::InternalContract);
+        }
+        projected.push(session_to_wire(
+            session.clone(),
+            CanonicalUuid(alias.wire_id),
+        ));
+    }
+    Ok(projected)
 }
 
 fn search_cursor_to_wire(
@@ -1912,6 +1968,40 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_session_projection_requires_exact_native_binding() {
+        let alias = SessionAlias {
+            wire_id: Uuid::from_u128(10),
+            core_id: cm_core::application::SessionId(7),
+            generation: 3,
+            owner: crate::session_registry::SessionOwner {
+                auth_session_id: Uuid::from_u128(1),
+                socket_instance: 2,
+                lease_generation: 4,
+            },
+            kind: ConnectionKind::Ssh,
+            rdp_resize_ready: false,
+        };
+        let native = [cm_core::application::SessionDto {
+            id: alias.core_id,
+            generation: alias.generation,
+            kind: alias.kind,
+            status: ApplicationSessionStatus::Connected,
+            rdp_resize_ready: false,
+        }];
+        let projected = project_sessions(&native, &[alias]).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].id, CanonicalUuid(alias.wire_id));
+        assert_eq!(projected[0].generation, DecimalU64(3));
+
+        let mut stale = native[0].clone();
+        stale.generation += 1;
+        assert!(matches!(
+            project_sessions(&[stale], &[alias]),
+            Err(MappingError::InternalContract)
+        ));
+    }
+
+    #[test]
     fn secret_upload_ready_contains_only_request_transfer_and_purpose() {
         let notification = map_secret_upload_ready(
             uuid(2),
@@ -2226,6 +2316,7 @@ mod tests {
             transfer_id: None,
             delivery: ResultDelivery::Reply,
             session_wire_id,
+            session_aliases: Vec::new(),
             original_request_id: uuid(2),
         }
     }
@@ -3037,6 +3128,7 @@ mod tests {
                 transfer_id: Some(transfer_id.clone()),
                 delivery: ResultDelivery::Reply,
                 session_wire_id: None,
+                session_aliases: Vec::new(),
                 original_request_id: uuid(2),
             },
         )
@@ -3318,6 +3410,7 @@ mod tests {
                 transfer_id: Some(transfer_id.clone()),
                 delivery: ResultDelivery::InitialAuthentication,
                 session_wire_id: None,
+                session_aliases: Vec::new(),
                 original_request_id: uuid(2),
             },
         )
@@ -3360,6 +3453,7 @@ mod tests {
                     transfer_id: Some(uuid(46)),
                     delivery: ResultDelivery::InitialAuthentication,
                     session_wire_id: None,
+                    session_aliases: Vec::new(),
                     original_request_id: uuid(2),
                 },
             ),
@@ -3382,6 +3476,7 @@ mod tests {
                 transfer_id: None,
                 delivery: ResultDelivery::Reply,
                 session_wire_id: None,
+                session_aliases: Vec::new(),
                 original_request_id: uuid(2),
             },
         )
@@ -3422,6 +3517,7 @@ mod tests {
                 transfer_id: None,
                 delivery: ResultDelivery::UnknownOutcomeLookup,
                 session_wire_id: None,
+                session_aliases: Vec::new(),
                 original_request_id: uuid(3),
             },
         )

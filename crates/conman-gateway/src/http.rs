@@ -1,6 +1,7 @@
 //! HTTP/WSS transport for the finite browser package and WIRE1 endpoints.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
@@ -69,6 +70,25 @@ const TRANSFER_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(25);
 const STREAM_CHUNK_FASTLANE_BURST: usize = 4;
 const MAX_CONTROL_MESSAGES_BEFORE_MEDIA: usize = 8;
 const STREAM_CHUNK_CREDIT_PER_TICK: usize = 1;
+
+tokio::task_local! {
+    static WS_TRANSPORT_WRITE_FAILURE_AT: Cell<Option<std::time::Instant>>;
+}
+
+fn record_ws_transport_write_failure() {
+    let _ = WS_TRANSPORT_WRITE_FAILURE_AT.try_with(|failed_at| {
+        if failed_at.get().is_none() {
+            failed_at.set(Some(std::time::Instant::now()));
+        }
+    });
+}
+
+fn ws_transport_write_failure_at() -> Option<std::time::Instant> {
+    WS_TRANSPORT_WRITE_FAILURE_AT
+        .try_with(Cell::get)
+        .ok()
+        .flatten()
+}
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
@@ -459,6 +479,37 @@ impl GatewayLease {
 }
 
 impl SocketAuthority {
+    /// Reclaim an inactive lease only for its original authentication
+    /// session. The callback rebinds the fixed session registry while this
+    /// lease lock still excludes command dispatch and before the new socket is
+    /// exposed to bootstrap.
+    fn reclaim_inactive_socket(
+        &mut self,
+        before_advance: &mut dyn FnMut(u64) -> Result<(), DispatchFailure>,
+    ) -> Result<bool, DispatchFailure> {
+        let mut state = self
+            .lease
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner != Some(self.auth_session_id) || state.active_socket.is_some() {
+            return Ok(false);
+        }
+        if state.exhausted || state.generation != self.lease_generation {
+            return Err(DispatchFailure::StaleSession);
+        }
+        let Some(generation) = state.generation.checked_add(1) else {
+            state.exhausted = true;
+            return Err(DispatchFailure::StaleSession);
+        };
+        before_advance(generation)?;
+        state.active_socket = Some(self.socket_instance);
+        state.generation = generation;
+        self.lease.changed.send_replace(generation);
+        self.lease_generation = generation;
+        Ok(true)
+    }
+
     fn current_context(&self) -> (u64, ControlStateDto) {
         let state = self
             .lease
@@ -522,6 +573,10 @@ pub(crate) fn router(state: HttpState) -> Router {
         .route(
             "/api/v1/login",
             post(login).layer(DefaultBodyLimit::max(crate::auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/session/resume",
+            post(resume_session).layer(DefaultBodyLimit::max(0)),
         )
         .route(
             "/api/v1/logout",
@@ -784,6 +839,33 @@ async fn login(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) 
     }
 }
 
+async fn resume_session(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !body.is_empty() {
+        return protocol_error(cm_web_protocol::ProtocolError::InvalidRequest);
+    }
+    let Some(cookie) = cookie_value(&headers) else {
+        return auth_error(AuthError::Unauthorized);
+    };
+    let mut csrf_token = match state.auth.resume_session(cookie) {
+        Ok(value) => value,
+        Err(error) => return auth_error(error),
+    };
+    let csrf_token = match SensitiveHexToken::try_from(std::mem::take(&mut *csrf_token)) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    Json(LoginResponseDto {
+        csrf_token,
+        build_id: state.package.build_id().clone(),
+        schema: SCHEMA_VERSION,
+    })
+    .into_response()
+}
+
 fn login_success(mut success: LoginSuccess, build_id: cm_web_protocol::BuildId) -> Response {
     let cookie = Zeroizing::new(success.set_cookie_header());
     let csrf = match SensitiveHexToken::try_from(std::mem::take(&mut success.csrf_token)) {
@@ -815,9 +897,14 @@ async fn logout(State(state): State<HttpState>, headers: HeaderMap, body: Bytes)
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
+    let auth_session_id = match state.auth.authenticate_http_session(cookie, csrf, true) {
+        Ok(auth_session_id) => auth_session_id,
+        Err(error) => return auth_error(error),
+    };
     if let Err(error) = state.auth.logout(cookie, csrf.unwrap_or_default()) {
         return auth_error(error);
     }
+    state.bridge.revoke_retained_auth(auth_session_id.as_uuid());
     let mut response = Json(LogoutResponseDto { logged_out: true }).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -885,6 +972,20 @@ async fn websocket(
 }
 
 async fn websocket_session(
+    socket: WebSocket,
+    pending: PendingWebSocket,
+    state: HttpState,
+    connection_permit: ConnectionPermit,
+) {
+    WS_TRANSPORT_WRITE_FAILURE_AT
+        .scope(
+            Cell::new(None),
+            websocket_session_inner(socket, pending, state, connection_permit),
+        )
+        .await;
+}
+
+async fn websocket_session_inner(
     mut socket: WebSocket,
     pending: PendingWebSocket,
     state: HttpState,
@@ -916,6 +1017,50 @@ async fn websocket_session(
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
         return;
     };
+    let mut retained_aliases = [None; crate::session_registry::MAX_LIVE_SESSION_BINDINGS];
+    let socket_instance = authority.socket_instance;
+    let reclaimed = authority.reclaim_inactive_socket(&mut |generation| {
+        let new_owner = SessionOwner {
+            auth_session_id: auth_session_id.as_uuid(),
+            socket_instance,
+            lease_generation: generation,
+        };
+        let now = std::time::Instant::now();
+        let session_registry = state.bridge.session_registry();
+        let mut sessions = session_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let preview = sessions.preview_reattach_retained(auth_session_id.as_uuid(), new_owner, now);
+        let mut terminal = state
+            .terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rdp = state
+            .rdp_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if preview.iter().flatten().any(|alias| {
+            !terminal.can_rebind_retained(*alias)
+                || (alias.kind == cm_core::ConnectionKind::Rdp && !rdp.can_rebind_retained(*alias))
+        }) {
+            return Err(DispatchFailure::StaleSession);
+        }
+        retained_aliases = sessions.reattach_retained(auth_session_id.as_uuid(), new_owner, now);
+        for alias in retained_aliases.iter().flatten().copied() {
+            terminal
+                .rebind_retained(alias)
+                .map_err(|_| DispatchFailure::StaleSession)?;
+            if alias.kind == cm_core::ConnectionKind::Rdp {
+                rdp.rebind_retained(alias)
+                    .map_err(|_| DispatchFailure::StaleSession)?;
+            }
+        }
+        Ok(())
+    });
+    if reclaimed.is_err() {
+        let _ = send_ws_message(&mut socket, Message::Close(None)).await;
+        return;
+    }
     let (lease_generation, control_state) = authority.current_context();
     let mut notification_owner = (control_state == ControlStateDto::ControlledByThisBrowser)
         .then_some(SessionOwner {
@@ -1011,6 +1156,19 @@ async fn websocket_session(
             transfer_id: Some(transfer_id),
             delivery: crate::wire_mapping::ResultDelivery::InitialAuthentication,
             session_wire_id: None,
+            session_aliases: notification_owner
+                .map(|owner| {
+                    state
+                        .bridge
+                        .session_registry()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .bindings_for_owner(owner)
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default(),
             original_request_id,
         },
     );
@@ -1074,6 +1232,27 @@ async fn websocket_session(
         close_transfer_socket(&state, transfer_socket);
         return;
     }
+    // Bootstrap ACK is the barrier before fresh native terminal state is
+    // requested under the replacement lease. Rebound terminal streams discard
+    // old socket ACK state, so they must not depend on new output arriving on
+    // its own to produce the first post-reconnect snapshot.
+    if let Some(owner) = notification_owner {
+        for alias in retained_aliases.iter().flatten().copied() {
+            if matches!(
+                alias.kind,
+                cm_core::ConnectionKind::Ssh
+                    | cm_core::ConnectionKind::Telnet
+                    | cm_core::ConnectionKind::LocalTerminal
+            ) && state
+                .bridge
+                .request_session_refresh(owner, alias.core_id, alias.generation)
+                .is_err()
+            {
+                close_transfer_socket(&state, transfer_socket);
+                return;
+            }
+        }
+    }
     let mut terminal_transfers: HashMap<CanonicalUuid, PendingTerminalTransfer> =
         HashMap::with_capacity(8);
     let mut workspace_transfers: HashMap<CanonicalUuid, PendingWorkspaceTransfer> =
@@ -1102,21 +1281,27 @@ async fn websocket_session(
     let mut chunk_fastlane_burst = 0usize;
     let mut control_messages_since_media = 0usize;
     let mut gateway_failure_reported = false;
+    let mut retain_on_transport_loss = false;
+    let mut transport_loss_at = None;
+    let mut force_close_sessions = false;
     loop {
         tokio::select! {
             biased;
             reason = authenticated.revoked() => {
                 let _ = reason;
+                force_close_sessions = true;
                 break;
             }
             changed = lease_changes.changed() => {
                 if changed.is_err() {
+                    force_close_sessions = true;
                     break;
                 }
                 let changed_generation = *lease_changes.borrow();
                 if changed_generation == lease_generation {
                     continue;
                 }
+                force_close_sessions = true;
                 // Retire Quick Connect ownership while the old generation is
                 // still the socket's current owner. The bridge owns the
                 // reservation table and queued open tickets, so revoke there
@@ -1219,6 +1404,7 @@ async fn websocket_session(
                 };
                 notifications = Some(registration.receiver);
                 notification_owner = Some(owner);
+                force_close_sessions = false;
                 let updated = {
                     let mut transfers = state.transfers
                         .lock()
@@ -1241,6 +1427,7 @@ async fn websocket_session(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                        force_close_sessions = true;
                     let _ = send_ws_message(&mut socket, Message::Close(Some(CloseFrame {
                         code: 1001,
                         reason: "server shutdown".into(),
@@ -1257,7 +1444,11 @@ async fn websocket_session(
                 {
                     chunk_fastlane_burst = 0;
                 }
-                let Some(Ok(message)) = incoming else { break; };
+                let Some(Ok(message)) = incoming else {
+                    retain_on_transport_loss = true;
+                    transport_loss_at.get_or_insert_with(std::time::Instant::now);
+                    break;
+                };
                 match message {
                     Message::Text(text) => {
                         if authenticated.touch().is_err() {
@@ -1618,7 +1809,11 @@ async fn websocket_session(
                         if send_ws_message(&mut socket, Message::Pong(bytes)).await.is_err() { break; }
                     }
                     Message::Pong(_) => {}
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        retain_on_transport_loss = true;
+                        transport_loss_at.get_or_insert_with(std::time::Instant::now);
+                        break;
+                    },
                 }
             }
             _ = maintenance.tick() => {
@@ -1923,20 +2118,28 @@ async fn websocket_session(
 
         }
     }
-    for pending in terminal_transfers.values() {
-        let _ = state
-            .terminal_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close(&pending.key);
+    if !force_close_sessions && let Some(write_failure_at) = ws_transport_write_failure_at() {
+        retain_on_transport_loss = true;
+        transport_loss_at.get_or_insert(write_failure_at);
+    }
+    if !retain_on_transport_loss {
+        for pending in terminal_transfers.values() {
+            let _ = state
+                .terminal_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close(&pending.key);
+        }
     }
     import_preview.clear();
-    for pending in rdp_transfers.values() {
-        let _ = state
-            .rdp_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close(&pending.key);
+    if !retain_on_transport_loss {
+        for pending in rdp_transfers.values() {
+            let _ = state
+                .rdp_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close(&pending.key);
+        }
     }
     // Hold the lease generation until the owner thread has revoked reserved
     // uploads and cancelled every Quick Connect opened by this socket. This
@@ -1947,6 +2150,17 @@ async fn websocket_session(
         socket_instance: authority.socket_instance,
         lease_generation,
     };
+    if retain_on_transport_loss {
+        let owner = SessionOwner {
+            auth_session_id: authority.auth_session_id.as_uuid(),
+            socket_instance: authority.socket_instance,
+            lease_generation: authority.lease_generation,
+        };
+        let transport_lost_at = transport_loss_at.unwrap_or_else(std::time::Instant::now);
+        let _ = state
+            .bridge
+            .retain_transport_loss(owner, transport_lost_at, state.auth.clone());
+    }
     let _ = state
         .bridge
         .revoke_quick_connect_owner(
@@ -1955,13 +2169,15 @@ async fn websocket_session(
         )
         .await;
     close_transfer_socket(&state, transfer_socket);
-    for (transfer_id, pending) in terminal_transfers {
-        let mut terminal = state
-            .terminal_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = terminal.transfer_cancelled(&pending.key, &transfer_id);
-        let _ = terminal.unregister(&pending.key);
+    if !retain_on_transport_loss {
+        for (transfer_id, pending) in terminal_transfers {
+            let mut terminal = state
+                .terminal_stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = terminal.transfer_cancelled(&pending.key, &transfer_id);
+            let _ = terminal.unregister(&pending.key);
+        }
     }
     if !*state.shutdown.borrow() {
         let _ = send_ws_message(&mut socket, Message::Close(None)).await;
@@ -1987,7 +2203,10 @@ async fn send_ws_message_before(
     let deadline = deadline.min(Instant::now() + WS_MESSAGE_WRITE_DEADLINE);
     match tokio::time::timeout_at(deadline, socket.send(message)).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(()),
+        Ok(Err(_)) | Err(_) => {
+            record_ws_transport_write_failure();
+            Err(())
+        }
     }
 }
 
@@ -3014,6 +3233,7 @@ async fn handle_command_text(
                 crate::wire_mapping::ResultDelivery::Reply
             },
             session_wire_id,
+            session_aliases: Vec::new(),
             original_request_id: original_request_id.clone(),
         },
     ) {
@@ -3855,6 +4075,7 @@ async fn send_mutation_submission(
             transfer_id: Some(transfer_id),
             delivery: crate::wire_mapping::ResultDelivery::Reply,
             session_wire_id,
+            session_aliases: Vec::new(),
             original_request_id: request_id.clone(),
         },
     ) {
@@ -4606,6 +4827,7 @@ async fn handle_import_upload_data(
             transfer_id: Some(preview_id),
             delivery: crate::wire_mapping::ResultDelivery::Reply,
             session_wire_id,
+            session_aliases: Vec::new(),
             original_request_id: request_id.clone(),
         },
     );
@@ -7048,6 +7270,19 @@ mod authority_tests {
         sync::atomic::AtomicBool,
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn websocket_write_failure_marker_is_scoped_and_explicit() {
+        assert_eq!(ws_transport_write_failure_at(), None);
+        WS_TRANSPORT_WRITE_FAILURE_AT
+            .scope(std::cell::Cell::new(None), async {
+                assert_eq!(ws_transport_write_failure_at(), None);
+                record_ws_transport_write_failure();
+                assert!(ws_transport_write_failure_at().is_some());
+            })
+            .await;
+        assert_eq!(ws_transport_write_failure_at(), None);
+    }
 
     #[test]
     fn terminal_search_is_gated_to_terminal_session_kinds() {
@@ -11116,6 +11351,44 @@ mod authority_tests {
         assert_eq!(
             new_login.current_context(),
             (2, ControlStateDto::ReadOnlyOtherBrowser)
+        );
+    }
+
+    #[test]
+    fn same_authentication_session_reclaims_only_after_socket_drop() {
+        let lease = Arc::new(GatewayLease::new());
+        let owner_id = identity(21);
+        let first = lease.open_socket(owner_id).unwrap();
+        let mut active_sibling = lease.open_socket(owner_id).unwrap();
+        let mut sibling_claim_ran = false;
+        assert_eq!(
+            active_sibling.reclaim_inactive_socket(&mut |_| {
+                sibling_claim_ran = true;
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert!(!sibling_claim_ran);
+        drop(active_sibling);
+        drop(first);
+
+        let mut reconnect = lease.open_socket(owner_id).unwrap();
+        let mut callback_generation = None;
+        assert_eq!(
+            reconnect.reclaim_inactive_socket(&mut |generation| {
+                callback_generation = Some(generation);
+                Err(DispatchFailure::StaleSession)
+            }),
+            Err(DispatchFailure::StaleSession)
+        );
+        assert_eq!(callback_generation, Some(3));
+        assert_eq!(lease.state.lock().unwrap().active_socket, None);
+        assert_eq!(lease.state.lock().unwrap().generation, 2);
+
+        assert_eq!(reconnect.reclaim_inactive_socket(&mut |_| Ok(())), Ok(true));
+        assert_eq!(
+            reconnect.current_context(),
+            (3, ControlStateDto::ControlledByThisBrowser)
         );
     }
 

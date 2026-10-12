@@ -1018,7 +1018,7 @@ fn wire_pointer(ctx: &Ctx) {
     ctx.ui.on_pointer({
         let state = ctx.state.clone();
         let weak = ctx.ui.as_weak();
-        move |button, kind, x, y, mods| {
+        move |button, kind, x, y, mods, surface_w, surface_h| {
             let now = Instant::now();
 
             let mut st = state.borrow_mut();
@@ -1051,8 +1051,21 @@ fn wire_pointer(ctx: &Ctx) {
                 }
                 return;
             };
+            // Use the exact mounted terminal surface dimensions carried by
+            // the Slint callback. The stored resize dimensions can lag the
+            // first pointer event after a pane becomes visible.
+            if focused == 0 {
+                st.surface_w = surface_w;
+                st.surface_h = surface_h;
+            } else if let Some(pane) = st
+                .tabs
+                .get_mut(active)
+                .and_then(|tab| tab.extra_panes.get_mut(focused - 1))
+            {
+                pane.surface_w = surface_w;
+                pane.surface_h = surface_h;
+            }
             let base_scale = st.tabs[active].scale;
-            let (surface_w, surface_h) = (st.surface_w, st.surface_h);
             let copy_on_select = st.copy_on_select;
             let Some(tab) = st.tabs.get_mut(active) else {
                 return;
@@ -1404,7 +1417,7 @@ fn wire_rdp_pointer(ctx: &Ctx) {
                 }
             }
             if let Some(ui) = weak.upgrade() {
-                ui.invoke_pointer(button, kind, x, y, mods);
+                ui.invoke_pointer(button, kind, x, y, mods, surface_w, surface_h);
             }
         }
     });

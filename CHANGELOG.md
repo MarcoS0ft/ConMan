@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Browser cookie-session resume and 60-second native-session retention across
+  transport loss, with authoritative session restoration and fresh surfaces.
+  Packaged live recovery verification remains pending.
 - Browser saved-session split placement, per-pane RDP geometry and unencrypted
   SSH-key credential creation, replacement and clearing. Packaged live verification
   remains pending; passphrase-protected key editing remains unavailable.
@@ -92,6 +95,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Search the entire retained terminal history when starting a new Find query.
+- Use actual terminal surface dimensions for pointer selection and keep a failed
+  split pane's status and close action separate from its live siblings.
 - Forward asynchronous gateway commands and completions so browser terminal
   search reaches the native history service.
 - Map terminal selection against the displayed surface size and retain separate

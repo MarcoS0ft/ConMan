@@ -323,6 +323,16 @@ impl SessionActor {
         }
     }
 
+    /// Return the current lifecycle status for this exact active generation.
+    /// Opening, retiring, stale and non-existent keys have no snapshot.
+    pub fn status(&self, key: SessionKey) -> Option<SessionStatus> {
+        let slot = self.find(key)?;
+        match &slot.state {
+            SlotState::Active { session, .. } => Some(session.status()),
+            SlotState::Opening { .. } | SlotState::Retiring => None,
+        }
+    }
+
     /// Request a fresh terminal surface from this exact live session without
     /// changing its current viewport. The owner applies the request through
     /// its existing bounded command admission lane.

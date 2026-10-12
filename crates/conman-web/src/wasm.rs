@@ -507,6 +507,9 @@ struct BrowserRuntime {
     transfers: Rc<RefCell<TransferRegistry>>,
     stream_budget: StreamStagingBudget,
     socket: TransferSocketId,
+    reconnecting: bool,
+    reconnect_bootstrap_pending: bool,
+    ready: bool,
     application: Option<Rc<BrowserApplication>>,
     geometry_observer: Option<Rc<BrowserRdpGeometryObserver>>,
     window: Option<Rc<AppWindow>>,
@@ -598,6 +601,9 @@ pub fn accept_authenticated(message: &str) -> Result<(), JsValue> {
             transfers,
             stream_budget,
             socket,
+            reconnecting: false,
+            reconnect_bootstrap_pending: false,
+            ready: false,
             application: None,
             geometry_observer: None,
             window: None,
@@ -1014,6 +1020,101 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
             let validated = registry
                 .validate_completed(completed, None)
                 .map_err(|_| js_error("The gateway transfer authority changed."))?;
+            drop(registry);
+            if runtime.reconnecting {
+                if validated.transfer_id() != &runtime.authenticated.bootstrap.workspace_transfer_id
+                    || validated.kind() != TransferKindDto::WorkspaceSnapshot
+                    || validated.consumer() != TransferConsumer::WorkspaceSnapshot
+                    || validated.request_id().is_some()
+                {
+                    return Err(js_error(
+                        "The reconnect workspace transfer did not match its permit.",
+                    ));
+                }
+                let snapshot: cm_web_protocol::WorkspaceSnapshotPayload =
+                    parse_strict(validated.as_bytes())
+                        .map_err(|_| js_error("The gateway workspace snapshot is invalid."))?;
+                let mut generated_ids = Vec::new();
+                let mut bootstrap = application_mapping::bootstrap(
+                    &runtime.authenticated.bootstrap,
+                    snapshot,
+                    &mut generated_ids,
+                )
+                .map_err(|_| js_error("The gateway workspace snapshot is invalid."))?;
+                let app = runtime.application.as_ref().ok_or_else(|| {
+                    js_error("The authenticated browser application is unavailable.")
+                })?;
+                let previous_ids = app.current_session_ids();
+                let mut next_id = previous_ids
+                    .values()
+                    .map(|(id, _)| id.0)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let mut session_ids = HashMap::with_capacity(generated_ids.len());
+                for (index, (wire_id, _)) in generated_ids.into_iter().enumerate() {
+                    let Some(wire_session) = runtime
+                        .authenticated
+                        .bootstrap
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == wire_id)
+                    else {
+                        return Err(js_error("The authenticated session roster is invalid."));
+                    };
+                    let generation = wire_session.generation.0;
+                    let local_id = previous_ids
+                        .get(&wire_id)
+                        .filter(|(_, old_generation)| *old_generation == generation)
+                        .map(|(id, _)| *id)
+                        .unwrap_or_else(|| {
+                            let id = cm_core::SessionId(next_id);
+                            next_id = next_id.saturating_add(1);
+                            id
+                        });
+                    let Some(session) = bootstrap.sessions.get_mut(index) else {
+                        return Err(js_error("The gateway workspace snapshot is invalid."));
+                    };
+                    session.id = local_id;
+                    session_ids.insert(wire_id, (local_id, generation));
+                }
+                let rdp_session_ids = runtime
+                    .authenticated
+                    .bootstrap
+                    .sessions
+                    .iter()
+                    .filter(|session| session.kind == cm_web_protocol::SessionKindDto::Rdp)
+                    .map(|session| session.id.clone())
+                    .collect();
+                let local_terminal_available = bootstrap
+                    .capabilities
+                    .contains(&cm_core::application::Capability::GatewayTerminal);
+                app.reset_for_reconnect(
+                    bootstrap,
+                    session_ids,
+                    rdp_session_ids,
+                    runtime.current_epoch.clone(),
+                    runtime.current_lease,
+                    runtime.socket,
+                )
+                .map_err(|_| {
+                    js_error(
+                        "The browser application could not rebind to the authenticated workspace.",
+                    )
+                })?;
+                if let Some(controller) = runtime.controller.as_mut() {
+                    controller
+                        .request_bootstrap()
+                        .map_err(|_| js_error("The refreshed workspace could not be installed."))?;
+                }
+                if let Some(window) = runtime.window.as_ref() {
+                    window.set_local_terminal_available(local_terminal_available);
+                }
+                runtime.reconnecting = false;
+                runtime.reconnect_bootstrap_pending = true;
+                runtime.ready = false;
+                return Ok(true);
+            }
             if header.kind == TransferKindDto::Export {
                 let app = runtime
                     .application
@@ -1157,6 +1258,18 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                             if let Some(controller) = runtime.controller.as_mut() {
                                 controller.poll();
                             }
+                            let presentation_ready = runtime
+                                .application
+                                .as_ref()
+                                .zip(runtime.controller.as_ref())
+                                .is_some_and(|(app, controller)| {
+                                    controller.bootstrap_completed()
+                                        && app.surfaces_presented()
+                                });
+                            if runtime.reconnect_bootstrap_pending && presentation_ready {
+                                runtime.reconnect_bootstrap_pending = false;
+                                runtime.ready = true;
+                            }
                             if let Some(app) = runtime.application.as_ref() {
                                 app.expire_secret_uploads(JsTransport.now_ms());
                                 app.expire_clipboard(JsTransport.now_ms());
@@ -1183,6 +1296,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                 runtime.window = Some(window);
                 runtime.controller = Some(controller);
                 runtime.timer = Some(timer);
+                runtime.reconnect_bootstrap_pending = true;
                 return Ok(true);
             }
             runtime
@@ -1228,6 +1342,11 @@ pub fn receive_text(input: &str) -> Result<(), JsValue> {
         let runtime = slot
             .as_mut()
             .ok_or_else(|| js_error("The authenticated browser transport is unavailable."))?;
+        if runtime.reconnecting {
+            return Err(js_error(
+                "The reconnect workspace snapshot has not arrived yet.",
+            ));
+        }
         if let Some(envelope) = notification {
             if envelope.gateway_epoch != runtime.current_epoch
                 || envelope.lease_generation.0 < runtime.current_lease
@@ -1287,6 +1406,100 @@ pub fn socket_closed() {
                 .close_connection(runtime.socket, JsTransport.now_ms());
         }
     });
+}
+
+#[wasm_bindgen]
+pub fn socket_lost() -> Result<(), JsValue> {
+    RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| js_error("The browser application is unavailable."))?;
+        if !runtime.reconnecting {
+            if let Some(app) = runtime.application.as_ref() {
+                app.suspend_for_reconnect();
+            }
+            if let Some(controller) = runtime.controller.as_mut() {
+                controller.suspend_for_reconnect();
+            }
+        }
+        // Every lost socket must be fenced, including a replacement socket
+        // that drops before its workspace snapshot is installed. Suspending
+        // the UI is idempotent and only runs once per recovery attempt.
+        let _ = runtime
+            .transfers
+            .borrow_mut()
+            .close_connection(runtime.socket, JsTransport.now_ms());
+        runtime.reconnecting = true;
+        runtime.reconnect_bootstrap_pending = false;
+        runtime.ready = false;
+        Ok(())
+    })
+}
+
+#[wasm_bindgen]
+pub fn begin_reconnect(message: &str) -> Result<(), JsValue> {
+    if message.len() > cm_web_protocol::MAX_CONTROL_JSON_BYTES {
+        return Err(js_error("The authenticated gateway response is too large."));
+    }
+    let authenticated = parse_authenticated(message.as_bytes())
+        .map_err(|_| js_error("The authenticated gateway response is invalid."))?;
+    if authenticated.bootstrap.build_id.as_str() != BUILD_ID {
+        return Err(js_error(
+            "Browser and gateway builds differ; reload the application.",
+        ));
+    }
+    let epoch = authenticated.bootstrap.gateway_epoch.clone();
+    let lease = authenticated.bootstrap.lease_generation.0;
+    RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| js_error("The browser application is unavailable."))?;
+        if !runtime.reconnecting || runtime.application.is_none() {
+            return Err(js_error(
+                "The browser transport is not waiting to reconnect.",
+            ));
+        }
+        *runtime.transfers.borrow_mut() = TransferRegistry::default();
+        let socket = runtime
+            .transfers
+            .borrow_mut()
+            .open_connection(TransferSocketContext {
+                endpoint: TransferEndpoint::Browser,
+                gateway_epoch: epoch.clone(),
+                lease_generation: lease,
+            })
+            .map_err(|_| {
+                js_error("The authenticated gateway connection could not be initialized.")
+            })?;
+        let permit = TransferPermit {
+            transfer_id: authenticated.bootstrap.workspace_transfer_id.clone(),
+            kind: TransferKindDto::WorkspaceSnapshot,
+            direction: TransferDirection::GatewayToBrowser,
+            consumer: TransferConsumer::WorkspaceSnapshot,
+            request_id: None,
+            lease_generation: lease,
+            session: None,
+        };
+        runtime
+            .transfers
+            .borrow_mut()
+            .register_permit(socket, permit, JsTransport.now_ms())
+            .map_err(|_| js_error("The authenticated workspace transfer was rejected."))?;
+        runtime.socket = socket;
+        runtime.current_epoch = epoch;
+        runtime.current_lease = lease;
+        runtime.authenticated = authenticated;
+        runtime.reconnect_bootstrap_pending = false;
+        runtime.ready = false;
+        Ok(())
+    })
+}
+
+#[wasm_bindgen]
+pub fn reconnect_ready() -> bool {
+    RUNTIME.with(|slot| slot.borrow().as_ref().is_some_and(|runtime| runtime.ready))
 }
 
 /// Browser stream staging charged by the authenticated WebSocket runtime.

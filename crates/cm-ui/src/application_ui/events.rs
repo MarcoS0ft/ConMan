@@ -91,6 +91,7 @@ fn handle_action(
     update_control_request_availability(ui, shared);
     match (action, result) {
         (PendingUiAction::Bootstrap, Ok(AppResult::Bootstrap(value))) => {
+            shared.borrow_mut().bootstrap_completed_request = Some(request_id);
             install_bootstrap(ui, shared, value, preferences_observer);
         }
         (PendingUiAction::RequestControl, result) => {

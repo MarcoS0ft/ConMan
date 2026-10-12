@@ -477,6 +477,15 @@ fn build_pane_cells(
             h: rect.h,
             frame,
             is_rdp,
+            status: if rect.pane == 0 {
+                super::session_status_dot(&tab.session.status()).into()
+            } else {
+                tab.extra_panes
+                    .get(rect.pane - 1)
+                    .map(|pane| super::session_status_dot(&pane.session.status()))
+                    .unwrap_or("disconnected")
+                    .into()
+            },
             cursor,
             scrollback_len,
             scroll_offset,

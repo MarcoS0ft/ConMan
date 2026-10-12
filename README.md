@@ -48,6 +48,11 @@ remains pending.
 Terminal selection and visible-screen copy use explicit browser clipboard
 actions with a 1 MiB UTF-8 limit; packaged live copy qualification remains pending.
 Terminal Paste and Copy All Scrollback are currently unavailable in the browser.
+Browser reload and temporary transport loss use cookie-session resume and a
+60-second native-session retention window. The client restores the authoritative
+session roster and fresh terminal/RDP surfaces without replaying input or
+mutations. Packaged live recovery verification remains pending. Logout, expiry
+and gateway restart end sessions.
 For saved passwords, create a Password credential in Credentials and select it
 by Reference in the connection profile. Inline credentials are unavailable in
 browser profiles.

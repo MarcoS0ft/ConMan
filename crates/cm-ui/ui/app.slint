@@ -72,6 +72,7 @@ export struct PaneCell {
     h: float,
     frame: image,
     is-rdp: bool,
+    status: string,
     cursor: RemoteCursor,
     // Scrollback viewport state for this pane's overlay scrollbar
     // (`TerminalScrollbar` in `PaneSlot`): lines retained above the live
@@ -319,7 +320,7 @@ component TerminalScrollbar inherits Rectangle {
 component TerminalSurface inherits Rectangle {
     in property <image> frame;
     callback key-input(string, int, int);
-    callback pointer(int, int, length, length, int);
+    callback pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
     callback resized(length, length);
     in property <int> focus-request: 0;
@@ -374,7 +375,10 @@ component TerminalSurface inherits Rectangle {
             source: frame;
             width: 100%;
             height: 100%;
-            image-fit: fill;
+            // The renderer targets the measured pane pixel dimensions. Keep
+            // the last complete frame undistorted while a split is being
+            // resized and the replacement frame is still being rendered.
+            image-fit: contain;
             image-rendering: pixelated;
         }
 
@@ -391,7 +395,8 @@ component TerminalSurface inherits Rectangle {
                         : e.kind == PointerEventKind.move ? 3
                         : 0,
                     ta.mouse-x, ta.mouse-y,
-                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
+                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta),
+                    root.width, root.height);
             }
             scroll-event(e) => {
                 root.scroll(e.delta-x, e.delta-y);
@@ -1599,6 +1604,7 @@ component PaneSlot inherits Rectangle {
     in property <bool>   is-focused;
     in property <int>    pane-index;
     in property <bool>   is-rdp;
+    in property <string> status;
     in property <RemoteCursor> cursor;
     in property <int>    focus-request: 0;
     // true only when this pane is one of several in a split (the
@@ -1611,7 +1617,7 @@ component PaneSlot inherits Rectangle {
     callback key-down(string, int, int);    // RDP panes
     callback key-up(string, int, int);      // RDP panes
     callback rdp-release-keys();
-    callback pointer(int, int, length, length, int);
+    callback pointer(int, int, length, length, int, length, length);
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);                        // terminal panes
     callback rdp-scroll(length, length, length, length, length, length); // RDP panes
@@ -1655,9 +1661,9 @@ component PaneSlot inherits Rectangle {
             frame: root.frame;
             focus-request: root.is-focused ? root.focus-request : 0;
             key-input(t, s, m) => { root.key-input(t, s, m); }
-            pointer(b, k, x, y, m) => {
+            pointer(b, k, x, y, m, w, h) => {
                 root.pane-focused(root.pane-index);
-                root.pointer(b, k, x, y, m);
+                root.pointer(b, k, x, y, m, w, h);
             }
             scroll(dx, dy) => { root.scroll(dx, dy); }
             resized(w, h)  => { root.resized(w, h); }
@@ -1709,6 +1715,18 @@ component PaneSlot inherits Rectangle {
         HorizontalLayout {
             padding-left: Theme.space-1;
             padding-right: Theme.space-1;
+            if root.status == "error" : Text {
+                text: "Connection failed";
+                color: Theme.color-error;
+                vertical-alignment: center;
+                font-size: Theme.font-xs;
+            }
+            if root.status == "connecting" : Text {
+                text: "Connecting…";
+                color: Theme.color-text-secondary;
+                vertical-alignment: center;
+                font-size: Theme.font-xs;
+            }
             Rectangle { horizontal-stretch: 1; }
             IconButton {
                 glyph: "\u{EA76}"; // cod-close - same glyph as the tab strip's close button
@@ -2452,7 +2470,7 @@ export component AppWindow inherits Window {
     callback delete-cred-row(string, bool);  // id, is_folder
 
     callback key-input(string, int, int);
-    callback pointer(int, int, length, length, int);
+    callback pointer(int, int, length, length, int, length, length);
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
     callback surface-resized(length, length);
@@ -3309,7 +3327,7 @@ export component AppWindow inherits Window {
                         frame: root.frame;
                         focus-request: root.session-focus-request;
                         key-input(t, s, m) => { root.key-input(t, s, m); }
-                        pointer(b, k, x, y, m) => { root.pointer(b, k, x, y, m); }
+                        pointer(b, k, x, y, m, w, h) => { root.pointer(b, k, x, y, m, w, h); }
                         scroll(dx, dy) => { root.scroll(dx, dy); }
                         resized(w, h) => { root.surface-resized(w, h); }
                     }
@@ -3362,6 +3380,7 @@ export component AppWindow inherits Window {
                         width: cell.w * parent.width;
                         height: cell.h * parent.height;
                         frame: cell.frame;
+                        status: cell.status;
                         session-id: cell.session-id;
                         session-generation: cell.session-generation;
                         geometry-refresh: root.rdp-geometry-refresh;
@@ -3384,7 +3403,7 @@ export component AppWindow inherits Window {
                         key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
                         key-up(t, s, m) => { root.rdp-key-up(t, s, m); }
                         rdp-release-keys => { root.rdp-release-keys(); }
-                        pointer(b, k, px, py, m) => { root.pointer(b, k, px, py, m); }
+                        pointer(b, k, px, py, m, w, h) => { root.pointer(b, k, px, py, m, w, h); }
                         scroll(dx, dy) => { root.scroll(dx, dy); }
                         rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
                         rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
@@ -3589,7 +3608,7 @@ export component AppWindow inherits Window {
             // this cell: still full-bleed over the surface/broadcast bar, but the
             // tab strip above and the status bar below stay visible and honest
             // while a tab is connecting/failed/empty.
-            if overlay-connecting : ConnectingOverlay {
+            if overlay-connecting && pane-cells.length <= 1 : ConnectingOverlay {
                 x: 0; y: 0; width: 100%; height: 100%;
                 identity: session-identity;
                 kind: connecting-kind;
@@ -3599,7 +3618,7 @@ export component AppWindow inherits Window {
                 // the empty/launchpad tab).
                 cancel => { root.close-tab(root.active-tab); }
             }
-            if overlay-error : ErrorOverlay {
+            if overlay-error && pane-cells.length <= 1 : ErrorOverlay {
                 x: 0; y: 0; width: 100%; height: 100%;
                 identity: session-identity;
                 reason: error-reason;
