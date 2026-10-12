@@ -19,6 +19,10 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Browser deletion of unencrypted SSH-key credentials through the existing
+  recoverable, exact-purpose secret-store transaction. Encrypted-key editing
+  and deletion remain unavailable.
+
 - Browser terminal paste through explicit clipboard gestures, with bounded
   session-bound uploads, native bracketed-paste handling and current-session
   completion feedback. Chromium passed menu/shortcut paste into remote SSH and

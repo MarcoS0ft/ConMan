@@ -3026,7 +3026,8 @@ export component AppWindow inherits Window {
                                     || !root.shared-browser-credential-mode
                                     || (root.workspace-saved-credentials-supported
                                         && root.workspace-secret-store-supported
-                                        && credentials[cred-tree-focus.kb-idx].kind == "Password")) : MenuItem {
+                                        && (credentials[cred-tree-focus.kb-idx].kind == "Password"
+                                            || credentials[cred-tree-focus.kb-idx].kind == "SshKey"))) : MenuItem {
                                 title: "Delete";
                                 activated => {
                                     root.delete-cred-row(
@@ -3073,7 +3074,7 @@ export component AppWindow inherits Window {
                                     credential-delete-supported: !root.shared-browser-credential-mode
                                         || (root.workspace-saved-credentials-supported
                                             && root.workspace-secret-store-supported
-                                            && cred.kind == "Password");
+                                            && (cred.kind == "Password" || cred.kind == "SshKey"));
                                     row-index: idx;
                                     row-count: credentials.length;
                                     highlighted: idx == cred-tree-focus.kb-idx;

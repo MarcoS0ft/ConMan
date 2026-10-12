@@ -408,15 +408,14 @@ fn canonicalize_ssh_public_key_ref(
     Ok(())
 }
 
-fn coordinate_password_delete(
+fn coordinate_credential_delete(
     repository: &SqliteRepository,
     coordinator: &secret_mutations::SecretCoordinator,
     id: cm_core::CredentialId,
+    purpose: CredentialPurpose,
+    kind: CredentialKind,
 ) -> Result<(), CoordinatedFailure> {
-    let reference = cm_core::application::SecretRefId::Credential {
-        id,
-        purpose: CredentialPurpose::Password,
-    };
+    let reference = cm_core::application::SecretRefId::Credential { id, purpose };
     let mut tx = repository
         .begin_secret_mutation()
         .map_err(|_| CoordinatedFailure::Ordinary(AppError::PersistenceFailed))?;
@@ -425,39 +424,24 @@ fn coordinate_password_delete(
         Err(_) => {
             let rolled_back = tx.rollback().is_ok();
             if !rolled_back {
-                coordinator.mark_degraded_reference(reference, true);
-                return Err(CoordinatedFailure::Partial {
-                    id,
-                    metadata_committed: true,
-                    changed: true,
-                });
+                return Err(mark_credential_delete_partial(coordinator, reference, id));
             }
             return Err(CoordinatedFailure::Ordinary(AppError::PersistenceFailed));
         }
     };
     if current
         .as_ref()
-        .is_none_or(|credential| credential.kind != CredentialKind::Password)
+        .is_none_or(|credential| credential.kind != kind)
     {
         if tx.rollback().is_err() {
-            coordinator.mark_degraded_reference(reference, true);
-            return Err(CoordinatedFailure::Partial {
-                id,
-                metadata_committed: true,
-                changed: true,
-            });
+            return Err(mark_credential_delete_partial(coordinator, reference, id));
         }
         return Err(CoordinatedFailure::Ordinary(AppError::NotFound));
     }
     if let Err(error) = tx.delete_credential(id) {
         let rollback = tx.rollback();
         if rollback.is_err() {
-            coordinator.mark_degraded_reference(reference, true);
-            return Err(CoordinatedFailure::Partial {
-                id,
-                metadata_committed: true,
-                changed: true,
-            });
+            return Err(mark_credential_delete_partial(coordinator, reference, id));
         }
         return Err(CoordinatedFailure::Ordinary(map_repository_error(error)));
     }
@@ -465,7 +449,7 @@ fn coordinate_password_delete(
         coordinator,
         tx,
         id,
-        CredentialPurpose::Password,
+        purpose,
         cm_core::application::SecretChange::Clear,
         PasswordTransactionOptions {
             delete_metadata: true,
@@ -475,6 +459,33 @@ fn coordinate_password_delete(
         },
     )
     .map(|_| ())
+}
+
+fn mark_credential_delete_partial(
+    coordinator: &secret_mutations::SecretCoordinator,
+    reference: cm_core::application::SecretRefId,
+    id: cm_core::CredentialId,
+) -> CoordinatedFailure {
+    coordinator.mark_degraded_reference(reference, true);
+    if matches!(
+        &reference,
+        cm_core::application::SecretRefId::Credential {
+            purpose: CredentialPurpose::Password,
+            ..
+        }
+    ) {
+        CoordinatedFailure::Partial {
+            id,
+            metadata_committed: true,
+            changed: true,
+        }
+    } else {
+        CoordinatedFailure::PartialReference {
+            reference,
+            metadata_committed: true,
+            changed: true,
+        }
+    }
 }
 
 fn coordinate_connection_delete(
@@ -731,6 +742,7 @@ fn coordinate_unresolved_cleanup(
     repository: &SqliteRepository,
     coordinator: &secret_mutations::SecretCoordinator,
     id: cm_core::CredentialId,
+    purpose: CredentialPurpose,
     operation: secret_mutations::Operation,
 ) -> Result<(), CoordinatedFailure> {
     let tx = repository
@@ -740,7 +752,7 @@ fn coordinate_unresolved_cleanup(
         coordinator,
         tx,
         id,
-        CredentialPurpose::Password,
+        purpose,
         cm_core::application::SecretChange::Clear,
         PasswordTransactionOptions {
             delete_metadata: false,
@@ -1038,6 +1050,19 @@ fn partial_reconcile_error(
             id,
             purpose: CredentialPurpose::Password,
         },
+        metadata_committed,
+        current_revision,
+    )
+}
+
+fn partial_credential_reconcile_error(
+    id: cm_core::CredentialId,
+    purpose: CredentialPurpose,
+    metadata_committed: bool,
+    current_revision: WorkspaceRevision,
+) -> AppError {
+    partial_reconcile_error_reference(
+        cm_core::application::SecretRefId::Credential { id, purpose },
         metadata_committed,
         current_revision,
     )
@@ -2895,36 +2920,38 @@ impl WorkspaceCommandBackend {
             } => self.upsert_credential(&snapshot, value, secret_intent),
             WorkspaceMutation::DeleteCredential { id } => {
                 let current = snapshot.credentials.iter().find(|value| value.id == id);
-                if current.is_none()
-                    && self
-                        .secret_coordinator
-                        .as_ref()
-                        .and_then(|coordinator| coordinator.unresolved_operation())
-                        .is_some_and(|(degraded_id, operation)| {
-                            degraded_id
-                                == (cm_core::application::SecretRefId::Credential {
-                                    id,
-                                    purpose: CredentialPurpose::Password,
-                                })
-                                && matches!(
-                                    operation,
-                                    secret_mutations::Operation::Create
-                                        | secret_mutations::Operation::Delete
-                                )
-                        })
-                {
+                let pending_cleanup = self
+                    .secret_coordinator
+                    .as_ref()
+                    .and_then(|coordinator| coordinator.unresolved_operation())
+                    .filter(|(reference, operation)| {
+                        matches!(
+                            reference,
+                            cm_core::application::SecretRefId::Credential {
+                                id: reference_id,
+                                purpose: CredentialPurpose::Password | CredentialPurpose::SshKey,
+                            } if *reference_id == id
+                        ) && matches!(
+                            operation,
+                            secret_mutations::Operation::Create
+                                | secret_mutations::Operation::Delete
+                        )
+                    });
+                if current.is_none() && pending_cleanup.is_some() {
                     let Some(coordinator) = self.secret_coordinator.clone() else {
                         unreachable!()
                     };
+                    let (reference, operation) = pending_cleanup.expect("checked above");
+                    let cm_core::application::SecretRefId::Credential { purpose, .. } = reference
+                    else {
+                        unreachable!("credential cleanup reference was checked above")
+                    };
                     self.ensure_revision_room()?;
-                    let operation = coordinator
-                        .unresolved_operation()
-                        .expect("matching recovery operation checked")
-                        .1;
                     match coordinate_unresolved_cleanup(
                         &self.repository,
                         &coordinator,
                         id,
+                        purpose,
                         operation,
                     ) {
                         Ok(()) => {
@@ -2940,8 +2967,9 @@ impl WorkspaceCommandBackend {
                             if changed {
                                 self.bump_revision();
                             }
-                            Err(partial_reconcile_error(
+                            Err(partial_credential_reconcile_error(
                                 id,
+                                purpose,
                                 metadata_committed,
                                 self.revision,
                             ))
@@ -2963,20 +2991,35 @@ impl WorkspaceCommandBackend {
                     }
                 } else {
                     let current = current.ok_or(AppError::NotFound)?;
-                    if current.kind != CredentialKind::Password {
-                        return Err(unavailable(Capability::SecretStore));
-                    }
+                    let purpose = match current.kind {
+                        CredentialKind::Password => CredentialPurpose::Password,
+                        CredentialKind::SshKey => CredentialPurpose::SshKey,
+                        CredentialKind::SshKeyWithPassphrase => {
+                            return Err(unavailable(Capability::SecretStore));
+                        }
+                    };
                     let Some(coordinator) = self.secret_coordinator.clone() else {
                         return Err(unavailable(Capability::SecretStore));
                     };
-                    if coordinator
-                        .degraded_credential_password()
-                        .is_some_and(|(degraded_id, _)| degraded_id != id)
+                    let reference = cm_core::application::SecretRefId::Credential { id, purpose };
+                    if let Some((degraded_reference, metadata_committed)) = coordinator
+                        .degraded_reference()
+                        .filter(|(degraded_reference, _)| *degraded_reference != reference)
                     {
-                        return Err(partial_for_degraded(&coordinator, self.revision));
+                        return Err(partial_reconcile_error_reference(
+                            degraded_reference,
+                            metadata_committed,
+                            self.revision,
+                        ));
                     }
                     self.ensure_revision_room()?;
-                    match coordinate_password_delete(&self.repository, &coordinator, id) {
+                    match coordinate_credential_delete(
+                        &self.repository,
+                        &coordinator,
+                        id,
+                        purpose,
+                        current.kind,
+                    ) {
                         Ok(()) => {
                             self.bump_revision();
                             Ok((MutationResult::Deleted, true))
@@ -2990,8 +3033,9 @@ impl WorkspaceCommandBackend {
                             if changed {
                                 self.bump_revision();
                             }
-                            Err(partial_reconcile_error(
+                            Err(partial_credential_reconcile_error(
                                 id,
+                                purpose,
                                 metadata_committed,
                                 self.revision,
                             ))
@@ -8616,6 +8660,113 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deleting_ssh_key_credential_clears_exact_key_purpose() {
+        let (mut backend, path, _) = backend();
+        let ids = request_ids(2);
+        let id = match mutate(
+            &mut backend,
+            ids[0],
+            0,
+            WorkspaceMutation::UpsertCredential {
+                value: Credential {
+                    id: CredentialId::UNSAVED,
+                    name: "deletable SSH key".to_owned(),
+                    kind: CredentialKind::SshKey,
+                    folder_id: None,
+                    username: Some("deploy".to_owned()),
+                },
+                secret_intent: CredentialSecretIntent {
+                    password: SecretChange::Clear,
+                    ssh_key: SecretChange::Replace(cm_core::Secret::new(b"private key".to_vec())),
+                    ssh_passphrase: SecretChange::Clear,
+                },
+            },
+        )
+        .unwrap()
+        {
+            AppResult::MutationCommitted {
+                result: MutationResult::CredentialId(id),
+                revision: WorkspaceRevision(1),
+            } => id,
+            other => panic!("unexpected SSH credential result: {other:?}"),
+        };
+        let key_ref = cm_core::CredentialRef::new(id, CredentialPurpose::SshKey);
+        assert!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .unwrap()
+                .raw_store()
+                .get(&key_ref)
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(matches!(
+            mutate(
+                &mut backend,
+                ids[1],
+                1,
+                WorkspaceMutation::DeleteCredential { id },
+            )
+            .unwrap(),
+            AppResult::MutationCommitted {
+                revision: WorkspaceRevision(2),
+                result: MutationResult::Deleted,
+            }
+        ));
+        assert!(
+            backend
+                .secret_coordinator
+                .as_ref()
+                .unwrap()
+                .raw_store()
+                .get(&key_ref)
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.repository.list_credentials().unwrap().is_empty());
+        remove_config(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deleting_encrypted_ssh_key_credential_is_rejected_without_mutating_key() {
+        let (mut backend, path, _) = backend();
+        let id = backend
+            .repository
+            .upsert_credential(&Credential {
+                id: CredentialId::UNSAVED,
+                name: "encrypted SSH key".to_owned(),
+                kind: CredentialKind::SshKeyWithPassphrase,
+                folder_id: None,
+                username: Some("deploy".to_owned()),
+            })
+            .unwrap();
+        let store = Arc::clone(&backend.dependencies.credentials);
+        let key_ref = cm_core::CredentialRef::new(id, CredentialPurpose::SshKey);
+        store
+            .store(&key_ref, &cm_core::Secret::new(b"private key".to_vec()))
+            .unwrap();
+
+        assert_eq!(
+            mutate(
+                &mut backend,
+                request_ids(1)[0],
+                0,
+                WorkspaceMutation::DeleteCredential { id },
+            ),
+            Err(AppError::CapabilityUnavailable {
+                capability: Capability::SecretStore,
+            })
+        );
+        assert_eq!(backend.repository.list_credentials().unwrap().len(), 1);
+        assert!(store.get(&key_ref).unwrap().is_some());
         remove_config(&path);
     }
 

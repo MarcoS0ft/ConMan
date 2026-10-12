@@ -1818,7 +1818,7 @@ fn wire_delete_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
                     super::push_toast(
                         &ui,
                         &state,
-                        "Only password credentials can be deleted in this browser when password storage is available.",
+                        "Deleting saved credentials in this browser requires saved-credential and secret-store support for that credential type.",
                     );
                     return;
                 }
@@ -1834,7 +1834,13 @@ fn browser_credential_delete_supported(
     secret_store: bool,
     kind: CredentialKind,
 ) -> bool {
-    !browser_mode || (saved_credentials && secret_store && kind == CredentialKind::Password)
+    !browser_mode
+        || (saved_credentials
+            && secret_store
+            && matches!(
+                kind,
+                CredentialKind::Password | CredentialKind::SshKey
+            ))
 }
 
 fn now_secs() -> i64 {
@@ -2412,13 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_delete_requires_password_and_both_storage_capabilities() {
-        assert!(!browser_credential_delete_supported(
-            true,
-            true,
-            true,
-            CredentialKind::SshKey,
-        ));
+    fn browser_delete_requires_supported_kind_and_both_storage_capabilities() {
         assert!(!browser_credential_delete_supported(
             true,
             true,
@@ -2436,6 +2436,18 @@ mod tests {
             true,
             true,
             CredentialKind::Password,
+        ));
+        assert!(browser_credential_delete_supported(
+            true,
+            true,
+            true,
+            CredentialKind::SshKey,
+        ));
+        assert!(!browser_credential_delete_supported(
+            true,
+            true,
+            true,
+            CredentialKind::SshKeyWithPassphrase,
         ));
         assert!(browser_credential_delete_supported(
             false,
