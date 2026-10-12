@@ -49,7 +49,9 @@ client and native gateway. Chromium also reached a real remote SSH destination
 and visibly executed a PowerShell command through the native gateway.
 Saved SSH password authentication uses the gateway credential store. Terminal
 history search is enabled for SSH and Telnet; remote SSH history search has
-passed a packaged Chromium walkthrough. Telnet live qualification remains pending.
+passed packaged Chromium walkthroughs. Saved Telnet sessions also passed command
+execution, resizing, history search, selection/copy, paste, split-session use,
+and recovery after browser refresh and transport interruption.
 Terminal selection and visible-screen copy use explicit browser clipboard
 actions with a 1 MiB UTF-8 limit. Packaged Chromium selection and exact clipboard
 readback passed against a remote SSH session.

@@ -69,8 +69,7 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Bounded terminal-history search with revision-bound pages, cancellation and
   explicit retry after stale, expired or limited results. Native Copy All uses
   a separate bounded export. Browser search is enabled for SSH and Telnet
-  sessions; packaged Chromium remote SSH history search passed. Telnet live
-  qualification remains pending.
+  sessions; packaged Chromium remote SSH and disposable Telnet history search passed.
 - Saved SSH password authentication through the gateway credential store,
   with credential-kind validation before connection dispatch.
 - Browser terminal text selection and bounded selection/visible-screen copy
