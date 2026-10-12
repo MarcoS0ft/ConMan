@@ -433,6 +433,17 @@ pub(super) fn reconcile_bootstrap_roster(
     let scale = ui.window().scale_factor();
     let (retired, active_index) = {
         let mut state = shared.borrow_mut();
+        let saved_titles = state
+            .workspace
+            .as_ref()
+            .map(|workspace| {
+                workspace
+                    .connections
+                    .iter()
+                    .map(|connection| (connection.id, connection.name.clone()))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         let current_key = state.sessions.current.as_ref().map(|view| view.key);
         let mut views = std::mem::take(&mut state.sessions.background);
         if let Some(current) = state.sessions.current.take() {
@@ -450,15 +461,21 @@ pub(super) fn reconcile_bootstrap_roster(
             }
             ordered_keys.push(key);
             let view = views.remove(&key).unwrap_or_else(|| {
-                let title = match session.kind {
-                    ConnectionKind::Ssh => "SSH session",
-                    ConnectionKind::Rdp => "RDP session",
-                    ConnectionKind::Telnet => "Telnet session",
-                    ConnectionKind::LocalTerminal => "Terminal session",
-                };
+                let title = session
+                    .saved_connection_id
+                    .and_then(|connection_id| saved_titles.get(&connection_id).cloned())
+                    .unwrap_or_else(|| {
+                        match session.kind {
+                            ConnectionKind::Ssh => "SSH session",
+                            ConnectionKind::Rdp => "RDP session",
+                            ConnectionKind::Telnet => "Telnet session",
+                            ConnectionKind::LocalTerminal => "Terminal session",
+                        }
+                        .to_owned()
+                    });
                 SessionView {
                     key,
-                    title: title.to_owned(),
+                    title,
                     kind: session.kind,
                     status: status_text(session.status).to_owned(),
                     renderer: TerminalRenderer::new(14.0, scale, TerminalTheme::dark()),
@@ -5721,6 +5738,7 @@ mod tests {
             generation,
             kind: ConnectionKind::Rdp,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            saved_connection_id: Some(ConnectionId::new(420)),
             rdp_resize_ready: true,
         }));
         assert!(handle_completion(ui, shared, request, &opened));
@@ -5786,6 +5804,7 @@ mod tests {
             generation,
             kind: ConnectionKind::Ssh,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            saved_connection_id: Some(ConnectionId::new(421)),
             rdp_resize_ready: false,
         }));
         assert!(handle_completion(ui, shared, request, &opened));
@@ -5927,6 +5946,7 @@ mod tests {
                 generation: second.generation,
                 kind: ConnectionKind::Ssh,
                 status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
                 rdp_resize_ready: false,
             },))
         ));
@@ -6013,6 +6033,7 @@ mod tests {
             generation: key.generation,
             kind: ConnectionKind::Rdp,
             status: cm_core::application::ApplicationSessionStatus::Connecting,
+            saved_connection_id: None,
             rdp_resize_ready: true,
         }));
         assert!(handle_completion(&ui, &shared, request, &opened));
@@ -8606,6 +8627,7 @@ mod tests {
             generation: 3,
             kind: ConnectionKind::Ssh,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            saved_connection_id: None,
             rdp_resize_ready: false,
         }));
         assert!(!handle_completion(&ui, &shared, stale_request, &stale_open));
@@ -8619,6 +8641,7 @@ mod tests {
             generation: 4,
             kind: ConnectionKind::Ssh,
             status: cm_core::application::ApplicationSessionStatus::Connected,
+            saved_connection_id: None,
             rdp_resize_ready: false,
         }));
         assert!(handle_completion(&ui, &shared, open_request, &opened));
@@ -8662,6 +8685,7 @@ mod tests {
                 generation: 5,
                 kind: ConnectionKind::Ssh,
                 status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
                 rdp_resize_ready: false,
             })),
         ));

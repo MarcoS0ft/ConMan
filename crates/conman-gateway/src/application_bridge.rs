@@ -6072,6 +6072,7 @@ mod tests {
                 Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: session_id,
                     generation,
+                    saved_connection_id: None,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connected,
                     rdp_resize_ready: false,
@@ -7833,6 +7834,7 @@ mod tests {
                 result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: SessionId(70),
                     generation: 11,
+                    saved_connection_id: None,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connected,
                     rdp_resize_ready: false,
@@ -7907,6 +7909,7 @@ mod tests {
                 result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: session_id,
                     generation,
+                    saved_connection_id: None,
                     kind: cm_core::ConnectionKind::Rdp,
                     status: ApplicationSessionStatus::Connected,
                     rdp_resize_ready: false,
@@ -8059,6 +8062,7 @@ mod tests {
                 result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: SessionId(71),
                     generation: 12,
+                    saved_connection_id: None,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connecting,
                     rdp_resize_ready: false,
@@ -8276,6 +8280,7 @@ mod tests {
                 result: Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: SessionId(65),
                     generation: 14,
+                    saved_connection_id: None,
                     kind: cm_core::ConnectionKind::Ssh,
                     status: ApplicationSessionStatus::Connected,
                     rdp_resize_ready: false,

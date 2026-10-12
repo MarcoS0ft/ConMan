@@ -212,6 +212,10 @@ pub(crate) fn session_dto(source: &WireSession, id: SessionId) -> Result<Session
         generation: source.generation.0,
         kind,
         status,
+        saved_connection_id: source
+            .saved_connection_id
+            .0
+            .map(|id| cm_core::ConnectionId::new(id.0)),
         rdp_resize_ready: source.rdp_resize_ready,
     })
 }
@@ -486,9 +490,10 @@ pub(crate) fn wire_workspace_to_c1(source: WireWorkspace) -> Result<WorkspaceDto
 
 #[cfg(test)]
 mod tests {
-    use super::{MappingError, capability, workspace};
+    use super::{MappingError, capability, session_dto, workspace};
     use cm_web_protocol::{
-        CapabilityDto, CredentialRefDto, DecimalI64, DecimalU64, SecretOwnerDto, SecretPurposeDto,
+        CapabilityDto, CredentialRefDto, DecimalI64, DecimalU64, RequiredNullable, SecretOwnerDto,
+        SecretPurposeDto, SessionDto as WireSession, SessionKindDto, SessionStatusDto,
         WorkspaceDto as WireWorkspace,
     };
 
@@ -505,6 +510,23 @@ mod tests {
         assert_eq!(
             capability(CapabilityDto::QuickConnectPassword),
             cm_core::application::Capability::QuickConnectPassword,
+        );
+    }
+
+    #[test]
+    fn session_mapping_preserves_saved_connection_reference() {
+        let session = WireSession {
+            id: serde_json::from_str("\"00000000-0000-4000-8000-000000000001\"").unwrap(),
+            generation: DecimalU64(2),
+            kind: SessionKindDto::Ssh,
+            status: SessionStatusDto::Connected {},
+            saved_connection_id: RequiredNullable(Some(DecimalI64(37))),
+            rdp_resize_ready: false,
+        };
+        let mapped = session_dto(&session, cm_core::SessionId(9)).unwrap();
+        assert_eq!(
+            mapped.saved_connection_id,
+            Some(cm_core::ConnectionId::new(37))
         );
     }
 

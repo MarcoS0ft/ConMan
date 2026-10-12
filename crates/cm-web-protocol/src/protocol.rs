@@ -273,7 +273,12 @@ fn validate_bootstrap(value: &BootstrapResultDto) -> Result<(), ProtocolError> {
 }
 
 fn validate_session(value: &crate::result::SessionDto) -> Result<(), ProtocolError> {
-    if value.rdp_resize_ready && value.kind != crate::result::SessionKindDto::Rdp {
+    if (value.rdp_resize_ready && value.kind != crate::result::SessionKindDto::Rdp)
+        || value
+            .saved_connection_id
+            .0
+            .is_some_and(|connection_id| connection_id.0 <= 0)
+    {
         Err(ProtocolError::InvalidRequest)
     } else {
         Ok(())
@@ -454,7 +459,7 @@ fn nesting_exceeds_limit(input: &[u8], maximum: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{DecimalU64, NotificationDto, NotificationEnvelope};
+    use crate::{DecimalI64, DecimalU64, NotificationDto, NotificationEnvelope};
 
     use super::{
         ProtocolError, parse_command, parse_notification, validate_notification, validate_result,
@@ -573,6 +578,7 @@ mod tests {
             generation: DecimalU64(1),
             kind,
             status: crate::result::SessionStatusDto::Connected {},
+            saved_connection_id: crate::RequiredNullable(None),
             rdp_resize_ready,
         };
         assert_eq!(
@@ -587,6 +593,36 @@ mod tests {
             validate_session(&session(crate::result::SessionKindDto::Ssh, true)),
             Err(ProtocolError::InvalidRequest)
         );
+        let saved = crate::result::SessionDto {
+            saved_connection_id: crate::RequiredNullable(Some(DecimalI64(7))),
+            ..session(crate::result::SessionKindDto::Ssh, false)
+        };
+        assert_eq!(validate_session(&saved), Ok(()));
+        for invalid_id in [0, -1] {
+            let invalid = crate::result::SessionDto {
+                saved_connection_id: crate::RequiredNullable(Some(DecimalI64(invalid_id))),
+                ..session(crate::result::SessionKindDto::Ssh, false)
+            };
+            assert_eq!(
+                validate_session(&invalid),
+                Err(ProtocolError::InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn session_saved_connection_id_is_required_nullable_on_wire() {
+        let mut value = serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000001",
+            "generation": "1",
+            "kind": "ssh",
+            "status": { "type": "connected" },
+            "rdp_resize_ready": false
+        });
+        assert!(serde_json::from_value::<crate::result::SessionDto>(value.clone()).is_err());
+        value["saved_connection_id"] = serde_json::Value::Null;
+        let parsed: crate::result::SessionDto = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.saved_connection_id, crate::RequiredNullable(None));
     }
 
     #[test]

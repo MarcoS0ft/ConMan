@@ -84,12 +84,18 @@ struct PendingTerminalSearch {
     reply: std::sync::mpsc::Receiver<cm_core::TerminalSearchReply>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackendSessionMetadata {
+    key: SessionKey,
+    saved_connection_id: Option<cm_core::ConnectionId>,
+}
+
 struct WorkspaceCommandBackend {
     repository: SqliteRepository,
     config: Arc<dyn AppConfigStore>,
     dependencies: WorkspaceBackendDependencies,
     actor: SessionActor,
-    sessions: [Option<SessionKey>; cm_session::MAX_SESSION_ACTOR_SLOTS],
+    sessions: [Option<BackendSessionMetadata>; cm_session::MAX_SESSION_ACTOR_SLOTS],
     rdp_sessions: [Option<RdpSessionState>; MAX_RDP_SESSIONS],
     preferences: GatewayPreferences,
     revision: WorkspaceRevision,
@@ -220,6 +226,55 @@ impl WorkspaceCommandBackend {
         if let Some(index) = self.rdp_state_index(key) {
             self.rdp_sessions[index] = None;
         }
+    }
+
+    fn has_session(&self, key: SessionKey) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|metadata| metadata.key == key)
+    }
+
+    fn saved_connection_id(&self, key: SessionKey) -> Option<cm_core::ConnectionId> {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|metadata| metadata.key == key)
+            .and_then(|metadata| metadata.saved_connection_id)
+    }
+
+    fn record_session(
+        &mut self,
+        key: SessionKey,
+        saved_connection_id: Option<cm_core::ConnectionId>,
+    ) {
+        for slot in &mut self.sessions {
+            if slot.is_some_and(|metadata| {
+                metadata.key.id == key.id && metadata.key.generation != key.generation
+            }) {
+                *slot = None;
+            }
+        }
+        if let Some(slot) = self
+            .sessions
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|metadata| metadata.key == key))
+        {
+            *slot = Some(BackendSessionMetadata {
+                key,
+                saved_connection_id,
+            });
+            return;
+        }
+        let slot = self
+            .sessions
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("service and actor share the fixed eight-session bound");
+        *slot = Some(BackendSessionMetadata {
+            key,
+            saved_connection_id,
+        });
     }
 
     fn aggregate_rdp_pixels(
@@ -1312,7 +1367,7 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
                 } if self
                     .rdp_state(key)
                     .is_some_and(|state| state.clipboard_authority)
-                    && self.sessions.contains(&Some(key)) =>
+                    && self.has_session(key) =>
                 {
                     Some(NativeBackendEvent::RemoteClipboardText {
                         session_id: key.id,
@@ -1329,7 +1384,11 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
 
     fn try_recv_retired_session(&mut self) -> Option<crate::NativeSessionAllocation> {
         let key = self.actor.try_recv_retired_session()?;
-        if let Some(slot) = self.sessions.iter_mut().find(|slot| **slot == Some(key)) {
+        if let Some(slot) = self
+            .sessions
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|metadata| metadata.key == key))
+        {
             *slot = None;
         }
         self.remove_rdp_state(key);
@@ -1380,9 +1439,9 @@ impl NativeCommandBackend for WorkspaceCommandBackend {
 
     fn fail_closed_notification_overflow(&mut self) {
         let sessions = self.sessions;
-        for key in sessions.iter().flatten().copied() {
-            self.deactivate_rdp_clipboard(key);
-            let _ = self.actor.cancel(key);
+        for metadata in sessions.iter().flatten().copied() {
+            self.deactivate_rdp_clipboard(metadata.key);
+            let _ = self.actor.cancel(metadata.key);
         }
     }
 }
@@ -1488,7 +1547,7 @@ impl WorkspaceCommandBackend {
             let Some(pending) = self.pending_searches[index].as_ref() else {
                 continue;
             };
-            if !self.sessions.contains(&Some(pending.key)) {
+            if !self.has_session(pending.key) {
                 let pending = self.pending_searches[index].take()?;
                 return Some(BackendCommandCompletion {
                     request_id: pending.request_id,
@@ -1833,15 +1892,11 @@ impl WorkspaceCommandBackend {
         let status = status_to_application(session.status());
         match self.actor.commit(reservation, session) {
             Ok(()) => {
-                let slot = self
-                    .sessions
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .expect("service and actor share the fixed eight-session bound");
-                *slot = Some(key);
+                self.record_session(key, Some(connection_id));
                 Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: key.id,
                     generation: key.generation,
+                    saved_connection_id: Some(connection_id),
                     kind: ConnectionKind::Ssh,
                     status,
                     rdp_resize_ready: false,
@@ -1951,15 +2006,11 @@ impl WorkspaceCommandBackend {
                 let status = status_to_application(session.status());
                 match self.actor.commit(reservation, session) {
                     Ok(()) => {
-                        let slot = self
-                            .sessions
-                            .iter_mut()
-                            .find(|slot| slot.is_none())
-                            .expect("service and actor share the fixed eight-session bound");
-                        *slot = Some(key);
+                        self.record_session(key, None);
                         Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                             id: key.id,
                             generation: key.generation,
+                            saved_connection_id: None,
                             kind: ConnectionKind::Ssh,
                             status,
                             rdp_resize_ready: false,
@@ -2072,12 +2123,7 @@ impl WorkspaceCommandBackend {
                 let rdp_resize_ready = session.rdp_resize_ready();
                 match self.actor.commit(reservation, session) {
                     Ok(()) => {
-                        let slot = self
-                            .sessions
-                            .iter_mut()
-                            .find(|slot| slot.is_none())
-                            .expect("service and actor share the fixed eight-session bound");
-                        *slot = Some(key);
+                        self.record_session(key, None);
                         let rdp_slot = self
                             .rdp_sessions
                             .iter_mut()
@@ -2096,6 +2142,7 @@ impl WorkspaceCommandBackend {
                         Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                             id: key.id,
                             generation: key.generation,
+                            saved_connection_id: None,
                             kind: ConnectionKind::Rdp,
                             status,
                             rdp_resize_ready,
@@ -2227,12 +2274,7 @@ impl WorkspaceCommandBackend {
         let rdp_resize_ready = session.rdp_resize_ready();
         match self.actor.commit(reservation, session) {
             Ok(()) => {
-                let slot = self
-                    .sessions
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .expect("service and actor share the fixed eight-session bound");
-                *slot = Some(key);
+                self.record_session(key, Some(connection.id));
                 let rdp_slot = self
                     .rdp_sessions
                     .iter_mut()
@@ -2251,6 +2293,7 @@ impl WorkspaceCommandBackend {
                 Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: key.id,
                     generation: key.generation,
+                    saved_connection_id: Some(connection.id),
                     kind: ConnectionKind::Rdp,
                     status,
                     rdp_resize_ready,
@@ -2346,13 +2389,15 @@ impl WorkspaceCommandBackend {
 
     fn session_dto(&self, key: SessionKey) -> Result<cm_core::application::SessionDto, AppError> {
         let status = self.actor.status(key).ok_or(AppError::StaleSession)?;
-        if !self.sessions.contains(&Some(key)) {
+        if !self.has_session(key) {
             return Err(AppError::StaleSession);
         }
+        let saved_connection_id = self.saved_connection_id(key);
         let rdp_resize_ready = self.actor.rdp_resize_ready(key).unwrap_or(false);
         Ok(cm_core::application::SessionDto {
             id: key.id,
             generation: key.generation,
+            saved_connection_id,
             kind: if self.rdp_state(key).is_some() {
                 ConnectionKind::Rdp
             } else {
@@ -2373,7 +2418,7 @@ impl WorkspaceCommandBackend {
     }
 
     fn try_set_rdp_clipboard_active(&mut self, key: SessionKey, active: bool) -> bool {
-        if self.rdp_state(key).is_none() || !self.sessions.contains(&Some(key)) {
+        if self.rdp_state(key).is_none() || !self.has_session(key) {
             return false;
         }
         matches!(
@@ -2472,7 +2517,7 @@ impl WorkspaceCommandBackend {
         width: u32,
         height: u32,
     ) -> Result<AppResult, AppError> {
-        if !self.sessions.contains(&Some(key)) {
+        if !self.has_session(key) {
             return Err(AppError::StaleSession);
         }
         let Some(index) = self.rdp_state_index(key) else {
@@ -2519,7 +2564,7 @@ impl WorkspaceCommandBackend {
         key: SessionKey,
         text: String,
     ) -> Result<AppResult, AppError> {
-        if !self.sessions.contains(&Some(key)) {
+        if !self.has_session(key) {
             return Err(AppError::StaleSession);
         }
         if !self
@@ -2672,7 +2717,7 @@ impl WorkspaceCommandBackend {
             .sessions
             .iter()
             .flatten()
-            .filter_map(|key| self.session_dto(*key).ok())
+            .filter_map(|metadata| self.session_dto(metadata.key).ok())
             .collect();
         let recovery_required = self
             .secret_access
@@ -4448,7 +4493,7 @@ mod tests {
                 }),
             )
             .expect("commit controlled search actor");
-        backend.sessions[0] = Some(key);
+        backend.record_session(key, None);
         (key, received_calls)
     }
 
@@ -5925,10 +5970,11 @@ mod tests {
             Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                 id: cm_core::SessionId(77),
                 generation: 1,
+                saved_connection_id: Some(opened_connection_id),
                 kind: ConnectionKind::Rdp,
                 rdp_resize_ready: true,
                 ..
-            }))
+            })) if opened_connection_id == connection_id
         ));
         assert_eq!(rdp_calls.load(Ordering::Relaxed), 1);
         assert!(rdp_valid.load(Ordering::Relaxed));
@@ -11194,6 +11240,7 @@ mod tests {
             Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                 id: allocation.session_id,
                 generation: allocation.generation,
+                saved_connection_id: Some(connection_id),
                 kind: ConnectionKind::Ssh,
                 status: cm_core::application::ApplicationSessionStatus::Connecting,
                 rdp_resize_ready: false,
@@ -11330,7 +11377,7 @@ mod tests {
                 ))),
             )
             .unwrap();
-        backend.sessions[0] = Some(key);
+        backend.record_session(key, None);
 
         backend.handle_notification_overflow(cm_core::application::CriticalOverflow {
             session_id: key.id,

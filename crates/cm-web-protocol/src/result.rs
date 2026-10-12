@@ -129,6 +129,8 @@ pub struct SessionDto {
     pub generation: DecimalU64,
     pub kind: SessionKindDto,
     pub status: SessionStatusDto,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub saved_connection_id: RequiredNullable<DecimalI64>,
     pub rdp_resize_ready: bool,
 }
 

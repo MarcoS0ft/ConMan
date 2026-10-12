@@ -1240,6 +1240,9 @@ fn session_to_wire(
             ConnectionKind::LocalTerminal => cm_web_protocol::SessionKindDto::GatewayTerminal,
         },
         status: session_status_to_wire(value.status),
+        saved_connection_id: cm_web_protocol::RequiredNullable(
+            value.saved_connection_id.map(|id| DecimalI64(id.get())),
+        ),
         rdp_resize_ready: value.rdp_resize_ready,
     }
 }
@@ -2014,12 +2017,17 @@ mod tests {
             generation: alias.generation,
             kind: alias.kind,
             status: ApplicationSessionStatus::Connected,
+            saved_connection_id: Some(ConnectionId::new(42)),
             rdp_resize_ready: false,
         }];
         let projected = project_sessions(&native, &[alias]).unwrap();
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].id, CanonicalUuid(alias.wire_id));
         assert_eq!(projected[0].generation, DecimalU64(3));
+        assert_eq!(
+            projected[0].saved_connection_id,
+            RequiredNullable(Some(DecimalI64(42)))
+        );
 
         let mut stale = native[0].clone();
         stale.generation += 1;
@@ -2920,6 +2928,7 @@ mod tests {
                 generation: 7,
                 kind: ConnectionKind::Ssh,
                 status: ApplicationSessionStatus::Connecting,
+                saved_connection_id: None,
                 rdp_resize_ready: false,
             }),
             result_context(Some(session_alias.clone())),
@@ -2933,6 +2942,7 @@ mod tests {
                     generation: DecimalU64(7),
                     kind: cm_web_protocol::SessionKindDto::Ssh,
                     status: cm_web_protocol::SessionStatusDto::Connecting {},
+                    saved_connection_id: cm_web_protocol::RequiredNullable(None),
                     rdp_resize_ready: false,
                 }
             }) if id == session_alias
@@ -2944,6 +2954,7 @@ mod tests {
                 generation: 8,
                 kind: ConnectionKind::Rdp,
                 status: ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
                 rdp_resize_ready: true,
             }),
             result_context(Some(session_alias.clone())),

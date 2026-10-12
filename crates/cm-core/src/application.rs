@@ -856,6 +856,8 @@ pub struct SessionDto {
     pub generation: u64,
     pub kind: ConnectionKind,
     pub status: ApplicationSessionStatus,
+    /// Saved workspace connection which created this live session, when any.
+    pub saved_connection_id: Option<ConnectionId>,
     /// Current per-generation readiness for browser-driven RDP pixel resize.
     pub rdp_resize_ready: bool,
 }

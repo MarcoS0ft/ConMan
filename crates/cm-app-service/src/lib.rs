@@ -1953,6 +1953,7 @@ mod tests {
             Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                 id: allocation.session_id,
                 generation: allocation.generation,
+                saved_connection_id: None,
                 kind: cm_core::ConnectionKind::Ssh,
                 status: cm_core::ApplicationSessionStatus::Connecting,
                 rdp_resize_ready: false,
@@ -2005,6 +2006,7 @@ mod tests {
                     Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                         id: allocation.session_id,
                         generation: allocation.generation,
+                        saved_connection_id: None,
                         kind: cm_core::ConnectionKind::Ssh,
                         status: cm_core::ApplicationSessionStatus::Connecting,
                         rdp_resize_ready: false,
@@ -2014,6 +2016,7 @@ mod tests {
                     Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                         id: SessionId(allocation.session_id.0.saturating_sub(1)),
                         generation: allocation.generation,
+                        saved_connection_id: None,
                         kind: cm_core::ConnectionKind::Ssh,
                         status: cm_core::ApplicationSessionStatus::Connecting,
                         rdp_resize_ready: false,
