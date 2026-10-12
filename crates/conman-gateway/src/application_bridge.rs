@@ -2186,12 +2186,13 @@ impl RdpFrameStreamRegistry {
                 }
                 RdpPrepareOutcome::Deferred | RdpPrepareOutcome::Idle => continue,
             };
-            let Some(receipt) = slot.latest_receipt.take() else {
-                return Err(RdpStreamError::BudgetMismatch);
-            };
             let metadata = transfer.metadata;
             slot.inflight = Some((transfer_id.clone(), metadata));
-            slot.inflight_receipt = Some(receipt);
+            // Reconnect deliberately replays the producer's retained source
+            // frame after clearing the acknowledged baseline. Its original
+            // notification receipt may already have been released on ACK, so
+            // the cached-frame path must not require a second receipt.
+            slot.inflight_receipt = slot.latest_receipt.take();
             self.round_robin = (index + 1) % MAX_RDP_STREAM_SESSIONS;
             return Ok(Some(RdpFrameAnnouncement {
                 key: slot.key.clone(),
@@ -4902,6 +4903,76 @@ mod tests {
                 .is_none()
         );
         assert_eq!(unchanged_budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn retained_rdp_frame_replays_after_reconnect_without_old_receipt() {
+        let old_owner = SessionOwner {
+            auth_session_id: Uuid::from_u128(21),
+            socket_instance: 22,
+            lease_generation: 23,
+        };
+        let new_owner = SessionOwner {
+            socket_instance: 24,
+            lease_generation: 25,
+            ..old_owner
+        };
+        let old_key = rdp_stream_key(old_owner);
+        let staging = StreamStagingBudget::native_gateway();
+        let mut registry = RdpFrameStreamRegistry::new(staging.clone());
+        registry.register(old_key.clone(), SessionId(7)).unwrap();
+        let (budget, delivery) = rdp_frame_delivery(&staging, 0x53);
+        registry.offer(&old_key, delivery).unwrap();
+
+        let now = std::time::Instant::now();
+        let transfer_id = cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xB10B));
+        let first = registry
+            .prepare_next(old_owner, transfer_id.clone(), now)
+            .unwrap()
+            .unwrap();
+        let metadata = first.metadata;
+        drop(first.payload);
+        registry
+            .mark_transfer_sent(&old_key, &transfer_id, metadata, now)
+            .unwrap();
+        assert_eq!(
+            registry
+                .acknowledge(
+                    &old_key,
+                    &transfer_id,
+                    metadata,
+                    now + std::time::Duration::from_millis(1),
+                )
+                .unwrap(),
+            RdpAckResult::Accepted
+        );
+        assert_eq!(budget.retained_records(), 0);
+
+        registry
+            .rebind_retained(SessionAlias {
+                wire_id: old_key.wire_session_id.0,
+                core_id: SessionId(7),
+                generation: 9,
+                owner: new_owner,
+                kind: cm_core::ConnectionKind::Rdp,
+                rdp_resize_ready: true,
+            })
+            .unwrap();
+        let new_key = rdp_stream_key(new_owner);
+        let replay = registry
+            .prepare_next(
+                new_owner,
+                cm_web_protocol::CanonicalUuid(Uuid::from_u128(0xB10C)),
+                now + std::time::Duration::from_millis(40),
+            )
+            .unwrap()
+            .expect("the retained source frame must replay as a fresh keyframe");
+        // Reconnect advances the stream epoch, and the first replay also
+        // establishes the source frame's dimensions in the fresh producer.
+        assert_eq!(replay.metadata.epoch, metadata.epoch + 2);
+        assert_eq!(replay.metadata.base_sequence, None);
+        assert_eq!(replay.key, new_key);
+        assert_eq!(budget.retained_records(), 0);
     }
 
     #[test]

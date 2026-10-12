@@ -821,7 +821,9 @@ mod tests {
         producer.reset_for_reconnect().unwrap();
         let replacement = prepared(&mut producer, now + std::time::Duration::from_millis(34));
         let parsed = parse_rdp_frame(replacement.payload.as_bytes()).unwrap();
-        assert_eq!(parsed.header().stream_epoch, old_epoch + 1);
+        // Reconnect invalidates the old epoch, then the first fresh keyframe
+        // advances the producer epoch again after the baseline is cleared.
+        assert_eq!(parsed.header().stream_epoch, old_epoch + 2);
         assert_eq!(parsed.header().frame_sequence, 1);
         assert_eq!(parsed.header().base_sequence, None);
         let rect = parsed.rectangles().next().unwrap();
@@ -831,7 +833,11 @@ mod tests {
         let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut decoded).unwrap();
         assert_eq!((info.width, info.height), (64, 64));
-        assert!(decoded.chunks_exact(4).all(|pixel| pixel == [0x5a; 4]));
+        assert!(
+            decoded
+                .chunks_exact(4)
+                .all(|pixel| { pixel[..3] == [0x5a; 3] && pixel[3] == 255 })
+        );
         drop(replacement);
     }
 

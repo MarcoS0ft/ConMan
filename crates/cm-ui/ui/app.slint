@@ -337,6 +337,18 @@ component TerminalSurface inherits Rectangle {
         }
     }
 
+    // Sample after layout has assigned this surface its initial rectangle.
+    // Calling the Rust callback from init can reenter state borrowed while a
+    // pane model is being installed.
+    initial-resize-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            initial-resize-timer.stop();
+            root.resized(root.width, root.height);
+        }
+    }
+
     fs := FocusScope {
         width: 100%;
         height: 100%;

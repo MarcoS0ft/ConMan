@@ -568,24 +568,51 @@ pub(super) fn reconcile_bootstrap_roster(
     if let Some(index) = active_index {
         ui.set_active_tab(index as i32);
     }
-    let current = shared.borrow();
-    if let Some(view) = current.sessions.current.as_ref() {
+    let current = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .current
+            .as_ref()
+            .map(|view| (view.kind, view.title.clone(), view.status.clone(), view.key))
+    };
+    if let Some((kind, title, status, key)) = current {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
-        ui.set_rdp_active(view.kind == ConnectionKind::Rdp);
-        ui.set_session_identity(view.title.clone().into());
-        ui.set_session_status(view.status.clone().into());
-        ui.set_overlay_connecting(view.status == "connecting");
-        ui.set_overlay_error(view.status == "error");
-        set_rdp_surface_key(ui, view.key);
+        ui.set_rdp_active(kind == ConnectionKind::Rdp);
+        ui.set_session_identity(title.into());
+        ui.set_session_status(status.clone().into());
+        ui.set_overlay_connecting(status == "connecting");
+        ui.set_overlay_error(status == "error");
+        set_rdp_surface_key(ui, key);
+    } else if sessions.is_empty() {
+        show_no_session_presentation(ui);
     } else {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
     }
-    drop(current);
     rebuild_browser_pane_cells(ui, shared);
     refresh_session_actions(ui, shared);
+}
+
+fn show_no_session_presentation(ui: &AppWindow) {
+    ui.set_frame(Image::default());
+    ui.set_rdp_frame(Image::default());
+    ui.set_rdp_active(false);
+    ui.set_pane_layout(0);
+    ui.set_pane_cells(ModelRc::from(Rc::new(
+        VecModel::<crate::PaneCell>::default(),
+    )));
+    ui.set_active_pane(0);
+    ui.set_session_status("disconnected".into());
+    ui.set_session_identity(SharedString::default());
+    ui.set_overlay_connecting(false);
+    ui.set_overlay_error(false);
+    ui.set_connecting_kind(SharedString::default());
+    ui.set_session_insecure(false);
+    ui.set_terminal_search_open(false);
+    ui.set_launchpad_open(true);
 }
 
 impl SessionUiState {
@@ -826,6 +853,20 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
     }
 }
 
+fn terminal_frame_size(ui: &AppWindow, pane: i32) -> Option<(f32, f32)> {
+    let image = if ui.get_pane_layout() != 0 {
+        let panes = ui.get_pane_cells();
+        (0..panes.row_count())
+            .filter_map(|index| panes.row_data(index))
+            .find(|cell| cell.pane == pane)?
+            .frame
+    } else {
+        ui.get_frame()
+    };
+    let size = image.size();
+    Some((size.width as f32, size.height as f32))
+}
+
 fn release_session_inputs(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> bool {
     let authorized = shared.borrow().control
         == Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
@@ -1013,16 +1054,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         activate_pending_challenge(ui, shared, next_key);
         ui.invoke_focus_active_session();
     } else if was_active {
-        ui.set_frame(Image::default());
-        ui.set_rdp_frame(Image::default());
-        ui.set_rdp_active(false);
-        ui.set_pane_cells(ModelRc::from(Rc::new(
-            VecModel::<crate::PaneCell>::default(),
-        )));
-        ui.set_active_pane(0);
-        ui.set_launchpad_open(true);
-        ui.set_session_status("disconnected".into());
-        ui.set_session_identity(SharedString::default());
+        show_no_session_presentation(ui);
     } else if let Some(active_index) = current_key(shared).and_then(|key| tab_index(shared, key)) {
         ui.set_active_tab(active_index as i32);
     }
@@ -1542,6 +1574,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             let Some(ui) = weak.upgrade() else { return };
             let now = LocalInstant::now();
             let copy_on_select = ui.get_settings_copy_on_select();
+            let frame_size = terminal_frame_size(&ui, ui.get_active_pane());
             let (key, mouse, selection_changed, copied_text) = {
                 let mut state = shared.borrow_mut();
                 let Some(view) = state.sessions.current.as_mut().filter(|view| {
@@ -1552,12 +1585,36 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     return;
                 };
                 let key = view.key;
-                let (row, col) = if surface_width > 0.0 && surface_height > 0.0 {
-                    view.renderer
-                        .cell_at_surface(x, y, surface_width as f32, surface_height as f32)
+                let mapped = if surface_width > 0.0 && surface_height > 0.0 {
+                    frame_size
+                        .filter(|(width, height)| *width > 0.0 && *height > 0.0)
+                        .and_then(|(width, height)| {
+                            view.renderer.cell_at_contained_surface(
+                                x,
+                                y,
+                                surface_width as f32,
+                                surface_height as f32,
+                                width,
+                                height,
+                                view.selection.has_pointer_capture(),
+                            )
+                        })
+                        .or_else(|| {
+                            frame_size
+                                .is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
+                                .then(|| {
+                                    view.renderer.cell_at_surface(
+                                        x,
+                                        y,
+                                        surface_width as f32,
+                                        surface_height as f32,
+                                    )
+                                })
+                        })
                 } else {
-                    view.renderer.cell_at(x, y)
+                    Some(view.renderer.cell_at(x, y))
                 };
+                let Some((row, col)) = mapped else { return };
                 let snapshot = view.latest.as_deref();
                 let mouse_tracking = snapshot.is_some_and(|snapshot| snapshot.mouse_tracking);
                 let route = view.selection.route_pointer(

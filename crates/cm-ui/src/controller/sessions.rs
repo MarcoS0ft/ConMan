@@ -1051,6 +1051,9 @@ fn wire_pointer(ctx: &Ctx) {
                 }
                 return;
             };
+            let frame_size = weak
+                .upgrade()
+                .and_then(|ui| terminal_frame_size(&ui, focused));
             // Use the exact mounted terminal surface dimensions carried by
             // the Slint callback. The stored resize dimensions can lag the
             // first pointer event after a pane becomes visible.
@@ -1087,11 +1090,31 @@ fn wire_pointer(ctx: &Ctx) {
                 // fallback matching the earlier behavior).
                 match tab.session.surface() {
                     Surface::TerminalGrid(_) => {
-                        let (row, col) = if surface_w > 0.0 && surface_h > 0.0 {
-                            tab.renderer.cell_at_surface(x, y, surface_w, surface_h)
+                        let mapped = if surface_w > 0.0 && surface_h > 0.0 {
+                            frame_size
+                                .filter(|(width, height)| *width > 0.0 && *height > 0.0)
+                                .and_then(|(width, height)| {
+                                    tab.renderer.cell_at_contained_surface(
+                                        x,
+                                        y,
+                                        surface_w,
+                                        surface_h,
+                                        width,
+                                        height,
+                                        captured.is_some(),
+                                    )
+                                })
+                                .or_else(|| {
+                                    frame_size
+                                        .is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
+                                        .then(|| {
+                                            tab.renderer.cell_at_surface(x, y, surface_w, surface_h)
+                                        })
+                                })
                         } else {
-                            tab.renderer.cell_at(x * base_scale, y * base_scale)
+                            Some(tab.renderer.cell_at(x * base_scale, y * base_scale))
                         };
+                        let Some((row, col)) = mapped else { return };
                         let snap = tab.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
                         match tab.sel.route_pointer(
@@ -1385,6 +1408,20 @@ fn wire_pointer(ctx: &Ctx) {
             }
         }
     });
+}
+
+fn terminal_frame_size(ui: &AppWindow, pane: usize) -> Option<(f32, f32)> {
+    let image = if ui.get_pane_layout() != 0 {
+        let panes = ui.get_pane_cells();
+        (0..panes.row_count())
+            .filter_map(|index| panes.row_data(index))
+            .find(|cell| cell.pane == pane as i32)?
+            .frame
+    } else {
+        ui.get_frame()
+    };
+    let size = image.size();
+    Some((size.width as f32, size.height as f32))
 }
 
 /// Preserve the established pointer gesture routing while supplying geometry

@@ -445,10 +445,10 @@ impl TerminalRenderer {
         )
     }
 
-    /// Map a point in the displayed terminal surface (Slint logical pixels)
-    /// to the rendered grid. The frame is scaled to fill its current surface,
-    /// so using physical cell metrics directly misidentifies rows whenever
-    /// the surface and intrinsic image dimensions differ.
+    /// Map a point through the complete terminal surface (Slint logical
+    /// pixels) when the actual image bounds are unavailable. Callers with the
+    /// mounted image dimensions should use [`Self::cell_at_contained_surface`]
+    /// so `image-fit: contain` letterboxing is accounted for.
     #[must_use]
     pub fn cell_at_surface(
         &self,
@@ -471,6 +471,64 @@ impl TerminalRenderer {
         let col = ((x.max(0.0) / surface_width) * f32::from(cols)).floor() as u16;
         let row = ((y.max(0.0) / surface_height) * f32::from(rows)).floor() as u16;
         (row.min(rows - 1), col.min(cols - 1))
+    }
+
+    /// Map a pointer on a surface whose image is displayed with `contain` to
+    /// a grid cell. Letterbox clicks are ignored unless the caller is keeping
+    /// an existing drag capture, in which case the point clamps to the image
+    /// edge just as a normal selection drag does.
+    #[must_use]
+    pub fn cell_at_contained_surface(
+        &self,
+        x: f32,
+        y: f32,
+        surface_width: f32,
+        surface_height: f32,
+        image_width: f32,
+        image_height: f32,
+        clamp_outside: bool,
+    ) -> Option<(u16, u16)> {
+        let cols = self.last_size.cols;
+        let rows = self.last_size.rows;
+        if cols == 0
+            || rows == 0
+            || ![
+                x,
+                y,
+                surface_width,
+                surface_height,
+                image_width,
+                image_height,
+            ]
+            .into_iter()
+            .all(|value| value.is_finite())
+            || surface_width <= 0.0
+            || surface_height <= 0.0
+            || image_width <= 0.0
+            || image_height <= 0.0
+        {
+            return None;
+        }
+
+        let fit = (surface_width / image_width).min(surface_height / image_height);
+        if !fit.is_finite() || fit <= 0.0 {
+            return None;
+        }
+        let drawn_width = image_width * fit;
+        let drawn_height = image_height * fit;
+        let left = (surface_width - drawn_width) * 0.5;
+        let top = (surface_height - drawn_height) * 0.5;
+        let right = left + drawn_width;
+        let bottom = top + drawn_height;
+        if !clamp_outside && (x < left || x >= right || y < top || y >= bottom) {
+            return None;
+        }
+
+        let local_x = (x.clamp(left, right) - left) / drawn_width;
+        let local_y = (y.clamp(top, bottom) - top) / drawn_height;
+        let col = (local_x * f32::from(cols)).floor() as u16;
+        let row = (local_y * f32::from(rows)).floor() as u16;
+        Some((row.min(rows - 1), col.min(cols - 1)))
     }
 
     /// Swap the color theme in place for a future user-selected terminal scheme.
@@ -1380,11 +1438,35 @@ mod tests {
             blank_cursor(),
         ));
 
-        // The 720x432 intrinsic frame is stretched to a 976x734 CSS surface.
-        // Map a point through the displayed dimensions so it lands at the same
-        // grid location regardless of the renderer's physical cell metrics.
+        // The 720x432 intrinsic frame is contained in a 976x734 CSS surface.
+        // The 74.5px vertical letterbox is excluded from row mapping.
         assert_eq!(renderer.cell_at_surface(4.0, 382.0, 976.0, 734.0), (12, 0));
         assert_eq!(renderer.cell_at_surface(2.0, 191.0, 488.0, 367.0), (12, 0));
+    }
+
+    #[test]
+    fn contained_surface_ignores_letterbox_and_clamps_captured_drags() {
+        let mut renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let _ = renderer.render(&snap(
+            size.rows,
+            size.cols,
+            vec![Cell::default(); size.cell_count()],
+            blank_cursor(),
+        ));
+
+        assert_eq!(
+            renderer.cell_at_contained_surface(4.0, 20.0, 976.0, 734.0, 720.0, 432.0, false),
+            None,
+        );
+        assert_eq!(
+            renderer.cell_at_contained_surface(4.0, 382.0, 976.0, 734.0, 720.0, 432.0, false),
+            Some((12, 0)),
+        );
+        assert_eq!(
+            renderer.cell_at_contained_surface(4.0, 20.0, 976.0, 734.0, 720.0, 432.0, true),
+            Some((0, 0)),
+        );
     }
 
     #[test]

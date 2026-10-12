@@ -252,6 +252,11 @@ impl PaneSelectionState {
         self.selection.as_ref()
     }
 
+    /// Whether the current pointer gesture has an owner pinned by its press.
+    pub(crate) fn has_pointer_capture(&self) -> bool {
+        self.pointer_capture.is_some()
+    }
+
     /// Identity of the live selection, if any.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn selection_generation(&self) -> Option<u64> {
