@@ -1530,6 +1530,26 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 copy_terminal_text(&ui, &shared, TerminalCopyKind::Selection);
                 return;
             }
+            if cfg!(target_arch = "wasm32")
+                && is_terminal_paste_shortcut(
+                    text.as_str(),
+                    special,
+                    mods,
+                    ui.get_settings_plain_copy_paste(),
+                )
+            {
+                if let Some(key) = terminal_actions_key(&shared) {
+                    super::browser_clipboard::paste_terminal_from_user_activation(
+                        &ui,
+                        &shared,
+                        super::BrowserClipboardSessionKey {
+                            session_id: key.id,
+                            generation: key.generation,
+                        },
+                    );
+                }
+                return;
+            }
             let key = shared
                 .borrow()
                 .sessions
@@ -1862,7 +1882,36 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
             }
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    ui.on_session_paste({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(key) = terminal_actions_key(&shared) else {
+                return;
+            };
+            super::browser_clipboard::paste_terminal_from_user_activation(
+                &ui,
+                &shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: key.id,
+                    generation: key.generation,
+                },
+            );
+        }
+    });
+
     refresh_session_actions(ui, shared);
+}
+
+fn is_terminal_paste_shortcut(text: &str, special: i32, mods: i32, plain: bool) -> bool {
+    let ctrl_shift = mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
+        == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT);
+    (special == 0 && ctrl_shift && matches!(text, "v" | "V"))
+        || (special == 0 && plain && mods == crate::input::MOD_CTRL && matches!(text, "v" | "V"))
+        || (special == 13 && mods == crate::input::MOD_SHIFT)
 }
 
 #[derive(Clone, Copy)]
@@ -3068,6 +3117,16 @@ fn terminal_actions_key(shared: &SharedUiState) -> Option<SessionKey> {
     Some(view.key)
 }
 
+pub(super) fn terminal_actions_clipboard_key(
+    shared: &SharedUiState,
+) -> Option<super::BrowserClipboardSessionKey> {
+    let key = terminal_actions_key(shared)?;
+    Some(super::BrowserClipboardSessionKey {
+        session_id: key.id,
+        generation: key.generation,
+    })
+}
+
 pub(super) fn active_clipboard_key(
     shared: &SharedUiState,
 ) -> Option<super::BrowserClipboardSessionKey> {
@@ -3097,13 +3156,24 @@ pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_session_actions_terminal(terminal_key.is_some());
     ui.set_session_actions_rdp(rdp_available);
     ui.set_session_actions_has_selection(has_selection);
-    // This browser clipboard port only supports the offered RDP read/write
-    // protocol and terminal writes. It has no terminal paste or complete
-    // scrollback export, so keep those actions off the browser menu until the
-    // application port can support them. Desktop controller actions retain
-    // their existing availability.
+    // Browser terminal paste uses the trusted gesture port and is enabled only
+    // for the exact current controlled terminal session. Complete scrollback
+    // export still requires a separate bounded application operation.
     ui.set_session_copy_all_available(!cfg!(target_arch = "wasm32"));
-    ui.set_session_terminal_paste_available(!cfg!(target_arch = "wasm32"));
+    let terminal_paste_available = if cfg!(target_arch = "wasm32") {
+        terminal_key.is_some_and(|key| {
+            super::browser_clipboard::terminal_paste_available(
+                shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: key.id,
+                    generation: key.generation,
+                },
+            )
+        })
+    } else {
+        true
+    };
+    ui.set_session_terminal_paste_available(terminal_paste_available);
     if !rdp_available && terminal_key.is_none() {
         ui.set_session_actions_open(false);
     }
@@ -5419,6 +5489,13 @@ mod tests {
     impl super::super::BrowserClipboardGesturePort for RecordingClipboardPort {
         fn paste_from_user_activation(&self, key: super::super::BrowserClipboardSessionKey) {
             self.calls.borrow_mut().push(("paste", key));
+        }
+
+        fn paste_terminal_from_user_activation(
+            &self,
+            key: super::super::BrowserClipboardSessionKey,
+        ) {
+            self.calls.borrow_mut().push(("terminal-paste", key));
         }
 
         fn copy_from_user_activation(&self, key: super::super::BrowserClipboardSessionKey) {

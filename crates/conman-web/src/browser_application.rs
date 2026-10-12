@@ -77,9 +77,16 @@ struct ClipboardAuthorityKey {
     session_generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserTextPasteTarget {
+    RdpClipboard,
+    Terminal,
+}
+
 #[derive(Debug)]
 struct PendingBrowserClipboardPaste {
     token: u64,
+    target: BrowserTextPasteTarget,
     authority: ClipboardAuthorityKey,
     started_ms: u64,
     ready: bool,
@@ -88,6 +95,7 @@ struct PendingBrowserClipboardPaste {
 
 impl PendingBrowserClipboardPaste {
     fn begin(
+        target: BrowserTextPasteTarget,
         authority: ClipboardAuthorityKey,
         started_ms: u64,
         budget: &StreamStagingBudget,
@@ -98,6 +106,7 @@ impl PendingBrowserClipboardPaste {
         let read_reservation = budget.try_reserve(reservation_bytes)?;
         Ok(Self {
             token: 0,
+            target,
             authority,
             started_ms,
             ready: false,
@@ -115,6 +124,7 @@ impl PendingBrowserClipboardPaste {
 }
 
 struct PendingBrowserClipboardUpload {
+    target: BrowserTextPasteTarget,
     authority: ClipboardAuthorityKey,
     started_ms: u64,
     transfer_id: CanonicalUuid,
@@ -282,6 +292,10 @@ enum PendingKind {
         session_id: SessionId,
         generation: u64,
     },
+    TerminalPaste {
+        session_id: SessionId,
+        generation: u64,
+    },
     RdpResize {
         session_id: SessionId,
         generation: u64,
@@ -361,6 +375,7 @@ impl RdpResizeState {
 struct PendingRequest {
     local_id: RequestId,
     kind: PendingKind,
+    clipboard_paste_authority: Option<ClipboardAuthorityKey>,
     outcome_for: Option<RequestId>,
     session_id: Option<CanonicalUuid>,
     session_generation: Option<u64>,
@@ -986,18 +1001,23 @@ impl BrowserApplication {
             stream_budget,
         );
         let replacement = Rc::try_unwrap(replacement).map_err(|_| SubmitError::ResourceLimit)?;
-        let (mailbox, clipboard_observer, import_export) = {
+        let (mailbox, clipboard_observer, import_export, next_clipboard_token) = {
             let mut previous = self.shared.borrow_mut();
             (
                 std::mem::take(&mut previous.mailbox),
                 previous.clipboard_observer.take(),
                 std::mem::take(&mut previous.import_export),
+                previous.next_clipboard_token,
             )
         };
         let mut replacement_shared = replacement.shared.into_inner();
         replacement_shared.mailbox = mailbox;
         replacement_shared.clipboard_observer = clipboard_observer;
         replacement_shared.import_export = import_export;
+        // Async browser clipboard callbacks may arrive after suspend. Keep
+        // their token namespace monotonic so an old read cannot match a new
+        // post-reconnect paste request.
+        replacement_shared.next_clipboard_token = next_clipboard_token;
         *self.shared.borrow_mut() = replacement_shared;
         self.socket.set(socket);
         Ok(())
@@ -1110,6 +1130,118 @@ impl BrowserApplication {
             session_id,
             session_generation,
         })
+    }
+
+    fn text_paste_authority_from(
+        shared: &Shared,
+        socket: TransferSocketId,
+        target: BrowserTextPasteTarget,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Option<ClipboardAuthorityKey> {
+        if shared.closed
+            || !shared.text_clipboard_available
+            || shared.control != ApplicationControl::ControlledByThisApplication
+        {
+            return None;
+        }
+        let wire_session_id =
+            shared
+                .session_ids
+                .iter()
+                .find_map(|(wire_id, (local_id, generation))| {
+                    (*local_id == session_id && *generation == session_generation)
+                        .then_some(wire_id)
+                })?;
+        match target {
+            BrowserTextPasteTarget::RdpClipboard => {
+                if !shared.rdp_session_ids.contains(wire_session_id)
+                    || shared
+                        .rdp_resize_states
+                        .get(&session_id)
+                        .is_none_or(|state| {
+                            state.generation != session_generation || !state.connected
+                        })
+                {
+                    return None;
+                }
+            }
+            BrowserTextPasteTarget::Terminal => {
+                let presented = shared.presented_terminal_surfaces.get(wire_session_id)?;
+                if shared.rdp_session_ids.contains(wire_session_id)
+                    || shared.close_only_session_ids.contains(wire_session_id)
+                    || presented.local_session_id != session_id
+                    || presented.generation != session_generation
+                {
+                    return None;
+                }
+            }
+        }
+        Some(ClipboardAuthorityKey {
+            socket,
+            gateway_epoch: shared.gateway_epoch.clone(),
+            lease_generation: shared.lease_generation,
+            session_id,
+            session_generation,
+        })
+    }
+
+    fn current_text_paste_authority(
+        &self,
+        target: BrowserTextPasteTarget,
+        session_id: SessionId,
+        session_generation: u64,
+    ) -> Option<ClipboardAuthorityKey> {
+        if !self.transport.ready() {
+            return None;
+        }
+        let shared = self.shared.borrow();
+        Self::text_paste_authority_from(
+            &shared,
+            self.socket.get(),
+            target,
+            session_id,
+            session_generation,
+        )
+    }
+
+    fn report_text_paste_status(
+        &self,
+        target: BrowserTextPasteTarget,
+        authority: &ClipboardAuthorityKey,
+        started_ms: u64,
+        status: cm_ui::BrowserClipboardStatus,
+    ) {
+        let now_ms = self.transport.now_ms();
+        if self
+            .current_text_paste_authority(
+                target,
+                authority.session_id,
+                authority.session_generation,
+            )
+            .is_some_and(|current| {
+                current == *authority && now_ms.saturating_sub(started_ms) < CLIPBOARD_PASTE_TTL_MS
+            })
+        {
+            self.set_clipboard_status(authority.session_id, authority.session_generation, status);
+        }
+    }
+
+    fn report_completed_terminal_paste_status(
+        &self,
+        authority: &ClipboardAuthorityKey,
+        status: cm_ui::BrowserClipboardStatus,
+    ) {
+        if self
+            .current_text_paste_authority(
+                BrowserTextPasteTarget::Terminal,
+                authority.session_id,
+                authority.session_generation,
+            )
+            .is_some_and(|current| current == *authority)
+        {
+            self.set_clipboard_status(authority.session_id, authority.session_generation, status);
+        }
     }
 
     fn set_clipboard_status(
@@ -1491,7 +1623,23 @@ impl BrowserApplication {
         &self,
         key: cm_ui::BrowserClipboardSessionKey,
     ) -> Option<u64> {
-        let authority = self.current_clipboard_authority(key.session_id, key.generation)?;
+        self.begin_text_paste(key, BrowserTextPasteTarget::RdpClipboard)
+    }
+
+    pub(crate) fn begin_terminal_paste(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+    ) -> Option<u64> {
+        self.begin_text_paste(key, BrowserTextPasteTarget::Terminal)
+    }
+
+    fn begin_text_paste(
+        &self,
+        key: cm_ui::BrowserClipboardSessionKey,
+        target: BrowserTextPasteTarget,
+    ) -> Option<u64> {
+        let authority =
+            self.current_text_paste_authority(target, key.session_id, key.generation)?;
         let mut shared = self.shared.borrow_mut();
         if shared.clipboard_paste.is_some()
             || !shared.clipboard_ready_requests.is_empty()
@@ -1502,13 +1650,16 @@ impl BrowserApplication {
         let token = shared.next_clipboard_token;
         shared.next_clipboard_token = shared.next_clipboard_token.checked_add(1)?;
         let mut pending = PendingBrowserClipboardPaste::begin(
+            target,
             authority.clone(),
             self.transport.now_ms(),
             &shared.stream_budget,
         )
         .ok()?;
         pending.token = token;
-        shared.clipboard_status = None;
+        if target == BrowserTextPasteTarget::RdpClipboard {
+            shared.clipboard_status = None;
+        }
         shared.clipboard_paste = Some(pending);
         Some(token)
     }
@@ -1527,9 +1678,10 @@ impl BrowserApplication {
                 let pending = shared.clipboard_paste.take().expect("token checked");
                 let result = clipboard_status_from_js(status);
                 drop(shared);
-                self.set_clipboard_status(
-                    pending.authority.session_id,
-                    pending.authority.session_generation,
+                self.report_text_paste_status(
+                    pending.target,
+                    &pending.authority,
+                    pending.started_ms,
                     result,
                 );
                 return;
@@ -1538,7 +1690,8 @@ impl BrowserApplication {
         };
         let now_ms = self.transport.now_ms();
         let Some(current) = self
-            .current_clipboard_authority(
+            .current_text_paste_authority(
+                pending.target,
                 pending.authority.session_id,
                 pending.authority.session_generation,
             )
@@ -1550,35 +1703,44 @@ impl BrowserApplication {
         let text = match String::from_utf8(bytes) {
             Ok(text) if validate_browser_clipboard_text(&text, max_bytes).is_ok() => text,
             _ => {
-                self.set_clipboard_status(
-                    current.session_id,
-                    current.session_generation,
+                self.report_text_paste_status(
+                    pending.target,
+                    &pending.authority,
+                    pending.started_ms,
                     cm_ui::BrowserClipboardStatus::OperationFailed,
                 );
                 return;
             }
         };
+        let target = pending.target;
         {
             let mut shared = self.shared.borrow_mut();
             let mut pending = pending;
             pending.ready = true;
             shared.clipboard_paste = Some(pending);
         }
-        if self
-            .submit(AppCommand::ClipboardPasteText {
+        let command = match target {
+            BrowserTextPasteTarget::RdpClipboard => AppCommand::ClipboardPasteText {
                 session_id: current.session_id,
                 session_generation: current.session_generation,
                 text,
-            })
-            .is_err()
-        {
+            },
+            BrowserTextPasteTarget::Terminal => AppCommand::SessionInput {
+                session_id: current.session_id,
+                session_generation: current.session_generation,
+                input: cm_core::SessionInput::Paste(text.into_bytes()),
+            },
+        };
+        if self.submit(command).is_err() {
             let pending = self.shared.borrow_mut().clipboard_paste.take();
-            drop(pending);
-            self.set_clipboard_status(
-                current.session_id,
-                current.session_generation,
-                cm_ui::BrowserClipboardStatus::OperationFailed,
-            );
+            if let Some(pending) = pending {
+                self.report_text_paste_status(
+                    pending.target,
+                    &pending.authority,
+                    pending.started_ms,
+                    cm_ui::BrowserClipboardStatus::OperationFailed,
+                );
+            }
         }
     }
 
@@ -3093,6 +3255,7 @@ impl BrowserApplication {
             PendingKind::Workspace
             | PendingKind::Simple
             | PendingKind::ClipboardPaste { .. }
+            | PendingKind::TerminalPaste { .. }
             | PendingKind::RdpResize { .. }
             | PendingKind::TerminalSearch { .. } => reply.lease_generation.0 == current_generation,
         };
@@ -3347,6 +3510,27 @@ impl BrowserApplication {
                 Ok(Ok(AppResult::SessionDetached))
             }
             ResultDto::SessionInputAccepted { sequence } => {
+                if let PendingKind::TerminalPaste {
+                    session_id,
+                    generation,
+                } = pending.kind
+                {
+                    let Some(wire_session_id) = pending.session_id.as_ref() else {
+                        return Err(WireAdapterError::InvalidControlMessage);
+                    };
+                    let shared = self.shared.borrow();
+                    if pending.session_generation != Some(generation)
+                        || shared.session_ids.get(wire_session_id).is_none_or(
+                            |(local, active_generation)| {
+                                *local != session_id || *active_generation != generation
+                            },
+                        )
+                        || shared.rdp_session_ids.contains(wire_session_id)
+                        || shared.close_only_session_ids.contains(wire_session_id)
+                    {
+                        return Err(WireAdapterError::InvalidControlMessage);
+                    }
+                }
                 Ok(Ok(AppResult::SessionInputAccepted {
                     sequence: sequence.0,
                 }))
@@ -4081,6 +4265,23 @@ impl BrowserApplication {
             }
             let pending = shared
                 .clipboard_uploads
+                .get(&request_id)
+                .ok_or(WireAdapterError::UnknownTransfer)?;
+            let expected_kind = match pending.target {
+                BrowserTextPasteTarget::RdpClipboard => PendingKind::ClipboardPaste {
+                    session_id: pending.authority.session_id,
+                    generation: session_generation,
+                },
+                BrowserTextPasteTarget::Terminal => PendingKind::TerminalPaste {
+                    session_id: pending.authority.session_id,
+                    generation: session_generation,
+                },
+            };
+            if request.kind != expected_kind {
+                return Err(WireAdapterError::StaleConnection);
+            }
+            let pending = shared
+                .clipboard_uploads
                 .remove(&request_id)
                 .ok_or(WireAdapterError::UnknownTransfer)?;
             if pending.transfer_id != transfer_id
@@ -4093,7 +4294,14 @@ impl BrowserApplication {
                     .is_none_or(|(local, generation)| {
                         *local != pending.authority.session_id || *generation != session_generation
                     })
-                || !shared.rdp_session_ids.contains(&wire_session_id)
+                || Self::text_paste_authority_from(
+                    &shared,
+                    self.socket.get(),
+                    pending.target,
+                    pending.authority.session_id,
+                    pending.authority.session_generation,
+                )
+                .is_none_or(|authority| authority != pending.authority)
             {
                 return Err(WireAdapterError::StaleConnection);
             }
@@ -4104,7 +4312,10 @@ impl BrowserApplication {
             transfer_id: transfer_id.clone(),
             kind: TransferKindDto::ClipboardText,
             direction: TransferDirection::BrowserToGateway,
-            consumer: TransferConsumer::ClipboardPaste,
+            consumer: match pending.target {
+                BrowserTextPasteTarget::RdpClipboard => TransferConsumer::ClipboardPaste,
+                BrowserTextPasteTarget::Terminal => TransferConsumer::TerminalPaste,
+            },
             request_id: Some(request_id.clone()),
             lease_generation,
             session: Some(TransferSessionBinding {
@@ -4112,13 +4323,17 @@ impl BrowserApplication {
                 generation: session_generation,
             }),
         };
-        let current = self
-            .current_clipboard_authority(
+        let current = {
+            let shared = self.shared.borrow();
+            Self::text_paste_authority_from(
+                &shared,
+                self.socket.get(),
+                pending.target,
                 pending.authority.session_id,
                 pending.authority.session_generation,
             )
             .is_some_and(|key| pending.authority == key)
-            && now_ms.saturating_sub(pending.started_ms) < CLIPBOARD_PASTE_TTL_MS;
+        } && now_ms.saturating_sub(pending.started_ms) < CLIPBOARD_PASTE_TTL_MS;
         let mut transfers = self.transfers.borrow_mut();
         if !current {
             // Cancellation still needs a registered transfer permit. The
@@ -4447,6 +4662,7 @@ impl BrowserApplication {
         let now_ms = self.transport.now_ms();
         prune_cancelled_secret_uploads(&mut shared, now_ms);
         let mut tombstone_overflow = false;
+        let mut terminal_paste_authority = None;
         shared.clipboard_ready_requests.remove(&id);
         let mut resize_wakeup = None;
         for (session_id, state) in &mut shared.rdp_resize_states {
@@ -4472,6 +4688,19 @@ impl BrowserApplication {
             .iter()
             .find_map(|(wire_id, pending)| (pending.local_id == id).then_some(wire_id.clone()))
             .and_then(|wire_id| {
+                let Some(request) = shared.by_wire_id.get(&wire_id) else {
+                    return None;
+                };
+                if let PendingKind::TerminalPaste {
+                    session_id,
+                    generation,
+                } = request.kind
+                    && let Some(authority) = request.clipboard_paste_authority.as_ref()
+                    && authority.session_id == session_id
+                    && authority.session_generation == generation
+                {
+                    terminal_paste_authority = Some(authority.clone());
+                }
                 if let Some(upload) = shared.secret_uploads.remove(&wire_id)
                     && upload.purpose == SecretUploadPurpose::QuickConnect
                 {
@@ -4516,6 +4745,21 @@ impl BrowserApplication {
                 None
             }
         });
+        let terminal_paste_status = completed.as_ref().and_then(|pending| {
+            if !matches!(pending.kind, PendingKind::TerminalPaste { .. }) {
+                return None;
+            }
+            match &result {
+                Ok(AppResult::SessionInputAccepted { .. }) => {
+                    Some(cm_ui::BrowserClipboardStatus::PasteAccepted)
+                }
+                Err(AppError::NotController) => {
+                    Some(cm_ui::BrowserClipboardStatus::PermissionDenied)
+                }
+                Err(_) => Some(cm_ui::BrowserClipboardStatus::OperationFailed),
+                _ => None,
+            }
+        });
         if let Some(pending) = completed {
             let uncertain = matches!(&result, Err(AppError::TransportUncertain { .. }));
             let in_progress = matches!(
@@ -4547,6 +4791,11 @@ impl BrowserApplication {
                 cm_ui::BrowserClipboardStatus::PasteAccepted,
             );
         }
+        if let (Some(authority), Some(status)) =
+            (terminal_paste_authority.as_ref(), terminal_paste_status)
+        {
+            self.report_completed_terminal_paste_status(authority, status);
+        }
         if let Some((session_id, generation)) = resize_wakeup {
             self.try_schedule_rdp_resize(session_id, generation);
         }
@@ -4569,12 +4818,25 @@ impl BrowserApplication {
             let mut shared = self.shared.borrow_mut();
             prune_cancelled_secret_uploads(&mut shared, self.transport.now_ms());
         }
-        let clipboard_identity = match &command {
+        let text_paste_identity = match &command {
             AppCommand::ClipboardPasteText {
                 session_id,
                 session_generation,
                 ..
-            } => Some((*session_id, *session_generation)),
+            } => Some((
+                *session_id,
+                *session_generation,
+                BrowserTextPasteTarget::RdpClipboard,
+            )),
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Paste(_),
+            } => Some((
+                *session_id,
+                *session_generation,
+                BrowserTextPasteTarget::Terminal,
+            )),
             _ => None,
         };
         let resize_request = match &command {
@@ -4722,7 +4984,7 @@ impl BrowserApplication {
         } else {
             None
         };
-        let clipboard_transfer_id = if matches!(command, AppCommand::ClipboardPasteText { .. }) {
+        let clipboard_transfer_id = if text_paste_identity.is_some() {
             match self.transport.random_uuid() {
                 Some(value) => Some(value),
                 None => {
@@ -4793,14 +5055,26 @@ impl BrowserApplication {
             self.finish_request(id, Err(AppError::TransportUncertain { request_id: id }));
             return;
         }
+        let clipboard_paste_authority = self
+            .shared
+            .borrow()
+            .clipboard_ready_requests
+            .get(&id)
+            .map(|pending| pending.authority.clone());
         self.shared.borrow_mut().by_wire_id.insert(
             wire_id.clone(),
             PendingRequest {
                 local_id: id,
-                kind: if let Some((session_id, generation)) = clipboard_identity {
-                    PendingKind::ClipboardPaste {
-                        session_id,
-                        generation,
+                kind: if let Some((session_id, generation, target)) = text_paste_identity {
+                    match target {
+                        BrowserTextPasteTarget::RdpClipboard => PendingKind::ClipboardPaste {
+                            session_id,
+                            generation,
+                        },
+                        BrowserTextPasteTarget::Terminal => PendingKind::TerminalPaste {
+                            session_id,
+                            generation,
+                        },
                     }
                 } else if let Some((session_id, generation, target)) = resize_request {
                     PendingKind::RdpResize {
@@ -4822,6 +5096,7 @@ impl BrowserApplication {
                 } else {
                     PendingKind::Simple
                 },
+                clipboard_paste_authority,
                 outcome_for,
                 session_id: envelope.session_id.0.clone(),
                 session_generation: envelope.session_generation.0.map(|generation| generation.0),
@@ -4853,8 +5128,8 @@ impl BrowserApplication {
             );
         }
         if let Some(text) = clipboard_upload {
-            let (local_session_id, generation) =
-                clipboard_identity.expect("clipboard text has exact identity");
+            let (local_session_id, generation, target) =
+                text_paste_identity.expect("text paste has exact identity");
             let pending_paste = self
                 .shared
                 .borrow_mut()
@@ -4864,13 +5139,15 @@ impl BrowserApplication {
                 self.finish_request(id, Err(AppError::StaleSession));
                 return;
             };
-            let Some(current) = self.current_clipboard_authority(local_session_id, generation)
+            let Some(current) =
+                self.current_text_paste_authority(target, local_session_id, generation)
             else {
                 drop(pending_paste);
                 self.finish_request(id, Err(AppError::NotController));
                 return;
             };
-            if !pending_paste.matches_authority(&current, self.transport.now_ms())
+            if pending_paste.target != target
+                || !pending_paste.matches_authority(&current, self.transport.now_ms())
                 || validate_browser_clipboard_text(&text, self.shared.borrow().clipboard_max_bytes)
                     .is_err()
             {
@@ -4882,6 +5159,7 @@ impl BrowserApplication {
             self.shared.borrow_mut().clipboard_uploads.insert(
                 wire_id.clone(),
                 PendingBrowserClipboardUpload {
+                    target,
                     authority: pending_paste.authority,
                     started_ms: pending_paste.started_ms,
                     transfer_id,
@@ -4952,47 +5230,45 @@ impl Application for BrowserApplication {
             }
             _ => None,
         };
-        let clipboard_paste = match &command {
+        let text_paste = match &command {
             AppCommand::ClipboardPasteText {
                 session_id,
                 session_generation,
                 ..
-            } => {
-                let pending = shared.clipboard_paste.as_ref().ok_or(SubmitError::Closed)?;
-                if !pending.ready
-                    || !pending.matches_authority(
-                        &ClipboardAuthorityKey {
-                            socket: self.socket.get(),
-                            gateway_epoch: shared.gateway_epoch.clone(),
-                            lease_generation: shared.lease_generation,
-                            session_id: *session_id,
-                            session_generation: *session_generation,
-                        },
-                        self.transport.now_ms(),
-                    )
-                    || !shared.text_clipboard_available
-                    || shared.control != ApplicationControl::ControlledByThisApplication
-                    || !shared.rdp_session_ids.iter().any(|wire_id| {
-                        shared
-                            .session_ids
-                            .get(wire_id)
-                            .is_some_and(|(local, generation)| {
-                                *local == *session_id && *generation == *session_generation
-                            })
-                    })
-                    || shared
-                        .rdp_resize_states
-                        .get(session_id)
-                        .is_none_or(|state| {
-                            state.generation != *session_generation || !state.connected
-                        })
-                {
-                    return Err(SubmitError::Closed);
-                }
-                Some((*session_id, *session_generation))
-            }
+            } => Some((
+                *session_id,
+                *session_generation,
+                BrowserTextPasteTarget::RdpClipboard,
+            )),
+            AppCommand::SessionInput {
+                session_id,
+                session_generation,
+                input: cm_core::SessionInput::Paste(_),
+            } => Some((
+                *session_id,
+                *session_generation,
+                BrowserTextPasteTarget::Terminal,
+            )),
             _ => None,
         };
+        if let Some((session_id, generation, target)) = text_paste {
+            let pending = shared.clipboard_paste.as_ref().ok_or(SubmitError::Closed)?;
+            let current = Self::text_paste_authority_from(
+                &shared,
+                self.socket.get(),
+                target,
+                session_id,
+                generation,
+            );
+            if pending.target != target
+                || !pending.ready
+                || current.as_ref().is_none_or(|current| {
+                    !pending.matches_authority(current, self.transport.now_ms())
+                })
+            {
+                return Err(SubmitError::Closed);
+            }
+        }
         let result_class = command.result_class();
         let id = shared.mailbox.accept(command)?;
         let (accepted_id, accepted_command) = shared
@@ -5009,7 +5285,7 @@ impl Application for BrowserApplication {
                 .in_flight = Some((id, target));
             debug_assert_eq!(shared.rdp_resize_states[&session_id].generation, generation);
         }
-        if clipboard_paste.is_some() {
+        if text_paste.is_some() {
             let pending = shared
                 .clipboard_paste
                 .take()
@@ -5657,9 +5933,32 @@ fn wire_command(
                 cm_core::SessionInput::Scroll(offset) => {
                     cm_web_protocol::SessionInputDto::Scroll { offset }
                 }
-                cm_core::SessionInput::Paste(_) => {
-                    return Err(AppError::CapabilityUnavailable {
-                        capability: Capability::GatewayTerminal,
+                cm_core::SessionInput::Paste(bytes) => {
+                    let transfer_id = secret_transfer_id.ok_or(AppError::ResourceLimit)?;
+                    let text = String::from_utf8(bytes).map_err(|_| AppError::Validation {
+                        field: AppField::Input,
+                    })?;
+                    if validate_browser_clipboard_text(
+                        &text,
+                        cm_web_protocol::TransferKindDto::ClipboardText.max_total_bytes(),
+                    )
+                    .is_err()
+                    {
+                        return Err(AppError::Validation {
+                            field: AppField::Input,
+                        });
+                    }
+                    return Ok(MappedCommand {
+                        command: CommandDto::SessionInput {
+                            input: cm_web_protocol::SessionInputDto::Paste { transfer_id },
+                        },
+                        expected_revision: None,
+                        session_id,
+                        session_generation,
+                        outcome_for: None,
+                        challenge_id: None,
+                        secret_upload: None,
+                        clipboard_upload: Some(text),
                     });
                 }
                 cm_core::SessionInput::Rdp(events) => {
@@ -6522,6 +6821,7 @@ mod tests {
             kind: PendingKind::TerminalSearch {
                 search_id: expected_search_id.0,
             },
+            clipboard_paste_authority: None,
             outcome_for: None,
             session_id: Some(session_wire),
             session_generation: Some(4),
@@ -9699,6 +9999,7 @@ mod tests {
         let pending = PendingRequest {
             local_id: request_id(),
             kind: PendingKind::Simple,
+            clipboard_paste_authority: None,
             outcome_for: None,
             session_id: Some(wire_session),
             session_generation: Some(4),

@@ -119,6 +119,9 @@ pub trait BrowserClipboardUiObserver {
 /// synchronously before returning.
 pub trait BrowserClipboardGesturePort {
     fn paste_from_user_activation(&self, key: BrowserClipboardSessionKey);
+    /// Read text for the exact current terminal session and enqueue it as
+    /// terminal paste input. The browser read must start in this gesture.
+    fn paste_terminal_from_user_activation(&self, key: BrowserClipboardSessionKey);
     fn copy_from_user_activation(&self, key: BrowserClipboardSessionKey);
     /// Write bounded, locally selected terminal text to the browser clipboard.
     /// The payload is zeroized when the gesture adapter drops this value.

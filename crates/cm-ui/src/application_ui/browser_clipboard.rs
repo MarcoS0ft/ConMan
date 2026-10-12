@@ -21,7 +21,15 @@ impl BrowserClipboardUiObserver for UiObserver {
         if super::sessions::active_clipboard_key(&shared) != Some(clipboard_state.key) {
             return;
         }
+        let terminal_target =
+            super::sessions::connected_rdp_clipboard_key(&shared) != Some(clipboard_state.key);
         shared.borrow_mut().browser_clipboard_state = Some(clipboard_state);
+        if terminal_target
+            && let Some(status) = clipboard_state.status
+            && status != BrowserClipboardStatus::CopySucceeded
+        {
+            super::push_toast(&ui, &shared, status_message(status));
+        }
         refresh(&ui, &shared);
     }
 }
@@ -90,24 +98,65 @@ fn wire_actions(ui: &crate::AppWindow, shared: &SharedUiState) {
     });
 }
 
+/// Begin a terminal clipboard read from a trusted terminal Paste gesture.
+/// The caller supplies the exact session key selected by the current UI focus;
+/// checking it again here closes the gap between key dispatch and clipboard
+/// access.
+pub(super) fn paste_terminal_from_user_activation(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    key: BrowserClipboardSessionKey,
+) {
+    if eligible_terminal_key(shared) != Some(key) {
+        return;
+    }
+    let port = shared.borrow().browser_clipboard.clone();
+    if let Some(port) = port {
+        port.paste_terminal_from_user_activation(key);
+    }
+    ui.invoke_focus_active_session();
+    refresh(ui, shared);
+}
+
 fn eligible_key(shared: &SharedUiState) -> Option<BrowserClipboardSessionKey> {
-    let state = shared.borrow();
-    if state.browser_clipboard.is_none()
-        || state.authority_latched_closed
-        || state.control != Some(ApplicationControl::ControlledByThisApplication)
-        || !state
-            .bootstrap
-            .as_ref()
-            .is_some_and(|bootstrap| bootstrap.capabilities.contains(&Capability::TextClipboard))
-    {
+    if !clipboard_authority_available(shared) {
         return None;
     }
-    drop(state);
     super::sessions::connected_rdp_clipboard_key(shared)
 }
 
+fn eligible_terminal_key(shared: &SharedUiState) -> Option<BrowserClipboardSessionKey> {
+    if !clipboard_authority_available(shared) {
+        return None;
+    }
+    super::sessions::terminal_actions_clipboard_key(shared)
+}
+
+pub(super) fn terminal_paste_available(
+    shared: &SharedUiState,
+    key: BrowserClipboardSessionKey,
+) -> bool {
+    eligible_terminal_key(shared) == Some(key)
+}
+
+fn clipboard_authority_available(shared: &SharedUiState) -> bool {
+    let state = shared.borrow();
+    state.browser_clipboard.is_some()
+        && !state.authority_latched_closed
+        && state.control == Some(ApplicationControl::ControlledByThisApplication)
+        && state
+            .bootstrap
+            .as_ref()
+            .is_some_and(|bootstrap| bootstrap.capabilities.contains(&Capability::TextClipboard))
+}
+
 pub(super) fn refresh(ui: &crate::AppWindow, shared: &SharedUiState) {
-    let target = eligible_key(shared);
+    let target = if clipboard_authority_available(shared) {
+        super::sessions::active_clipboard_key(shared)
+    } else {
+        None
+    };
+    let rdp_target = eligible_key(shared);
     let (port, previous, current_state) = {
         let mut state = shared.borrow_mut();
         let previous = state.browser_clipboard_bound_key;
@@ -125,7 +174,7 @@ pub(super) fn refresh(ui: &crate::AppWindow, shared: &SharedUiState) {
         port.revoke(previous);
     }
 
-    let copy_available = target.is_some_and(|key| {
+    let copy_available = rdp_target.is_some_and(|key| {
         current_state.is_some_and(|state| state.key == key && state.copy_available)
     });
     let status_key = super::sessions::active_clipboard_key(shared);
@@ -134,7 +183,7 @@ pub(super) fn refresh(ui: &crate::AppWindow, shared: &SharedUiState) {
         .and_then(|state| state.status)
         .map(status_message)
         .unwrap_or_default();
-    ui.set_rdp_clipboard_paste_available(target.is_some());
+    ui.set_rdp_clipboard_paste_available(rdp_target.is_some());
     ui.set_rdp_clipboard_copy_available(copy_available);
     ui.set_rdp_clipboard_status(status.into());
 }

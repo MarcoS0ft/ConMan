@@ -48,7 +48,9 @@ passed a packaged Chromium walkthrough. Telnet live qualification remains pendin
 Terminal selection and visible-screen copy use explicit browser clipboard
 actions with a 1 MiB UTF-8 limit. Packaged Chromium selection and exact clipboard
 readback passed against a remote SSH session.
-Terminal Paste and Copy All Scrollback are currently unavailable in the browser.
+Terminal Paste uses an explicit browser clipboard gesture and a bounded,
+session-bound transfer; packaged live qualification remains pending. Copy All
+Scrollback remains unavailable in the browser.
 Browser reload and temporary transport loss use cookie-session resume and a
 60-second native-session retention window. The client restores the authoritative
 session roster and fresh terminal/RDP surfaces without replaying input or

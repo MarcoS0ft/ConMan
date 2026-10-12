@@ -285,6 +285,19 @@ impl cm_ui::BrowserClipboardGesturePort for BrowserClipboardAdapter {
         clipboard_read_text(&callback);
     }
 
+    fn paste_terminal_from_user_activation(&self, key: cm_ui::BrowserClipboardSessionKey) {
+        let Some(token) = self.application.begin_terminal_paste(key) else {
+            return;
+        };
+        let application = self.application.clone();
+        let callback =
+            wasm_bindgen::closure::Closure::once_into_js(move |status: u32, bytes: Vec<u8>| {
+                application.complete_clipboard_read(token, status, bytes);
+            });
+        // Keep readText synchronous with the trusted UI callback, as with RDP paste.
+        clipboard_read_text(&callback);
+    }
+
     fn copy_from_user_activation(&self, key: cm_ui::BrowserClipboardSessionKey) {
         let Some((token, text)) = self.application.begin_clipboard_copy(key) else {
             return;
@@ -1263,8 +1276,7 @@ pub fn receive_binary(input: &[u8]) -> Result<bool, JsValue> {
                                 .as_ref()
                                 .zip(runtime.controller.as_ref())
                                 .is_some_and(|(app, controller)| {
-                                    controller.bootstrap_completed()
-                                        && app.surfaces_presented()
+                                    controller.bootstrap_completed() && app.surfaces_presented()
                                 });
                             if runtime.reconnect_bootstrap_pending && presentation_ready {
                                 runtime.reconnect_bootstrap_pending = false;

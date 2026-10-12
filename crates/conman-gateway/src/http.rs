@@ -57,6 +57,7 @@ use crate::{
     auth::{
         AuthError, AuthManager, AuthSessionId, LoginSuccess, PendingWebSocket, SESSION_COOKIE_NAME,
     },
+    clipboard_transfer::ClipboardSessionKey,
     session_registry::{ResolvedSession, SessionOwner},
     streaming::terminal::{TerminalSessionKey, TerminalStreamRegistry},
 };
@@ -70,6 +71,142 @@ const TRANSFER_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(25);
 const STREAM_CHUNK_FASTLANE_BURST: usize = 4;
 const MAX_CONTROL_MESSAGES_BEFORE_MEDIA: usize = 8;
 const STREAM_CHUNK_CREDIT_PER_TICK: usize = 1;
+
+struct PendingTerminalPaste {
+    request_id: CanonicalUuid,
+    gateway_epoch: CanonicalUuid,
+    transfer_id: CanonicalUuid,
+    key: ClipboardSessionKey,
+    kind: cm_core::ConnectionKind,
+    expires_at: Instant,
+}
+
+impl PendingTerminalPaste {
+    fn new(
+        envelope: &CommandEnvelope,
+        key: ClipboardSessionKey,
+        kind: cm_core::ConnectionKind,
+        gateway_epoch: CanonicalUuid,
+        lease_generation: u64,
+        transfer_id: CanonicalUuid,
+        now: Instant,
+    ) -> Option<Self> {
+        if envelope.validate().is_err()
+            || envelope.gateway_epoch != gateway_epoch
+            || envelope.lease_generation.0 != lease_generation
+            || key.owner.lease_generation != lease_generation
+            || envelope.session_id.0.as_ref() != Some(&key.wire_session_id)
+            || envelope.session_generation.0.map(|value| value.0) != Some(key.generation)
+            || !matches!(
+                &envelope.command,
+                cm_web_protocol::CommandDto::SessionInput {
+                    input: cm_web_protocol::SessionInputDto::Paste { transfer_id: id }
+                } if id == &transfer_id
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            request_id: envelope.request_id.clone(),
+            gateway_epoch,
+            transfer_id,
+            key,
+            kind,
+            expires_at: now + crate::clipboard_transfer::CLIPBOARD_TTL,
+        })
+    }
+
+    fn permit(&self) -> TransferPermit {
+        TransferPermit {
+            transfer_id: self.transfer_id.clone(),
+            kind: TransferKindDto::ClipboardText,
+            direction: TransferDirection::BrowserToGateway,
+            consumer: TransferConsumer::TerminalPaste,
+            request_id: Some(self.request_id.clone()),
+            lease_generation: self.key.owner.lease_generation,
+            session: Some(TransferSessionBinding {
+                session_id: self.key.wire_session_id.clone(),
+                generation: self.key.generation,
+            }),
+        }
+    }
+
+    fn ready_notification(&self) -> NotificationDto {
+        NotificationDto::ClipboardUploadReady {
+            request_id: self.request_id.clone(),
+            transfer_id: self.transfer_id.clone(),
+            session_id: self.key.wire_session_id.clone(),
+            session_generation: DecimalU64(self.key.generation),
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+enum PendingTextPaste {
+    ExistingRdpClipboardPaste(crate::clipboard_transfer::PendingClipboardPaste),
+    Terminal(PendingTerminalPaste),
+}
+
+impl PendingTextPaste {
+    fn request_id(&self) -> &CanonicalUuid {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => &pending.request_id,
+            Self::Terminal(pending) => &pending.request_id,
+        }
+    }
+
+    fn gateway_epoch(&self) -> &CanonicalUuid {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => &pending.gateway_epoch,
+            Self::Terminal(pending) => &pending.gateway_epoch,
+        }
+    }
+
+    fn transfer_id(&self) -> &CanonicalUuid {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => &pending.transfer_id,
+            Self::Terminal(pending) => &pending.transfer_id,
+        }
+    }
+
+    fn key(&self) -> &ClipboardSessionKey {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => &pending.key,
+            Self::Terminal(pending) => &pending.key,
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => pending.is_expired(now),
+            Self::Terminal(pending) => pending.is_expired(now),
+        }
+    }
+
+    fn permit(&self) -> TransferPermit {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => pending.permit(),
+            Self::Terminal(pending) => pending.permit(),
+        }
+    }
+
+    fn ready_notification(&self) -> NotificationDto {
+        match self {
+            Self::ExistingRdpClipboardPaste(pending) => pending.ready_notification(),
+            Self::Terminal(pending) => pending.ready_notification(),
+        }
+    }
+
+    fn consumer(&self) -> TransferConsumer {
+        match self {
+            Self::ExistingRdpClipboardPaste(_) => TransferConsumer::ClipboardPaste,
+            Self::Terminal(_) => TransferConsumer::TerminalPaste,
+        }
+    }
+}
 
 tokio::task_local! {
     static WS_TRANSPORT_WRITE_FAILURE_AT: Cell<Option<std::time::Instant>>;
@@ -1269,8 +1406,7 @@ async fn websocket_session_inner(
     let mut terminal_send_order = VecDeque::with_capacity(8);
     let mut rdp_transfers: HashMap<CanonicalUuid, PendingRdpTransfer> = HashMap::with_capacity(1);
     let mut rdp_send_order = VecDeque::with_capacity(1);
-    let mut pending_clipboard_paste: Option<crate::clipboard_transfer::PendingClipboardPaste> =
-        None;
+    let mut pending_text_paste: Option<PendingTextPaste> = None;
     let mut clipboard_offers =
         crate::clipboard_transfer::ClipboardOffers::new(state.stream_staging_budget.clone());
     let mut maintenance = tokio::time::interval_at(
@@ -1355,10 +1491,10 @@ async fn websocket_session_inner(
                     }
                     break;
                 }
-                if let Some(pending) = pending_clipboard_paste.take() {
+                if let Some(pending) = pending_text_paste.take() {
                     let _ = send_wire_reply(
                         &mut socket,
-                        &pending.request_id,
+                        pending.request_id(),
                         &state.gateway_epoch,
                         lease_generation,
                         None,
@@ -1471,7 +1607,7 @@ async fn websocket_session_inner(
                     import_enabled,
                     export_enabled,
                     quick_connect_enabled,
-                    &mut pending_clipboard_paste,
+                    &mut pending_text_paste,
                     &mut clipboard_offers,
                     text.as_bytes(),
                 ).await {
@@ -1503,7 +1639,7 @@ async fn websocket_session_inner(
                                     TransferKindDto::SecretPassword => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind) || quick_connect_uploads.contains_key(&transfer_id),
                                     TransferKindDto::SecretSshKey => secret_uploads.get(&transfer_id).is_some_and(|upload| upload.kind == kind),
                                     TransferKindDto::Import => pending_import_upload.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
-                                    TransferKindDto::ClipboardText => pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id),
+                                    TransferKindDto::ClipboardText => pending_text_paste.as_ref().is_some_and(|pending| pending.transfer_id() == &transfer_id),
                                     _ => false,
                                 };
                                 if !accepted {
@@ -1537,9 +1673,9 @@ async fn websocket_session_inner(
                                             transfer_id,
                                         },
                                     ).await,
-                                    TransferKindDto::ClipboardText => handle_clipboard_paste_data(
+                                    TransferKindDto::ClipboardText => handle_text_paste_data(
                                         &mut socket, &state, &authority, &authenticated_socket,
-                                        transfer_socket, &mut pending_clipboard_paste, transfer_id,
+                                        transfer_socket, &mut pending_text_paste, transfer_id,
                                     ).await,
                                     _ => false,
                                 };
@@ -1656,15 +1792,15 @@ async fn websocket_session_inner(
                             Ok(TransferProgress::LateCancelIgnored) => continue,
                             Ok(TransferProgress::Cancelled) => {
                                 let Some((transfer_id, BinaryRecordType::Cancel, _)) = parsed else { break; };
-                                if pending_clipboard_paste.as_ref().is_some_and(|pending| pending.transfer_id == transfer_id) {
-                                    let pending = pending_clipboard_paste.take().expect("matched pending paste");
+                                if pending_text_paste.as_ref().is_some_and(|pending| pending.transfer_id() == &transfer_id) {
+                                    let pending = pending_text_paste.take().expect("matched pending paste");
                                     if !send_wire_reply(
                                         &mut socket,
-                                        &pending.request_id,
+                                        pending.request_id(),
                                         &state.gateway_epoch,
-                                        pending.key.owner.lease_generation,
+                                        pending.key().owner.lease_generation,
                                         None,
-                                        Some(wire_error(WireErrorCode::InvalidRequest, "clipboard paste was cancelled")),
+                                        Some(wire_error(WireErrorCode::InvalidRequest, "text paste was cancelled")),
                                     ).await {
                                         break;
                                     }
@@ -1850,7 +1986,7 @@ async fn websocket_session_inner(
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
                         quick_connect_uploads: &mut quick_connect_uploads,
-                        clipboard_paste: &mut pending_clipboard_paste,
+                        text_paste: &mut pending_text_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
                     &mut gateway_failure_reported,
@@ -1919,7 +2055,7 @@ async fn websocket_session_inner(
                     TerminalTickUploadState {
                         secret_uploads: &mut secret_uploads,
                         quick_connect_uploads: &mut quick_connect_uploads,
-                        clipboard_paste: &mut pending_clipboard_paste,
+                        text_paste: &mut pending_text_paste,
                         clipboard_offers: &mut clipboard_offers,
                     },
                     &mut gateway_failure_reported,
@@ -2250,7 +2386,7 @@ async fn handle_command_text(
     import_enabled: bool,
     export_enabled: bool,
     quick_connect_enabled: bool,
-    pending_clipboard_paste: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    pending_text_paste: &mut Option<PendingTextPaste>,
     clipboard_offers: &mut crate::clipboard_transfer::ClipboardOffers,
     input: &[u8],
 ) -> bool {
@@ -2541,14 +2677,41 @@ async fn handle_command_text(
             .await;
         }
     }
-    if let cm_web_protocol::CommandDto::ClipboardPasteText {
-        transfer_id: supplied,
-    } = &envelope.command
-    {
+    let text_paste_opening = match &envelope.command {
+        cm_web_protocol::CommandDto::ClipboardPasteText { transfer_id } => {
+            Some((transfer_id, TransferConsumer::ClipboardPaste))
+        }
+        cm_web_protocol::CommandDto::SessionInput {
+            input: cm_web_protocol::SessionInputDto::Paste { transfer_id },
+        } => Some((transfer_id, TransferConsumer::TerminalPaste)),
+        _ => None,
+    };
+    if let Some((supplied, consumer)) = text_paste_opening {
         let Some(session) = resolved_session else {
             return false;
         };
-        if pending_clipboard_paste.is_some() {
+        if consumer == TransferConsumer::TerminalPaste
+            && !matches!(
+                session.kind,
+                cm_core::ConnectionKind::Ssh
+                    | cm_core::ConnectionKind::Telnet
+                    | cm_core::ConnectionKind::LocalTerminal
+            )
+        {
+            return send_wire_reply(
+                socket,
+                &request_id,
+                &state.gateway_epoch,
+                lease_generation,
+                None,
+                Some(wire_error(
+                    WireErrorCode::InvalidRequest,
+                    "terminal paste requires a terminal session",
+                )),
+            )
+            .await;
+        }
+        if pending_text_paste.is_some() {
             return send_wire_reply(
                 socket,
                 &request_id,
@@ -2557,7 +2720,7 @@ async fn handle_command_text(
                 None,
                 Some(wire_error(
                     WireErrorCode::RateLimited,
-                    "a clipboard paste is already pending",
+                    "a text paste is already pending",
                 )),
             )
             .await;
@@ -2576,14 +2739,30 @@ async fn handle_command_text(
             core_session_id: session.core_id,
             generation: session.generation,
         };
-        let pending = crate::clipboard_transfer::PendingClipboardPaste::new(
-            &envelope,
-            key,
-            state.gateway_epoch.clone(),
-            lease_generation,
-            supplied.clone(),
-            Instant::now(),
-        );
+        let pending = match consumer {
+            TransferConsumer::ClipboardPaste => {
+                crate::clipboard_transfer::PendingClipboardPaste::new(
+                    &envelope,
+                    key,
+                    state.gateway_epoch.clone(),
+                    lease_generation,
+                    supplied.clone(),
+                    Instant::now(),
+                )
+                .map(PendingTextPaste::ExistingRdpClipboardPaste)
+            }
+            TransferConsumer::TerminalPaste => PendingTerminalPaste::new(
+                &envelope,
+                key,
+                session.kind,
+                state.gateway_epoch.clone(),
+                lease_generation,
+                supplied.clone(),
+                Instant::now(),
+            )
+            .map(PendingTextPaste::Terminal),
+            _ => None,
+        };
         let Some(pending) = pending else {
             return send_wire_reply(
                 socket,
@@ -2593,7 +2772,7 @@ async fn handle_command_text(
                 None,
                 Some(wire_error(
                     WireErrorCode::InvalidRequest,
-                    "invalid clipboard paste opening",
+                    "invalid text paste opening",
                 )),
             )
             .await;
@@ -2614,7 +2793,7 @@ async fn handle_command_text(
                 None,
                 Some(wire_error(
                     WireErrorCode::ResourceLimit,
-                    "clipboard transfer unavailable",
+                    "text paste transfer unavailable",
                 )),
             )
             .await;
@@ -2634,7 +2813,7 @@ async fn handle_command_text(
         {
             return false;
         }
-        *pending_clipboard_paste = Some(pending);
+        *pending_text_paste = Some(pending);
         return true;
     }
 
@@ -4864,24 +5043,24 @@ async fn handle_import_upload_data(
     sent
 }
 
-async fn handle_clipboard_paste_data(
+async fn handle_text_paste_data(
     socket: &mut WebSocket,
     state: &HttpState,
     authority: &SocketAuthority,
     authenticated_socket: &Arc<std::sync::atomic::AtomicBool>,
     transfer_socket: cm_web_protocol::TransferSocketId,
-    pending_slot: &mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    pending_slot: &mut Option<PendingTextPaste>,
     transfer_id: CanonicalUuid,
 ) -> bool {
     let Some(pending) = pending_slot.take() else {
         return false;
     };
-    let request_id = pending.request_id.clone();
+    let request_id = pending.request_id().clone();
     let current_lease = authority.current_context().0;
-    if pending.transfer_id != transfer_id
+    if pending.transfer_id() != &transfer_id
         || pending.is_expired(Instant::now())
-        || current_lease != pending.key.owner.lease_generation
-        || pending.gateway_epoch != state.gateway_epoch
+        || current_lease != pending.key().owner.lease_generation
+        || pending.gateway_epoch() != &state.gateway_epoch
     {
         return send_wire_reply(
             socket,
@@ -4891,14 +5070,14 @@ async fn handle_clipboard_paste_data(
             None,
             Some(wire_error(
                 WireErrorCode::LeaseRevoked,
-                "clipboard paste authority expired",
+                "text paste authority expired",
             )),
         )
         .await;
     }
     let session_binding = cm_web_protocol::TransferSessionBinding {
-        session_id: pending.key.wire_session_id.clone(),
-        generation: pending.key.generation,
+        session_id: pending.key().wire_session_id.clone(),
+        generation: pending.key().generation,
     };
     let (ack, ack_bytes) = {
         let mut transfers = state
@@ -4945,31 +5124,79 @@ async fn handle_clipboard_paste_data(
     if validated.transfer_id() != &transfer_id
         || validated.request_id() != Some(&request_id)
         || validated.kind() != TransferKindDto::ClipboardText
-        || validated.consumer() != TransferConsumer::ClipboardPaste
+        || validated.consumer() != pending.consumer()
     {
         return false;
     }
-    let payload = match validated.into_clipboard_text() {
-        Ok(value) => value,
-        Err(_) => return false,
+    let key = pending.key().clone();
+    let (command, retention) = match pending {
+        PendingTextPaste::ExistingRdpClipboardPaste(_) => {
+            let payload = match validated.into_clipboard_text() {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            let (text, retention) = payload.into_parts();
+            if text.len() > crate::clipboard_transfer::MAX_CLIPBOARD_TEXT_BYTES
+                || text.contains('\0')
+            {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    current_lease,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::InvalidRequest,
+                        "clipboard text is invalid",
+                    )),
+                )
+                .await;
+            }
+            (
+                AppCommand::ClipboardPasteText {
+                    session_id: key.core_session_id,
+                    session_generation: key.generation,
+                    text,
+                },
+                retention,
+            )
+        }
+        PendingTextPaste::Terminal(terminal) => {
+            let payload = match validated.into_terminal_paste() {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            let (bytes, retention) = payload.into_parts();
+            let session = ResolvedSession {
+                core_id: key.core_session_id,
+                generation: key.generation,
+                owner: key.owner,
+                accepts_input: true,
+                rdp_resize_ready: false,
+                kind: terminal.kind,
+            };
+            let input = match crate::wire_mapping::map_terminal_paste_input(
+                cm_web_protocol::SessionInputDto::Paste {
+                    transfer_id: terminal.transfer_id,
+                },
+                session,
+                bytes,
+            ) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            (
+                AppCommand::SessionInput {
+                    session_id: key.core_session_id,
+                    session_generation: key.generation,
+                    input,
+                },
+                retention,
+            )
+        }
     };
-    let (text, retention) = payload.into_parts();
-    if text.len() > crate::clipboard_transfer::MAX_CLIPBOARD_TEXT_BYTES || text.contains('\0') {
-        return send_wire_reply(
-            socket,
-            &request_id,
-            &state.gateway_epoch,
-            current_lease,
-            None,
-            Some(wire_error(
-                WireErrorCode::InvalidRequest,
-                "clipboard text is invalid",
-            )),
-        )
-        .await;
-    }
     let (lease_generation, _control_state) = authority.current_context();
-    if !retention.is_authority_valid() || lease_generation != pending.key.owner.lease_generation {
+    if !retention.is_authority_valid() || lease_generation != key.owner.lease_generation {
         return send_wire_reply(
             socket,
             &request_id,
@@ -4978,17 +5205,17 @@ async fn handle_clipboard_paste_data(
             None,
             Some(wire_error(
                 WireErrorCode::LeaseRevoked,
-                "clipboard paste authority changed",
+                "text paste authority changed",
             )),
         )
         .await;
     }
-    let owner = pending.key.owner;
+    let owner = key.owner;
     let check = SessionDispatchCheck {
-        wire_session_id: pending.key.wire_session_id.clone(),
-        generation: pending.key.generation,
+        wire_session_id: key.wire_session_id.clone(),
+        generation: key.generation,
         owner,
-        core_session_id: pending.key.core_session_id,
+        core_session_id: key.core_session_id,
         require_input: true,
         challenge: None,
     };
@@ -5010,11 +5237,6 @@ async fn handle_clipboard_paste_data(
         lease_generation,
         request_id.0,
     );
-    let command = AppCommand::ClipboardPasteText {
-        session_id: pending.key.core_session_id,
-        session_generation: pending.key.generation,
-        text,
-    };
     let admitted = state.bridge.try_admit_guarded(key, command, guard);
     drop(retention);
     match admitted {
@@ -5528,7 +5750,7 @@ struct TerminalTickUploadState<'a> {
     secret_uploads: &'a mut HashMap<CanonicalUuid, crate::secret_upload::PendingSecretUpload>,
     quick_connect_uploads:
         &'a mut HashMap<CanonicalUuid, crate::secret_upload::PendingQuickConnectUpload>,
-    clipboard_paste: &'a mut Option<crate::clipboard_transfer::PendingClipboardPaste>,
+    text_paste: &'a mut Option<PendingTextPaste>,
     clipboard_offers: &'a mut crate::clipboard_transfer::ClipboardOffers,
 }
 
@@ -5550,22 +5772,22 @@ async fn service_terminal_tick(
     let TerminalTickUploadState {
         secret_uploads,
         quick_connect_uploads,
-        clipboard_paste,
+        text_paste,
         clipboard_offers,
     } = upload_state;
-    if clipboard_paste
+    if text_paste
         .as_ref()
         .is_some_and(|paste| paste.is_expired(Instant::now()))
-        && let Some(paste) = clipboard_paste.take()
+        && let Some(paste) = text_paste.take()
         && !send_wire_reply(
             socket,
-            &paste.request_id,
+            paste.request_id(),
             &state.gateway_epoch,
-            paste.key.owner.lease_generation,
+            paste.key().owner.lease_generation,
             None,
             Some(wire_error(
                 WireErrorCode::ResourceLimit,
-                "clipboard paste expired",
+                "text paste expired",
             )),
         )
         .await
@@ -10577,7 +10799,7 @@ mod authority_tests {
             let mut quick_connect_uploads = HashMap::new();
             let mut import_preview = ImportPreviewSlot::default();
             let mut pending_import_upload = None;
-            let mut pending_clipboard_paste = None;
+            let mut pending_text_paste = None;
             if let Some(Ok(Message::Text(text))) = socket.recv().await {
                 let _ = handle_command_text(
                     &mut socket,
@@ -10596,7 +10818,7 @@ mod authority_tests {
                     false,
                     false,
                     false,
-                    &mut pending_clipboard_paste,
+                    &mut pending_text_paste,
                     &mut clipboard_offers,
                     text.as_bytes(),
                 )

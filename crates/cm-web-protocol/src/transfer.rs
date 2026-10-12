@@ -748,6 +748,14 @@ pub struct ClipboardTextPayload {
     retention: ClipboardTextRetention,
 }
 
+/// UTF-8 terminal paste bytes moved out of WIRE2 without copying. The opaque
+/// owner keeps the completed transfer reservation and socket handoff alive
+/// until the caller has admitted the paste into Core.
+pub struct TerminalPastePayload {
+    bytes: Vec<u8>,
+    retention: ClipboardTextRetention,
+}
+
 /// Transfer authority and allocation credit retained while clipboard text is
 /// being admitted into the next bounded owner.
 pub struct ClipboardTextRetention {
@@ -826,6 +834,26 @@ impl ClipboardTextPayload {
     /// Keep the second tuple member alive until the next owner accepts `text`.
     pub fn into_parts(self) -> (String, ClipboardTextRetention) {
         (self.text, self.retention)
+    }
+}
+
+impl TerminalPastePayload {
+    /// Moves the exact UTF-8 byte allocation and transfer owner to the caller.
+    /// Keep the second tuple member alive until Core accepts the paste.
+    pub fn into_parts(self) -> (Vec<u8>, ClipboardTextRetention) {
+        (self.bytes, self.retention)
+    }
+}
+
+impl fmt::Debug for TerminalPastePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalPastePayload")
+            .field(
+                "bytes",
+                &format_args!("<redacted: {} bytes>", self.bytes.len()),
+            )
+            .field("retention", &self.retention)
+            .finish()
     }
 }
 
@@ -989,6 +1017,53 @@ impl ValidatedCompletedTransfer {
         let text = String::from_utf8(text_bytes).map_err(|_| TransferError::ProtocolViolation)?;
         Ok(ClipboardTextPayload {
             text,
+            retention: ClipboardTextRetention {
+                handoff_validity,
+                _guard: Box::new(ClipboardHandoffRetention {
+                    _payload_retention: payload_retention,
+                    _reservation,
+                    _handoff,
+                }),
+            },
+        })
+    }
+
+    /// Consume a validated terminal-paste upload and move its UTF-8 bytes
+    /// into a bounded Core input command without copying.
+    pub fn into_terminal_paste(self) -> Result<TerminalPastePayload, TransferError> {
+        if self.transfer.context.direction != TransferDirection::BrowserToGateway
+            || self.transfer.kind != TransferKindDto::ClipboardText
+            || self.transfer.consumer != TransferConsumer::TerminalPaste
+            || self.transfer.request_id.is_none()
+        {
+            return Err(TransferError::InvalidPermit);
+        }
+        if !self.transfer.handoff_validity.load(Ordering::Acquire) {
+            return Err(TransferError::AuthorityChanged);
+        }
+        let source = self.transfer.bytes.as_bytes();
+        if source.len() > TransferKindDto::ClipboardText.max_total_bytes()
+            || source.contains(&0)
+            || std::str::from_utf8(source).is_err()
+        {
+            return Err(TransferError::ProtocolViolation);
+        }
+
+        let CompletedTransfer {
+            bytes,
+            _reservation,
+            _handoff,
+            handoff_validity,
+            ..
+        } = self.transfer;
+        let TransferPayload {
+            mut bytes,
+            _retention: payload_retention,
+        } = bytes;
+        let paste_bytes = std::mem::take(&mut *bytes);
+        let text = String::from_utf8(paste_bytes).map_err(|_| TransferError::ProtocolViolation)?;
+        Ok(TerminalPastePayload {
+            bytes: text.into_bytes(),
             retention: ClipboardTextRetention {
                 handoff_validity,
                 _guard: Box::new(ClipboardHandoffRetention {
@@ -3778,6 +3853,61 @@ mod tests {
         let (owned_text, retention) = retained.into_parts();
         assert_eq!(owned_text, text);
         assert_eq!(owned_text.as_ptr(), allocation);
+        assert!(retention.is_authority_valid());
+        assert_eq!(registry.usage().pending_handoffs, 1);
+        registry.close_connection(socket, 5).unwrap();
+        assert!(!retention.is_authority_valid());
+        drop(retention);
+        assert_eq!(registry.usage().pending_handoffs, 0);
+        assert_eq!(registry.usage().reserved_transfer_bytes, 0);
+    }
+
+    #[test]
+    fn terminal_paste_extracts_exact_utf8_allocation_and_retains_handoff_until_drop() {
+        let mut registry = TransferRegistry::new();
+        let socket = test_socket(&mut registry, TransferEndpoint::Gateway);
+        let transfer_id = test_id(76);
+        let binding = TransferSessionBinding {
+            session_id: test_id(2),
+            generation: 1,
+        };
+        let mut permit = test_clipboard_permit(76, TransferDirection::BrowserToGateway);
+        permit.consumer = TransferConsumer::TerminalPaste;
+        registry.register_permit(socket, permit, 0).unwrap();
+        let text = "terminal paste 😀";
+        let mut data = test_record(
+            BinaryRecordHeader {
+                kind: TransferKindDto::ClipboardText,
+                record_type: BinaryRecordType::Data { final_chunk: true },
+                record_seq: 0,
+                gateway_epoch: test_id(1),
+                transfer_id: transfer_id.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+                total_bytes: text.len() as u32,
+            },
+            TransferDirection::BrowserToGateway,
+            text.as_bytes(),
+        );
+        assert_eq!(
+            registry.receive_binary(socket, TransferDirection::BrowserToGateway, &mut data, 1),
+            Ok(TransferProgress::AckRequired)
+        );
+        let ack = registry
+            .prepare_ack(socket, transfer_id.clone(), 2)
+            .unwrap();
+        registry.outbound_record_sent(ack, 3).unwrap();
+        let completed = registry
+            .acknowledge_received(socket, transfer_id, 4)
+            .unwrap();
+        let completed = registry
+            .validate_completed(completed, Some(&binding))
+            .unwrap();
+        let allocation = completed.as_bytes().as_ptr();
+        let retained = completed.into_terminal_paste().unwrap();
+        let (bytes, retention) = retained.into_parts();
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(bytes.as_ptr(), allocation);
         assert!(retention.is_authority_valid());
         assert_eq!(registry.usage().pending_handoffs, 1);
         registry.close_connection(socket, 5).unwrap();

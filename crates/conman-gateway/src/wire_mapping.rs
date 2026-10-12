@@ -203,6 +203,25 @@ pub(crate) fn map_command(
     map_command_inner(envelope, context, None)
 }
 
+/// Map only the payload half of a terminal paste after HTTP validates and
+/// consumes its exact WIRE2 `TerminalPaste` upload.
+pub(crate) fn map_terminal_paste_input(
+    value: cm_web_protocol::SessionInputDto,
+    session: ResolvedSession,
+    bytes: Vec<u8>,
+) -> Result<CoreSessionInput, MappingError> {
+    if !matches!(
+        session.kind,
+        cm_core::ConnectionKind::Ssh
+            | cm_core::ConnectionKind::Telnet
+            | cm_core::ConnectionKind::LocalTerminal
+    ) || !matches!(value, cm_web_protocol::SessionInputDto::Paste { .. })
+    {
+        return Err(MappingError::Protocol(ProtocolError::InvalidRequest));
+    }
+    Ok(CoreSessionInput::Paste(bytes))
+}
+
 /// Map ExportSecretFree only after the owning socket's bootstrap advertised
 /// the Export capability. The default mapper remains closed to this command.
 pub(crate) fn map_export_secret_free_command(
