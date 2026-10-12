@@ -1807,6 +1807,64 @@ impl WorkspaceCommandBackend {
             return self.open_rdp_session(allocation, connection, &snapshot);
         }
         validate_terminal_size(size.cols, size.rows)?;
+        if connection.kind == ConnectionKind::Telnet {
+            let ConnectionSettings::Telnet(settings) = &connection.settings else {
+                return Err(AppError::PersistenceFailed);
+            };
+            let authorized = self
+                .dependencies
+                .destination_authorizer
+                .resolve(ConnectionKind::Telnet, &settings.host, settings.port)
+                .map_err(map_destination_error)?;
+            let target = authorized.into_network_target();
+            target
+                .validate_for_port(settings.port)
+                .map_err(map_destination_error)?;
+
+            let key = SessionKey {
+                id: allocation.session_id,
+                generation: allocation.generation,
+            };
+            let reservation = self.actor.reserve(key).map_err(map_actor_error)?;
+            let provider_result = self.dependencies.session_provider.connect_telnet(
+                settings,
+                target,
+                size,
+                TerminalOptions {
+                    max_scrollback: self.preferences.scrollback_limit as usize,
+                },
+            );
+            let session = match provider_result {
+                Ok(session) => session,
+                Err(_) => {
+                    let _ = self.actor.abort(reservation);
+                    return Err(AppError::SessionFailed {
+                        reason: cm_core::application::SessionFailureKind::Setup,
+                    });
+                }
+            };
+            let status = status_to_application(session.status());
+            return match self.actor.commit(reservation, session) {
+                Ok(()) => {
+                    self.record_session(key, Some(connection_id));
+                    Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                        id: key.id,
+                        generation: key.generation,
+                        saved_connection_id: Some(connection_id),
+                        kind: ConnectionKind::Telnet,
+                        status,
+                        rdp_resize_ready: false,
+                    }))
+                }
+                Err(error) => {
+                    let session = error.session;
+                    session.cancel_handle().cancel();
+                    session.shutdown();
+                    let _ = self.actor.abort(reservation);
+                    Err(map_actor_error(error.reason))
+                }
+            };
+        }
         if connection.kind != ConnectionKind::Ssh {
             return Err(AppError::CapabilityUnavailable {
                 capability: capability_for_kind(connection.kind),
@@ -2701,6 +2759,7 @@ impl WorkspaceCommandBackend {
             self.secret_access.secret_mutation_capability() == SecretMutationCapability::Available;
         let mut capabilities = vec![
             Capability::Ssh,
+            Capability::Telnet,
             Capability::Rdp,
             Capability::QuickConnectPassword,
             Capability::RdpResize,
@@ -5802,7 +5861,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_and_list_advertise_the_bounded_ssh_and_rdp_profile() {
+    fn bootstrap_and_list_advertise_the_bounded_terminal_and_rdp_profile() {
         let (mut backend, path, _) = backend();
         let ids = request_ids(2);
         let bootstrap = backend
@@ -5825,6 +5884,7 @@ mod tests {
             bootstrap.capabilities,
             [
                 Capability::Ssh,
+                Capability::Telnet,
                 Capability::Rdp,
                 Capability::QuickConnectPassword,
                 Capability::RdpResize,
@@ -5904,6 +5964,7 @@ mod tests {
             bootstrap.capabilities,
             [
                 Capability::Ssh,
+                Capability::Telnet,
                 Capability::Rdp,
                 Capability::QuickConnectPassword,
                 Capability::RdpResize,
@@ -10001,14 +10062,12 @@ mod tests {
                     },
                     OpenSessionExecutionContext::default()
                 ),
-                if kind == ConnectionKind::Ssh {
-                    Err(AppError::SessionFailed {
-                        reason: cm_core::application::SessionFailureKind::Authentication,
-                    })
-                } else if kind == ConnectionKind::Rdp {
-                    // The shared fixture denies destinations. RDP now reaches
-                    // the same policy gate as every provider path before it
-                    // tries to resolve the intentionally missing credentials.
+                if matches!(
+                    kind,
+                    ConnectionKind::Ssh | ConnectionKind::Rdp | ConnectionKind::Telnet
+                ) {
+                    // The shared fixture denies destinations. Network sessions
+                    // reach the policy gate before provider setup.
                     Err(AppError::SessionFailed {
                         reason: cm_core::application::SessionFailureKind::DestinationDenied,
                     })

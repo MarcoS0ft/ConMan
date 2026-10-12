@@ -27,7 +27,7 @@ changes.
 The development tree also includes an experimental WebAssembly browser client
 and a headless `conman-gateway`. The gateway owns sessions and network access;
 the desktop application does not need to run alongside it. Initial web support
-covers saved SSH connections and up to two RDP sessions using saved
+covers saved SSH and Telnet connections and up to two RDP sessions using saved
 password credentials, within eight sessions overall. Each RDP surface is bounded
 to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
 was verified in Chromium against two distinct Windows destinations: keyboard input,

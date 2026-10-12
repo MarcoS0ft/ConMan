@@ -32,6 +32,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Added
 
+- Saved Telnet sessions through the browser gateway, using the native terminal
+  engine, destination policy, and in-terminal login prompts.
+
 - Draggable pane dividers in native and browser split sessions.
 - Saved connection references in session snapshots, restoring profile names in
   browser tabs after refresh.
