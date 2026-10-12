@@ -422,6 +422,11 @@ component TerminalSurface inherits Rectangle {
         // inactive pane steal focus when the active pane's request changes.
         if (root.focus-request > 0) {
             fs.focus();
+            // The surface can mount before a session becomes active and stay
+            // mounted across tab changes. Re-report its settled dimensions
+            // when focus is requested so the selected session gets a grid
+            // sized for the current content area.
+            root.resized(self.width, self.height);
         }
     }
 
@@ -636,6 +641,11 @@ component RdpSurface inherits Rectangle {
         // inactive pane steal focus when the active pane's request changes.
         if (root.focus-request > 0) {
             rdp-fs.focus();
+            // A mounted RDP tab can inherit geometry from a prior split
+            // layout. Resample after selection so the observer sees its
+            // current full-size content rectangle even when width/height did
+            // not change on this component instance.
+            root.report-geometry(true);
         }
     }
 

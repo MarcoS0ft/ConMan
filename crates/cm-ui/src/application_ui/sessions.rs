@@ -594,6 +594,13 @@ pub(super) fn reconcile_bootstrap_roster(
     }
     rebuild_browser_pane_cells(ui, shared);
     refresh_session_actions(ui, shared);
+    let has_active_session = shared.borrow().sessions.current.is_some();
+    if has_active_session {
+        // Bootstrap may select a session after TerminalSurface's initial
+        // layout timer already ran against the empty home view. Requesting
+        // focus refreshes the mounted surface dimensions for that session.
+        ui.invoke_focus_active_session();
+    }
 }
 
 fn show_no_session_presentation(ui: &AppWindow) {

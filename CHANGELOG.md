@@ -22,7 +22,7 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Browser cookie-session resume and 60-second native-session retention across
   transport loss, with authoritative session restoration and fresh surfaces.
   Packaged Chromium SSH interruption and refresh restored the same native PTY;
-  mixed SSH/RDP recovery verification remains pending.
+  a mixed SSH/RDP interruption restored both sessions and accepted fresh input.
 - Browser saved-session split placement, per-pane RDP geometry and unencrypted
   SSH-key credential creation, replacement and clearing. Packaged live verification
   remains pending; passphrase-protected key editing remains unavailable.
@@ -34,7 +34,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Saved SSH password authentication through the gateway credential store,
   with credential-kind validation before connection dispatch.
 - Browser terminal text selection and bounded selection/visible-screen copy
-  through explicit browser clipboard actions. Live qualification is pending.
+  through explicit browser clipboard actions. Packaged Chromium selection and
+  exact clipboard readback passed against remote SSH.
 - Browser wire schema 2 with an explicit terminal content revision, separate
   from surface publication sequence, and strict typed history-search operations.
 
