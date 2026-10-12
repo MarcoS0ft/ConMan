@@ -193,12 +193,30 @@ systemctl status conman-gateway.service
 At each start the launcher creates a private D-Bus session, starts GNOME
 Keyring in the foreground, and waits up to 30 seconds for the existing default
 `login` collection to report unlocked. It does not rename or replace the
-collection. If credential decryption, unlock, or the Secret Service fails, the
-gateway stays down. If Keyring exits while the gateway runs, the launcher stops
-the gateway so systemd restarts both in a fresh session. The encrypted
-credential is exposed only in systemd's runtime credential directory while the
-service runs; the unlock secret is never placed in an argument, environment
-variable, journal, or persistent plaintext file.
+collection. Before starting it, the launcher requires a nonempty regular
+`keyrings/login.keyring` owned by the service UID with mode `0600`; a missing
+wallet fails closed instead of creating a new empty collection. If credential
+decryption, unlock, or the Secret Service fails, the gateway stays down. If
+Keyring exits while the gateway runs, the launcher stops the gateway so
+systemd restarts both in a fresh session. The encrypted credential is exposed
+only in systemd's runtime credential directory while the service runs; the
+unlock secret is never placed in an argument, environment variable, journal, or
+persistent plaintext file.
+
+For recovery in the default host-key mode, preserve the gateway account's
+`/var/lib/conman-gateway/.local/share/keyrings/` directory, the encrypted
+`/etc/credstore.encrypted/conman-gateway-keyring` file, and the original
+systemd host credential key at `/var/lib/systemd/credential.secret`. A
+workspace-only or keyring-only backup cannot unlock saved credentials after
+host credential state is lost. Keep the host key in a separate root-restricted
+recovery backup; systemd documents this host-key dependency in its
+[credential guide](https://systemd.io/CREDENTIALS/). With `--tpm2`, recovery
+instead requires the same TPM and compatible PCR policy, along with the
+encrypted credential and keyring files.
+
+On the Fedora 43 test VM, cold boot without a desktop login or manual unlock
+started the service; terminating its Keyring process triggered automatic
+recovery. Missing or corrupt unlock credentials left the service unavailable.
 
 Stop the system service with `systemctl disable --now conman-gateway.service`.
 The unit runs without a graphical login and uses only its dedicated account's

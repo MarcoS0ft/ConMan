@@ -49,8 +49,17 @@ session_main() {
     shift
     (($# > 0)) || fail 'gateway command is required'
     [[ -x $KEYRINGD && -x $BUSCTL ]] || fail 'GNOME Keyring and busctl are required'
-    [[ -f $credential_file && ! -L $credential_file && -r $credential_file ]] || \
+    [[ -f $credential_file && ! -L $credential_file && -r $credential_file && -s $credential_file ]] || \
         fail 'systemd keyring credential is unavailable'
+    [[ -n ${XDG_DATA_HOME-} ]] || fail 'XDG_DATA_HOME is required for the provisioned keyring'
+    local keyring_file=$XDG_DATA_HOME/keyrings/login.keyring
+    [[ -f $keyring_file && ! -L $keyring_file && -s $keyring_file ]] || \
+        fail 'provisioned GNOME Keyring login file is missing or invalid; restore its backup'
+    local keyring_owner_mode
+    keyring_owner_mode=$(/usr/bin/stat -c '%u:%a' "$keyring_file" 2>/dev/null) || \
+        fail 'could not verify provisioned GNOME Keyring ownership and mode'
+    [[ $keyring_owner_mode == "$EUID:600" ]] || \
+        fail 'provisioned GNOME Keyring login file must be owned by this service UID with mode 0600'
 
     "$KEYRINGD" --foreground --unlock --components=secrets \
         <"$credential_file" >/dev/null 2>&1 &
@@ -60,14 +69,21 @@ session_main() {
     local deadline=$((SECONDS + 30))
     while ((SECONDS < deadline)); do
         kill -0 "$keyring_pid" 2>/dev/null || break
-        value=$("$BUSCTL" --timeout=1s --user call org.freedesktop.secrets \
+        value=$("$BUSCTL" --auto-start=no --timeout=1s --user call org.freedesktop.DBus \
+            /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s \
+            org.freedesktop.secrets 2>/dev/null || true)
+        if [[ $value != 'b true' ]]; then
+            sleep 0.1
+            continue
+        fi
+        value=$("$BUSCTL" --auto-start=no --timeout=1s --user call org.freedesktop.secrets \
             /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default \
             2>/dev/null || true)
         if [[ $value != 'o "/org/freedesktop/secrets/collection/login"' ]]; then
             sleep 0.1
             continue
         fi
-        value=$("$BUSCTL" --timeout=1s --user get-property org.freedesktop.secrets \
+        value=$("$BUSCTL" --auto-start=no --timeout=1s --user get-property org.freedesktop.secrets \
             /org/freedesktop/secrets/collection/login \
             org.freedesktop.Secret.Collection Locked 2>/dev/null || true)
         if [[ $value == 'b false' ]]; then

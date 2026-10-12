@@ -17,6 +17,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ## [Unreleased]
 
+- Provision a dedicated Linux gateway keyring with an encrypted systemd unlock
+  credential for unattended startup and reboot recovery. The headless service
+  restarts after keyring failure and stays unavailable when its wallet or unlock
+  credential is missing or invalid. Verified on a desktop-less Fedora 43 VM.
+
 ### Fixed
 
 - Preserve the actual terminal protocol when restoring sessions after browser
