@@ -262,12 +262,13 @@ function decodeCmw2(frame) {
 }
 
 function cmtsSummary(bytes, marker) {
-  if (bytes.length < 32 || bytes.toString('ascii', 0, 4) !== 'CMTS' || bytes.readUInt16LE(4) !== 1) return null;
+  if (bytes.length < 40 || bytes.toString('ascii', 0, 4) !== 'CMTS' || bytes.readUInt16LE(4) !== 2
+      || bytes.readBigUInt64LE(32) === 0n) return null;
   const rows = bytes.readUInt16LE(6), cols = bytes.readUInt16LE(8), count = bytes.readUInt32LE(24);
   const cursorRow = bytes.readUInt16LE(10), cursorCol = bytes.readUInt16LE(12);
   const scrollbackLen = bytes.readUInt32LE(16), scrollOffset = bytes.readUInt32LE(20);
   if (!rows || rows > 256 || !cols || cols > 512 || cursorRow >= rows || cursorCol >= cols || bytes[14] > 2 || (bytes[15] & ~3) !== 0 || scrollOffset > scrollbackLen || count !== rows * cols || bytes.length > MAX_TERMINAL_TRANSFER || bytes.readUInt32LE(28) !== 0) return null;
-  let off = 32, row = '', found = false, sttySize = null, historyComplete = false;
+  let off = 40, row = '', found = false, sttySize = null, historyComplete = false;
   for (let i = 0; i < count; i++) {
     if (off + 14 > bytes.length) return null;
     const attr = bytes.readUInt16LE(off + 8), width = bytes[off + 10], len = bytes.readUInt16LE(off + 12);
@@ -521,7 +522,7 @@ export function observeWire() {
       if (direction === 'in' && r.kind === 7 && (r.flag === 0 || r.flag === 1)) {
         if (!r.count || r.count > 64 || r.index >= r.count || r.total > MAX_TERMINAL_TRANSFER || r.flag !== (r.index + 1 === r.count ? 1 : 0) || r.count !== Math.max(1, Math.ceil(r.total / (256 * 1024))) || r.body.length !== (r.index + 1 === r.count ? r.total - (256 * 1024) * (r.count - 1) : 256 * 1024)) return;
         let p = workspacePartial.get(r.id);
-        if (!p) { if (workspacePartial.size >= 2) { failClosed('WIRE workspace reassembly bound exceeded'); return; } p = { count: r.count, total: r.total, chunks: new Array(r.count), bytes: 0, createdAt: Date.now() }; workspacePartial.set(r.id, p); }
+        if (!p) { if (workspacePartial.size >= 2) { failClosed('WIRE workspace reassembly bound exceeded'); return; } const chunks = new Array(r.count).fill(null); p = { count: r.count, total: r.total, chunks, bytes: 0, createdAt: Date.now() }; workspacePartial.set(r.id, p); }
         if (p.count !== r.count || p.total !== r.total || p.chunks[r.index]) return;
         p.chunks[r.index] = r.body; p.bytes += r.body.length; this.buffers += r.body.length;
         if (p.bytes > MAX_TERMINAL_TRANSFER || this.buffers > MAX_OBSERVER_BUFFER) { failClosed('WIRE observer buffer bound exceeded'); workspacePartial.delete(r.id); this.buffers = Math.max(0, this.buffers - p.bytes); return; }
@@ -553,7 +554,7 @@ export function observeWire() {
         if (closedTransferIds.has(r.id)) { failClosed('Terminal data arrived after the exact session was closed'); return; }
         if (!r.count || r.count > 256 || r.index >= r.count || r.total > MAX_TERMINAL_TRANSFER || r.flag !== (r.index + 1 === r.count ? 1 : 0) || r.count !== Math.max(1, Math.ceil(r.total / (64 * 1024))) || r.body.length !== (r.index + 1 === r.count ? r.total - (64 * 1024) * (r.count - 1) : 64 * 1024)) return;
         let p = partial.get(r.id);
-        if (!p) { if (partial.size >= 2) { failClosed('WIRE terminal reassembly bound exceeded'); return; } p = { count: r.count, total: r.total, chunks: new Array(r.count), bytes: 0, createdAt: Date.now() }; partial.set(r.id, p); }
+        if (!p) { if (partial.size >= 2) { failClosed('WIRE terminal reassembly bound exceeded'); return; } const chunks = new Array(r.count).fill(null); p = { count: r.count, total: r.total, chunks, bytes: 0, createdAt: Date.now() }; partial.set(r.id, p); }
         if (p.count !== r.count || p.total !== r.total || p.chunks[r.index]) return;
         p.chunks[r.index] = r.body; p.bytes += r.body.length; this.buffers += r.body.length;
         if (p.bytes > MAX_TERMINAL_TRANSFER || this.buffers > MAX_OBSERVER_BUFFER) { failClosed('WIRE observer buffer bound exceeded'); partial.delete(r.id); this.buffers = Math.max(0, this.buffers - p.bytes); return; }

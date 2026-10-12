@@ -379,6 +379,41 @@ test('latest visible frame requires its own ACK and a same-epoch keyframe for th
   assert.equal(observer.latestAckedVisibleFrame(`${sessionId}/1`)?.sequence, '2');
 });
 
+test('acknowledged keyframe baseline survives bounded frame-history eviction and clears on retirement', () => {
+  const observer = prepareObserver(), key = `${sessionId}/1`;
+  notify(observer, { frame: '1' });
+  observer.pushBinary('in', record({ sequence: 2, body: cmrf({ frame: 1n }) }));
+  observer.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(observer.hasAckedKeyframe(key), true);
+
+  for (let frame = 2; frame <= 34; frame++) {
+    const id = `88888888-8888-4888-8888-${BigInt(frame).toString(16).padStart(12, '0')}`;
+    notify(observer, { id, frame: String(frame), base: String(frame - 1) });
+    observer.pushBinary('in', record({ sequence: frame + 1, id, body: cmrf({ frame: BigInt(frame), base: BigInt(frame - 1) }) }));
+    observer.pushBinary('out', ackRecord({ sequence: frame, id }));
+  }
+  assert.equal(observer.error, null);
+  assert.equal(observer.evidence.frames.length, 32);
+  assert.equal(observer.evidence.frames.some((frame) => frame.keyframe), false, 'the original keyframe has aged out of retained history');
+  assert.equal(observer.latestAckedVisibleFrame(key)?.sequence, '34');
+  assert.equal(observer.latestAckedVisibleFrame(key)?.keyframe, false);
+  assert.equal(observer.presentation(sessionId, '1', '7', '34', 'b'.repeat(64)), true);
+
+  const closeRequest = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  observer.pushText('out', textRecord(commandEnvelope({ requestId: closeRequest, session: sessionId, generation: '1', command: { type: 'close_session' } })));
+  observer.pushText('in', textRecord(replyEnvelope({ requestId: closeRequest, result: { type: 'session_closed' } })));
+  assert.equal(observer.hasAckedKeyframe(key), false);
+  assert.equal(observer.latestAckedVisibleFrame(key), null);
+
+  const socketClose = prepareObserver(), socketKey = `${sessionId}/1`;
+  notify(socketClose);
+  socketClose.pushBinary('in', record({ sequence: 2 }));
+  socketClose.pushBinary('out', ackRecord({ sequence: 1 }));
+  assert.equal(socketClose.hasAckedKeyframe(socketKey), true);
+  socketClose.socketClosed('ws1');
+  assert.equal(socketClose.hasAckedKeyframe(socketKey), false);
+});
+
 test('startup delta cannot satisfy the post-input wait without later admitted pointer and keyboard input', () => {
   const observer = prepareObserver();
   const keyId = transferId;
@@ -562,6 +597,25 @@ test('multi-chunk retained workspace and RDP payloads survive caller buffer zero
   assert.equal(frameObserver.reservedTransferBytes, 0);
   frameObserver.pushBinary('out', ackRecord({ sequence: 1 }));
   assert.equal(frameObserver.hasAckedKeyframe(`${sessionId}/1`), true);
+});
+
+test('multi-chunk terminal data and its ACK advance strict binary sequences before RDP data', () => {
+  const observer = prepareObserver();
+  notify(observer);
+  const terminalId = '55555555-5555-4555-8555-555555555559';
+  const terminal = Buffer.alloc(64 * 1024 + 17, 0x74);
+  const chunks = chunkRecords({ kind: 8, body: terminal, id: terminalId, firstSequence: 2, chunkMax: 64 * 1024 });
+  assert.equal(chunks.length, 2);
+  for (const chunk of chunks) observer.pushBinary('in', chunk);
+  assert.equal(observer.error, null);
+  observer.pushBinary('out', ackRecord({ kind: 8, sequence: 1, id: terminalId }));
+  assert.equal(observer.error, null);
+
+  observer.pushBinary('in', record({ kind: 9, sequence: 4 }));
+  assert.equal(observer.error, null);
+  observer.pushBinary('out', ackRecord({ sequence: 2 }));
+  assert.equal(observer.error, null);
+  assert.equal(observer.hasAckedKeyframe(`${sessionId}/1`), true);
 });
 
 test('CMW2 cancel releases only the matching partial transfer and socket close releases remaining buffers', () => {

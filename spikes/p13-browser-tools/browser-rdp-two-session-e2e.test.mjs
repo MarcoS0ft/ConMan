@@ -4,7 +4,7 @@ import { coordinatesFrom, parseArgs } from './browser-rdp-two-session-e2e.mjs';
 
 const args = () => ['--base-url', 'https://localhost:19443/', '--out-dir', '/tmp/two-rdp-evidence', '--coordinates-file', '/tmp/two-rdp-coordinates.json', '--connection-id-a', '73', '--credential-id-a', '74', '--expected-host-a', '10.200.0.103', '--connection-id-b', '75', '--credential-id-b', '76', '--expected-host-b', '10.200.0.102'];
 const coordinates = () => ({
-  passwordField: { x: 300, y: 200 }, login: { x: 400, y: 250 }, profileA: { x: 100, y: 100 }, profileB: { x: 100, y: 140 },
+  profileA: { x: 100, y: 100 }, profileB: { x: 100, y: 140 },
   certificateA: { x: 500, y: 400 }, certificateB: { x: 500, y: 400 }, tabA: { x: 150, y: 30 }, tabB: { x: 250, y: 30 },
   canvasA: { x: 600, y: 400 }, canvasB: { x: 600, y: 400 }, pasteMenu: { x: 1200, y: 20 }, pasteText: { x: 1100, y: 150 },
   copyMenu: { x: 1200, y: 20 }, copyOffered: { x: 1100, y: 180 }, closeA: { x: 370, y: 30 }, closeB: { x: 470, y: 30 },
@@ -27,6 +27,7 @@ test('two-session driver requires distinct preseeded RDP profile, credential, an
 test('coordinate input has a closed shape and bounded measured points and per-session viewport sizes', () => {
   const parsed = coordinatesFrom(JSON.stringify(coordinates()));
   assert.equal(parsed.viewports.a.height, 720);
+  assert.throws(() => coordinatesFrom(JSON.stringify({ ...coordinates(), passwordField: { x: 1, y: 1 }, login: { x: 2, y: 2 } })), /invalid shape/);
   for (const invalid of [
     { ...coordinates(), extra: true },
     { ...coordinates(), profileA: { x: -1, y: 20 } },

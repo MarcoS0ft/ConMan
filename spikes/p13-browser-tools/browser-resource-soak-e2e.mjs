@@ -12,7 +12,7 @@ import {
 } from './browser-rdp-e2e.mjs';
 import {
   captureScreenshotHash, dispatchAscii, dispatchChord,
-  dispatchEnter, focusCanvas, parseArgs as parseTwoRdpArgs, pointClick,
+  dispatchEnter, focusCanvas, parseArgs as parseTwoRdpArgs, pointClick, openSavedProfile,
   prepareTwoRdpSessions, qualifySession, coordinatesFrom as rdpCoordinatesFrom,
   RDP_CLIPBOARD_FIXTURE_MARKERS,
 } from './browser-rdp-two-session-e2e.mjs';
@@ -132,6 +132,109 @@ export function csrfFromLoginResponse(body, manifest) {
     throw new Error('same-origin login response did not match the current manifest');
   }
   return value.csrf_token;
+}
+
+function safeNetworkUrl(value) {
+  try {
+    const url = new URL(value);
+    const path = url.pathname.split('/').map((segment) => {
+      if (!segment) return '';
+      if (segment.length > 24 || /^\d+$/.test(segment) || /^[0-9a-f]{16,}$/i.test(segment)
+          || /[A-Z]/.test(segment) && /\d/.test(segment) || !/^[a-zA-Z0-9._~-]+$/.test(segment)) return '<redacted>';
+      return segment;
+    }).join('/').slice(0, 160);
+    return { origin: url.origin.slice(0, 160), path };
+  } catch {
+    return { origin: null, path: '<invalid>' };
+  }
+}
+
+function createTransportDiagnostics(expectedOrigin) {
+  const httpOrigin = expectedOrigin.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
+  const resumeUrl = new URL('/api/v1/session/resume', httpOrigin).href;
+  const state = {
+    expected: { origin: expectedOrigin, path: '/api/v1/ws' },
+    created: 0, sameOriginCreated: 0, expectedEndpointCreated: 0, rejectedByObservers: 0,
+    handshakeResponses: 0, handshake101: 0, handshakeOther: 0, handshakeStatusCounts: {}, closed: 0,
+    sentFrames: { text: 0, binary: 0, other: 0 }, receivedFrames: { text: 0, binary: 0, other: 0 },
+    logErrors: 0, expectedResume401LogErrors: 0, sockets: [], logSources: [],
+  };
+  const resumeRequests = new Map();
+  let loginStarted = false;
+  let logoutResumeArmed = false;
+  const bump = (value) => Math.min(1_000_000, value + 1);
+  const observeSocket = (url, accepted) => {
+    state.created = bump(state.created);
+    const safe = safeNetworkUrl(url);
+    if (safe.origin === expectedOrigin) state.sameOriginCreated = bump(state.sameOriginCreated);
+    if (safe.origin === expectedOrigin && safe.path === '/api/v1/ws') state.expectedEndpointCreated = bump(state.expectedEndpointCreated);
+    if (!accepted) state.rejectedByObservers = bump(state.rejectedByObservers);
+    if (state.sockets.length < 8) state.sockets.push({ ...safe, accepted: accepted === true });
+  };
+  const observeHandshake = (status) => {
+    state.handshakeResponses = bump(state.handshakeResponses);
+    const key = Number.isInteger(status) && status >= 100 && status <= 599 ? String(status) : 'invalid';
+    state.handshakeStatusCounts[key] = bump(state.handshakeStatusCounts[key] ?? 0);
+    if (status === 101) state.handshake101 = bump(state.handshake101);
+    else state.handshakeOther = bump(state.handshakeOther);
+  };
+  const observeFrame = (direction, opcode) => {
+    const table = direction === 'sent' ? state.sentFrames : state.receivedFrames;
+    const kind = opcode === 1 ? 'text' : opcode === 2 ? 'binary' : 'other';
+    table[kind] = bump(table[kind]);
+  };
+  const observeLogError = (entry, runtimeDiagnostics) => {
+    state.logErrors = bump(state.logErrors);
+    const safe = entry?.url ? safeNetworkUrl(entry.url) : { origin: null, path: null };
+    const request = entry?.source === 'network' && entry?.url === resumeUrl
+      ? [...resumeRequests.values()].find((candidate) => candidate.phase === (loginStarted ? 'logout' : 'startup') && !candidate.logSeen)
+      : null;
+    if (request) {
+      request.logSeen = true;
+      if (request.verified) {
+        state.expectedResume401LogErrors = bump(state.expectedResume401LogErrors);
+        runtimeDiagnostics.expectedResume401LogErrors = bump(runtimeDiagnostics.expectedResume401LogErrors ?? 0);
+        runtimeDiagnostics.logErrors = Math.max(0, runtimeDiagnostics.logErrors - 1);
+      } else {
+        request.logPending = true;
+      }
+    }
+    if (state.logSources.length < 8) {
+      const sources = new Set(['xml', 'javascript', 'network', 'storage', 'appcache', 'rendering', 'security', 'other']);
+      state.logSources.push({ source: sources.has(entry?.source) ? entry.source : 'other', ...safe });
+    }
+  };
+  const observeRequest = (event) => {
+    if (event.request?.url === new URL('/api/v1/login', httpOrigin).href && event.request?.method === 'POST') loginStarted = true;
+    if (!loginStarted && resumeRequests.size === 0 && event.request?.url === resumeUrl
+        && event.request?.method === 'POST' && !event.redirectResponse) {
+      resumeRequests.set(event.requestId, { phase: 'startup', logPending: false, logSeen: false, verified: false });
+    } else if (logoutResumeArmed && event.request?.url === resumeUrl && event.request?.method === 'POST') {
+      logoutResumeArmed = false;
+      resumeRequests.set(event.requestId, { phase: 'logout', logPending: false, logSeen: false, verified: false, redirected: !!event.redirectResponse });
+    }
+  };
+  const observeResponse = (event, runtimeDiagnostics) => {
+    const request = resumeRequests.get(event.requestId);
+    if (!request) return;
+    const response = event.response;
+    const verified = !request.redirected && response?.url === resumeUrl && response?.status === 401;
+    request.verified = verified;
+    if (verified && request.logPending && request.logSeen) {
+      state.expectedResume401LogErrors = bump(state.expectedResume401LogErrors);
+      runtimeDiagnostics.expectedResume401LogErrors = bump(runtimeDiagnostics.expectedResume401LogErrors ?? 0);
+      runtimeDiagnostics.logErrors = Math.max(0, runtimeDiagnostics.logErrors - 1);
+    }
+    if (!verified) request.logPending = false;
+  };
+  return { state, observeSocket, observeHandshake, observeFrame, observeLogError,
+    observeRequest, observeResponse,
+    armExpectedLogoutResume() {
+      if (!loginStarted || logoutResumeArmed || [...resumeRequests.values()].some((request) => request.phase === 'logout')) return false;
+      logoutResumeArmed = true;
+      return true;
+    },
+    observeClosed() { state.closed = bump(state.closed); }, snapshot() { return JSON.parse(JSON.stringify(state)); } };
 }
 
 function captureLoginCsrf(cdp, origin) {
@@ -319,7 +422,7 @@ async function openSshProfiles({ cdp, fixture, wires, evidence, rdpKeys }) {
     const wire = wires[index];
     await waitFor(() => wire.profileConnectionId === profile.connectionId && wire.profileHost, 30000, `exact SSH workspace profile ${profile.label}`);
     if (wire.profileHost !== profile.expectedHost) throw new Error(`SSH ${profile.label} saved host did not match its declared fixture host`);
-    await pointClick(cdp, profile.open, 2);
+    await openSavedProfile(cdp, profile.open);
     const key = await waitFor(() => wire.targetSessionKey, 45000, `SSH ${profile.label} open identity`);
     if (wire.profileConnectionId !== profile.connectionId || wire.observerError) throw new Error(`SSH ${profile.label} profile/session identity mismatch`);
     const canonicalKey = canonicalSshSessionIdentity(key);
@@ -361,9 +464,9 @@ async function waitForSteady(predicate, timeoutMs, label, healthCheck) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-async function qualifyRdpInitial({ cdp, coords, observer, clipboard, config, outDir, evidence }) {
+async function qualifyRdpInitial({ cdp, coords, observer, clipboard, config, outDir, evidence, transportHealth }) {
   const keys = await prepareTwoRdpSessions({ cdp, observer, clipboardObserver: clipboard,
-    coords, config, evidence, secrets: config.secrets });
+    coords, config, evidence, secrets: config.secrets, transportHealth });
   await qualifySession({ label: 'a', key: keys.keyA, cdp, coords, rdp: observer, clipboard, outDir, evidence });
   await qualifySession({ label: 'b', key: keys.keyB, cdp, coords, rdp: observer, clipboard, outDir, evidence });
   evidence.sessions.a.cyclesCompleted = 0;
@@ -376,8 +479,10 @@ async function runRdpCycle({ label, key, cdp, coords, observer, clipboard, cycle
   const tab = coords[`tab${label.toUpperCase()}`], canvas = coords[`canvas${label.toUpperCase()}`];
   await pointClick(cdp, tab);
   await focusCanvas(cdp, canvas);
-  const baseline = observer.latestAckedVisibleFrame(key);
-  if (!baseline?.acked) throw new Error(`RDP ${label} has no exact ACKed baseline`);
+  const baseline = await waitForSteady(() => {
+    const candidate = observer.latestAckedVisibleFrame(key);
+    return candidate?.acked ? candidate : false;
+  }, 30000, `RDP ${label} exact ACKed reactivated baseline`, healthCheck);
   const before = clipboard.sessionEvidence(key)?.counts.sessionInputAccepted ?? 0;
   const marker = `${label.toUpperCase()}${String(cycle).padStart(2, '0')}`;
   await dispatchChord(cdp, 'CTRL+A');
@@ -395,6 +500,30 @@ async function runRdpCycle({ label, key, cdp, coords, observer, clipboard, cycle
     throw new Error(`RDP ${label} cycle ${cycle} had no correlated accepted input`);
   }
   return { sequence: frame.sequence, epoch: frame.epoch, acceptedDelta: (clipboard.sessionEvidence(key)?.counts.sessionInputAccepted ?? 0) - before, screenshotSha256: hash };
+}
+
+async function captureWarmupRdpVisual({ label, key, cdp, coords, observer, clipboard, healthCheck, outDir }) {
+  const cycleEvidence = await runRdpCycle({ label, key, cdp, coords, observer, clipboard, cycle: 0, healthCheck });
+  await sleep(800);
+  healthCheck();
+  const result = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  const png = Buffer.from(result?.data ?? '', 'base64');
+  result.data = '';
+  if (png.length < 64 || png.length > 2 * 1024 * 1024
+      || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+    png.fill(0);
+    throw new Error(`RDP ${label} warmup screenshot was not a bounded PNG`);
+  }
+  const file = `warmup-rdp-${label}.png`;
+  const sha256 = createHash('sha256').update(png).digest('hex');
+  const bytes = png.length;
+  try {
+    await writeFile(path.join(outDir, file), png, { mode: 0o600, flag: 'wx' });
+  } finally {
+    png.fill(0);
+  }
+  healthCheck();
+  return { ...cycleEvidence, file, bytes, sha256, settleDelayMs: 800 };
 }
 
 async function runSshCycle({ cdp, profile, wire, cycle, markerIndex, healthCheck }) {
@@ -465,7 +594,7 @@ async function readBrowserStagingLedger(cdp) {
   }).catch(()=>({available:false,peakBytes:null,usedBytes:null}))`);
 }
 
-async function logoutAfterLedgerRead({ cdp, csrfCapture, origin }) {
+async function logoutAfterLedgerRead({ cdp, csrfCapture, origin, transportDiagnostics }) {
   const token = csrfCapture.value();
   let result;
   try {
@@ -476,8 +605,30 @@ async function logoutAfterLedgerRead({ cdp, csrfCapture, origin }) {
   if (!result || ![200, 204].includes(result.status) || result.redirected || result.origin !== origin) {
     throw new Error('same-origin gateway logout did not return HTTP 200 or 204');
   }
+  if (!transportDiagnostics?.armExpectedLogoutResume()) throw new Error('post-logout resume 401 expectation could not be armed');
   await cdp.send('Page.reload', { ignoreCache: false });
   await waitFor(() => evaluate(cdp, `document.documentElement.dataset.browserState==='login-required'`), 30000, 'gateway logout and browser session cleanup');
+}
+
+async function captureFailureScreenshot(cdp, outDir) {
+  if (!cdp) return { available: false };
+  try {
+    await evaluate(cdp, `(()=>{const e=document.querySelector('#gateway-password');if(e instanceof HTMLInputElement&&e.type==='password')e.value='';return true})()`);
+    const result = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const png = Buffer.from(result?.data ?? '', 'base64');
+    result.data = '';
+    if (png.length < 64 || png.length > 2 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+      png.fill(0);
+      return { available: false };
+    }
+    const file = 'resource-soak-failure.png';
+    await writeFile(path.join(outDir, file), png, { mode: 0o600, flag: 'wx' });
+    const bytes = png.length;
+    png.fill(0);
+    return { available: true, file, bytes };
+  } catch {
+    return { available: false };
+  }
 }
 
 function usage() {
@@ -533,10 +684,10 @@ async function main() {
     sessions: {}, observerInstances: 6, observerBufferScope: 'six independent bounded WIRE observers; measured process RSS includes their duplicate work',
     nativeRetirementEvidence: 'must be verified from packaged gateway teardown summary after logout; session close replies alone are insufficient',
     startedAt: new Date().toISOString(), resourceReviewRequired: true, visualReviewRequired: true };
-  const runtimeDiagnostics = { runtimeExceptions: 0, logErrors: 0 };
+  const runtimeDiagnostics = { runtimeExceptions: 0, logErrors: 0, expectedResume401LogErrors: 0 };
   const increment = (key) => { runtimeDiagnostics[key] = Math.min(1_000_000, runtimeDiagnostics[key] + 1); };
   const reader = createLineReader(process.stdin);
-  let browser, ws, cdp, keys, csrfCapture;
+  let browser, ws, cdp, keys, csrfCapture, transportDiagnostics;
   try {
     browser = spawn(args.browser, browserArgs, { detached: process.platform !== 'win32', stdio: 'ignore' });
     const port = await waitForDevTools(browser, profileDir);
@@ -547,18 +698,26 @@ async function main() {
     await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
     cdp = new Cdp(ws);
     cdp.on('Runtime.exceptionThrown', () => increment('runtimeExceptions'));
-    cdp.on('Log.entryAdded', ({ entry }) => { if (entry?.level === 'error') increment('logErrors'); });
+    cdp.on('Log.entryAdded', ({ entry }) => {
+      if (entry?.level === 'error') { increment('logErrors'); transportDiagnostics?.observeLogError(entry, runtimeDiagnostics); }
+    });
     const socketOrigin = webSocketOrigin(args.base);
+    transportDiagnostics = createTransportDiagnostics(socketOrigin);
+    cdp.on('Network.requestWillBeSent', (event) => transportDiagnostics.observeRequest(event));
+    cdp.on('Network.responseReceived', (event) => transportDiagnostics.observeResponse(event, runtimeDiagnostics));
     cdp.on('Network.webSocketCreated', (p) => {
-      const accepted = rdpObserver.socketCreated(p.requestId, p.url, socketOrigin);
-      if (accepted) clipboard.socketCreated(p.requestId, p.url, socketOrigin);
+      const rdpAccepted = rdpObserver.socketCreated(p.requestId, p.url, socketOrigin);
+      const clipboardAccepted = clipboard.socketCreated(p.requestId, p.url, socketOrigin);
+      transportDiagnostics.observeSocket(p.url, rdpAccepted && clipboardAccepted);
     });
     cdp.on('Network.webSocketHandshakeResponseReceived', (p) => {
+      transportDiagnostics.observeHandshake(p.response?.status);
       rdpObserver.socketHandshake(p.requestId, p.response.status);
       clipboard.socketHandshake(p.requestId, p.response.status);
     });
-    cdp.on('Network.webSocketClosed', (p) => { rdpObserver.socketClosed(p.requestId); clipboard.socketClosed(p.requestId); });
+    cdp.on('Network.webSocketClosed', (p) => { transportDiagnostics.observeClosed(); rdpObserver.socketClosed(p.requestId); clipboard.socketClosed(p.requestId); });
     cdp.on('Network.webSocketFrameReceived', (p) => {
+      transportDiagnostics.observeFrame('received', p.response?.opcode);
       if (p.requestId !== rdpObserver.transportRequestId) return;
       if (p.response.opcode === 1) {
         rdpObserver.pushText('in', p.response.payloadData); clipboard.pushText('in', p.response.payloadData);
@@ -570,6 +729,7 @@ async function main() {
       }
     });
     cdp.on('Network.webSocketFrameSent', (p) => {
+      transportDiagnostics.observeFrame('sent', p.response?.opcode);
       if (p.requestId !== rdpObserver.transportRequestId) return;
       if (p.response.opcode === 1) {
         rdpObserver.pushText('out', p.response.payloadData); clipboard.pushText('out', p.response.payloadData);
@@ -587,7 +747,15 @@ async function main() {
     await cdp.send('Page.navigate', { url: args.base.href });
     await waitFor(() => evaluate(cdp, `(()=>{const p=document.querySelector('#gateway-password'),b=document.querySelector('#login-button');return !!p&&!!b&&!p.disabled&&!b.disabled})()`), 20000, 'visible login form');
     args.secrets = secrets;
-    keys = await qualifyRdpInitial({ cdp, coords, observer: rdpObserver, clipboard, config: args, outDir: resolvedOutput, evidence });
+    const transportHealth = () => {
+      if (rdpObserver.error || clipboard.error) throw new Error('gateway WebSocket observer rejected the current transport');
+      const diagnostics = transportDiagnostics.state;
+      if (diagnostics.sameOriginCreated > 0 && diagnostics.expectedEndpointCreated === 0) {
+        throw new Error('same-origin gateway WebSocket path did not match /api/v1/ws');
+      }
+    };
+    keys = await qualifyRdpInitial({ cdp, coords, observer: rdpObserver, clipboard, config: args,
+      outDir: resolvedOutput, evidence, transportHealth });
     await openSshProfiles({ cdp, fixture, wires, evidence, rdpKeys: keys });
     // Each RDP was independently exercised during prepareTwoRdpSessions.
     for (const wire of wires) wire.assertHealthy();
@@ -597,6 +765,14 @@ async function main() {
       sshInputProof: 'trusted UI command produced a fresh exact-session terminal transfer and ACK' };
     const healthCheck = () => assertSoakHealth({ observer: rdpObserver, clipboard, keys, fixture, wires, runtimeDiagnostics });
     healthCheck();
+    evidence.warmupRdpVisuals = {};
+    for (const label of ['a', 'b']) {
+      const result = await captureWarmupRdpVisual({ label,
+        key: keys[label === 'a' ? 'keyA' : 'keyB'], cdp, coords,
+        observer: rdpObserver, clipboard, healthCheck, outDir: resolvedOutput });
+      evidence.warmupRdpVisuals[label] = result;
+    }
+    healthCheck();
     process.stdout.write(`${JSON.stringify({ event: 'RESOURCE_SOAK_READY', driver_pid: process.pid })}\n`);
     await waitForGo(reader);
     reader.close();
@@ -605,11 +781,12 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ event: 'RESOURCE_SOAK_STARTED', driver_pid: process.pid, at: evidence.soakStartedAt })}\n`);
     await runSoak({ cdp, coords, fixture, wires, observer: rdpObserver, clipboard, keys, evidence, healthCheck });
     evidence.browserStagingAfterSessionClose = await closeAll({ cdp, coords, fixture, wires, observer: rdpObserver, keys });
+    if (!clipboard.expectSocketCloseAfterRetirement()) clipboard.assertHealthy();
     if (evidence.browserStagingAfterSessionClose.available) {
       evidence.browserStagingAfterSessionClose.withinFrozenLimit = evidence.browserStagingAfterSessionClose.peakBytes <= RESOURCE_LIMITS.browserStagingBytes
         && evidence.browserStagingAfterSessionClose.usedBytes <= RESOURCE_LIMITS.browserStagingBytes;
     }
-    await logoutAfterLedgerRead({ cdp, csrfCapture, origin: args.base.origin });
+    await logoutAfterLedgerRead({ cdp, csrfCapture, origin: args.base.origin, transportDiagnostics });
     assertNoBrowserDiagnostics(runtimeDiagnostics);
     for (const wire of wires) wire.assertHealthy();
     rdpObserver.assertHealthy(); clipboard.assertHealthy();
@@ -623,6 +800,8 @@ async function main() {
     }
   } catch (error) {
     evidence.result = 'FAIL'; evidence.failure = String(error?.message ?? error).slice(0, 240);
+    evidence.failureScreenshot = await captureFailureScreenshot(cdp, resolvedOutput);
+    if (transportDiagnostics) evidence.transportDiagnostics = transportDiagnostics.snapshot();
     evidence.browserDiagnostics = { ...runtimeDiagnostics };
     evidence.rdp = rdpObserver.evidence; evidence.clipboard = clipboard.evidence;
     evidence.sshObservers = wires.map((wire) => ({ counts: wire.counts, lifecycle: wire.lifecycleEvidence() }));

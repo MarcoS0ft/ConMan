@@ -54,9 +54,9 @@ function cmw2({ kind, flag, id, body = Buffer.alloc(0), seq = 0, index = 0, coun
 }
 
 function terminalMarkerSnapshot(marker) {
-  const header = Buffer.alloc(32);
+  const header = Buffer.alloc(40);
   header.write('CMTS', 0, 'ascii');
-  header.writeUInt16LE(1, 4);
+  header.writeUInt16LE(2, 4);
   header.writeUInt16LE(1, 6);
   header.writeUInt16LE(marker.length, 8);
   header.writeUInt16LE(0, 10);
@@ -66,6 +66,7 @@ function terminalMarkerSnapshot(marker) {
   header.writeUInt32LE(1, 16);
   header.writeUInt32LE(1, 20);
   header.writeUInt32LE(marker.length, 24);
+  header.writeBigUInt64LE(1n, 32);
   const cells = [];
   for (const char of marker) {
     const cell = Buffer.alloc(15);
@@ -78,12 +79,13 @@ function terminalMarkerSnapshot(marker) {
 }
 
 function terminalSnapshot({ rows, cols, textRows = [], scrollbackLen = rows, scrollOffset = 0 }) {
-  const header = Buffer.alloc(32);
-  header.write('CMTS', 0, 'ascii'); header.writeUInt16LE(1, 4);
+  const header = Buffer.alloc(40);
+  header.write('CMTS', 0, 'ascii'); header.writeUInt16LE(2, 4);
   header.writeUInt16LE(rows, 6); header.writeUInt16LE(cols, 8);
   header.writeUInt16LE(0, 10); header.writeUInt16LE(0, 12);
   header.writeUInt32LE(scrollbackLen, 16); header.writeUInt32LE(scrollOffset, 20);
   header.writeUInt32LE(rows * cols, 24);
+  header.writeBigUInt64LE(1n, 32);
   const cells = [];
   for (let row = 0; row < rows; row++) {
     const value = [...(textRows[row] ?? '')].slice(0, cols);
@@ -194,6 +196,27 @@ test('observer rejects cross-session challenge and terminal-marker evidence', ()
   assert.equal(wire.hasTargetMarkerAck(), false);
   assert.equal(wire.isProofReady(), false);
   assert.equal(wire.observerError, null);
+});
+
+test('observer keeps a two-chunk terminal transfer incomplete until its second chunk arrives', () => {
+  const wire = observeWire();
+  const transferId = '0000000000004000800000000000002b';
+  const first = Buffer.alloc(64 * 1024, 0x41);
+  const last = Buffer.from([0x42]);
+
+  assert.doesNotThrow(() => wire.push('in', cmw2({
+    kind: 8, flag: 0, id: transferId, body: first, index: 0, count: 2, total: first.length + last.length,
+  }), MARKER));
+  assert.equal(wire.observerError, null);
+  assert.equal(wire.buffers, first.length, 'first chunk remains buffered while the transfer has a hole');
+  assert.equal(wire.counts.targetTerminalTransfersReassembled, 0);
+
+  assert.doesNotThrow(() => wire.push('in', cmw2({
+    kind: 8, flag: 1, id: transferId, body: last, index: 1, count: 2, total: first.length + last.length,
+  }), MARKER));
+  assert.equal(wire.observerError, null);
+  assert.equal(wire.buffers, 0, 'complete transfer releases its buffered bytes');
+  assert.equal(wire.counts.targetTerminalTransfersReassembled, 0);
 });
 
 test('recovery control grant requires the exact request reply and a newer authoritative notification', () => {

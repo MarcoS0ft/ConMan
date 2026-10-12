@@ -32,8 +32,8 @@ function observer({ sessionStatus = 'connected' } = {}) {
   const value = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: PASTE_MARKER, remoteMarker: REMOTE_MARKER }] });
   assert.equal(value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN), true);
   assert.equal(value.socketHandshake('ws1', 101), true);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   assert.equal(value.activeWs, 'ws1');
   sessionOpened(value, sessionStatus);
   assert.equal(sessionEvidence(value).connected, sessionStatus === 'connected');
@@ -42,8 +42,8 @@ function observer({ sessionStatus = 'connected' } = {}) {
 function maxRoundtripObserver(clipboardLimit = 1024 * 1024) {
   const value = createClipboardObserver({ mode: 'max-roundtrip', maxBytes: 1024 * 1024, profiles: [{ connectionId: CONNECTION }] });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: clipboardLimit } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: clipboardLimit } } }));
   return value;
 }
 function sessionEvidence(value, sessionKey = SESSION_KEY) { return value.sessionEvidence(sessionKey); }
@@ -66,8 +66,8 @@ function twoProfileObserver() {
     { connectionId: connectionB, pasteMarker: 'CONMAN_PROFILE_B_PASTE_20261010', remoteMarker: 'CONMAN_PROFILE_B_REMOTE_20261010' },
   ] });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   openProfile(value, { connectionId: CONNECTION, sessionId: SESSION, generation: '7', requestId: '88888888-8888-4888-8888-888888888881' });
   openProfile(value, { connectionId: connectionB, sessionId: SESSION_B, generation: '11', requestId: '88888888-8888-4888-8888-888888888882' });
   return { value, keyA: `${SESSION}/7`, keyB: `${SESSION_B}/11`, connectionB };
@@ -105,6 +105,79 @@ test('clipboard observer joins trusted paste request, upload-ready, exact transf
   assert.equal(JSON.stringify(value.evidence).includes(PASTE_MARKER), false);
 });
 
+test('clipboard qualification ignores foreign SSH lifecycle/input while retaining the configured RDP proof', () => {
+  const value = observer();
+  const sshSession = '77777777-7777-4777-8777-777777777777';
+  const sshOpenRequest = '88888888-8888-4888-8888-888888888889';
+  value.pushText('out', JSON.stringify({ request_id: sshOpenRequest, gateway_epoch: EPOCH, lease_generation: '9', session_id: null, session_generation: null,
+    command: { type: 'open_session', target: { type: 'saved', connection_id: '75' }, size: { cols: 80, rows: 24 } } }));
+  value.pushText('in', JSON.stringify({ request_id: sshOpenRequest, gateway_epoch: EPOCH, lease_generation: '9', result: { type: 'session_opened', value: {
+    id: sshSession, generation: '1', kind: 'ssh', status: { type: 'connected' }, rdp_resize_ready: false,
+  } } }));
+  value.pushText('in', notify({ type: 'session_changed', session_id: sshSession, session_generation: '1', status: { type: 'connected' } }));
+  sessionInput(value, '88888888-8888-4888-8888-888888888891', { session: sshSession, generation: '1' });
+  sessionInputReply(value, '88888888-8888-4888-8888-888888888891');
+  assert.equal(value.error, null);
+
+  const foreignPasteRequest = '99999999-9999-4999-8999-999999999980';
+  const foreignPasteTransfer = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa80';
+  command(value, foreignPasteRequest, foreignPasteTransfer, sshSession, '1');
+  ready(value, { requestId: foreignPasteRequest, transferId: foreignPasteTransfer, session: sshSession, generation: '1' });
+  value.pushBinary('out', record({ sequence: 1, transferId: foreignPasteTransfer, bytes: Buffer.from('foreign paste') }));
+  value.pushBinary('in', record({ flag: 4, sequence: 1, transferId: foreignPasteTransfer }));
+  accepted(value, { requestId: foreignPasteRequest });
+
+  const foreignPasteRequest2 = '99999999-9999-4999-8999-999999999981';
+  const foreignPasteTransfer2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa81';
+  command(value, foreignPasteRequest2, foreignPasteTransfer2, sshSession, '1');
+  ready(value, { requestId: foreignPasteRequest2, transferId: foreignPasteTransfer2, session: sshSession, generation: '1' });
+  value.pushBinary('out', record({ sequence: 2, transferId: foreignPasteTransfer2, bytes: Buffer.from('foreign paste accepted first') }));
+  accepted(value, { requestId: foreignPasteRequest2, sequence: '43' });
+  value.pushBinary('in', record({ flag: 4, sequence: 2, transferId: foreignPasteTransfer2 }));
+
+  for (let index = 0; index < 5; index++) {
+    const foreignRemoteTransfer = `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb${index}`;
+    const sequence = index + 3;
+    offer(value, { transferId: foreignRemoteTransfer, revision: String(index + 1), session: sshSession, generation: '1' });
+    value.pushBinary('in', record({ sequence, transferId: foreignRemoteTransfer, bytes: Buffer.from('foreign remote text') }));
+    value.pushBinary('out', record({ flag: 4, sequence, transferId: foreignRemoteTransfer }));
+  }
+  assert.equal(value.error, null);
+  assert.equal(JSON.stringify(value.evidence).includes('foreign paste'), false);
+  assert.equal(JSON.stringify(value.evidence).includes('foreign remote text'), false);
+
+  const closeRequest = '88888888-8888-4888-8888-888888888890';
+  value.pushText('out', JSON.stringify({ request_id: closeRequest, gateway_epoch: EPOCH, lease_generation: '9', session_id: sshSession, session_generation: '1', command: { type: 'close_session' } }));
+  value.pushText('in', JSON.stringify({ request_id: closeRequest, gateway_epoch: EPOCH, lease_generation: '9', result: { type: 'session_closed' } }));
+
+  value.armPaste(SESSION_KEY);
+  const requestId = '99999999-9999-4999-8999-999999999990', transferId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa0';
+  command(value, requestId, transferId);
+  ready(value, { requestId, transferId });
+  value.pushBinary('out', record({ sequence: 8, transferId, bytes: Buffer.from(PASTE_MARKER) }));
+  value.pushBinary('in', record({ flag: 4, sequence: 8, transferId }));
+  accepted(value, { requestId });
+  assert.equal(value.error, null);
+  assert.equal(value.hasPasteAccepted(SESSION_KEY), true);
+});
+
+test('expected WebSocket close can be armed only after every configured RDP generation retires', () => {
+  const premature = observer();
+  assert.equal(premature.expectSocketCloseAfterRetirement(), false);
+  assert.match(premature.error, /cannot be expected before all configured RDP sessions and transfers retire/);
+
+  const retired = observer();
+  closeProfile(retired, '88888888-8888-4888-8888-888888888892', SESSION, '7');
+  assert.equal(retired.expectSocketCloseAfterRetirement(), true);
+  retired.socketClosed('ws1');
+  assert.equal(retired.error, null);
+  retired.assertHealthy();
+
+  const unexpected = observer();
+  unexpected.socketClosed('ws1');
+  assert.match(unexpected.error, /socket closed during qualification/);
+});
+
 test('A/B profile clipboard proofs stay session-bound and A pastes again after B closes', () => {
   const connectionB = '74';
   const pasteA = 'CONMAN_PROFILE_A_PASTE_20261010', remoteA = 'CONMAN_PROFILE_A_REMOTE_20261010';
@@ -114,8 +187,8 @@ test('A/B profile clipboard proofs stay session-bound and A pastes again after B
     { connectionId: connectionB, pasteMarker: pasteB, remoteMarker: remoteB },
   ] });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   const requestA = '88888888-8888-4888-8888-888888888881', requestB = '88888888-8888-4888-8888-888888888882';
   openProfile(value, { connectionId: CONNECTION, sessionId: SESSION, generation: '7', requestId: requestA });
   openProfile(value, { connectionId: connectionB, sessionId: SESSION_B, generation: '11', requestId: requestB });
@@ -300,8 +373,8 @@ test('multi-chunk remote clipboard text assembles reordered chunks and ACKs only
   const marker = 'M'.repeat(300 * 1024 + 17);
   const value = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: 'paste', remoteMarker: marker }] });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   sessionOpened(value); value.armRemoteCopy(SESSION_KEY);
   offer(value);
   const bytes = Buffer.from(marker), chunkSize = 256 * 1024, total = bytes.length;
@@ -361,8 +434,8 @@ test('remote offer rejects stale generation, stale session, old revision and dup
 test('clipboard paste is rejected when workspace control is not held', () => {
   const value = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: PASTE_MARKER, remoteMarker: REMOTE_MARKER }] });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard'], sessions: [], control_state: 'read_only_other_browser', limits: { max_clipboard_bytes: 1048576 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'read_only_other_browser', limits: { max_clipboard_bytes: 1048576 } } }));
   sessionOpened(value);
   command(value); assert.match(value.error, /session\/epoch\/lease binding invalid/);
 });
@@ -423,12 +496,14 @@ test('session input diagnostics correlate exact session authority, retire replie
   const value = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: PASTE_MARKER, remoteMarker: REMOTE_MARKER }], clock: () => now });
   value.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN);
   value.socketHandshake('ws1', 101);
-  value.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
+  value.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  value.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp', 'text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1024 * 1024 } } }));
   sessionOpened(value);
 
   sessionInput(value, INPUT_REQUEST);
-  sessionInput(value, '77777777-7777-4777-8777-777777777777', { session: '77777777-7777-4777-8777-777777777778' });
+  const foreignSession = '77777777-7777-4777-8777-777777777778';
+  value.pushText('in', notify({ type: 'session_changed', session_id: foreignSession, session_generation: '1', status: { type: 'connected' } }));
+  sessionInput(value, '77777777-7777-4777-8777-777777777777', { session: foreignSession, generation: '1' });
   assert.equal(sessionEvidence(value).counts.sessionInputSent, 1);
   assert.equal(sessionEvidence(value).counts.sessionInputReplied, 0);
   assert.equal(sessionEvidence(value).counts.sessionInputAccepted, 0);
@@ -477,8 +552,8 @@ test('clipboard record validation rejects duplicate ACK, early ACK, malformed UT
   const mismatch = observer(); mismatch.armRemoteCopy(SESSION_KEY); offer(mismatch); mismatch.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('unexpected') })); assert.match(mismatch.error, /armed remote clipboard offer.*fixture marker/);
   const nul = observer(); offer(nul); nul.pushBinary('in', record({ sequence: 1, transferId: REMOTE_TRANSFER, bytes: Buffer.from('text\0tail') })); assert.match(nul.error, /NUL/);
   const bounded = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: 'x', remoteMarker: 'y' }], maxBytes: 1 });
-  bounded.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); bounded.socketHandshake('ws1', 101); bounded.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  bounded.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
+  bounded.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); bounded.socketHandshake('ws1', 101); bounded.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  bounded.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['text_clipboard', 'quick_connect_password'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
   sessionOpened(bounded); command(bounded); ready(bounded);
   bounded.pushBinary('out', record({ sequence: 1, transferId: PASTE_TRANSFER, bytes: Buffer.from('xx') })); assert.match(bounded.error, /capability byte limit/);
 });
@@ -533,8 +608,8 @@ test('clipboard observer requires authenticated same-origin WIRE2 and TextClipbo
   const wrongOrigin = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: 'x', remoteMarker: 'y' }] });
   assert.equal(wrongOrigin.socketCreated('ws1', 'wss://evil.invalid/api/v1/ws', ORIGIN), false);
   const noCapability = createClipboardObserver({ profiles: [{ connectionId: CONNECTION, pasteMarker: 'x', remoteMarker: 'y' }] });
-  noCapability.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); noCapability.socketHandshake('ws1', 101); noCapability.pushText('out', JSON.stringify({ ticket: 'x'.repeat(64), build_id: 'build', schema: 1 }));
-  noCapability.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 1, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
+  noCapability.socketCreated('ws1', `${ORIGIN}/api/v1/ws`, ORIGIN); noCapability.socketHandshake('ws1', 101); noCapability.pushText('out', JSON.stringify({ ticket: 'a'.repeat(64), build_id: 'build', schema: 2 }));
+  noCapability.pushText('in', JSON.stringify({ bootstrap: { build_id: 'build', schema: 2, gateway_epoch: EPOCH, lease_generation: '9', workspace_transfer_id: '66666666-6666-4666-8666-666666666666', capabilities: ['rdp'], sessions: [], control_state: 'controlled_by_this_browser', limits: { max_clipboard_bytes: 1048576 } } }));
   assert.equal(noCapability.activeWs, null);
 });
 

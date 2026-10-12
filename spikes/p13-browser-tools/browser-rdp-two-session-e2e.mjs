@@ -18,7 +18,7 @@ export const RDP_CLIPBOARD_FIXTURE_MARKERS = Object.freeze({
   a: { paste: 'TWO_RDP_A_PASTE_01', remote: 'TWO_RDP_A_REMOTE_01' },
   b: { paste: 'TWO_RDP_B_PASTE_01', remote: 'TWO_RDP_B_REMOTE_01' },
 });
-const COORDINATES = ['passwordField', 'login', 'profileA', 'profileB', 'certificateA', 'certificateB', 'tabA', 'tabB', 'canvasA', 'canvasB', 'pasteMenu', 'pasteText', 'copyMenu', 'copyOffered', 'closeA', 'closeB'];
+const COORDINATES = ['profileA', 'profileB', 'certificateA', 'certificateB', 'tabA', 'tabB', 'canvasA', 'canvasB', 'pasteMenu', 'pasteText', 'copyMenu', 'copyOffered', 'closeA', 'closeB'];
 const VIEWPORTS = ['a', 'b'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,7 +52,7 @@ export function parseArgs(argv) {
 export function coordinatesFrom(text) {
   let value;
   try { value = JSON.parse(text); } catch { throw new Error('coordinates file must be valid JSON'); }
-  if (!exactKeys(value, ['passwordField', 'login', 'profileA', 'profileB', 'certificateA', 'certificateB', 'tabA', 'tabB', 'canvasA', 'canvasB', 'pasteMenu', 'pasteText', 'copyMenu', 'copyOffered', 'closeA', 'closeB', 'viewports'])) throw new Error('coordinates file has an invalid shape');
+  if (!exactKeys(value, ['profileA', 'profileB', 'certificateA', 'certificateB', 'tabA', 'tabB', 'canvasA', 'canvasB', 'pasteMenu', 'pasteText', 'copyMenu', 'copyOffered', 'closeA', 'closeB', 'viewports'])) throw new Error('coordinates file has an invalid shape');
   for (const key of COORDINATES) {
     const point = value[key];
     if (!exactKeys(point, ['x', 'y']) || !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.x > 10000 || point.y < 0 || point.y > 10000) throw new Error(`coordinates file has an invalid ${key} point`);
@@ -69,7 +69,39 @@ function help() {
   return `Usage: node browser-rdp-two-session-e2e.mjs --base-url https://localhost:PORT/ --tls-cert CERT --out-dir NEW_DIR --coordinates-file PRIVATE.json --connection-id-a ID --credential-id-a ID --expected-host-a HOST --connection-id-b ID --credential-id-b ID --expected-host-b HOST [--browser PATH]\n\nReads only the gateway password from stdin. The fixture must preseed two distinct RDP profiles and credentials and advertise RDP resize and text clipboard. The coordinate file contains measured trusted UI targets and per-session resize geometry. Evidence requires later visual review.`;
 }
 
-export async function pointClick(cdp, point, count = 1) { await click(cdp, point.x, point.y, count); }
+export async function pointClick(cdp, point, count = 1) {
+  if (count === 2) {
+    await click(cdp, point.x, point.y, 1);
+    await sleep(120);
+    await click(cdp, point.x, point.y, 1);
+    return;
+  }
+  await click(cdp, point.x, point.y, count);
+}
+export async function openSavedProfile(cdp, point) {
+  await sleep(200);
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: point.x, y: point.y, button: 'right', clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: point.x, y: point.y, button: 'right', clickCount: 1,
+  });
+  await sleep(200);
+  await click(cdp, point.x + 60, point.y + 21, 1, 'left');
+}
+async function clickVisibleLoginControl(cdp, selector, expectedTag, expectedType = null) {
+  const control = await waitFor(async () => {
+    const sample = await evaluate(cdp, `(()=>{const selector=${JSON.stringify(selector)},e=document.querySelector(selector);if(!e)return null;const r=e.getBoundingClientRect(),s=getComputedStyle(e),x=r.left+r.width/2,y=r.top+r.height/2,h=document.elementFromPoint(x,y);return {tag:e.tagName.toLowerCase(),type:e.getAttribute('type'),disabled:e.disabled===true,ariaDisabled:e.getAttribute('aria-disabled'),visible:document.visibilityState==='visible'&&s.display!=='none'&&s.visibility==='visible'&&Number(s.opacity)>0,hitTestOwnsControl:h===e||e.contains(h),rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},viewport:{width:innerWidth,height:innerHeight}}})()`);
+    const rect = sample?.rect, viewport = sample?.viewport;
+    return sample && sample.tag === expectedTag && (expectedType === null || sample.type === expectedType)
+      && !sample.disabled && sample.ariaDisabled !== 'true' && sample.visible && sample.hitTestOwnsControl
+      && rect && viewport && [rect.left, rect.top, rect.right, rect.bottom, rect.width, rect.height, viewport.width, viewport.height].every(Number.isFinite)
+      && rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= viewport.width && rect.bottom <= viewport.height
+      ? sample : false;
+  }, 30_000, `visible enabled ${selector}`);
+  const rect = control.rect;
+  await pointClick(cdp, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+}
 export async function screenshot(cdp, outDir, name) {
   const result = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
   const bytes = Buffer.from(result.data, 'base64');
@@ -262,24 +294,37 @@ export async function qualifySession({ label, key, cdp, coords, rdp, clipboard, 
   evidence.sessions[label].clipboardCopy = { transferAcked: true, readbackMatched: true };
 }
 
-export async function prepareTwoRdpSessions({ cdp, observer, clipboardObserver, coords, config, evidence, secrets }) {
+export async function prepareTwoRdpSessions({ cdp, observer, clipboardObserver, coords, config, evidence, secrets, transportHealth = () => {} }) {
   const profileA = config.profiles[0], profileB = config.profiles[1];
-  await pointClick(cdp, coords.passwordField);
+  await clickVisibleLoginControl(cdp, '#gateway-password', 'input', 'password');
   let password = secrets.gateway;
   if (!password) throw new Error('gateway password is unavailable');
   try { await cdp.send('Input.insertText', { text: password }); } finally { password = ''; secrets.gateway = ''; }
-  await pointClick(cdp, coords.login);
-  await waitFor(() => observer.activeWs !== null && clipboardObserver.evidence.controlState === 'controlled_by_this_browser', 30_000, 'authenticated controlled gateway socket');
+  await clickVisibleLoginControl(cdp, '#login-button', 'button');
+  await waitFor(() => {
+    transportHealth();
+    observer.assertHealthy(); clipboardObserver.assertHealthy();
+    const controlState = clipboardObserver.evidence.controlState;
+    if (controlState !== null && controlState !== 'controlled_by_this_browser') throw new Error('gateway socket did not obtain browser control');
+    return observer.activeWs !== null && controlState === 'controlled_by_this_browser';
+  }, 30_000, 'authenticated controlled gateway socket');
   if (!observer.supportsCapability('rdp') || !observer.supportsCapability('rdp_resize') || !observer.supportsCapability('text_clipboard')) throw new Error('fixture did not advertise the required RDP, RDP resize, and TextClipboard capabilities');
 
-  await pointClick(cdp, coords.profileA, 2);
+  let stableCanvasSamples = 0;
+  await waitFor(async () => {
+    const ready = await evaluate(cdp, `(()=>{const p=${JSON.stringify(coords.canvasA)},root=document.documentElement,c=document.querySelector('#canvas'),r=c?.getBoundingClientRect(),s=c?getComputedStyle(c):null,h=document.elementFromPoint(p.x,p.y);return root.dataset.browserState==='workspace-ready'&&!!r&&r.width>0&&r.height>0&&!c.inert&&c.getAttribute('aria-hidden')!=='true'&&s.display!=='none'&&s.visibility==='visible'&&Number(s.opacity)>0&&p.x>=r.left&&p.x<=r.right&&p.y>=r.top&&p.y<=r.bottom&&(h===c||c.contains(h))})()`) === true;
+    stableCanvasSamples = ready ? stableCanvasSamples + 1 : 0;
+    return stableCanvasSamples >= 2;
+  }, 45_000, 'authenticated interactive workspace canvas');
+
+  await openSavedProfile(cdp, coords.profileA);
   const keyA = await waitFor(() => observer.sessionKeyForConnection(profileA.connectionId), 45_000, 'profile A session-opened identity');
   if (!UUID_RE.test(keyA.split('/')[0]) || observer.session(keyA)?.connectionId !== profileA.connectionId) throw new Error('profile A did not open with its exact configured profile identity');
   await waitFor(() => observer.challengePending(keyA) || observer.session(keyA)?.connected, 60_000, 'profile A certificate decision or connection');
   if (observer.challengePending(keyA)) { await pointClick(cdp, coords.certificateA); await waitFor(() => observer.challengeCount(keyA, true) > 0, 30_000, 'profile A exact certificate acceptance reply'); }
   await waitFor(() => observer.session(keyA)?.connected && clipboardObserver.sessionKeyForConnection(profileA.connectionId) === keyA, 90_000, 'profile A NLA connection');
 
-  await pointClick(cdp, coords.profileB, 2);
+  await openSavedProfile(cdp, coords.profileB);
   const keyB = await waitFor(() => observer.sessionKeyForConnection(profileB.connectionId), 45_000, 'profile B session-opened identity');
   if (!UUID_RE.test(keyB.split('/')[0]) || keyB === keyA || observer.session(keyB)?.connectionId !== profileB.connectionId) throw new Error('profile B did not open with a distinct exact session identity');
   await waitFor(() => observer.challengePending(keyB) || observer.session(keyB)?.connected, 60_000, 'profile B certificate decision or connection');

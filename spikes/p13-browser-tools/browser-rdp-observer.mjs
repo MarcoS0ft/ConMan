@@ -10,6 +10,23 @@ const MAX_CHUNKS = 256;
 const MAX_PENDING = 8;
 const MAX_BUFFERED = 32 * 1024 * 1024;
 const MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
+const MAX_TRANSFER_BYTES = 16 * 1024 * 1024;
+const MAX_SECRET_BYTES = 64 * 1024;
+const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+const MAX_TRANSFER_CHUNK_BYTES = 256 * 1024;
+const MAX_TRANSFER_CHUNKS = 64;
+const MAX_TERMINAL_CHUNKS = 256;
+const TRANSFER_RULES = Object.freeze({
+  0x01: Object.freeze({ maxTotal: MAX_TRANSFER_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: true }),
+  0x02: Object.freeze({ maxTotal: MAX_TRANSFER_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: false }),
+  0x03: Object.freeze({ maxTotal: MAX_CLIPBOARD_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: true }),
+  0x04: Object.freeze({ maxTotal: MAX_SECRET_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: true }),
+  0x05: Object.freeze({ maxTotal: MAX_SECRET_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: false }),
+  0x06: Object.freeze({ maxTotal: MAX_SECRET_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: true }),
+  0x07: Object.freeze({ maxTotal: MAX_WORKSPACE_BYTES, maxChunk: MAX_TRANSFER_CHUNK_BYTES, maxChunks: MAX_TRANSFER_CHUNKS, allowsEmpty: false }),
+  0x08: Object.freeze({ maxTotal: MAX_TRANSFER_BYTES, maxChunk: MAX_CHUNK, maxChunks: MAX_TERMINAL_CHUNKS, allowsEmpty: false }),
+  0x09: Object.freeze({ maxTotal: MAX_FRAME, maxChunk: MAX_CHUNK, maxChunks: MAX_CHUNKS, allowsEmpty: false, minTotal: CMW2_HEADER }),
+});
 const MAX_CONTROL_BYTES = 1024 * 1024;
 const MAX_COMMAND_DIAGNOSTICS = 32;
 const MAX_PENDING_COMMAND_DIAGNOSTICS = 16;
@@ -163,23 +180,15 @@ export function decodeRdpRecord(value) {
   if (![0, 1, 2, 4].includes(flag)) return null;
   const chunkIndex = bytes.readUInt32LE(48), chunkCount = bytes.readUInt32LE(52), totalBytes = bytes.readUInt32LE(56);
   const payload = bytes.subarray(CMW2_HEADER);
-  if (kind !== 0x09) {
-    if (payload.length > 256 * 1024) return null;
-    if (flag === 0 || flag === 1) {
-      if (!chunkCount || chunkCount > 64 || chunkIndex >= chunkCount || totalBytes > MAX_WORKSPACE_BYTES || (kind === 0x07 && totalBytes === 0)) return null;
-      const chunkMax = 256 * 1024, count = Math.max(1, Math.ceil(totalBytes / chunkMax));
-      if (chunkCount !== count || (flag === 1) !== (chunkIndex + 1 === chunkCount)) return null;
-      const expected = chunkIndex + 1 === chunkCount ? totalBytes - chunkMax * (chunkCount - 1) : chunkMax;
-      if (payload.length !== expected) return null;
-    } else if (payload.length || chunkIndex || chunkCount || totalBytes) return null;
-    return { kind, flag, recordSequence: bytes.readUInt32LE(12), gatewayEpoch: uuidBytes(bytes.subarray(16, 32)), transferId: uuidBytes(bytes.subarray(32, 48)), chunkIndex, chunkCount, totalBytes, payload };
-  }
+  const rule = TRANSFER_RULES[kind];
   if (flag === 0 || flag === 1) {
-    if (!chunkCount || chunkCount > MAX_CHUNKS || chunkIndex >= chunkCount || totalBytes < 60 || totalBytes > MAX_FRAME) return null;
-    const chunkMax = bytes[4] === 0x09 ? MAX_CHUNK : 256 * 1024;
-    const expectedCount = Math.max(1, Math.ceil(totalBytes / chunkMax));
+    if (!chunkCount || chunkCount > rule.maxChunks || chunkIndex >= chunkCount
+        || totalBytes > rule.maxTotal || (totalBytes === 0 && !rule.allowsEmpty)
+        || (rule.minTotal !== undefined && totalBytes < rule.minTotal)) return null;
+    const expectedCount = Math.max(1, Math.ceil(totalBytes / rule.maxChunk));
     if (chunkCount !== expectedCount || (flag === 1) !== (chunkIndex + 1 === chunkCount)) return null;
-    const expectedLength = chunkIndex + 1 === chunkCount ? totalBytes - chunkMax * (chunkCount - 1) : chunkMax;
+    const expectedLength = chunkIndex + 1 === chunkCount
+      ? totalBytes - rule.maxChunk * (chunkCount - 1) : rule.maxChunk;
     if (payload.length !== expectedLength) return null;
   } else if (payload.length || chunkIndex || chunkCount || totalBytes) return null;
   return {
@@ -267,6 +276,7 @@ export function createRdpObserver({ profiles } = {}) {
   const wsIds = new Set();
   const streamEpochs = new Map(), latestFrameSequences = new Map(), latestAcknowledgedSequences = new Map();
   const latestFrames = new Map(), latestAcknowledgedFrames = new Map(), epochDimensions = new Map();
+  const acknowledgedKeyframes = new Map();
   let activeResizeQualification = null;
   let activeRequestId = null, authenticated = false, authRequestSent = false, gatewayEpoch = null, bootstrapCapabilities = null, error = null, buffered = 0, reservedBytes = 0, recordSequence = { in: null, out: null };
   const fail = (message) => { error ??= message; };
@@ -364,7 +374,7 @@ export function createRdpObserver({ profiles } = {}) {
       wsIds.add(requestId); return true;
     },
     socketHandshake(requestId, status) { if (!wsIds.has(requestId)) return false; if (status !== 101 || activeRequestId !== null) return fail('Authenticated WIRE2 socket handshake invalid'), false; activeRequestId = requestId; authenticated = false; authRequestSent = false; gatewayEpoch = null; bootstrapCapabilities = null; recordSequence = { in: null, out: null }; return true; },
-    socketClosed(requestId) { if (activeRequestId === requestId) { discardSocketBuffers(); activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; bootstrapCapabilities = null; recordSequence = { in: null, out: null }; } },
+    socketClosed(requestId) { if (activeRequestId === requestId) { discardSocketBuffers(); acknowledgedKeyframes.clear(); activeRequestId = null; authenticated = false; authRequestSent = false; gatewayEpoch = null; bootstrapCapabilities = null; recordSequence = { in: null, out: null }; } },
     pushText(direction, payload) {
       if (error || payload.length > MAX_CONTROL_BYTES) return;
       let root; try { root = JSON.parse(payload); } catch { return; }
@@ -415,6 +425,7 @@ export function createRdpObserver({ profiles } = {}) {
             const wasConnected = prior.connected;
             prior.status = status;
             prior.connected = status === 'connected';
+            if (['failed', 'disconnected', 'exited'].includes(status)) acknowledgedKeyframes.delete(key);
             if (status === 'connected' && !wasConnected && !prior.closed && !prior.failed) this.counts.connected++;
             if (status === 'failed') {
               prior.failed = true;
@@ -429,6 +440,7 @@ export function createRdpObserver({ profiles } = {}) {
             session.failed = true;
             session.status = 'failed';
             session.failureReason = item.reason;
+            acknowledgedKeyframes.delete(key);
           }
         }
         if (direction === 'in' && item.type === 'rdp_resize_ready') {
@@ -557,7 +569,7 @@ export function createRdpObserver({ profiles } = {}) {
           commandDiagnostics.replied(envelope.request_id, envelope);
           if (envelope.result?.type === 'session_closed') {
             const key = closeRequests.get(envelope.request_id), session = key && sessions.get(key);
-            if (session && !session.closed) { session.closed = true; session.status = 'closed'; this.counts.sessionClosed++; }
+            if (session && !session.closed) { session.closed = true; session.status = 'closed'; acknowledgedKeyframes.delete(key); this.counts.sessionClosed++; }
           }
           closeRequests.delete(envelope.request_id);
         }
@@ -636,6 +648,13 @@ export function createRdpObserver({ profiles } = {}) {
         frame.acked = true;
         latestAcknowledgedSequences.set(`${frame.sessionKey}:${frame.epoch}`, frame.sequence);
         latestAcknowledgedFrames.set(frame.sessionKey, frame);
+        if (frame.keyframe) {
+          if (!acknowledgedKeyframes.has(frame.sessionKey) && acknowledgedKeyframes.size >= 8) return fail('RDP acknowledged-keyframe summary bound exceeded');
+          acknowledgedKeyframes.set(frame.sessionKey, {
+            sessionKey: frame.sessionKey, sessionId: frame.sessionId, generation: frame.generation,
+            epoch: frame.epoch, sequence: frame.sequence, width: frame.width, height: frame.height,
+          });
+        }
         if (activeResizeQualification?.frame && activeResizeQualification.frame.sessionKey === frame.sessionKey
           && activeResizeQualification.frame.epoch === frame.epoch && activeResizeQualification.frame.sequence === frame.sequence) {
           activeResizeQualification.frame.acked = true;
@@ -646,15 +665,20 @@ export function createRdpObserver({ profiles } = {}) {
     },
     presentation(sessionId, generation, epoch, sequence, screenshotHash) {
       const key = observeSession(sessionId, generation);
-      const frame = [...assembled.values()].find((f) => f.sessionKey === key && f.epoch === String(epoch) && f.sequence === String(sequence));
+      const matches = (f) => f?.sessionKey === key && f.epoch === String(epoch) && f.sequence === String(sequence);
+      const frame = [...assembled.values()].find(matches)
+        ?? [latestFrames.get(key), latestAcknowledgedFrames.get(key)].find((candidate) => matches(candidate) && candidate.acked);
       if (!frame || !/^[0-9a-f]{64}$/.test(screenshotHash ?? '')) return fail('Presentation evidence did not name a fully assembled frame'), false;
       frame.presented = true; frame.screenshotSha256 = screenshotHash; return true;
     },
-    hasAckedKeyframe(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && f.keyframe && f.acked); },
+    hasAckedKeyframe(sessionKey) { return acknowledgedKeyframes.has(sessionKey) && sessions.get(sessionKey)?.closed !== true; },
     latestAckedVisibleFrame(sessionKey) {
-      const sessionFrames = [...assembled.values()].filter((f) => f.sessionKey === sessionKey);
-      const latest = sessionFrames.at(-1);
-      if (!latest?.acked || !sessionFrames.some((f) => f.keyframe && f.acked && f.epoch === latest.epoch && f.width === latest.width && f.height === latest.height && BigInt(f.sequence) <= BigInt(latest.sequence))) return null;
+      const latest = latestFrames.get(sessionKey), keyframe = acknowledgedKeyframes.get(sessionKey);
+      if (!latest?.acked || sessions.get(sessionKey)?.closed === true || latest.sessionKey !== sessionKey
+          || !keyframe || keyframe.sessionKey !== latest.sessionKey || keyframe.sessionId !== latest.sessionId
+          || keyframe.generation !== latest.generation || keyframe.epoch !== latest.epoch
+          || keyframe.width !== latest.width || keyframe.height !== latest.height
+          || BigInt(keyframe.sequence) > BigInt(latest.sequence)) return null;
       return latest;
     },
     hasAckedDelta(sessionKey) { return [...assembled.values()].some((f) => f.sessionKey === sessionKey && !f.keyframe && f.acked && [...assembled.values()].some((base) => base.sessionKey === sessionKey && base.epoch === f.epoch && base.sequence === f.base && base.acked)); },

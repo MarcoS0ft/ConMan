@@ -801,7 +801,7 @@ from stdin. Profiles and native credentials belong to the private fixture.
 The package must advertise RDP, pixel resize and text clipboard.
 
 The strict private coordinate JSON contains `{x,y}` points named
-`passwordField`, `login`, `profileA`, `profileB`, `certificateA`, `certificateB`,
+`profileA`, `profileB`, `certificateA`, `certificateB`,
 `tabA`, `tabB`, `canvasA`, `canvasB`, `pasteMenu`, `pasteText`, `copyMenu`,
 `copyOffered`, `closeA` and `closeB`. Its `viewports` object contains separate
 `a` and `b` values, each `{width,height,dpr}`. Keep CSS dimensions and measured
