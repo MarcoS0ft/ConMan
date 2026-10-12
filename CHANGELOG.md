@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Preserve the actual terminal protocol when restoring sessions after browser
+  refresh or transport interruption.
+
 - Allow an explicit credential replacement or clear to reconcile its matching
   pending secret-store journal operation.
 

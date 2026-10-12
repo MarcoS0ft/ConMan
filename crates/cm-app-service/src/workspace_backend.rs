@@ -88,6 +88,7 @@ struct PendingTerminalSearch {
 struct BackendSessionMetadata {
     key: SessionKey,
     saved_connection_id: Option<cm_core::ConnectionId>,
+    kind: ConnectionKind,
 }
 
 struct WorkspaceCommandBackend {
@@ -235,18 +236,11 @@ impl WorkspaceCommandBackend {
             .any(|metadata| metadata.key == key)
     }
 
-    fn saved_connection_id(&self, key: SessionKey) -> Option<cm_core::ConnectionId> {
-        self.sessions
-            .iter()
-            .flatten()
-            .find(|metadata| metadata.key == key)
-            .and_then(|metadata| metadata.saved_connection_id)
-    }
-
     fn record_session(
         &mut self,
         key: SessionKey,
         saved_connection_id: Option<cm_core::ConnectionId>,
+        kind: ConnectionKind,
     ) {
         for slot in &mut self.sessions {
             if slot.is_some_and(|metadata| {
@@ -263,6 +257,7 @@ impl WorkspaceCommandBackend {
             *slot = Some(BackendSessionMetadata {
                 key,
                 saved_connection_id,
+                kind,
             });
             return;
         }
@@ -274,6 +269,7 @@ impl WorkspaceCommandBackend {
         *slot = Some(BackendSessionMetadata {
             key,
             saved_connection_id,
+            kind,
         });
     }
 
@@ -1846,7 +1842,7 @@ impl WorkspaceCommandBackend {
             let status = status_to_application(session.status());
             return match self.actor.commit(reservation, session) {
                 Ok(()) => {
-                    self.record_session(key, Some(connection_id));
+                    self.record_session(key, Some(connection_id), ConnectionKind::Telnet);
                     Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                         id: key.id,
                         generation: key.generation,
@@ -1950,7 +1946,7 @@ impl WorkspaceCommandBackend {
         let status = status_to_application(session.status());
         match self.actor.commit(reservation, session) {
             Ok(()) => {
-                self.record_session(key, Some(connection_id));
+                self.record_session(key, Some(connection_id), ConnectionKind::Ssh);
                 Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                     id: key.id,
                     generation: key.generation,
@@ -2064,7 +2060,7 @@ impl WorkspaceCommandBackend {
                 let status = status_to_application(session.status());
                 match self.actor.commit(reservation, session) {
                     Ok(()) => {
-                        self.record_session(key, None);
+                        self.record_session(key, None, ConnectionKind::Ssh);
                         Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
                             id: key.id,
                             generation: key.generation,
@@ -2181,7 +2177,7 @@ impl WorkspaceCommandBackend {
                 let rdp_resize_ready = session.rdp_resize_ready();
                 match self.actor.commit(reservation, session) {
                     Ok(()) => {
-                        self.record_session(key, None);
+                        self.record_session(key, None, ConnectionKind::Rdp);
                         let rdp_slot = self
                             .rdp_sessions
                             .iter_mut()
@@ -2332,7 +2328,7 @@ impl WorkspaceCommandBackend {
         let rdp_resize_ready = session.rdp_resize_ready();
         match self.actor.commit(reservation, session) {
             Ok(()) => {
-                self.record_session(key, Some(connection.id));
+                self.record_session(key, Some(connection.id), ConnectionKind::Rdp);
                 let rdp_slot = self
                     .rdp_sessions
                     .iter_mut()
@@ -2447,20 +2443,19 @@ impl WorkspaceCommandBackend {
 
     fn session_dto(&self, key: SessionKey) -> Result<cm_core::application::SessionDto, AppError> {
         let status = self.actor.status(key).ok_or(AppError::StaleSession)?;
-        if !self.has_session(key) {
-            return Err(AppError::StaleSession);
-        }
-        let saved_connection_id = self.saved_connection_id(key);
+        let metadata = self
+            .sessions
+            .iter()
+            .flatten()
+            .find(|metadata| metadata.key == key)
+            .copied()
+            .ok_or(AppError::StaleSession)?;
         let rdp_resize_ready = self.actor.rdp_resize_ready(key).unwrap_or(false);
         Ok(cm_core::application::SessionDto {
             id: key.id,
             generation: key.generation,
-            saved_connection_id,
-            kind: if self.rdp_state(key).is_some() {
-                ConnectionKind::Rdp
-            } else {
-                ConnectionKind::Ssh
-            },
+            saved_connection_id: metadata.saved_connection_id,
+            kind: metadata.kind,
             status: status_to_application(status),
             rdp_resize_ready,
         })
@@ -4553,7 +4548,7 @@ mod tests {
                 }),
             )
             .expect("commit controlled search actor");
-        backend.record_session(key, None);
+        backend.record_session(key, None, ConnectionKind::Ssh);
         (key, received_calls)
     }
 
@@ -11532,6 +11527,36 @@ mod tests {
     }
 
     #[test]
+    fn attached_session_uses_registered_telnet_kind() {
+        let (mut backend, path, _) = backend();
+        let key = SessionKey {
+            id: cm_core::SessionId(71),
+            generation: 4,
+        };
+        let reservation = backend.actor.reserve(key).unwrap();
+        backend
+            .actor
+            .commit(
+                reservation,
+                Box::new(TestSession::new(cm_core::StreamStagingBudget::with_limit(
+                    1024 * 1024,
+                ))),
+            )
+            .unwrap();
+        let saved_connection_id = cm_core::ConnectionId::new(19);
+        backend.record_session(key, Some(saved_connection_id), ConnectionKind::Telnet);
+
+        let AppResult::SessionAttached(session) = backend.attach_session(key).unwrap() else {
+            panic!("expected attached session");
+        };
+        assert_eq!(session.kind, ConnectionKind::Telnet);
+        assert_eq!(session.saved_connection_id, Some(saved_connection_id));
+        assert_eq!(session.generation, key.generation);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn critical_challenge_overflow_cancels_exact_session_generation() {
         let (mut backend, path, _) = backend();
         let key = SessionKey {
@@ -11548,7 +11573,7 @@ mod tests {
                 ))),
             )
             .unwrap();
-        backend.record_session(key, None);
+        backend.record_session(key, None, ConnectionKind::Ssh);
 
         backend.handle_notification_overflow(cm_core::application::CriticalOverflow {
             session_id: key.id,
