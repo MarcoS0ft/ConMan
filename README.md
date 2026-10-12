@@ -63,8 +63,9 @@ For saved passwords, create a Password credential in Credentials and select it
 by Reference in the connection profile. Inline credentials are unavailable in
 browser profiles. Saved SSH profiles also offer Keyboard Interactive
 authentication: enter the SSH username and answer the server prompts when connecting.
-This mode uses Prompt credentials and does not read a saved password. Its integrated
-live qualification remains pending.
+This mode uses Prompt credentials and does not read a saved password. Chromium
+answered two masked prompts and executed a command in a real Bash terminal.
+First-connection host-key-to-authentication prompt sequencing is being qualified.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI supports bounded saved Password and unencrypted SSH-key

@@ -747,6 +747,15 @@ struct ChallengeBinding {
     expires_ms: u64,
 }
 
+struct BufferedChallengeIssue {
+    challenge: cm_web_protocol::ChallengeDto,
+    prior_request_id: CanonicalUuid,
+    socket: TransferSocketId,
+    gateway_epoch: CanonicalUuid,
+    lease_generation: u64,
+    expires_ms: u64,
+}
+
 struct PendingKeyboardInteractiveUpload {
     challenge_id: CanonicalUuid,
     local_challenge_id: ChallengeId,
@@ -808,6 +817,7 @@ struct Shared {
     close_only_session_ids: HashSet<CanonicalUuid>,
     rdp_session_ids: HashSet<CanonicalUuid>,
     challenge_ids: HashMap<CanonicalUuid, ChallengeBinding>,
+    buffered_challenge_issues: HashMap<CanonicalUuid, BufferedChallengeIssue>,
     keyboard_interactive_uploads: HashMap<CanonicalUuid, PendingKeyboardInteractiveUpload>,
     terminal_surfaces: HashMap<CanonicalUuid, PendingTerminalSurface>,
     presented_terminal_surfaces: HashMap<CanonicalUuid, PresentedTerminalSurface>,
@@ -953,6 +963,7 @@ impl BrowserApplication {
                 close_only_session_ids,
                 rdp_session_ids,
                 challenge_ids: HashMap::new(),
+                buffered_challenge_issues: HashMap::new(),
                 keyboard_interactive_uploads: HashMap::new(),
                 terminal_surfaces: HashMap::new(),
                 presented_terminal_surfaces: HashMap::new(),
@@ -1103,6 +1114,7 @@ impl BrowserApplication {
         shared.clipboard_offer_transfers.clear();
         shared.clipboard_writes.clear();
         shared.challenge_ids.clear();
+        shared.buffered_challenge_issues.clear();
         shared.keyboard_interactive_uploads.clear();
         shared.import_export.prepare_for_reconnect();
     }
@@ -3297,6 +3309,13 @@ impl BrowserApplication {
         .ok_or(WireAdapterError::UnknownRequest)?;
 
         if pending.challenge_retired {
+            if let Some(challenge_id) = &pending.challenge_id {
+                discard_buffered_challenge_issue(
+                    &mut self.shared.borrow_mut(),
+                    challenge_id,
+                    &reply.request_id,
+                );
+            }
             self.finish_request(pending.local_id, Ok(AppResult::ChallengeResponded));
             return Ok(());
         }
@@ -3312,11 +3331,25 @@ impl BrowserApplication {
             | PendingKind::TerminalSearch { .. } => reply.lease_generation.0 == current_generation,
         };
         if !generation_matches {
+            if let Some(challenge_id) = &pending.challenge_id {
+                discard_buffered_challenge_issue(
+                    &mut self.shared.borrow_mut(),
+                    challenge_id,
+                    &reply.request_id,
+                );
+            }
             self.finish_request(pending.local_id, Err(AppError::NotController));
             return Ok(());
         }
 
         if let Some(error) = reply.error.0 {
+            if let Some(challenge_id) = &pending.challenge_id {
+                discard_buffered_challenge_issue(
+                    &mut self.shared.borrow_mut(),
+                    challenge_id,
+                    &reply.request_id,
+                );
+            }
             self.finish_request(pending.local_id, Err(map_error(error, pending.local_id)?));
             return Ok(());
         }
@@ -3360,7 +3393,17 @@ impl BrowserApplication {
             );
             return Ok(());
         }
-        let outcome = self.map_result(reply.request_id, pending.clone(), result)?;
+        let mapped = self.map_result(reply.request_id.clone(), pending.clone(), result);
+        if !matches!(&mapped, Ok(Ok(AppResult::ChallengeResponded)))
+            && let Some(challenge_id) = &pending.challenge_id
+        {
+            discard_buffered_challenge_issue(
+                &mut self.shared.borrow_mut(),
+                challenge_id,
+                &reply.request_id,
+            );
+        }
+        let outcome = mapped?;
         if let Ok(result) = &outcome {
             let revision = match result {
                 AppResult::MutationCommitted { revision, .. } => Some(*revision),
@@ -3458,6 +3501,10 @@ impl BrowserApplication {
                     shared.challenge_ids.retain(|_, binding| {
                         binding.session_id != value.id || binding.generation == value.generation.0
                     });
+                    shared.buffered_challenge_issues.retain(|_, buffered| {
+                        buffered.challenge.session_id != value.id
+                            || buffered.challenge.session_generation.0 == value.generation.0
+                    });
                     retire_terminal_surfaces(&mut shared, &value.id);
                     self.retire_rdp_surfaces_for_session(&mut shared, &value.id);
                     retain_rdp_baseline_for_retirement(&mut shared, &value.id);
@@ -3528,6 +3575,10 @@ impl BrowserApplication {
                         shared.rdp_dimensions.remove(&wire_id);
                         shared.challenge_ids.retain(|_, binding| {
                             binding.session_id != wire_id || binding.generation != generation
+                        });
+                        shared.buffered_challenge_issues.retain(|_, buffered| {
+                            buffered.challenge.session_id != wire_id
+                                || buffered.challenge.session_generation.0 != generation
                         });
                         retire_terminal_surfaces(&mut shared, &wire_id);
                         self.retire_rdp_surfaces_for_session(&mut shared, &wire_id);
@@ -3746,6 +3797,22 @@ impl BrowserApplication {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 shared.challenge_ids.remove(&wire_id);
+                if let Some(mut buffered) = shared.buffered_challenge_issues.remove(&wire_id) {
+                    let now_ms = self.transport.now_ms();
+                    if buffered.prior_request_id != _wire_id
+                        || buffered.socket != self.socket.get()
+                        || buffered.gateway_epoch != shared.gateway_epoch
+                        || buffered.lease_generation != shared.lease_generation
+                        || buffered.expires_ms <= now_ms
+                    {
+                        return Err(WireAdapterError::StaleConnection);
+                    }
+                    let remaining_ms = buffered.expires_ms.saturating_sub(now_ms);
+                    buffered.challenge.remaining_ms = u32::try_from(remaining_ms)
+                        .unwrap_or(u32::MAX)
+                        .min(cm_core::application::MAX_CHALLENGE_TTL_MS);
+                    register_challenge_issue(&mut shared, buffered.challenge, buffered.expires_ms)?;
+                }
                 Ok(Ok(AppResult::ChallengeResponded))
             }
             // Sessions, secrets, import/export, and terminal data
@@ -4002,6 +4069,9 @@ impl BrowserApplication {
                     shared
                         .challenge_ids
                         .retain(|_, binding| binding.session_id != session_id);
+                    shared
+                        .buffered_challenge_issues
+                        .retain(|_, buffered| buffered.challenge.session_id != session_id);
                     retire_terminal_surfaces(&mut shared, &session_id);
                     self.retire_rdp_surfaces_for_session(&mut shared, &session_id);
                 }
@@ -4157,58 +4227,74 @@ impl BrowserApplication {
                 );
             }
             NotificationDto::ChallengeIssued { challenge } => {
-                let (session_id, generation) =
-                    session_binding(&shared.session_ids, &challenge.session_id)
-                        .ok_or(WireAdapterError::StaleConnection)?;
+                let (_, generation) = session_binding(&shared.session_ids, &challenge.session_id)
+                    .ok_or(WireAdapterError::StaleConnection)?;
                 if generation != challenge.session_generation.0 {
                     return Err(WireAdapterError::StaleConnection);
                 }
-                let generation_already_active = shared.challenge_ids.values().any(|binding| {
-                    binding.session_id == challenge.session_id
-                        && binding.generation == challenge.session_generation.0
-                });
                 if shared.challenge_ids.contains_key(&challenge.challenge_id)
-                    || shared.challenge_ids.len() >= MAX_ACTIVE_CHALLENGES
-                    || generation_already_active
+                    || shared
+                        .buffered_challenge_issues
+                        .values()
+                        .any(|buffered| buffered.challenge.challenge_id == challenge.challenge_id)
+                    || challenge.remaining_ms == 0
+                    || challenge.remaining_ms > cm_core::application::MAX_CHALLENGE_TTL_MS
                 {
                     return Err(WireAdapterError::StaleConnection);
                 }
-                let challenge_id = ChallengeId(shared.next_challenge_id);
-                let keyboard_prompt_count = match &challenge.kind {
-                    cm_web_protocol::ChallengeKindDto::KeyboardInteractive { prompts } => {
-                        Some(prompts.len())
+                let active_same_session =
+                    shared.challenge_ids.iter().find_map(|(wire_id, binding)| {
+                        (binding.session_id == challenge.session_id
+                            && binding.generation == challenge.session_generation.0)
+                            .then_some(wire_id.clone())
+                    });
+                if let Some(active_wire_challenge) = active_same_session {
+                    let prior_requests = shared
+                        .by_wire_id
+                        .iter()
+                        .filter(|(_, request)| {
+                            request.challenge_id.as_ref() == Some(&active_wire_challenge)
+                                && request.session_id.as_ref() == Some(&challenge.session_id)
+                                && request.session_generation
+                                    == Some(challenge.session_generation.0)
+                                && !request.challenge_retired
+                        })
+                        .map(|(request_id, _)| request_id.clone())
+                        .take(2)
+                        .collect::<Vec<_>>();
+                    let [prior_request_id] = prior_requests.as_slice() else {
+                        return Err(WireAdapterError::StaleConnection);
+                    };
+                    if shared
+                        .buffered_challenge_issues
+                        .contains_key(&active_wire_challenge)
+                        || shared.buffered_challenge_issues.len() >= MAX_ACTIVE_CHALLENGES
+                    {
+                        return Err(WireAdapterError::StaleConnection);
                     }
-                    _ => None,
-                };
+                    let now_ms = self.transport.now_ms();
+                    let expires_ms = now_ms.saturating_add(u64::from(challenge.remaining_ms));
+                    shared.buffered_challenge_issues.insert(
+                        active_wire_challenge,
+                        BufferedChallengeIssue {
+                            challenge,
+                            prior_request_id: prior_request_id.clone(),
+                            socket: self.socket.get(),
+                            gateway_epoch: envelope.gateway_epoch,
+                            lease_generation: envelope.lease_generation.0,
+                            expires_ms,
+                        },
+                    );
+                    return Ok(());
+                }
+                if shared.challenge_ids.len() >= MAX_ACTIVE_CHALLENGES {
+                    return Err(WireAdapterError::StaleConnection);
+                }
                 let expires_ms = self
                     .transport
                     .now_ms()
                     .saturating_add(u64::from(challenge.remaining_ms));
-                shared.next_challenge_id = shared
-                    .next_challenge_id
-                    .checked_add(1)
-                    .ok_or(WireAdapterError::MailboxFailure)?;
-                shared.challenge_ids.insert(
-                    challenge.challenge_id,
-                    ChallengeBinding {
-                        local_id: challenge_id,
-                        session_id: challenge.session_id,
-                        generation,
-                        keyboard_prompt_count,
-                        expires_ms,
-                    },
-                );
-                let _ = shared
-                    .mailbox
-                    .enqueue_notification(AppNotification::ChallengeIssued {
-                        challenge: cm_core::application::ChallengeDto {
-                            challenge_id,
-                            session_id,
-                            session_generation: generation,
-                            remaining_ms: challenge.remaining_ms,
-                            kind: application_mapping::challenge_kind(challenge.kind),
-                        },
-                    });
+                register_challenge_issue(&mut shared, challenge, expires_ms)?;
             }
             NotificationDto::ChallengeCancelled {
                 session_id,
@@ -4227,6 +4313,11 @@ impl BrowserApplication {
                     return Err(WireAdapterError::StaleConnection);
                 }
                 shared.challenge_ids.remove(&challenge_id);
+                if let Some(buffered) = shared.buffered_challenge_issues.remove(&challenge_id)
+                    && let Some(request) = shared.by_wire_id.get_mut(&buffered.prior_request_id)
+                {
+                    request.challenge_retired = true;
+                }
                 let retired_requests = shared
                     .keyboard_interactive_uploads
                     .iter()
@@ -4268,6 +4359,7 @@ impl BrowserApplication {
                         }
                     }
                     shared.keyboard_interactive_uploads.clear();
+                    shared.buffered_challenge_issues.clear();
                 }
                 if envelope.lease_generation.0 > shared.lease_generation {
                     shared.lease_generation = envelope.lease_generation.0;
@@ -5838,6 +5930,71 @@ fn take_keyboard_interactive_answers(
             }),
         ),
         command => (command, None),
+    }
+}
+
+fn register_challenge_issue(
+    shared: &mut Shared,
+    challenge: cm_web_protocol::ChallengeDto,
+    expires_ms: u64,
+) -> Result<(), WireAdapterError> {
+    let (local_session_id, generation) =
+        session_binding(&shared.session_ids, &challenge.session_id)
+            .ok_or(WireAdapterError::StaleConnection)?;
+    if generation != challenge.session_generation.0
+        || shared.challenge_ids.contains_key(&challenge.challenge_id)
+        || shared.challenge_ids.len() >= MAX_ACTIVE_CHALLENGES
+        || shared.challenge_ids.values().any(|binding| {
+            binding.session_id == challenge.session_id
+                && binding.generation == challenge.session_generation.0
+        })
+    {
+        return Err(WireAdapterError::StaleConnection);
+    }
+    let local_id = ChallengeId(shared.next_challenge_id);
+    let keyboard_prompt_count = match &challenge.kind {
+        cm_web_protocol::ChallengeKindDto::KeyboardInteractive { prompts } => Some(prompts.len()),
+        _ => None,
+    };
+    shared.next_challenge_id = shared
+        .next_challenge_id
+        .checked_add(1)
+        .ok_or(WireAdapterError::MailboxFailure)?;
+    shared.challenge_ids.insert(
+        challenge.challenge_id,
+        ChallengeBinding {
+            local_id,
+            session_id: challenge.session_id,
+            generation,
+            keyboard_prompt_count,
+            expires_ms,
+        },
+    );
+    let _ = shared
+        .mailbox
+        .enqueue_notification(AppNotification::ChallengeIssued {
+            challenge: cm_core::application::ChallengeDto {
+                challenge_id: local_id,
+                session_id: local_session_id,
+                session_generation: generation,
+                remaining_ms: challenge.remaining_ms,
+                kind: application_mapping::challenge_kind(challenge.kind),
+            },
+        });
+    Ok(())
+}
+
+fn discard_buffered_challenge_issue(
+    shared: &mut Shared,
+    challenge_id: &CanonicalUuid,
+    request_id: &CanonicalUuid,
+) {
+    if shared
+        .buffered_challenge_issues
+        .get(challenge_id)
+        .is_some_and(|buffered| &buffered.prior_request_id == request_id)
+    {
+        shared.buffered_challenge_issues.remove(challenge_id);
     }
 }
 

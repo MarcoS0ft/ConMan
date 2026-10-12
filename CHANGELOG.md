@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Keep sequential SSH authentication prompts when the next challenge arrives
+  before the previous response acknowledgement.
+
 - Preserve connection ordering when editing a profile within the same group.
 
 ### Added
