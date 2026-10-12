@@ -31,9 +31,7 @@ pub enum PaneLayout {
     VSplit,
 }
 
-/// Maximum number of panes a [`PaneGroup`] will hold. Keyboard/equal-split only,
-/// no drag-resize, so a
-/// higher cap stays usable without per-pane resize affordances).
+/// Maximum number of panes a [`PaneGroup`] will hold.
 pub const MAX_PANES: usize = 6;
 
 /// A fractional (0.0..=1.0) rectangle for one pane, relative to the session
@@ -47,6 +45,23 @@ pub struct PaneRect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// Draggable divider geometry and ratio for one recursive split node.
+/// `split` is the node's preorder index for the current tree shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneDivider {
+    pub split: usize,
+    /// True for a vertical bar separating left/right panes.
+    pub is_vertical: bool,
+    /// Divider center position in root-relative coordinates.
+    pub x: f32,
+    pub y: f32,
+    /// Length of the divider along the cross axis, root-relative.
+    pub extent: f32,
+    /// Current first-child ratio and split parent's axis extent.
+    pub ratio: f32,
+    pub axis_extent: f32,
 }
 
 /// The four directions [`PaneGroup::focus_dir`] can move focus in.
@@ -63,6 +78,7 @@ enum Node {
     Leaf(usize),
     Split {
         dir: PaneLayout,
+        ratio: f32,
         a: Box<Node>,
         b: Box<Node>,
     },
@@ -138,25 +154,89 @@ impl Node {
                     },
                 );
             }
-            Node::Split { dir, a, b } => match dir {
+            Node::Split { dir, ratio, a, b } => match dir {
                 PaneLayout::HSplit => {
-                    let half = w / 2.0;
-                    a.rects_into(x, y, half, h, out);
-                    b.rects_into(x + half, y, w - half, h, out);
+                    let first = w * *ratio;
+                    a.rects_into(x, y, first, h, out);
+                    b.rects_into(x + first, y, w - first, h, out);
                 }
                 PaneLayout::VSplit => {
-                    let half = h / 2.0;
-                    a.rects_into(x, y, w, half, out);
-                    b.rects_into(x, y + half, w, h - half, out);
+                    let first = h * *ratio;
+                    a.rects_into(x, y, w, first, out);
+                    b.rects_into(x, y + first, w, h - first, out);
                 }
                 PaneLayout::Single => {
                     // Never constructed as a split direction; treat as HSplit
                     // defensively rather than panicking on untrusted state.
-                    let half = w / 2.0;
-                    a.rects_into(x, y, half, h, out);
-                    b.rects_into(x + half, y, w - half, h, out);
+                    let first = w * *ratio;
+                    a.rects_into(x, y, first, h, out);
+                    b.rects_into(x + first, y, w - first, h, out);
                 }
             },
+        }
+    }
+
+    fn set_split_ratio(&mut self, target: usize, index: &mut usize, ratio: f32) -> bool {
+        let Node::Split {
+            ratio: current,
+            a,
+            b,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *index == target {
+            *current = ratio;
+            return true;
+        }
+        *index += 1;
+        a.set_split_ratio(target, index, ratio) || b.set_split_ratio(target, index, ratio)
+    }
+
+    fn dividers_into(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        next_split: &mut usize,
+        out: &mut Vec<PaneDivider>,
+    ) {
+        let Node::Split { dir, ratio, a, b } = self else {
+            return;
+        };
+        let split = *next_split;
+        *next_split += 1;
+        match dir {
+            PaneLayout::HSplit | PaneLayout::Single => {
+                let first = w * *ratio;
+                out.push(PaneDivider {
+                    split,
+                    is_vertical: true,
+                    x: x + first,
+                    y,
+                    extent: h,
+                    ratio: *ratio,
+                    axis_extent: w,
+                });
+                a.dividers_into(x, y, first, h, next_split, out);
+                b.dividers_into(x + first, y, w - first, h, next_split, out);
+            }
+            PaneLayout::VSplit => {
+                let first = h * *ratio;
+                out.push(PaneDivider {
+                    split,
+                    is_vertical: false,
+                    x,
+                    y: y + first,
+                    extent: w,
+                    ratio: *ratio,
+                    axis_extent: h,
+                });
+                a.dividers_into(x, y, w, first, next_split, out);
+                b.dividers_into(x, y + first, w, h - first, next_split, out);
+            }
         }
     }
 }
@@ -204,6 +284,7 @@ impl PaneGroup {
             focused,
             Node::Split {
                 dir: layout,
+                ratio: 0.5,
                 a: Box::new(Node::Leaf(focused)),
                 b: Box::new(Node::Leaf(new_id)),
             },
@@ -324,7 +405,7 @@ impl PaneGroup {
         fn find_parent_dir(node: &Node, target: usize) -> Option<PaneLayout> {
             match node {
                 Node::Leaf(_) => None,
-                Node::Split { dir, a, b } => {
+                Node::Split { dir, a, b, .. } => {
                     let has = |n: &Node| matches!(n, Node::Leaf(id) if *id == target);
                     if has(a) || has(b) {
                         Some(*dir)
@@ -360,6 +441,27 @@ impl PaneGroup {
             }
         }
         out
+    }
+
+    /// Return every split divider in preorder with its current fractional
+    /// geometry. The id is valid until the split tree is next changed.
+    pub fn dividers(&self) -> Vec<PaneDivider> {
+        let mut out = Vec::with_capacity(self.count.saturating_sub(1));
+        let mut next_split = 0;
+        self.root
+            .dividers_into(0.0, 0.0, 1.0, 1.0, &mut next_split, &mut out);
+        out
+    }
+
+    /// Resize a split by preorder id. Ratios remain in `[0.15, 0.85]` so
+    /// either child always retains a usable part of the session area.
+    pub fn resize_split(&mut self, split: usize, ratio: f32) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
+        let mut index = 0;
+        self.root
+            .set_split_ratio(split, &mut index, ratio.clamp(0.15, 0.85))
     }
 }
 

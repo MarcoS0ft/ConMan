@@ -36,6 +36,7 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_pane_disconnect(ctx);
     wire_pane_focused(ctx);
     wire_pane_resized(ctx);
+    wire_pane_divider_moved(ctx);
     wire_broadcast_target(ctx);
 }
 
@@ -345,14 +346,32 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
     let primary_target = st.target_px();
     let pane_model = st.pane_model.clone();
+    let divider_model = st.pane_divider_model.clone();
     let Some(tab) = st.tabs.get_mut(active) else {
         pane_model.set_vec(Vec::new());
+        divider_model.set_vec(Vec::new());
         return;
     };
     if tab.pane_group.count() <= 1 {
         pane_model.set_vec(Vec::new());
+        divider_model.set_vec(Vec::new());
         return;
     }
+    divider_model.set_vec(
+        tab.pane_group
+            .dividers()
+            .into_iter()
+            .map(|divider| crate::PaneDivider {
+                split: divider.split as i32,
+                is_vertical: divider.is_vertical,
+                x: divider.x,
+                y: divider.y,
+                extent: divider.extent,
+                axis_extent: divider.axis_extent,
+                ratio: divider.ratio,
+            })
+            .collect::<Vec<_>>(),
+    );
     pane_model.set_vec(build_pane_cells(tab, primary_target, st.scroll_rev));
 }
 
@@ -701,6 +720,27 @@ fn wire_pane_resized(ctx: &Ctx) {
                     tabs::apply_settled_resize(&state, &ui);
                 }
             });
+        }
+    });
+}
+
+fn wire_pane_divider_moved(ctx: &Ctx) {
+    ctx.ui.on_pane_divider_moved({
+        let state = ctx.state.clone();
+        move |split, ratio| {
+            let Ok(split) = usize::try_from(split) else {
+                return;
+            };
+            let changed = {
+                let mut st = state.borrow_mut();
+                let active = st.active;
+                st.tabs
+                    .get_mut(active)
+                    .is_some_and(|tab| tab.pane_group.resize_split(split, ratio))
+            };
+            if changed {
+                rebuild_pane_cells(&state);
+            }
         }
     });
 }

@@ -62,8 +62,8 @@ pub use application_ui::{
     TerminalPresentationObserver, UiAttachError, attach_application_ui,
 };
 pub use generated_ui::{
-    AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, RecentItem, RemoteCursor,
-    TabItem, ToastEntry,
+    AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
+    RemoteCursor, TabItem, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

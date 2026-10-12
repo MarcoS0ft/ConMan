@@ -41,7 +41,7 @@ pub use session_actor::{
 mod test_support;
 
 mod pane;
-pub use pane::{FocusDir, MAX_PANES, PaneGroup, PaneLayout, PaneRect};
+pub use pane::{FocusDir, MAX_PANES, PaneDivider, PaneGroup, PaneLayout, PaneRect};
 
 mod session;
 pub use session::{

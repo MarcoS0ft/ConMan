@@ -69,6 +69,7 @@ struct SessionPaneGroup {
     panes: Vec<SessionKey>,
     focused: usize,
     split_axis: Option<SplitAxis>,
+    split_ratio: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,6 +509,7 @@ pub(super) fn reconcile_bootstrap_roster(
                 group.focused = group.focused.min(group.panes.len() - 1);
                 if group.panes.len() == 1 {
                     group.split_axis = None;
+                    group.split_ratio = 0.5;
                 }
                 true
             }
@@ -683,6 +685,7 @@ impl SessionUiState {
                 panes: vec![key],
                 focused: 0,
                 split_axis: None,
+                split_ratio: 0.5,
             },
         );
         Some((id, self.tab_order.len() - 1))
@@ -790,24 +793,39 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
             .and_then(|index| state.sessions.tab_order.get(index))
             .copied()
         else {
+            ui.set_pane_dividers(ModelRc::from(Rc::new(
+                VecModel::<crate::PaneDivider>::default(),
+            )));
             return;
         };
         let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+            ui.set_pane_dividers(ModelRc::from(Rc::new(
+                VecModel::<crate::PaneDivider>::default(),
+            )));
             return;
         };
         if group.panes.len() < 2 {
-            (Vec::new(), 0, group.focused)
+            (Vec::new(), Vec::new(), 0, group.focused)
         } else {
             let horizontal = group.split_axis != Some(SplitAxis::Vertical);
+            let ratio = group.split_ratio.clamp(0.15, 0.85);
             let mut cells = Vec::with_capacity(group.panes.len());
             for (index, key) in group.panes.iter().copied().enumerate() {
                 let Some(view) = state.sessions.view(key) else {
                     continue;
                 };
                 let (x, y, w, h) = if horizontal {
-                    (index as f32 * 0.5, 0.0, 0.5, 1.0)
+                    if index == 0 {
+                        (0.0, 0.0, ratio, 1.0)
+                    } else {
+                        (ratio, 0.0, 1.0 - ratio, 1.0)
+                    }
                 } else {
-                    (0.0, index as f32 * 0.5, 1.0, 0.5)
+                    if index == 0 {
+                        (0.0, 0.0, 1.0, ratio)
+                    } else {
+                        (0.0, ratio, 1.0, 1.0 - ratio)
+                    }
                 };
                 let frame = if view.kind == ConnectionKind::Rdp {
                     view.rdp_frame
@@ -844,13 +862,28 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     scroll_rev: view.surface_serial.min(i32::MAX as u64) as i32,
                 });
             }
-            (cells, if horizontal { 1 } else { 2 }, group.focused)
+            let divider = crate::PaneDivider {
+                split: 0,
+                is_vertical: horizontal,
+                x: if horizontal { ratio } else { 0.0 },
+                y: if horizontal { 0.0 } else { ratio },
+                extent: 1.0,
+                axis_extent: 1.0,
+                ratio,
+            };
+            (
+                cells,
+                vec![divider],
+                if horizontal { 1 } else { 2 },
+                group.focused,
+            )
         }
     };
-    let (cells, layout, focused) = model;
+    let (cells, dividers, layout, focused) = model;
     ui.set_pane_layout(layout);
     ui.set_active_pane(focused as i32);
     ui.set_pane_cells(ModelRc::from(Rc::new(VecModel::from(cells))));
+    ui.set_pane_dividers(ModelRc::from(Rc::new(VecModel::from(dividers))));
     if layout != 0 {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
@@ -1475,6 +1508,38 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 }
             }
             rebuild_browser_pane_cells(&ui, &shared);
+        }
+    });
+
+    ui.on_pane_divider_moved({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |split, ratio| {
+            if split != 0 || !ratio.is_finite() {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(ui.get_active_tab()) else {
+                return;
+            };
+            let changed = {
+                let mut state = shared.borrow_mut();
+                let Some(group_id) = state.sessions.tab_order.get(index).copied() else {
+                    return;
+                };
+                let Some(group) = state.sessions.pane_groups.get_mut(&group_id) else {
+                    return;
+                };
+                if group.panes.len() != 2 {
+                    false
+                } else {
+                    group.split_ratio = ratio.clamp(0.15, 0.85);
+                    true
+                }
+            };
+            if changed {
+                rebuild_browser_pane_cells(&ui, &shared);
+            }
         }
     });
 
@@ -4487,6 +4552,7 @@ pub(super) fn handle_completion(
                             let group_state = state.sessions.pane_groups.get_mut(&group).unwrap();
                             group_state.panes.push(key);
                             group_state.split_axis = Some(axis);
+                            group_state.split_ratio = 0.5;
                             let count = group_state.panes.len() as i32;
                             if focus_new {
                                 group_state.focused = 1;

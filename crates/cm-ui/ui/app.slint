@@ -86,6 +86,16 @@ export struct PaneCell {
     scroll-rev: int,
 }
 
+export struct PaneDivider {
+    split: int,
+    is-vertical: bool,
+    x: float,
+    y: float,
+    extent: float,
+    axis-extent: float,
+    ratio: float,
+}
+
 // Flattened connection-tree row. `depth` drives left-indent (16 px per level).
 // Rust flattens the group/connection tree into this list honouring expand/collapse.
 export struct ConnRow {
@@ -1788,6 +1798,60 @@ component PaneSlot inherits Rectangle {
     }
 }
 
+component PaneDividerHandle inherits Rectangle {
+    in property <int> split;
+    in property <bool> is-vertical;
+    in property <float> x-fraction;
+    in property <float> y-fraction;
+    in property <float> extent;
+    in property <float> axis-extent;
+    in property <float> ratio;
+    in property <length> area-width;
+    in property <length> area-height;
+    callback moved(int, float);
+    property <float> drag-base-ratio: root.ratio;
+
+    width: root.is-vertical ? 12px : root.extent * root.area-width;
+    height: root.is-vertical ? root.extent * root.area-height : 12px;
+    x: root.is-vertical
+        ? root.x-fraction * root.area-width - self.width / 2
+        : root.x-fraction * root.area-width;
+    y: root.is-vertical
+        ? root.y-fraction * root.area-height
+        : root.y-fraction * root.area-height - self.height / 2;
+    background: transparent;
+    accessible-role: button;
+    accessible-label: root.is-vertical ? "Resize vertical pane divider" : "Resize horizontal pane divider";
+
+    Rectangle {
+        x: root.is-vertical ? (parent.width - 2px) / 2 : 0px;
+        y: root.is-vertical ? 0px : (parent.height - 2px) / 2;
+        width: root.is-vertical ? 2px : root.width;
+        height: root.is-vertical ? root.height : 2px;
+        background: divider-area.has-hover || divider-area.pressed
+            ? Theme.color-accent
+            : Theme.color-stroke;
+    }
+    divider-area := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.is-vertical ? MouseCursor.ew-resize : MouseCursor.ns-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.drag-base-ratio = root.ratio;
+            } else if (e.kind == PointerEventKind.up) {
+                let extent = root.axis-extent * (root.is-vertical ? root.area-width : root.area-height);
+                if (extent > 0px) {
+                    let delta = root.is-vertical
+                        ? (divider-area.mouse-x - divider-area.pressed-x) / extent
+                        : (divider-area.mouse-y - divider-area.pressed-y) / extent;
+                    root.moved(root.split, clamp(root.drag-base-ratio + delta, 0.15, 0.85));
+                }
+            }
+        }
+    }
+}
+
 // ── Active-session close confirmation ─────────────────────────────────────
 component CloseConfirmationDialog inherits Rectangle {
     in property <string> title: "Disconnect active connection?";
@@ -1989,6 +2053,7 @@ export component AppWindow inherits Window {
     // repeater in the session area, replacing the old fixed 2-pane
     // HSplit/VSplit branches.
     in property <[PaneCell]> pane-cells;
+    in property <[PaneDivider]> pane-dividers;
     // Which pane is currently focused (0-based pane id).
     in-out property <int> active-pane: 0;
     // Number of detached (background) sessions — shown in palette.
@@ -2000,6 +2065,7 @@ export component AppWindow inherits Window {
     callback detach-session();
     callback pane-focused(int);
     callback pane-resized(int, length, length);
+    callback pane-divider-moved(int, float);
     // per-pane disconnect inside a split - arg is the pane id
     // (`PaneCell.pane`, same identity `pane-resized` already forwards),
     // never "whichever pane is focused" like `close-pane` above (a
@@ -3457,6 +3523,18 @@ export component AppWindow inherits Window {
                             root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
                         }
                         pane-disconnect(i) => { root.pane-disconnect(i); }
+                    }
+                    for divider[idx] in root.pane-dividers : PaneDividerHandle {
+                        split: divider.split;
+                        is-vertical: divider.is-vertical;
+                        x-fraction: divider.x;
+                        y-fraction: divider.y;
+                        extent: divider.extent;
+                        axis-extent: divider.axis-extent;
+                        ratio: divider.ratio;
+                        area-width: parent.width;
+                        area-height: parent.height;
+                        moved(split, ratio) => { root.pane-divider-moved(split, ratio); }
                     }
                 }
 

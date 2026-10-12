@@ -523,6 +523,8 @@ struct State {
     /// active tab's pane count is `> 1` — single-pane tabs (the common case)
     /// never touch this model, keeping the feature zero-cost when unsplit.
     pane_model: Rc<VecModel<crate::PaneCell>>,
+    /// Slint overlays for the draggable boundaries in `pane_model`.
+    pane_divider_model: Rc<VecModel<crate::PaneDivider>>,
     /// `Some(_)` only when the composition root actually started the
     /// agent-mode proxy this session - see [`crate::AgentModeConfig`]'s doc
     /// comment. Lives on `State` (like `session_provider` above) so every
@@ -791,6 +793,8 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
     // N-way pane repeater model + broadcast-targeting-menu models.
     let pane_model: Rc<VecModel<crate::PaneCell>> = Rc::new(VecModel::default());
     ui.set_pane_cells(ModelRc::from(pane_model.clone()));
+    let pane_divider_model: Rc<VecModel<crate::PaneDivider>> = Rc::new(VecModel::default());
+    ui.set_pane_dividers(ModelRc::from(pane_divider_model.clone()));
     let bc_check_model: Rc<VecModel<bool>> = Rc::new(VecModel::default());
     ui.set_broadcast_pane_checks(ModelRc::from(bc_check_model.clone()));
     let bc_group_model: Rc<VecModel<SharedString>> = Rc::new(VecModel::default());
@@ -918,6 +922,7 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         launchpad_recents_model: launchpad_recents_model.clone(),
         // see the field doc comment.
         pane_model: pane_model.clone(),
+        pane_divider_model: pane_divider_model.clone(),
         // see the field doc comment.
         agent_mode,
         update,
