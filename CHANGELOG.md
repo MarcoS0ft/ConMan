@@ -17,8 +17,14 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve connection ordering when editing a profile within the same group.
+
 ### Added
 
+- Explicit Keyboard Interactive authentication for saved SSH profiles, using
+  the profile username and server prompts without stored credentials.
 - Browser keyboard-interactive SSH challenge responses through bounded,
   session-bound secret uploads with exact prompt order and challenge authority.
 - Confirmed deletion of populated groups whose connections use saved credentials,

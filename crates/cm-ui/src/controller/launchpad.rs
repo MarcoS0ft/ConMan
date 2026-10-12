@@ -53,6 +53,7 @@ fn wire_open_recent(ctx: &Ctx) {
         let tab_model = ctx.tab_model.clone();
         let weak = ctx.ui.as_weak();
         let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
         let cert_pending = ctx.cert_pending.clone();
         let secrets = ctx.secrets.clone();
         move |idx| {
@@ -80,6 +81,7 @@ fn wire_open_recent(ctx: &Ctx) {
                 &ui,
                 &weak,
                 &hk_pending,
+                &kbd_pending,
                 &cert_pending,
                 &secrets,
                 &conn,

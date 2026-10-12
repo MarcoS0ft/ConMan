@@ -18,7 +18,7 @@ import { ComboBox, ScrollView } from "std-widgets.slint";
 // Data bag for the connection profile editor. All fields are in-out so Rust
 //
 // `kind` 0 = SSH · 1 = RDP · 2 = Telnet · 3 = Local
-// `auth-method` 0 = Public key · 1 = Password · 2 = Agent (SSH only)
+// `auth-method` 0 = Public key · 1 = Password · 2 = Agent · 3 = Keyboard interactive (SSH only)
 // `selected-cred-idx` index into AppWindow.cred-name-list; 0 = "Inherit"
 // `effective-cred-name` resolved credential name (may come from a group)
 // `effective-cred-username` that credential's own username, "" if it has none
@@ -256,13 +256,13 @@ export component ProfileEditor inherits Rectangle {
                 // `text:`) so each gets a fresh two-way `<=>` alias - no
                 // stale-binding risk across mode switches.
                 if root.form.kind == 0 || root.form.kind == 1 : VerticalLayout {
-                    if root.form.cred-mode == 0 && root.form.effective-cred-username != ""
+                    if root.form.auth-method != 3 && root.form.cred-mode == 0 && root.form.effective-cred-username != ""
                     : profile-username-readonly-field := FormField {
                         label: "Username";
                         read-only: true;
                         text: root.form.effective-cred-username;
                     }
-                    if !(root.form.cred-mode == 0 && root.form.effective-cred-username != "")
+                    if root.form.auth-method == 3 || !(root.form.cred-mode == 0 && root.form.effective-cred-username != "")
                     : profile-username-field := FormField {
                         label: "Username";
                         placeholder: "login username";
@@ -282,7 +282,7 @@ export component ProfileEditor inherits Rectangle {
                         font-weight: 600;
                     }
                     SegmentedControl {
-                        options: ["Public Key", "Password", "Agent"];
+                        options: ["Public Key", "Password", "Agent", "Keyboard Interactive"];
                         selected <=> root.form.auth-method;
                         changed(_) => { root.form-edited(); }
                     }
@@ -325,7 +325,7 @@ export component ProfileEditor inherits Rectangle {
                 // cannot collect a password at connect time. The browser
                 // editor therefore offers an explicit switch to a saved
                 // credential without silently changing the imported source.
-                if root.form.kind != 2 : VerticalLayout {
+                if root.form.kind != 2 && !(root.form.kind == 0 && root.form.auth-method == 3) : VerticalLayout {
                     spacing: Theme.space-2;
                     Text {
                         text: "Credential";
@@ -442,6 +442,13 @@ export component ProfileEditor inherits Rectangle {
 
                     // Browser Prompt profiles use the explicit rebind action
                     // above; no connect-time password entry is offered here.
+                }
+                if root.form.kind == 0 && root.form.auth-method == 3 : Text {
+                    text: "The server will prompt for authentication details after connecting. No saved credential is used.";
+                    color: Theme.color-text-secondary;
+                    font-size: Theme.font-sm;
+                    font-family: Theme.font-family;
+                    wrap: word-wrap;
                 }
 
                 Rectangle { vertical-stretch: 1; min-height: 0px; }

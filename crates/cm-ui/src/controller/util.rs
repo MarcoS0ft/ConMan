@@ -269,6 +269,7 @@ fn wire_tree_autolaunch(ctx: &Ctx) {
         &ctx.ui,
         &ctx.ui.as_weak(),
         &ctx.hk_pending,
+        &ctx.kbd_pending,
         &ctx.cert_pending,
         &ctx.secrets,
         &conn,

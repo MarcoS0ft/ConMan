@@ -401,7 +401,7 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             return;
         };
         let (kind, host, port, username, auth_method, domain, resolution) = profile_values(conn);
-        let (cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
+        let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
             match &conn.credential_source {
                 Some(CredentialSource::Inline {
                     username,
@@ -414,10 +414,18 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             };
         let username = inline_user.unwrap_or(username);
         let domain = inline_domain.unwrap_or(domain);
-        let eff = direct_cred.or_else(|| {
-            conn.group_id
-                .and_then(|gid| inherited_credential(gid, &workspace.groups))
-        });
+        let is_keyboard_interactive = kind == 0 && auth_method == 3;
+        if is_keyboard_interactive {
+            cred_mode = 2;
+        }
+        let eff = if is_keyboard_interactive {
+            None
+        } else {
+            direct_cred.or_else(|| {
+                conn.group_id
+                    .and_then(|gid| inherited_credential(gid, &workspace.groups))
+            })
+        };
         let form = ConnProfile {
             id: crate::domain_ui_id::connection_id_text(conn.id),
             name: conn.name.clone().into(),
@@ -430,11 +438,15 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             port: port.into(),
             username: username.into(),
             auth_method,
-            selected_cred_idx: credential_index(
-                direct_cred,
-                &workspace.credentials,
-                &workspace.credential_folders,
-            ),
+            selected_cred_idx: if is_keyboard_interactive {
+                0
+            } else {
+                credential_index(
+                    direct_cred,
+                    &workspace.credentials,
+                    &workspace.credential_folders,
+                )
+            },
             effective_cred_name: eff
                 .and_then(|id| workspace.credentials.iter().find(|c| c.id == id))
                 .map(|c| c.name.clone())
@@ -497,7 +509,7 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
 
         let (kind, host, port, settings_username, auth_method, settings_domain, resolution) =
             profile_values(conn);
-        let (cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
+        let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
             match &conn.credential_source {
                 Some(CredentialSource::Inline { .. }) => unreachable!("inline source rejected"),
                 Some(CredentialSource::Prompt) => (2, None, None, None, false),
@@ -506,7 +518,11 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             };
         let username = inline_user.unwrap_or(settings_username);
         let domain = inline_domain.unwrap_or(settings_domain);
-        let effective_credential = if cred_mode == 0 {
+        let is_keyboard_interactive = kind == 0 && auth_method == 3;
+        if is_keyboard_interactive {
+            cred_mode = 2;
+        }
+        let effective_credential = if cred_mode == 0 && !is_keyboard_interactive {
             direct_cred.or_else(|| {
                 conn.group_id
                     .and_then(|group_id| inherited_credential(group_id, &workspace.groups))
@@ -526,11 +542,11 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             port: port.into(),
             username: username.into(),
             auth_method,
-            selected_cred_idx: credential_index(
+            selected_cred_idx: if is_keyboard_interactive { 0 } else { credential_index(
                 direct_cred,
                 &workspace.credentials,
                 &workspace.credential_folders,
-            ),
+            ) },
             effective_cred_name: effective_credential
                 .and_then(|id| workspace.credentials.iter().find(|credential| credential.id == id))
                 .map(|credential| credential.name.clone())
@@ -566,6 +582,7 @@ fn profile_values(conn: &Connection) -> (i32, String, String, String, i32, Strin
             match v.auth_method {
                 SshAuthMethod::Password => 1,
                 SshAuthMethod::Agent => 2,
+                SshAuthMethod::KeyboardInteractive => 3,
                 SshAuthMethod::PublicKey { .. } => 0,
             },
             String::new(),
@@ -656,9 +673,25 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             3 => ConnectionKind::LocalTerminal,
             _ => ConnectionKind::Ssh,
         };
+        let is_keyboard_interactive = kind == ConnectionKind::Ssh && form.auth_method == 3;
+        if is_keyboard_interactive
+            && existing.is_some_and(|connection| {
+                matches!(
+                    connection.credential_source.as_ref(),
+                    Some(CredentialSource::Inline { .. })
+                )
+            })
+        {
+            ui.set_profile_save_error(
+                "This inline profile cannot be converted to Keyboard Interactive in the browser. Create a new keyboard-interactive connection instead."
+                    .into(),
+            );
+            return;
+        }
         if ui.get_shared_browser_credential_mode()
             && matches!(kind, ConnectionKind::Ssh | ConnectionKind::Rdp)
             && form.cred_mode == 1
+            && !is_keyboard_interactive
         {
             let message = if existing.is_some_and(|connection| {
                 matches!(
@@ -721,7 +754,9 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
                 return;
             }
         };
-        let source = match form.cred_mode {
+        let source = if is_keyboard_interactive {
+            Some(CredentialSource::Prompt)
+        } else { match form.cred_mode {
             1 => Some(CredentialSource::Inline {
                 username: form.username.trim().to_owned(),
                 domain: if kind == ConnectionKind::Rdp && !form.rdp_domain.trim().is_empty() {
@@ -733,16 +768,23 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             }),
             2 => Some(CredentialSource::Prompt),
             _ => direct.map(CredentialSource::Object),
-        };
-        let sibling = workspace
-            .connections
-            .iter()
-            .filter(|c| c.group_id == group_id && c.id != id)
-            .map(|c| c.sort)
-            .max();
-        let Some(sort) = sibling.map_or(Some(0), |v| v.checked_add(1)) else {
-            super::push_toast(&ui, &state, "Connection ordering is exhausted.");
-            return;
+        }};
+        let sort = if let Some(existing_sort) =
+            existing.filter(|connection| connection.group_id == group_id).map(|c| c.sort)
+        {
+            existing_sort
+        } else {
+            let sibling = workspace
+                .connections
+                .iter()
+                .filter(|c| c.group_id == group_id && c.id != id)
+                .map(|c| c.sort)
+                .max();
+            let Some(sort) = sibling.map_or(Some(0), |v| v.checked_add(1)) else {
+                super::push_toast(&ui, &state, "Connection ordering is exhausted.");
+                return;
+            };
+            sort
         };
         let now = now_secs();
         let created = workspace
@@ -768,8 +810,12 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
                 return;
             }
         };
-        let password = form.inline_password.to_string();
-        let secret_intent = if !password.is_empty() {
+        let password = if is_keyboard_interactive {
+            String::new()
+        } else {
+            form.inline_password.to_string()
+        };
+        let secret_intent = if !is_keyboard_interactive && !password.is_empty() {
             InlineSecretIntent::Replace(cm_core::Secret::from_string(password))
         } else if id == ConnectionId::UNSAVED && connection.credential_source.is_none() {
             // Clear is valid only for a genuinely source-less new profile.
@@ -823,6 +869,7 @@ fn profile_settings(
                     })?,
                 },
                 2 => SshAuthMethod::Agent,
+                3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
             },
         }),

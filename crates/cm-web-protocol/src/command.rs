@@ -498,6 +498,7 @@ pub enum SshAuthMethodDto {
     Password {},
     PublicKey { key_ref: CredentialRefDto },
     Agent {},
+    KeyboardInteractive {},
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

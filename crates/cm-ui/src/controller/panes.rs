@@ -1106,6 +1106,7 @@ pub(super) fn connect_in_split(
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
+    kbd_pending: &KbdQueue,
     cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     toast_model: &Rc<VecModel<ToastEntry>>,
@@ -1211,12 +1212,16 @@ pub(super) fn connect_in_split(
         cm_core::ConnectionSettings::Ssh(s) => {
             let resolved = {
                 let st = state.borrow();
-                sessions::resolve_ssh_auth(
+                sessions::resolve_ssh_auth_with_handler(
                     &conn,
                     st.conn_tree.groups(),
                     s,
                     secrets.as_ref(),
                     st.keys_panel.credentials(),
+                    Some(Arc::new(sessions::UiKbdInteractiveHandler {
+                        weak_ui: weak.clone(),
+                        pending: kbd_pending.clone(),
+                    })),
                 )
             };
             let auth = match resolved {

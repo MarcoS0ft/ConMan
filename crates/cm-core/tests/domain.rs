@@ -291,6 +291,9 @@ fn ssh_auth_method_tag_strings_are_pinned() {
     let agent = serde_json::to_value(SshAuthMethod::Agent).unwrap();
     assert_eq!(agent["method"], "agent");
 
+    let keyboard_interactive = serde_json::to_value(SshAuthMethod::KeyboardInteractive).unwrap();
+    assert_eq!(keyboard_interactive["method"], "keyboard_interactive");
+
     // CredentialRef now keyed by CredentialId.
     let key_ref = CredentialRef::new(CredentialId::new(5), CredentialPurpose::SshKey);
     let public_key = serde_json::to_value(SshAuthMethod::PublicKey {

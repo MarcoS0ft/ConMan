@@ -1790,11 +1790,19 @@ impl WorkspaceCommandBackend {
             settings,
             &snapshot.credentials,
         );
+        let router = match self.actor.challenge_router(reservation) {
+            Ok(router) => router,
+            Err(error) => {
+                let _ = self.actor.abort(reservation);
+                return Err(map_actor_error(error));
+            }
+        };
         let auth = match self.resolve_ssh_auth(
             connection,
             &snapshot.groups,
             &snapshot.credentials,
             &effective_settings,
+            router.keyboard_interactive_handler(),
         ) {
             Ok(auth) => auth,
             Err(error) => {
@@ -1802,13 +1810,7 @@ impl WorkspaceCommandBackend {
                 return Err(error);
             }
         };
-        let verifier = match self.actor.challenge_router(reservation) {
-            Ok(router) => router.host_key_verifier(),
-            Err(error) => {
-                let _ = self.actor.abort(reservation);
-                return Err(map_actor_error(error));
-            }
-        };
+        let verifier = router.host_key_verifier();
         let provider_result = self.dependencies.session_provider.connect_ssh(
             &effective_settings,
             target,
@@ -2270,9 +2272,20 @@ impl WorkspaceCommandBackend {
         groups: &[Group],
         credentials: &[Credential],
         settings: &SshSettings,
+        keyboard_interactive_handler: Arc<dyn cm_core::ssh::KbdInteractiveHandler>,
     ) -> Result<cm_core::ssh::SshAuthInput, AppError> {
         match &settings.auth_method {
             SshAuthMethod::Agent => Ok(cm_core::ssh::SshAuthInput::Agent),
+            SshAuthMethod::KeyboardInteractive => {
+                if connection.credential_source != Some(CredentialSource::Prompt) {
+                    return Err(AppError::Validation {
+                        field: AppField::Credential,
+                    });
+                }
+                Ok(cm_core::ssh::SshAuthInput::KeyboardInteractive {
+                    handler: keyboard_interactive_handler,
+                })
+            }
             // Password mode consumes the saved Password-purpose credential.
             // A Prompt source remains unavailable here because saved SSH has
             // no independent password-collection flow.
@@ -4196,6 +4209,7 @@ mod tests {
     struct TestSessionProvider {
         calls: Arc<AtomicUsize>,
         ssh_password_matches_expected: Arc<AtomicBool>,
+        ssh_keyboard_interactive: Arc<AtomicBool>,
         rdp_calls: Arc<AtomicUsize>,
         rdp_parameters_valid: Arc<AtomicBool>,
         fail_ssh: bool,
@@ -4554,8 +4568,15 @@ mod tests {
                 cm_core::SessionNetworkTarget::ApprovedAddresses(_)
             ));
             self.ssh_password_matches_expected.store(
-                matches!(auth, cm_core::ssh::SshAuthInput::Password(secret)
+                matches!(&auth, cm_core::ssh::SshAuthInput::Password(secret)
                     if secret.expose() == b"stored-ssh-password"),
+                Ordering::Relaxed,
+            );
+            self.ssh_keyboard_interactive.store(
+                matches!(
+                    &auth,
+                    cm_core::ssh::SshAuthInput::KeyboardInteractive { .. }
+                ),
                 Ordering::Relaxed,
             );
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -4651,6 +4672,7 @@ mod tests {
         Arc::new(TestSessionProvider {
             calls,
             ssh_password_matches_expected: Arc::new(AtomicBool::new(false)),
+            ssh_keyboard_interactive: Arc::new(AtomicBool::new(false)),
             rdp_calls: Arc::new(AtomicUsize::new(0)),
             rdp_parameters_valid: Arc::new(AtomicBool::new(false)),
             fail_ssh,
@@ -4765,6 +4787,7 @@ mod tests {
             session_provider: Arc::new(TestSessionProvider {
                 calls: Arc::clone(&calls),
                 ssh_password_matches_expected: Arc::new(AtomicBool::new(false)),
+                ssh_keyboard_interactive: Arc::new(AtomicBool::new(false)),
                 rdp_calls: Arc::clone(&rdp_calls),
                 rdp_parameters_valid: Arc::clone(&rdp_parameters_valid),
                 fail_ssh: false,
@@ -11332,6 +11355,84 @@ mod tests {
             })
         );
         assert!(backend.sessions.iter().all(Option::is_none));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn saved_ssh_keyboard_interactive_uses_prompt_source_and_reserved_router() {
+        let path = config_path();
+        let config = config_store(&path, "theme=system\n");
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let mut connection = new_connection("keyboard-interactive", None);
+        connection.credential_source = Some(CredentialSource::Prompt);
+        let ConnectionSettings::Ssh(settings) = &mut connection.settings else {
+            unreachable!();
+        };
+        settings.auth_method = SshAuthMethod::KeyboardInteractive;
+        let connection_id = repository.upsert_connection(&connection).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = test_session_provider(Arc::clone(&calls), false);
+        let keyboard_interactive = Arc::clone(&provider.ssh_keyboard_interactive);
+        let dependencies = WorkspaceBackendDependencies {
+            session_provider: provider,
+            credentials: Arc::new(TestCredentialStore {
+                password: std::sync::Mutex::new(None),
+                ssh_key: std::sync::Mutex::new(None),
+                password_purpose_requested: None,
+            }),
+            destination_authorizer: Arc::new(TestDestinationAuthorizer { deny: false }),
+            challenge_clock: Arc::new(cm_session::ProcessChallengeClock),
+        };
+        let mut backend = backend_with_dependencies(repository, config, dependencies);
+        let allocation = NativeSessionAllocation {
+            session_id: cm_core::SessionId(91),
+            generation: 7,
+        };
+        let request_id = request_ids(1)[0];
+
+        assert!(matches!(
+            backend.execute(
+                request_id,
+                Some(allocation),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(connection_id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Ok(AppResult::SessionOpened(_))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(keyboard_interactive.load(Ordering::Relaxed));
+
+        let mut stored_secret_profile = new_connection("invalid keyboard-interactive", None);
+        let ConnectionSettings::Ssh(settings) = &mut stored_secret_profile.settings else {
+            unreachable!();
+        };
+        settings.auth_method = SshAuthMethod::KeyboardInteractive;
+        stored_secret_profile.id = backend
+            .repository
+            .upsert_connection(&stored_secret_profile)
+            .unwrap();
+        assert_eq!(
+            backend.execute(
+                request_ids(1)[0],
+                Some(NativeSessionAllocation {
+                    session_id: cm_core::SessionId(92),
+                    generation: 7,
+                }),
+                AppCommand::OpenSession {
+                    target: SessionTarget::Saved(stored_secret_profile.id),
+                    size: cm_core::TerminalSize { cols: 80, rows: 24 },
+                },
+                OpenSessionExecutionContext::default(),
+            ),
+            Err(AppError::Validation {
+                field: AppField::Credential,
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         remove_config(&path);
     }
 

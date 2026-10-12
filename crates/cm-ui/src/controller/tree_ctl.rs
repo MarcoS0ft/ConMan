@@ -466,6 +466,7 @@ fn wire_connect_in_split_row(ctx: &Ctx) {
         let toast_model = ctx.toast_model.clone();
         let toast_next_id = ctx.toast_next_id.clone();
         let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
         let cert_pending = ctx.cert_pending.clone();
         let secrets = ctx.secrets.clone();
         let weak = ctx.ui.as_weak();
@@ -480,6 +481,7 @@ fn wire_connect_in_split_row(ctx: &Ctx) {
                 &ui,
                 &weak,
                 &hk_pending,
+                &kbd_pending,
                 &cert_pending,
                 &secrets,
                 &toast_model,
@@ -757,11 +759,21 @@ fn wire_profile_save(ctx: &Ctx) {
                     matches!(c.credential_source, Some(CredentialSource::Inline { .. }))
                 })
             };
+            if kind == ConnectionKind::Ssh && form.auth_method == 3 && old_was_inline {
+                push_error_toast(
+                    &toast_model,
+                    &toast_next_id,
+                    "This inline profile cannot be converted to Keyboard Interactive yet. Create a new keyboard-interactive connection instead.".to_owned(),
+                );
+                return;
+            }
             let typed_password = form.inline_password.to_string();
             // Telnet profiles always use server-driven interactive login.
             // Enforce Prompt even if a caller bypasses the selector's UI
             // clearing hook and writes the raw form properties directly.
-            let effective_cred_mode = if kind == ConnectionKind::Telnet {
+            let effective_cred_mode = if kind == ConnectionKind::Telnet
+                || (kind == ConnectionKind::Ssh && form.auth_method == 3)
+            {
                 2
             } else {
                 form.cred_mode
@@ -1277,6 +1289,7 @@ pub(super) fn profile_fields_from_conn(
                 SshAuthMethod::PublicKey { .. } => 0,
                 SshAuthMethod::Password => 1,
                 SshAuthMethod::Agent => 2,
+                SshAuthMethod::KeyboardInteractive => 3,
             },
             String::new(),
             default_rdp_resolution(),
@@ -1367,6 +1380,7 @@ pub(super) fn settings_from_form(form: &ConnProfile) -> ConnectionSettings {
                     key_ref: CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey),
                 },
                 2 => SshAuthMethod::Agent,
+                3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
             },
         }),

@@ -117,14 +117,14 @@ impl TelnetSettings {
 
 /// How an SSH session authenticates.
 ///
-/// Internally tagged on the `method` field with stable tags (`"password"`,
-/// `"public_key"`, `"agent"`) — a wire/format contract for JSON import/export.
+/// Internally tagged on the `method` field — a wire/format contract for JSON import/export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum SshAuthMethod {
     Password,
     PublicKey { key_ref: CredentialRef },
     Agent,
+    KeyboardInteractive,
 }
 
 /// Local-terminal settings. `program == None` means the OS default shell.

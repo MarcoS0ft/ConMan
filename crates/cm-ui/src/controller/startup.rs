@@ -76,6 +76,7 @@ pub(super) fn restore_session_tabs(ctx: &Ctx, snap: SessionTabSnapshot) {
                         &ctx.ui,
                         &ctx.ui.as_weak(),
                         &ctx.hk_pending,
+                        &ctx.kbd_pending,
                         &ctx.cert_pending,
                         &ctx.secrets,
                         &conn,

@@ -749,6 +749,7 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
             auth_method: match value.auth_method {
                 SshAuthMethodDto::Password {} => SshAuthMethod::Password,
                 SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
+                SshAuthMethodDto::KeyboardInteractive {} => SshAuthMethod::KeyboardInteractive,
                 SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
                     key_ref: map_credential_ref(key_ref)?,
                 },
@@ -1549,6 +1550,7 @@ fn map_connection_to_wire(value: Connection) -> Result<ConnectionDto, MappingErr
             auth_method: match value.auth_method {
                 SshAuthMethod::Password => SshAuthMethodDto::Password {},
                 SshAuthMethod::Agent => SshAuthMethodDto::Agent {},
+                SshAuthMethod::KeyboardInteractive => SshAuthMethodDto::KeyboardInteractive {},
                 SshAuthMethod::PublicKey { key_ref } => SshAuthMethodDto::PublicKey {
                     key_ref: credential_ref_to_wire(&key_ref)?,
                 },
@@ -3045,6 +3047,50 @@ mod tests {
         assert_eq!(value.kind, ConnectionKind::Ssh);
         assert_eq!(local_settings_intent, LocalSettingsIntent::Replace);
         assert!(matches!(secret_intent, InlineSecretIntent::Clear));
+    }
+
+    #[test]
+    fn saved_ssh_keyboard_interactive_mapping_preserves_prompt_source() {
+        let command = envelope(CommandDto::Mutate {
+            operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                value: ConnectionDto {
+                    id: DecimalI64(0),
+                    group_id: RequiredNullable(None),
+                    name: "Keyboard-interactive SSH".to_owned(),
+                    kind: ConnectionKindDto::Ssh,
+                    settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                        host: "example.invalid".to_owned(),
+                        port: 22,
+                        username: "settings-user".to_owned(),
+                        auth_method: SshAuthMethodDto::KeyboardInteractive {},
+                    }),
+                    credential_source: RequiredNullable(Some(CredentialSourceDto::Prompt)),
+                    sort: DecimalI64(0),
+                    created_at: DecimalI64(0),
+                    updated_at: DecimalI64(0),
+                },
+                secret_intent: InlineSecretIntentDto::Keep {},
+            },
+        });
+        let mapped = map_command(command, context(ControlStateDto::ControlledByThisBrowser))
+            .expect("keyboard-interactive profile maps without stored credentials");
+        let AppCommand::Mutate { operation, .. } = mapped.command else {
+            panic!("expected a connection mutation");
+        };
+        let WorkspaceMutation::UpsertConnection { value, .. } = operation else {
+            panic!("expected an upserted SSH profile");
+        };
+        assert_eq!(
+            value.credential_source,
+            Some(cm_core::CredentialSource::Prompt)
+        );
+        assert!(matches!(
+            value.settings,
+            ConnectionSettings::Ssh(SshSettings {
+                auth_method: SshAuthMethod::KeyboardInteractive,
+                ..
+            })
+        ));
     }
 
     #[test]

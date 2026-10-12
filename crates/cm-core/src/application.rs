@@ -2496,7 +2496,9 @@ fn add_connection_settings(
                 crate::SshAuthMethod::PublicKey { key_ref } => {
                     add_cap(total, key_ref.allocated_bytes())?
                 }
-                crate::SshAuthMethod::Password | crate::SshAuthMethod::Agent => {}
+                crate::SshAuthMethod::Password
+                | crate::SshAuthMethod::Agent
+                | crate::SshAuthMethod::KeyboardInteractive => {}
             }
         }
         ConnectionSettings::Telnet(v) => add_string(total, &v.host)?,

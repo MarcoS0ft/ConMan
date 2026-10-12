@@ -1591,8 +1591,8 @@ fn wire_qc_connect(ctx: &Ctx) {
         let toast_next_id = ctx.toast_next_id.clone();
         let weak = ctx.ui.as_weak();
         let hk_pending = ctx.hk_pending.clone();
-        let cert_pending = ctx.cert_pending.clone();
         let kbd_pending = ctx.kbd_pending.clone();
+        let cert_pending = ctx.cert_pending.clone();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             match QcKind::from(ui.get_qc_kind()) {
@@ -2146,6 +2146,7 @@ fn wire_row_activated(ctx: &Ctx) {
         let tab_model = ctx.tab_model.clone();
         let cert_pending = ctx.cert_pending.clone();
         let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
         let secrets = ctx.secrets.clone();
         let weak = ctx.ui.as_weak();
         move |idx| {
@@ -2174,6 +2175,7 @@ fn wire_row_activated(ctx: &Ctx) {
                 &ui,
                 &weak,
                 &hk_pending,
+                &kbd_pending,
                 &cert_pending,
                 &secrets,
                 &conn,
@@ -2199,6 +2201,7 @@ pub(super) fn launch_saved_connection(
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
+    kbd_pending: &KbdQueue,
     cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     conn: &Connection,
@@ -2235,12 +2238,16 @@ pub(super) fn launch_saved_connection(
         ConnectionSettings::Ssh(s) => {
             let resolved = {
                 let st = state.borrow();
-                resolve_ssh_auth(
+                resolve_ssh_auth_with_handler(
                     conn,
                     st.conn_tree.groups(),
                     s,
                     secrets.as_ref(),
                     st.keys_panel.credentials(),
+                    Some(Arc::new(UiKbdInteractiveHandler {
+                        weak_ui: weak.clone(),
+                        pending: kbd_pending.clone(),
+                    })),
                 )
             };
             match resolved {
@@ -2445,6 +2452,7 @@ fn reconnect_display_label(
 /// `SshConnectInfo` happened to carry rather than re-applying the
 /// credential-wins precedence, and a credentialed reconnect could regress to
 /// an empty/stale username.
+#[cfg(test)]
 fn resolve_ssh_reconnect(
     ci: &SshConnectInfo,
     connections: &[Connection],
@@ -2456,13 +2464,37 @@ fn resolve_ssh_reconnect(
     AuthProvenance,
     Result<SshAuthInput, AuthResolveError>,
 ) {
+    resolve_ssh_reconnect_with_handler(ci, connections, groups, secrets, credentials, None)
+}
+
+fn resolve_ssh_reconnect_with_handler(
+    ci: &SshConnectInfo,
+    connections: &[Connection],
+    groups: &[Group],
+    secrets: &dyn cm_core::CredentialStore,
+    credentials: &[cm_core::Credential],
+    keyboard_interactive: Option<Arc<dyn KbdInteractiveHandler>>,
+) -> (
+    SshSettings,
+    AuthProvenance,
+    Result<SshAuthInput, AuthResolveError>,
+) {
     match &ci.auth_source {
         SshAuthSource::Direct(a) => (ci.settings.clone(), AuthProvenance::Direct, Ok(a.clone())),
         SshAuthSource::Credential(conn_id) => {
             let conn = connections.iter().find(|c| c.id == *conn_id);
             let result = conn
                 .ok_or(AuthResolveError::NoCredentialAssigned)
-                .and_then(|c| resolve_ssh_auth(c, groups, &ci.settings, secrets, credentials));
+                .and_then(|c| {
+                    resolve_ssh_auth_with_handler(
+                        c,
+                        groups,
+                        &ci.settings,
+                        secrets,
+                        credentials,
+                        keyboard_interactive,
+                    )
+                });
             let settings = match conn {
                 Some(c) => effective_ssh_settings(c, groups, &ci.settings, credentials),
                 None => ci.settings.clone(),
@@ -2504,6 +2536,7 @@ fn wire_reconnect(ctx: &Ctx) {
         let tab_model = ctx.tab_model.clone();
         let weak = ctx.ui.as_weak();
         let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
         let cert_pending = ctx.cert_pending.clone();
         let secrets = ctx.secrets.clone();
         move || {
@@ -2515,6 +2548,7 @@ fn wire_reconnect(ctx: &Ctx) {
                 &ui,
                 &weak,
                 &hk_pending,
+                &kbd_pending,
                 &cert_pending,
                 &secrets,
                 active_idx,
@@ -2542,6 +2576,7 @@ pub(super) fn reconnect_tab(
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
+    kbd_pending: &KbdQueue,
     cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     tab_idx: usize,
@@ -2559,12 +2594,16 @@ pub(super) fn reconnect_tab(
             .and_then(|t| t.connect_info.as_ref())
             .map(|ci| match ci {
                 ConnectInfo::Ssh(ssh_ci) => {
-                    let (settings, provenance, auth_result) = resolve_ssh_reconnect(
+                    let (settings, provenance, auth_result) = resolve_ssh_reconnect_with_handler(
                         ssh_ci,
                         st.conn_tree.connections(),
                         st.conn_tree.groups(),
                         secrets.as_ref(),
                         st.keys_panel.credentials(),
+                        Some(Arc::new(UiKbdInteractiveHandler {
+                            weak_ui: weak.clone(),
+                            pending: kbd_pending.clone(),
+                        })),
                     );
                     ReconnectPlan::Ssh(settings, provenance, auth_result)
                 }
@@ -2898,6 +2937,9 @@ pub(super) enum AuthResolveError {
     /// The keychain adapter itself failed. Wraps only the backend's own
     /// (already secret-free, per `cm_core::CredentialError`) message.
     Backend(String),
+    /// Keyboard-interactive auth must not resolve any object or inline
+    /// credential source; its stored profile source is always Prompt.
+    KeyboardInteractiveRequiresPrompt,
 }
 
 impl std::fmt::Display for AuthResolveError {
@@ -2908,6 +2950,12 @@ impl std::fmt::Display for AuthResolveError {
                 write!(f, "Credential not found in keychain")
             }
             AuthResolveError::Backend(e) => write!(f, "Keychain error: {e}"),
+            AuthResolveError::KeyboardInteractiveRequiresPrompt => {
+                write!(
+                    f,
+                    "Keyboard-interactive authentication requires Prompt credentials"
+                )
+            }
         }
     }
 }
@@ -3077,12 +3125,24 @@ fn resolve_auth(
 /// — a missing assignment or keychain entry is a typed [`AuthResolveError`]
 /// the caller turns into the auth-error overlay instead of attempting to
 /// connect.
-pub(super) fn resolve_ssh_auth(
+#[cfg(test)]
+fn resolve_ssh_auth(
     conn: &Connection,
     groups: &[Group],
     settings: &SshSettings,
     secrets: &dyn cm_core::CredentialStore,
     credentials: &[cm_core::Credential],
+) -> Result<SshAuthInput, AuthResolveError> {
+    resolve_ssh_auth_with_handler(conn, groups, settings, secrets, credentials, None)
+}
+
+pub(super) fn resolve_ssh_auth_with_handler(
+    conn: &Connection,
+    groups: &[Group],
+    settings: &SshSettings,
+    secrets: &dyn cm_core::CredentialStore,
+    credentials: &[cm_core::Credential],
+    keyboard_interactive: Option<Arc<dyn KbdInteractiveHandler>>,
 ) -> Result<SshAuthInput, AuthResolveError> {
     // Agent auth needs no stored secret (Windows ssh-agent support is).
     if matches!(settings.auth_method, SshAuthMethod::Agent) {
@@ -3132,6 +3192,17 @@ pub(super) fn resolve_ssh_auth(
             })
         }
         SshAuthMethod::Agent => unreachable!("handled above"),
+        SshAuthMethod::KeyboardInteractive => {
+            if !matches!(
+                conn.credential_source.as_ref(),
+                Some(cm_core::CredentialSource::Prompt)
+            ) {
+                return Err(AuthResolveError::KeyboardInteractiveRequiresPrompt);
+            }
+            let handler = keyboard_interactive
+                .expect("saved KI launch and reconnect supply the UI challenge handler");
+            Ok(SshAuthInput::KeyboardInteractive { handler })
+        }
     }
 }
 

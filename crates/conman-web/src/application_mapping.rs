@@ -364,6 +364,7 @@ fn ssh_auth(source: SshAuthMethodDto) -> SshAuthMethod {
     match source {
         SshAuthMethodDto::Password {} => SshAuthMethod::Password,
         SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
+        SshAuthMethodDto::KeyboardInteractive {} => SshAuthMethod::KeyboardInteractive,
         SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
             key_ref: credential_ref(key_ref),
         },
@@ -416,6 +417,7 @@ pub(crate) fn to_connection_dto(source: Connection) -> Result<ConnectionDto, Map
             auth_method: match value.auth_method {
                 SshAuthMethod::Password => Auth::Password {},
                 SshAuthMethod::Agent => Auth::Agent {},
+                SshAuthMethod::KeyboardInteractive => Auth::KeyboardInteractive {},
                 SshAuthMethod::PublicKey { key_ref } => {
                     let account = key_ref.account();
                     let (owner, id) = if let Some(rest) = account.strip_prefix("cred:") {

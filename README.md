@@ -61,7 +61,10 @@ both sessions and accepted fresh terminal and remote Windows keyboard input. Log
 and gateway restart end sessions.
 For saved passwords, create a Password credential in Credentials and select it
 by Reference in the connection profile. Inline credentials are unavailable in
-browser profiles.
+browser profiles. Saved SSH profiles also offer Keyboard Interactive
+authentication: enter the SSH username and answer the server prompts when connecting.
+This mode uses Prompt credentials and does not read a saved password. Its integrated
+live qualification remains pending.
 Quick Connect disables Local when the gateway does not advertise terminal
 support and shows the reason in the dialog.
 The browser UI supports bounded saved Password and unencrypted SSH-key
@@ -79,10 +82,8 @@ input afterward, initial pane sizing, and fresh reopen.
 Browser RDP text clipboard uses explicit Paste text and Copy offered text
 actions with a 1 MiB UTF-8 limit. Chromium passed a bidirectional round trip
 with visible Windows Notepad delivery and exact browser clipboard readback
-using origin clipboard permissions and paced fixture input. Browser credential
-editing supports unencrypted SSH keys; packaged live qualification remains pending.
-Passphrase-protected key editing remains unavailable. Chromium qualification passed the saved
-password workflow, including an RDP connection using the created credential.
+using origin clipboard permissions and paced fixture input. Chromium qualification
+passed the saved password workflow, including an RDP connection using the created credential.
 The browser supports additive ConMan JSON imports up to 16 MiB, with a bounded
 preview and an explicit commit, followed by a refreshed workspace, plus
 secret-free JSON export through an explicit download action. Secret-bearing imports require durable gateway recovery state
