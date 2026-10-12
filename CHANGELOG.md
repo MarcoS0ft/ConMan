@@ -19,6 +19,9 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Allow an explicit credential replacement or clear to reconcile its matching
+  pending secret-store journal operation.
+
 - Keep WebSocket upgrade responses compatible with HTTPS reverse proxies while
   closing ordinary HTTP connections after their response.
 

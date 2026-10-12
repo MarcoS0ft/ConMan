@@ -3425,25 +3425,6 @@ impl WorkspaceCommandBackend {
                     return Err(unavailable(Capability::SecretStore));
                 }
             };
-            if self
-                .secret_coordinator
-                .as_ref()
-                .and_then(|coordinator| coordinator.degraded_reference())
-                .is_some_and(|(reference, _)| {
-                    reference
-                        == (cm_core::application::SecretRefId::Credential {
-                            id: value.id,
-                            purpose,
-                        })
-                })
-            {
-                return Err(partial_for_degraded(
-                    self.secret_coordinator
-                        .as_ref()
-                        .expect("coordinator checked"),
-                    self.revision,
-                ));
-            }
             if value.kind == CredentialKind::Password
                 && self
                     .secret_coordinator
@@ -3461,23 +3442,43 @@ impl WorkspaceCommandBackend {
             let Some(coordinator) = self.secret_coordinator.clone() else {
                 return Err(unavailable(Capability::SecretStore));
             };
-            if coordinator
-                .unresolved_operation()
-                .is_some_and(|(id, operation)| {
-                    id == (cm_core::application::SecretRefId::Credential {
-                        id: value.id,
-                        purpose,
-                    }) && operation == secret_mutations::Operation::Create
-                })
-            {
-                return Err(partial_for_degraded(&coordinator, self.revision));
-            }
-            self.ensure_revision_room()?;
+            let reference = cm_core::application::SecretRefId::Credential {
+                id: value.id,
+                purpose,
+            };
             let change = match purpose {
                 CredentialPurpose::Password => secret_intent.password,
                 CredentialPurpose::SshKey => secret_intent.ssh_key,
                 CredentialPurpose::SshPassphrase => unreachable!("unsupported credential kind"),
             };
+            let unresolved_operation = coordinator.unresolved_operation();
+            if coordinator
+                .degraded_reference()
+                .is_some_and(|(degraded_reference, _)| degraded_reference == reference)
+            {
+                let retry_operation = match &change {
+                    cm_core::application::SecretChange::Replace(_) => {
+                        Some(secret_mutations::Operation::Replace)
+                    }
+                    cm_core::application::SecretChange::Clear => {
+                        Some(secret_mutations::Operation::Clear)
+                    }
+                    cm_core::application::SecretChange::Keep => None,
+                };
+                let matching_recovery = existing.is_some()
+                    && retry_operation.is_some_and(|operation| {
+                        unresolved_operation == Some((reference, operation))
+                    });
+                if !matching_recovery {
+                    return Err(partial_for_degraded(&coordinator, self.revision));
+                }
+            }
+            if unresolved_operation.is_some_and(|(target, operation)| {
+                target == reference && operation == secret_mutations::Operation::Create
+            }) {
+                return Err(partial_for_degraded(&coordinator, self.revision));
+            }
+            self.ensure_revision_room()?;
             return match coordinate_credential_secret_upsert(
                 &self.repository,
                 &coordinator,
@@ -9349,10 +9350,78 @@ mod tests {
     fn same_value_is_noop_only_without_pending_recovery() {
         use cm_core::application::SecretChange;
 
-        for pending in [false, true] {
+        #[derive(Clone, Copy)]
+        enum Action {
+            Replace,
+            Clear,
+            Keep,
+        }
+        #[derive(Clone, Copy)]
+        enum Pending {
+            None,
+            Exact(secret_mutations::Operation),
+            OtherReference,
+        }
+        let cases = [
+            (Pending::None, Action::Replace, true, 0, 0),
+            (
+                Pending::Exact(secret_mutations::Operation::Replace),
+                Action::Replace,
+                true,
+                1,
+                0,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Clear),
+                Action::Clear,
+                true,
+                0,
+                1,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Clear),
+                Action::Replace,
+                false,
+                0,
+                0,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Replace),
+                Action::Clear,
+                false,
+                0,
+                0,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Replace),
+                Action::Keep,
+                false,
+                0,
+                0,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Create),
+                Action::Replace,
+                false,
+                0,
+                0,
+            ),
+            (
+                Pending::Exact(secret_mutations::Operation::Delete),
+                Action::Replace,
+                false,
+                0,
+                0,
+            ),
+            (Pending::OtherReference, Action::Replace, false, 0, 0),
+        ];
+
+        for (index, (pending, action, succeeds, expected_stores, expected_deletes)) in
+            cases.into_iter().enumerate()
+        {
             let path = config_path();
             let config = config_store(&path, "theme=system\n");
-            let workspace = path.with_extension(format!("same-value-{pending}"));
+            let workspace = path.with_extension(format!("same-value-{index}"));
             fs::create_dir_all(&workspace).unwrap();
             let repository = SqliteRepository::open_in_memory().unwrap();
             let id = repository
@@ -9371,18 +9440,38 @@ mod tests {
                 .unwrap()
                 .insert(key.account().to_owned(), b"same secret".to_vec());
             let prepared = prepare_credential_access_guard(raw.clone(), &workspace).unwrap();
-            if pending {
+            let degraded_id = if matches!(pending, Pending::OtherReference) {
+                repository
+                    .upsert_credential(&Credential {
+                        id: CredentialId::UNSAVED,
+                        name: "other".to_owned(),
+                        kind: CredentialKind::Password,
+                        folder_id: None,
+                        username: None,
+                    })
+                    .unwrap()
+            } else {
+                id
+            };
+            if !matches!(pending, Pending::None) {
                 let coordinator = prepared.coordinator().unwrap();
-                coordinator
-                    .begin_entry(
-                        id,
-                        secret_mutations::Operation::Replace,
-                        secret_mutations::SecretCoordinator::operation_id(),
-                    )
-                    .unwrap();
+                let operation = match pending {
+                    Pending::Exact(operation) => Some(operation),
+                    Pending::OtherReference => Some(secret_mutations::Operation::Replace),
+                    Pending::None => None,
+                };
+                if let Some(operation) = operation {
+                    coordinator
+                        .begin_entry(
+                            degraded_id,
+                            operation,
+                            secret_mutations::SecretCoordinator::operation_id(),
+                        )
+                        .unwrap();
+                }
                 coordinator.mark_degraded_reference(
                     cm_core::application::SecretRefId::Credential {
-                        id,
+                        id: degraded_id,
                         purpose: CredentialPurpose::Password,
                     },
                     false,
@@ -9406,18 +9495,35 @@ mod tests {
                         username: None,
                     },
                     secret_intent: CredentialSecretIntent {
-                        password: SecretChange::Replace(cm_core::Secret::new(
-                            b"same secret".to_vec(),
-                        )),
+                        password: match action {
+                            Action::Replace => {
+                                SecretChange::Replace(cm_core::Secret::new(b"same secret".to_vec()))
+                            }
+                            Action::Clear => SecretChange::Clear,
+                            Action::Keep => SecretChange::Keep,
+                        },
                         ssh_key: SecretChange::Clear,
                         ssh_passphrase: SecretChange::Clear,
                     },
                 },
             );
-            assert!(result.is_ok());
+            if succeeds {
+                assert!(result.is_ok(), "case {index}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::PartialRequiresReconcile { .. })),
+                    "case {index}: {result:?}"
+                );
+            }
             assert_eq!(
                 raw.store_calls.load(Ordering::SeqCst),
-                if pending { 1 } else { 0 }
+                expected_stores,
+                "case {index}"
+            );
+            assert_eq!(
+                raw.delete_calls.load(Ordering::SeqCst),
+                expected_deletes,
+                "case {index}"
             );
             assert_eq!(
                 backend
@@ -9425,11 +9531,17 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .degraded_credential_password(),
-                None
+                (!succeeds).then_some((degraded_id, false)),
+                "case {index}"
             );
             assert_eq!(
                 backend.revision,
-                WorkspaceRevision(if pending { 1 } else { 0 })
+                WorkspaceRevision(if succeeds && !matches!(pending, Pending::None) {
+                    1
+                } else {
+                    0
+                }),
+                "case {index}"
             );
             let _ = fs::remove_file(path);
             let _ = fs::remove_dir_all(workspace);

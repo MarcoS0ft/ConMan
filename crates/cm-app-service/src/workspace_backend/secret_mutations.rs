@@ -1065,7 +1065,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn main_journal_targets_are_typed_positive_password_references_only() {
+    fn main_journal_target_parser_accepts_typed_positive_secret_references() {
         assert_eq!(
             parse_target("conn:17:password"),
             Some(SecretRefId::Connection {
@@ -1080,10 +1080,16 @@ mod tests {
                 purpose: CredentialPurpose::Password,
             })
         );
+        assert_eq!(
+            parse_target("conn:17:ssh-key"),
+            Some(SecretRefId::Connection {
+                id: cm_core::ConnectionId::new(17),
+                purpose: CredentialPurpose::SshKey,
+            })
+        );
         for malformed in [
             "conn:0:password",
             "conn:-1:password",
-            "conn:17:ssh-key",
             "conn:17:password:extra",
             "connection:17:password",
             "conn:017:password",
