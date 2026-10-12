@@ -114,6 +114,7 @@ test("canonical UUID validation accepts non-RFC version and variant bits", () =>
         generation: "0",
         kind: "ssh",
         status: { type: "connecting" },
+        saved_connection_id: null,
         rdp_resize_ready: false,
       }],
     },
@@ -128,6 +129,7 @@ test("authenticated bootstrap accepts RDP resize capability and exact readiness 
     generation: "3",
     kind: "rdp",
     status: { type: "connected" },
+    saved_connection_id: null,
     rdp_resize_ready: true,
   };
   const readyBootstrap = {
@@ -153,6 +155,33 @@ test("authenticated bootstrap accepts RDP resize capability and exact readiness 
       sessions: [{ ...rdpSession, kind: "ssh", rdp_resize_ready: true }],
     },
   }, manifest));
+  assert.throws(() => validateAuthenticated({
+    bootstrap: {
+      ...readyBootstrap,
+      sessions: [{ ...rdpSession, saved_connection_id: "0" }],
+    },
+  }, manifest));
+  assert.throws(() => validateAuthenticated({
+    bootstrap: {
+      ...readyBootstrap,
+      sessions: [{ ...rdpSession, saved_connection_id: "9223372036854775808" }],
+    },
+  }, manifest));
+  assert.throws(() => validateAuthenticated({
+    bootstrap: {
+      ...readyBootstrap,
+      sessions: [{ ...rdpSession, saved_connection_id: 42 }],
+    },
+  }, manifest));
+  const { saved_connection_id: _omittedConnectionId, ...missingConnectionId } = rdpSession;
+  assert.throws(() => validateAuthenticated({
+    bootstrap: { ...readyBootstrap, sessions: [missingConnectionId] },
+  }, manifest));
+  const savedBootstrap = {
+    ...readyBootstrap,
+    sessions: [{ ...rdpSession, saved_connection_id: "42" }],
+  };
+  assert.equal(validateAuthenticated({ bootstrap: savedBootstrap }, manifest), savedBootstrap);
 });
 
 test("authenticated bootstrap accepts the frozen quick-connect password capability and rejects unknown capabilities", () => {

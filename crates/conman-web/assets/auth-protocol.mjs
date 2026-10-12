@@ -117,9 +117,10 @@ function validLimits(value) {
 
 function validSession(value) {
   if (
-    !boundedDto(value, ["id", "generation", "kind", "status", "rdp_resize_ready"]) ||
+    !boundedDto(value, ["id", "generation", "kind", "status", "saved_connection_id", "rdp_resize_ready"]) ||
     !UUID_PATTERN.test(value.id) || typeof value.generation !== "string" || !DECIMAL_PATTERN.test(value.generation) ||
     !SESSION_KINDS.has(value.kind) || typeof value.rdp_resize_ready !== "boolean" ||
+    !(value.saved_connection_id === null || validPositiveI64(value.saved_connection_id)) ||
     (value.kind !== "rdp" && value.rdp_resize_ready) ||
     value.status === null || typeof value.status !== "object"
   ) return false;
@@ -132,6 +133,11 @@ function validSession(value) {
       typeof status.success === "boolean" && Number.isInteger(status.code) && status.code >= 0;
   }
   return status.type === "failed" && boundedDto(status, ["type", "reason"]) && FAILURE_KINDS.has(status.reason);
+}
+
+function validPositiveI64(value) {
+  return typeof value === "string" && /^[1-9][0-9]*$/.test(value) &&
+    (value.length < 19 || (value.length === 19 && value <= "9223372036854775807"));
 }
 
 export function hasExactKeys(value, expected) {
