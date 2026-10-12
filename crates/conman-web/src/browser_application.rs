@@ -7221,17 +7221,18 @@ mod tests {
     };
 
     use super::{
-        BrowserApplication, BrowserTransport, CANCELLED_SECRET_UPLOAD_TTL_MS,
-        CLIPBOARD_JS_STRING_METADATA_BYTES, CLIPBOARD_PASTE_READ_RESERVATION_BYTES,
-        CLIPBOARD_PASTE_TTL_MS, CancelledSecretUpload, ClipboardAuthorityKey, ClipboardTextError,
-        MAX_CANCELLED_SECRET_UPLOADS, MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING,
-        PENDING_TERMINAL_OWNER_BYTES, PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste,
-        PendingKind, PendingRequest, PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError,
-        RdpResizeState, RdpSurfaceGeometry, SecretUploadPurpose, TerminalPresentationAckStage,
-        TransferSocketId, WireAdapterError, calculate_rdp_resize_target,
-        clipboard_copy_preallocation_bytes, clipboard_copy_reservation_bytes, decode_rdp_frame,
-        decode_rdp_png_tile, map_error, secret_ref_id, validate_browser_clipboard_text,
-        validate_rdp_frame_header, wire_command, workspace_transfer_matches,
+        BrowserApplication, BrowserTextPasteTarget, BrowserTransport,
+        CANCELLED_SECRET_UPLOAD_TTL_MS, CLIPBOARD_JS_STRING_METADATA_BYTES,
+        CLIPBOARD_PASTE_READ_RESERVATION_BYTES, CLIPBOARD_PASTE_TTL_MS, CancelledSecretUpload,
+        ChallengeBinding, ClipboardAuthorityKey, ClipboardTextError, MAX_CANCELLED_SECRET_UPLOADS,
+        MAX_CLIPBOARD_TEXT_BYTES, MAX_PENDING, PENDING_TERMINAL_OWNER_BYTES,
+        PRESENTED_TERMINAL_OWNER_BYTES, PendingBrowserClipboardPaste, PendingKind, PendingRequest,
+        PendingWorkspace, RdpFrameAnnouncement, RdpHeaderError, RdpResizeState, RdpSurfaceGeometry,
+        SecretUploadPurpose, TerminalPresentationAckStage, TransferSocketId, WireAdapterError,
+        calculate_rdp_resize_target, clipboard_copy_preallocation_bytes,
+        clipboard_copy_reservation_bytes, decode_rdp_frame, decode_rdp_png_tile, map_error,
+        secret_ref_id, validate_browser_clipboard_text, validate_rdp_frame_header, wire_command,
+        workspace_transfer_matches,
     };
 
     #[test]
@@ -7256,7 +7257,13 @@ mod tests {
             session_id: cm_core::application::SessionId(3),
             session_generation: 9,
         };
-        let pending = PendingBrowserClipboardPaste::begin(authority.clone(), 100, &budget).unwrap();
+        let pending = PendingBrowserClipboardPaste::begin(
+            BrowserTextPasteTarget::RdpClipboard,
+            authority.clone(),
+            100,
+            &budget,
+        )
+        .unwrap();
         assert!(budget.used_bytes() >= CLIPBOARD_PASTE_READ_RESERVATION_BYTES);
         assert!(pending.matches_authority(&authority, 100 + CLIPBOARD_PASTE_TTL_MS - 1));
         assert!(!pending.matches_authority(&authority, 100 + CLIPBOARD_PASTE_TTL_MS));
