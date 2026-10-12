@@ -62,7 +62,11 @@ use cm_core::{CredentialError, CredentialRef, CredentialStore, Secret};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::KeyringStore;
+pub use linux::{KeyringStore, validate_native_store_ready};
+#[cfg(target_os = "linux")]
+mod headless;
+#[cfg(target_os = "linux")]
+pub use headless::HeadlessSecretStore;
 
 #[cfg(target_os = "macos")]
 mod macos;

@@ -13,6 +13,7 @@ cm-core = { path = "../cm-core" }
 tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "4", default-features = false, features = ["crypto-rust", "vendored"] }
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1215,6 +1215,7 @@ name = "cm-secrets"
 version = "0.2.0"
 dependencies = [
  "cm-core",
+ "dbus-secret-service",
  "keyring",
  "security-framework",
  "security-framework-sys",

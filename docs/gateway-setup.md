@@ -2,13 +2,15 @@
 
 The browser gateway is a headless ConMan service for one persistent workspace.
 It serves the browser application from a verified browser package and binds
-HTTP only to loopback. Put an HTTPS reverse proxy in front of it. Run it under
-a dedicated, non-root Linux account if desired; the gateway does not require a
-desktop or display. Saved credentials require a Secret Service provider
-reachable through that account's user D-Bus socket and an unlocked wallet. A
-desktop login is one way to provide the session and unlock the wallet, but the
-gateway has no desktop application dependency. Transient Quick Connect
-passwords do not depend on saved-credential storage.
+HTTP only to loopback. Put an HTTPS reverse proxy in front of it. The desktop
+user-service setup below remains available when an operator session manages
+the D-Bus bus and unlocks Secret Service. For unattended startup and cold boot,
+use the dedicated system-service setup in
+[`examples/conman-gateway-headless.service`](examples/conman-gateway-headless.service).
+It gives the gateway a private account home and an isolated D-Bus session,
+unlocking a private GNOME Keyring from a systemd encrypted credential before
+the gateway starts. Transient Quick Connect passwords do not depend on saved
+credential storage.
 
 This guide starts from a packaged directory that has already passed the
 browser package verification step described in
@@ -89,7 +91,7 @@ are matched. Use the same hostname in `external_origin`. Caddy forwards the
 browser `Host` and `Origin` and handles WebSocket upgrades through `reverse_proxy`. Keep the
 gateway listener on loopback; do not publish port 39080 directly.
 
-## Start and stop
+## Start and stop with a desktop user session
 
 Install the example user unit and start it with the account's systemd user
 manager. The unit explicitly uses the normal user runtime directory and
@@ -108,14 +110,100 @@ systemctl --user status conman-gateway.service
 ```
 
 The service explicitly clears display variables because the gateway is
-headless. Ensure Secret Service is available and unlocked whenever saved
-credentials are used. Stopping or restarting the service terminates its active
-browser sessions; users must reconnect after it starts again. To stop the
-service:
+headless. The session's Secret Service must be available and unlocked whenever
+saved credentials are used. Stopping or restarting the service terminates its
+active browser sessions; users must reconnect after it starts again. To stop
+the service:
 
 ```sh
 systemctl --user disable --now conman-gateway.service
 ```
+
+## Unattended system service
+
+Use a dedicated static account with a private home. Install the verified
+release under `/var/lib/conman-gateway/.local/share/conman-gateway/releases/`
+and select it with the `current` symlink as described above. Store the gateway
+config at `/etc/conman-gateway/gateway.toml`, with the workspace and verifier
+paths inside `/var/lib/conman-gateway`. The host needs Bash 5.1 or newer,
+GNOME Keyring, `dbus-run-session`, `busctl`, and systemd support for
+`LoadCredentialEncrypted=`.
+
+On a system using `useradd`, create the account and private directories once:
+
+```sh
+useradd --system --user-group --home-dir /var/lib/conman-gateway \
+  --create-home --shell /usr/sbin/nologin conman-gateway
+install -d -o conman-gateway -g conman-gateway -m 700 \
+  /var/lib/conman-gateway/.config/conman-gateway \
+  /var/lib/conman-gateway/.local/share/conman-gateway/releases \
+  /var/lib/conman-gateway/.local/share/conman-gateway/workspace
+install -d -o root -g root -m 755 /etc/conman-gateway \
+  /etc/credstore.encrypted /usr/local/libexec /usr/local/sbin
+```
+
+Install the root-owned launcher and provision helper, then create the dedicated
+keyring and its encrypted unlock credential exactly once:
+
+```sh
+install -o root -g root -m 755 scripts/gateway/headless-launcher \
+  /usr/local/libexec/conman-gateway-headless
+install -o root -g root -m 755 scripts/gateway/provision-keyring.py \
+  /usr/local/sbin/conman-gateway-provision-keyring
+conman-gateway-provision-keyring --user conman-gateway \
+  --credential-file /etc/credstore.encrypted/conman-gateway-keyring
+```
+
+The helper creates a random unlock secret in memory, initializes the default
+`login` collection without a prompt, and stores the unlock secret as a
+root-readable, systemd-encrypted credential. Host-key encryption is the
+default and supports unattended reboot on the same host. `--tpm2` opts into
+TPM-bound encryption; it can require recovery after firmware or PCR policy
+changes. Provisioning refuses to replace either an existing keyring or an
+existing encrypted credential. It does not reset or migrate a keyring.
+
+Copy and edit the example config for the new account, setting its exact HTTPS
+origin, destination allowlists, verifier path, release path, and workspace path:
+
+```sh
+install -o conman-gateway -g conman-gateway -m 600 \
+  docs/examples/gateway.toml /etc/conman-gateway/gateway.toml
+```
+
+Create the gateway owner verifier using the existing `provision-owner` command
+with its password on stdin, then install the headless unit:
+
+```sh
+read -r -s -p 'Gateway owner password: ' OWNER_PASSWORD
+printf '\n'
+printf '%s\n' "$OWNER_PASSWORD" |
+  /var/lib/conman-gateway/.local/share/conman-gateway/current/bin/conman-gateway \
+    provision-owner /var/lib/conman-gateway/.config/conman-gateway/owner-verifier
+unset OWNER_PASSWORD
+chown conman-gateway:conman-gateway \
+  /var/lib/conman-gateway/.config/conman-gateway/owner-verifier
+chmod 600 /var/lib/conman-gateway/.config/conman-gateway/owner-verifier
+install -o root -g root -m 644 docs/examples/conman-gateway-headless.service \
+  /etc/systemd/system/conman-gateway.service
+systemctl daemon-reload
+systemctl enable --now conman-gateway.service
+systemctl status conman-gateway.service
+```
+
+At each start the launcher creates a private D-Bus session, starts GNOME
+Keyring in the foreground, and waits up to 30 seconds for the existing default
+`login` collection to report unlocked. It does not rename or replace the
+collection. If credential decryption, unlock, or the Secret Service fails, the
+gateway stays down. If Keyring exits while the gateway runs, the launcher stops
+the gateway so systemd restarts both in a fresh session. The encrypted
+credential is exposed only in systemd's runtime credential directory while the
+service runs; the unlock secret is never placed in an argument, environment
+variable, journal, or persistent plaintext file.
+
+Stop the system service with `systemctl disable --now conman-gateway.service`.
+The unit runs without a graphical login and uses only its dedicated account's
+home and D-Bus session. The workspace backup still excludes secrets held in
+GNOME Keyring; back up those secrets through a provider-supported method.
 
 The workspace directory holds the SQLite database, preferences, trust data,
 and recovery metadata. Keep it across upgrades and include it in the host's

@@ -1,0 +1,28 @@
+[Unit]
+Description=ConMan browser gateway with an unattended GNOME Keyring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=conman-gateway
+Group=conman-gateway
+Environment=HOME=/var/lib/conman-gateway
+Environment=XDG_DATA_HOME=/var/lib/conman-gateway/.local/share
+Environment=XDG_RUNTIME_DIR=/run/conman-gateway
+LoadCredentialEncrypted=keyring-password:/etc/credstore.encrypted/conman-gateway-keyring
+RuntimeDirectory=conman-gateway
+RuntimeDirectoryMode=0700
+UMask=0077
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY
+ExecStart=/usr/local/libexec/conman-gateway-headless /var/lib/conman-gateway/.local/share/conman-gateway/current/bin/conman-gateway serve /etc/conman-gateway/gateway.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=45
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/conman-gateway /run/conman-gateway
+
+[Install]
+WantedBy=multi-user.target

@@ -27,7 +27,11 @@ use cm_core::{
     StreamStagingBudget,
 };
 use cm_platform::{TextConfigStore, WorkspaceGuard, secure_temp::open_regular_file_nofollow};
-use cm_secrets::{KeyringStore, initialize_native_keyring};
+#[cfg(target_os = "linux")]
+use cm_secrets::HeadlessSecretStore;
+#[cfg(not(target_os = "linux"))]
+use cm_secrets::KeyringStore;
+use cm_secrets::initialize_native_keyring;
 use cm_session::{ProcessChallengeClock, SessionProviderImpl, SessionTrustStorePaths};
 use cm_storage::SqliteRepository;
 use cm_web_protocol::{CanonicalUuid, TransferRegistry};
@@ -343,6 +347,12 @@ pub fn serve_from_config(path: &Path) -> Result<(), String> {
     );
     let verifier = PasswordVerifier::load(&config.owner_verifier_file)
         .map_err(|_| "owner verifier rejected".to_owned())?;
+    #[cfg(target_os = "linux")]
+    {
+        initialize_native_keyring();
+        cm_secrets::validate_native_store_ready()
+            .map_err(|error| format!("gateway Linux credential store is not ready: {error}"))?;
+    }
     let auth = AuthManager::new(verifier);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -491,8 +501,13 @@ pub(crate) fn prepare_guarded_workspace(
         cm_session::RdpPointerPolicy::Disabled,
         cm_session::RdpFramebufferLimits::browser_surface(),
     ));
-    initialize_native_keyring();
-    let raw_credentials: Arc<dyn CredentialStore> = Arc::new(KeyringStore::new());
+    #[cfg(target_os = "linux")]
+    let raw_credentials: Arc<dyn CredentialStore> = Arc::new(HeadlessSecretStore::new());
+    #[cfg(not(target_os = "linux"))]
+    let raw_credentials: Arc<dyn CredentialStore> = {
+        initialize_native_keyring();
+        Arc::new(KeyringStore::new())
+    };
     let prepared_access = prepare_credential_access_guard(raw_credentials, &workspace_dir)
         .map_err(|_| "workspace credential recovery is unavailable".to_owned())?;
     let credentials = prepared_access.guarded_store();

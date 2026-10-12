@@ -1,0 +1,119 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+KEYRINGD=/usr/bin/gnome-keyring-daemon
+BUSCTL=/usr/bin/busctl
+DBUS_RUN_SESSION=/usr/bin/dbus-run-session
+keyring_pid=
+gateway_pid=
+
+fail() {
+    printf 'conman-gateway-headless: %s\n' "$1" >&2
+    exit 1
+}
+
+cleanup_children() {
+    local status=$?
+    trap - EXIT TERM INT
+    local pid
+    for pid in "$gateway_pid" "$keyring_pid"; do
+        [[ -n $pid ]] || continue
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    for pid in "$gateway_pid" "$keyring_pid"; do
+        [[ -n $pid ]] || continue
+        local still_running=false
+        for _ in {1..10}; do
+            if kill -0 "$pid" 2>/dev/null; then
+                still_running=true
+                sleep 0.1
+            else
+                still_running=false
+                break
+            fi
+        done
+        if [[ $still_running == true ]]; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
+    return "$status"
+}
+
+trap cleanup_children EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+session_main() {
+    local credential_file=$1
+    shift
+    (($# > 0)) || fail 'gateway command is required'
+    [[ -x $KEYRINGD && -x $BUSCTL ]] || fail 'GNOME Keyring and busctl are required'
+    [[ -f $credential_file && ! -L $credential_file && -r $credential_file ]] || \
+        fail 'systemd keyring credential is unavailable'
+
+    "$KEYRINGD" --foreground --unlock --components=secrets \
+        <"$credential_file" >/dev/null 2>&1 &
+    keyring_pid=$!
+    local ready=false
+    local value
+    local deadline=$((SECONDS + 30))
+    while ((SECONDS < deadline)); do
+        kill -0 "$keyring_pid" 2>/dev/null || break
+        value=$("$BUSCTL" --timeout=1s --user call org.freedesktop.secrets \
+            /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default \
+            2>/dev/null || true)
+        if [[ $value != 'o "/org/freedesktop/secrets/collection/login"' ]]; then
+            sleep 0.1
+            continue
+        fi
+        value=$("$BUSCTL" --timeout=1s --user get-property org.freedesktop.secrets \
+            /org/freedesktop/secrets/collection/login \
+            org.freedesktop.Secret.Collection Locked 2>/dev/null || true)
+        if [[ $value == 'b false' ]]; then
+            ready=true
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ $ready != true ]]; then
+        fail 'GNOME Keyring login collection did not become unlocked within 30 seconds'
+    fi
+
+    "$@" &
+    gateway_pid=$!
+    local result=0
+    local finished_pid=
+    set +e
+    wait -n -p finished_pid "$keyring_pid" "$gateway_pid"
+    result=$?
+    set -e
+
+    if [[ -z $finished_pid ]]; then
+        # A signal interrupted wait; EXIT cleanup owns both child processes.
+        result=1
+    elif [[ $finished_pid == "$keyring_pid" ]]; then
+        keyring_pid=
+        # The Secret Service exited first. Stop the gateway so systemd restarts
+        # both processes together in a fresh D-Bus session. EXIT cleanup stops it.
+        result=1
+    else
+        gateway_pid=
+        # wait -n already reaped the gateway and captured its exit status.
+        # EXIT cleanup stops the keyring session.
+        :
+    fi
+    return "$result"
+}
+
+if [[ ${1-} == --session-child ]]; then
+    shift
+    session_main "$@"
+    exit $?
+fi
+
+[[ -n ${CREDENTIALS_DIRECTORY-} ]] || fail 'systemd did not provide a credential directory'
+(($# > 0)) || fail 'gateway command is required'
+unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE DISPLAY WAYLAND_DISPLAY XAUTHORITY
+exec "$DBUS_RUN_SESSION" -- "$0" --session-child \
+    "$CREDENTIALS_DIRECTORY/keyring-password" "$@"
