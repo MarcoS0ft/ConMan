@@ -235,7 +235,8 @@ async function authenticate(manifest, { mode = "password", recovering = false } 
             if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > 1024 * 1024) {
               throw new Error("invalid binary message");
             }
-            wasmApplication.receive_binary(new Uint8Array(event.data));
+            const mounted = wasmApplication.receive_binary(new Uint8Array(event.data));
+            if (mounted) startEventLoopOnce();
             activateWhenReady();
           } catch (error) {
             if (isWinitControlFlow(error)) return;
@@ -317,6 +318,9 @@ function activateWhenReady() {
   canvas.inert = false;
   canvas.removeAttribute("aria-hidden");
   document.documentElement.dataset.browserState = "workspace-ready";
+}
+
+function startEventLoopOnce() {
   if (!eventLoopStarted) {
     eventLoopStarted = true;
     queueMicrotask(() => {
