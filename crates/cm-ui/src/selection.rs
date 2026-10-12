@@ -204,6 +204,9 @@ pub(crate) struct PaneSelectionState {
     /// release/cancel so changing Shift or DEC mouse mode mid-drag cannot
     /// deliver an unmatched tail to either side.
     pointer_capture: Option<PointerCapture>,
+    /// Latest mapped cell and modifiers for balancing a terminal-owned press
+    /// if focus changes before Slint delivers its release/cancel tail.
+    last_pointer: Option<(u16, u16, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +258,14 @@ impl PaneSelectionState {
     /// Whether the current pointer gesture has an owner pinned by its press.
     pub(crate) fn has_pointer_capture(&self) -> bool {
         self.pointer_capture.is_some()
+    }
+
+    pub(crate) fn remember_pointer(&mut self, point: (u16, u16), mods: i32) {
+        self.last_pointer = Some((point.0, point.1, mods));
+    }
+
+    pub(crate) fn last_pointer(&self) -> Option<(u16, u16, i32)> {
+        self.last_pointer
     }
 
     /// Identity of the live selection, if any.

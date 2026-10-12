@@ -874,6 +874,47 @@ fn terminal_frame_size(ui: &AppWindow, pane: i32) -> Option<(f32, f32)> {
     Some((size.width as f32, size.height as f32))
 }
 
+fn cancel_terminal_pointer_capture(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
+    let (release, authorized) = {
+        let mut state = shared.borrow_mut();
+        let Some(view) = state.sessions.view_mut(key) else {
+            return;
+        };
+        let (row, col, mods) = view.selection.last_pointer().unwrap_or((0, 0, 0));
+        let snapshot = view.latest.as_deref();
+        let route = view.selection.route_pointer(false, false, 0, 0);
+        view.selection
+            .on_pointer(0, 0, (row, col), snapshot, LocalInstant::now());
+        let release = if view.kind != ConnectionKind::Rdp {
+            match route {
+                crate::selection::PointerRoute::Terminal(button, kind) => {
+                    crate::input::map_mouse(button, kind, row, col, mods)
+                }
+                crate::selection::PointerRoute::Local | crate::selection::PointerRoute::Ignore => {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let authorized = state.control
+            == Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        (release, authorized)
+    };
+    if authorized && let Some(mouse) = release {
+        submit_session(
+            ui,
+            shared,
+            AppCommand::SessionInput {
+                session_id: key.id,
+                session_generation: key.generation,
+                input: cm_core::SessionInput::Mouse(mouse),
+            },
+            SessionAction::Input(key),
+        );
+    }
+}
+
 fn release_session_inputs(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> bool {
     let authorized = shared.borrow().control
         == Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
@@ -1151,6 +1192,9 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
             "Release held remote input before switching sessions.",
         );
         return;
+    }
+    if let Some(old_key) = old_key.filter(|old_key| *old_key != key) {
+        cancel_terminal_pointer_capture(ui, shared, old_key);
     }
     let detached_challenge = {
         let mut state = shared.borrow_mut();
@@ -1622,6 +1666,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     Some(view.renderer.cell_at(x, y))
                 };
                 let Some((row, col)) = mapped else { return };
+                view.selection.remember_pointer((row, col), mods);
                 let snapshot = view.latest.as_deref();
                 let mouse_tracking = snapshot.is_some_and(|snapshot| snapshot.mouse_tracking);
                 let route = view.selection.route_pointer(

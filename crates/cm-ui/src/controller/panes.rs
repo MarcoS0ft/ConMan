@@ -586,58 +586,80 @@ fn wire_pane_focused(ctx: &Ctx) {
         let state = ctx.state.clone();
         let weak = ctx.ui.as_weak();
         move |pane_idx| {
-            let mut st = state.borrow_mut();
-            let active = st.active;
-            if let Some(tab) = st.tabs.get_mut(active) {
-                let focused_before = tab.pane_group.focused();
-                tab.pane_group.set_focused(pane_idx as usize);
-                let focused_now = tab.pane_group.focused();
-                if focused_now != focused_before {
-                    // PaneSlot reports focus before forwarding the same
-                    // pointer press. Clear synchronously and acknowledge the
-                    // new focus now, so the following press/drag can create a
-                    // selection that tick_tab's defensive fallback preserves.
-                    tab.sel.clear();
-                    for ep in &mut tab.extra_panes {
-                        ep.sel.clear();
-                    }
-                    tab.last_focused_pane = focused_now;
-                }
-            }
-            if let Some(ui) = weak.upgrade() {
-                ui.set_active_pane(pane_idx);
-                // Flash the newly focused pane's overlay scrollbar when it
-                // sits scrolled back by bumping ONLY that pane's `scroll-rev`
-                // cell field in place. Never rebuild the pane model here:
-                // `render_active` -> `rebuild_pane_cells_for_state` ->
-                // `set_vec` destroys and recreates every `PaneSlot`, including
-                // the surface that just took keyboard focus from this very
-                // click, so the fresh instance has no focus and the next key
-                // press (e.g. Return to the close-confirm dialog) goes nowhere
-                // (caught by suite_session_actions). `set_row_data` is a
-                // data-only update that preserves element instances. Single-
-                // pane tabs have an empty model and use the AppWindow
-                // `term-scroll-rev` prop, bumped by `select_tab`.
+            let Some(ui) = weak.upgrade() else { return };
+            let scroll_update = {
+                let mut st = state.borrow_mut();
                 let active = st.active;
+                let old_endpoint = st.tabs.get(active).and_then(|tab| {
+                    let old_focused = tab.pane_group.focused();
+                    let requested = usize::try_from(pane_idx).ok()?;
+                    if requested == old_focused || requested >= tab.pane_group.count() {
+                        return None;
+                    }
+                    if old_focused == 0 {
+                        Some(tab.endpoint_id)
+                    } else {
+                        tab.extra_panes
+                            .get(old_focused - 1)
+                            .map(|pane| pane.endpoint_id)
+                    }
+                });
+                if let Some(endpoint) = old_endpoint {
+                    sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
+                }
+                if let Some(tab) = st.tabs.get_mut(active) {
+                    let focused_before = tab.pane_group.focused();
+                    tab.pane_group.set_focused(pane_idx as usize);
+                    let focused_now = tab.pane_group.focused();
+                    if focused_now != focused_before {
+                        // PaneSlot reports focus before forwarding the same
+                        // pointer press. Clear synchronously and acknowledge the
+                        // new focus now, so the following press/drag can create a
+                        // selection that tick_tab's defensive fallback preserves.
+                        tab.sel.clear();
+                        for ep in &mut tab.extra_panes {
+                            ep.sel.clear();
+                        }
+                        tab.last_focused_pane = focused_now;
+                    }
+                }
                 if st
                     .tabs
                     .get(active)
                     .is_some_and(|tab| tab.pane_group.count() > 1)
                 {
                     st.scroll_rev = st.scroll_rev.wrapping_add(1);
-                    let rev = st.scroll_rev as i32;
-                    let pane_model = st.pane_model.clone();
-                    let row = (0..pane_model.row_count()).find(|&i| {
-                        pane_model
-                            .row_data(i)
-                            .is_some_and(|cell| cell.pane == pane_idx)
-                    });
-                    if let Some(i) = row
-                        && let Some(mut cell) = pane_model.row_data(i)
-                    {
-                        cell.scroll_rev = rev;
-                        pane_model.set_row_data(i, cell);
-                    }
+                    Some((st.scroll_rev as i32, st.pane_model.clone()))
+                } else {
+                    None
+                }
+            };
+            // This property update can synchronously trigger focus/resize
+            // callbacks, so all RefCell state borrows must be released first.
+            ui.set_active_pane(pane_idx);
+            // Flash the newly focused pane's overlay scrollbar when it
+            // sits scrolled back by bumping ONLY that pane's `scroll-rev`
+            // cell field in place. Never rebuild the pane model here:
+            // `render_active` -> `rebuild_pane_cells_for_state` ->
+            // `set_vec` destroys and recreates every `PaneSlot`, including
+            // the surface that just took keyboard focus from this very
+            // click, so the fresh instance has no focus and the next key
+            // press (e.g. Return to the close-confirm dialog) goes nowhere
+            // (caught by suite_session_actions). `set_row_data` is a
+            // data-only update that preserves element instances. Single-
+            // pane tabs have an empty model and use the AppWindow
+            // `term-scroll-rev` prop, bumped by `select_tab`.
+            if let Some((rev, pane_model)) = scroll_update {
+                let row = (0..pane_model.row_count()).find(|&i| {
+                    pane_model
+                        .row_data(i)
+                        .is_some_and(|cell| cell.pane == pane_idx)
+                });
+                if let Some(i) = row
+                    && let Some(mut cell) = pane_model.row_data(i)
+                {
+                    cell.scroll_rev = rev;
+                    pane_model.set_row_data(i, cell);
                 }
             }
         }

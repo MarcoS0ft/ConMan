@@ -98,6 +98,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Keep split-pane keyboard focus and session actions on the clicked pane when
+  the pointer crosses another pane, and balance captured input on focus changes.
 - Search the entire retained terminal history when starting a new Find query.
 - Use actual terminal surface dimensions for pointer selection and keep a failed
   split pane's status and close action separate from its live siblings.

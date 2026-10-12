@@ -396,7 +396,9 @@ component TerminalSurface inherits Rectangle {
 
         ta := TouchArea {
             pointer-event(e) => {
-                fs.focus();
+                if (e.kind == PointerEventKind.down) {
+                    fs.focus();
+                }
                 root.pointer(
                     e.button == PointerEventButton.left ? 1
                         : e.button == PointerEventButton.right ? 2
@@ -614,7 +616,9 @@ component RdpSurface inherits Rectangle {
             height: 100%;
             mouse-cursor: root.over-desktop && root.cursor.kind != 0 ? MouseCursor.none : MouseCursor.default;
             pointer-event(e) => {
-                rdp-fs.focus();
+                if (e.kind == PointerEventKind.down) {
+                    rdp-fs.focus();
+                }
                 root.pointer(
                     e.button == PointerEventButton.left   ? 1
                         : e.button == PointerEventButton.right  ? 2
@@ -1684,10 +1688,19 @@ component PaneSlot inherits Rectangle {
             focus-request: root.is-focused ? root.focus-request : 0;
             key-input(t, s, m) => { root.key-input(t, s, m); }
             pointer(b, k, x, y, m, w, h) => {
-                root.pane-focused(root.pane-index);
-                root.pointer(b, k, x, y, m, w, h);
+                if (k == 1) {
+                    root.pane-focused(root.pane-index);
+                    if (root.is-focused) {
+                        root.pointer(b, k, x, y, m, w, h);
+                    }
+                } else if (root.is-focused) {
+                    root.pointer(b, k, x, y, m, w, h);
+                }
             }
-            scroll(dx, dy) => { root.scroll(dx, dy); }
+            scroll(dx, dy) => {
+                root.pane-focused(root.pane-index);
+                if (root.is-focused) { root.scroll(dx, dy); }
+            }
             resized(w, h)  => { root.resized(w, h); }
         }
 
@@ -1703,10 +1716,19 @@ component PaneSlot inherits Rectangle {
             key-up(t, s, m)   => { root.key-up(t, s, m); }
             release-keys => { root.rdp-release-keys(); }
             pointer(b, k, x, y, m, w, h) => {
-                root.pane-focused(root.pane-index);
-                root.rdp-pointer(b, k, x, y, m, w, h);
+                if (k == 1) {
+                    root.pane-focused(root.pane-index);
+                    if (root.is-focused) {
+                        root.rdp-pointer(b, k, x, y, m, w, h);
+                    }
+                } else if (root.is-focused) {
+                    root.rdp-pointer(b, k, x, y, m, w, h);
+                }
             }
-            rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
+            rdp-scroll(x, y, dx, dy, w, h) => {
+                root.pane-focused(root.pane-index);
+                if (root.is-focused) { root.rdp-scroll(x, y, dx, dy, w, h); }
+            }
             resized(w, h) => { root.resized(w, h); }
             geometry-changed(id, generation, x, y, w, h) => {
                 root.geometry-changed(id, generation, x, y, w, h);
