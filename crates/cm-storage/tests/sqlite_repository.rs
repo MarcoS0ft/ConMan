@@ -540,6 +540,72 @@ fn delete_group_recursively_cleans_connection_scoped_secrets() {
 }
 
 #[test]
+fn metadata_only_group_delete_preserves_connection_secrets() {
+    let store = Arc::new(MockStore::default());
+    let db = SqliteRepository::open_in_memory()
+        .expect("open in-memory DB")
+        .with_credential_store(store.clone() as Arc<dyn CredentialStore>);
+    let root = db
+        .upsert_group(&mk_group("root", None, None))
+        .expect("root");
+    let connection = db
+        .upsert_connection(&mk_local_conn("connection", Some(root.get_id())))
+        .expect("connection");
+    let key = CredentialRef::for_connection(connection.get_id(), CredentialPurpose::Password);
+    store
+        .store(&key, &Secret::new(b"keep-this-secret".to_vec()))
+        .expect("store secret");
+
+    db.delete_group_metadata_only(root.get_id())
+        .expect("metadata-only recursive delete");
+
+    assert!(db.list_groups().expect("groups").is_empty());
+    assert!(db.list_connections().expect("connections").is_empty());
+    assert_eq!(
+        store
+            .get(&key)
+            .expect("get preserved secret")
+            .unwrap()
+            .expose(),
+        b"keep-this-secret"
+    );
+}
+
+#[test]
+fn metadata_only_group_delete_rejects_inline_secret_rows_atomically() {
+    let store = Arc::new(MockStore::default());
+    let db = SqliteRepository::open_in_memory()
+        .expect("open in-memory DB")
+        .with_credential_store(store.clone() as Arc<dyn CredentialStore>);
+    let root = db
+        .upsert_group(&mk_group("root", None, None))
+        .expect("root");
+    let mut value = mk_local_conn("connection", Some(root.get_id()));
+    value.credential_source = Some(CredentialSource::Inline {
+        username: "user".to_owned(),
+        domain: None,
+        has_secret: true,
+    });
+    let connection = db.upsert_connection(&value).expect("connection");
+    let key = CredentialRef::for_connection(connection.get_id(), CredentialPurpose::Password);
+    store
+        .store(&key, &Secret::new(b"keep-this-secret".to_vec()))
+        .expect("store secret");
+
+    assert!(matches!(
+        db.delete_group_metadata_only(root.get_id()),
+        Err(RepositoryError::Conflict(_))
+    ));
+    assert!(db.get_group(root.get_id()).expect("group").is_some());
+    assert!(
+        db.get_connection(connection.get_id())
+            .expect("connection")
+            .is_some()
+    );
+    assert!(store.get(&key).expect("get preserved secret").is_some());
+}
+
+#[test]
 fn move_group_to_different_parent() {
     let db = repo();
     let a = db.upsert_group(&mk_group("A", None, None)).expect("A");

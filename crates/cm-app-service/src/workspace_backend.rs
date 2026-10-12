@@ -2877,17 +2877,45 @@ impl WorkspaceCommandBackend {
                 if !group_forest_is_valid(&snapshot) {
                     return Err(AppError::PersistenceFailed);
                 }
-                if snapshot.connections.iter().any(|connection| {
-                    connection
-                        .group_id
-                        .is_some_and(|group_id| group_in_subtree(&snapshot, group_id, id))
-                }) {
+                let subtree_connections: Vec<_> = snapshot
+                    .connections
+                    .iter()
+                    .filter(|connection| {
+                        connection
+                            .group_id
+                            .is_some_and(|group_id| group_in_subtree(&snapshot, group_id, id))
+                    })
+                    .collect();
+                let connection_ids: std::collections::HashSet<_> = subtree_connections
+                    .iter()
+                    .map(|connection| connection.id)
+                    .collect();
+                let has_inline_secret = subtree_connections.iter().any(|connection| {
+                    matches!(
+                        connection.credential_source.as_ref(),
+                        Some(CredentialSource::Inline {
+                            has_secret: true,
+                            ..
+                        })
+                    )
+                });
+                let has_connection_recovery = snapshot.recovery_required.iter().any(|reference| {
+                    matches!(
+                        reference,
+                        cm_core::application::SecretRefId::Connection { id, .. }
+                            if connection_ids.contains(id)
+                    )
+                });
+                if has_inline_secret || has_connection_recovery {
                     return Err(unavailable(Capability::SecretStore));
                 }
                 self.ensure_revision_room()?;
                 self.repository
-                    .delete_group(id)
-                    .map_err(map_repository_error)?;
+                    .delete_group_metadata_only(id)
+                    .map_err(|error| match error {
+                        RepositoryError::Conflict(_) => unavailable(Capability::SecretStore),
+                        other => map_repository_error(other),
+                    })?;
                 self.bump_revision();
                 Ok((MutationResult::Deleted, true))
             }
@@ -7540,7 +7568,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_connection_delete_commits_while_recursive_group_delete_stays_guarded() {
+    fn recursive_group_delete_preserves_saved_credentials_and_removes_unsecreted_connections() {
         let (mut backend, path, _) = backend();
         let now = request_ids(5);
         let group_id = backend
@@ -7560,10 +7588,6 @@ mod tests {
             .repository
             .upsert_connection(&agent_connection)
             .unwrap();
-        let guarded_connection_id = backend
-            .repository
-            .upsert_connection(&new_connection("remaining node", Some(child_id)))
-            .unwrap();
         let credential_id = backend
             .repository
             .upsert_credential(&Credential {
@@ -7573,6 +7597,13 @@ mod tests {
                 folder_id: None,
                 username: Some("user".to_owned()),
             })
+            .unwrap();
+        let mut child = backend.repository.get_group(child_id).unwrap().unwrap();
+        child.default_credential = Some(credential_id);
+        backend.repository.upsert_group(&child).unwrap();
+        backend
+            .repository
+            .upsert_connection(&new_connection("remaining node", Some(child_id)))
             .unwrap();
 
         assert_eq!(
@@ -7593,22 +7624,13 @@ mod tests {
                 &mut backend,
                 now[1],
                 1,
-                WorkspaceMutation::DeleteCredential { id: credential_id },
+                WorkspaceMutation::DeleteGroup { id: group_id },
             )
             .unwrap(),
             AppResult::MutationCommitted {
                 revision: WorkspaceRevision(2),
                 result: MutationResult::Deleted,
             }
-        );
-        assert_eq!(
-            mutate(
-                &mut backend,
-                now[2],
-                2,
-                WorkspaceMutation::DeleteGroup { id: group_id },
-            ),
-            Err(unavailable(Capability::SecretStore))
         );
         let snapshot = backend
             .repository
@@ -7619,15 +7641,15 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(snapshot.connections.len(), 1);
-        assert_eq!(snapshot.connections[0].id, guarded_connection_id);
-        assert_eq!(snapshot.groups.len(), 2);
-        assert!(snapshot.credentials.is_empty());
+        assert!(snapshot.connections.is_empty());
+        assert!(snapshot.groups.is_empty());
+        assert_eq!(snapshot.credentials.len(), 1);
+        assert_eq!(snapshot.credentials[0].id, credential_id);
 
         assert_eq!(
             mutate(
                 &mut backend,
-                now[3],
+                now[2],
                 2,
                 WorkspaceMutation::DeleteGroup {
                     id: GroupId::new(999)
@@ -7636,7 +7658,56 @@ mod tests {
             Err(AppError::NotFound)
         );
         assert!(matches!(
-            query(&mut backend, now[4]),
+            query(&mut backend, now[3]),
+            MutationOutcome::Unknown { .. }
+        ));
+        remove_config(&path);
+    }
+
+    #[test]
+    fn recursive_group_delete_stays_blocked_for_connection_scoped_secret() {
+        let (mut backend, path, _) = backend();
+        let now = request_ids(2);
+        let group_id = backend
+            .repository
+            .upsert_group(&new_group("inline", None))
+            .unwrap();
+        let mut connection = new_connection("inline profile", Some(group_id));
+        connection.credential_source = Some(CredentialSource::Inline {
+            username: "user".to_owned(),
+            domain: None,
+            has_secret: true,
+        });
+        let connection_id = backend.repository.upsert_connection(&connection).unwrap();
+
+        assert_eq!(
+            mutate(
+                &mut backend,
+                now[0],
+                0,
+                WorkspaceMutation::DeleteGroup { id: group_id },
+            ),
+            Err(unavailable(Capability::SecretStore))
+        );
+        let snapshot = backend
+            .repository
+            .load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
+            .unwrap();
+        assert!(snapshot.groups.iter().any(|group| group.id == group_id));
+        assert!(
+            snapshot
+                .connections
+                .iter()
+                .any(|connection| connection.id == connection_id)
+        );
+        assert_eq!(backend.revision, WorkspaceRevision(0));
+        assert!(matches!(
+            query(&mut backend, now[1]),
             MutationOutcome::Unknown { .. }
         ));
         remove_config(&path);

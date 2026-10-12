@@ -9,9 +9,21 @@ use cm_core::{
     RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use super::{PendingUiAction, SharedUiState};
+
+#[derive(Clone, Copy)]
+struct PendingGroupDelete {
+    id: GroupId,
+    group_count: usize,
+    connection_count: usize,
+    revision: cm_core::application::WorkspaceRevision,
+}
 
 fn build_group_name_list(groups: &[cm_core::Group]) -> Vec<SharedString> {
     let mut sorted: Vec<&cm_core::Group> = groups.iter().collect();
@@ -1767,13 +1779,51 @@ fn credential_secret_intent(
 fn wire_delete_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let state = shared.clone();
+    let pending_group = Rc::new(Cell::new(None::<PendingGroupDelete>));
+    let pending_delete = pending_group.clone();
     ui.on_delete_conn_row(move |raw, is_group| {
         let Some(ui) = weak.upgrade() else { return };
         if is_group {
             let Ok(id) = crate::domain_ui_id::parse_group_id(raw.as_str()) else {
                 return;
             };
-            submit_mutation(&ui, &state, WorkspaceMutation::DeleteGroup { id });
+            let Some(workspace) = state.borrow().workspace.clone() else {
+                super::push_toast(&ui, &state, "The workspace is still loading.");
+                return;
+            };
+            let Some((group_count, connection_count, subtree_connections)) =
+                group_delete_impact(&workspace, id)
+            else {
+                return;
+            };
+            if group_delete_needs_individual_cleanup(&workspace, &subtree_connections) {
+                super::push_toast(
+                    &ui,
+                    &state,
+                    "Delete connections individually first to resolve inline-secret cleanup.",
+                );
+                return;
+            }
+            pending_delete.set(Some(PendingGroupDelete {
+                id,
+                group_count,
+                connection_count,
+                revision: workspace.revision,
+            }));
+            ui.set_delete_confirm_target_name(
+                workspace
+                    .groups
+                    .iter()
+                    .find(|group| group.id == id)
+                    .map_or_else(
+                        || SharedString::default(),
+                        |group| group.name.clone().into(),
+                    ),
+            );
+            ui.set_delete_confirm_is_group(true);
+            ui.set_delete_confirm_group_count(group_count as i32);
+            ui.set_delete_confirm_connection_count(connection_count as i32);
+            ui.set_delete_confirm_open(true);
         } else {
             let Ok(id) = crate::domain_ui_id::parse_connection_id(raw.as_str()) else {
                 return;
@@ -1781,6 +1831,117 @@ fn wire_delete_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             submit_mutation(&ui, &state, WorkspaceMutation::DeleteConnection { id });
         }
     });
+
+    let weak = ui.as_weak();
+    let pending = pending_group.clone();
+    ui.on_delete_confirm_cancel(move || {
+        pending.set(None);
+        if let Some(ui) = weak.upgrade() {
+            ui.set_delete_confirm_open(false);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_delete_confirm_accept(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_delete_confirm_open(false);
+        let Some(pending) = pending_group.replace(None) else {
+            return;
+        };
+        let Some(workspace) = state.borrow().workspace.clone() else {
+            super::push_toast(&ui, &state, "The workspace is still loading.");
+            return;
+        };
+        let Some((group_count, connection_count, subtree_connections)) =
+            group_delete_impact(&workspace, pending.id)
+        else {
+            return;
+        };
+        if workspace.revision != pending.revision
+            || group_count != pending.group_count
+            || connection_count != pending.connection_count
+        {
+            super::push_toast(
+                &ui,
+                &state,
+                "The workspace changed while confirmation was open. Review the group deletion again.",
+            );
+            return;
+        }
+        if group_delete_needs_individual_cleanup(&workspace, &subtree_connections) {
+            super::push_toast(
+                &ui,
+                &state,
+                "Delete connections individually first to resolve inline-secret cleanup.",
+            );
+            return;
+        }
+        submit_mutation(
+            &ui,
+            &state,
+            WorkspaceMutation::DeleteGroup { id: pending.id },
+        );
+    });
+}
+
+fn group_delete_impact(
+    workspace: &WorkspaceDto,
+    root: GroupId,
+) -> Option<(usize, usize, HashSet<ConnectionId>)> {
+    if !workspace.groups.iter().any(|group| group.id == root) {
+        return None;
+    }
+    let mut children: HashMap<GroupId, Vec<GroupId>> = HashMap::new();
+    for group in &workspace.groups {
+        if let Some(parent) = group.parent_id {
+            children.entry(parent).or_default().push(group.id);
+        }
+    }
+    let mut subtree = HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        if let Some(descendants) = children.get(&parent) {
+            for child in descendants {
+                if subtree.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+    }
+    let connection_ids: HashSet<_> = workspace
+        .connections
+        .iter()
+        .filter(|connection| {
+            connection
+                .group_id
+                .is_some_and(|group| subtree.contains(&group))
+        })
+        .map(|connection| connection.id)
+        .collect();
+    Some((subtree.len(), connection_ids.len(), connection_ids))
+}
+
+fn group_delete_needs_individual_cleanup(
+    workspace: &WorkspaceDto,
+    connection_ids: &HashSet<ConnectionId>,
+) -> bool {
+    workspace.connections.iter().any(|connection| {
+        connection_ids.contains(&connection.id)
+            && matches!(
+                connection.credential_source.as_ref(),
+                Some(CredentialSource::Inline {
+                    has_secret: true,
+                    ..
+                })
+            )
+    }) || workspace.recovery_required.iter().any(|reference| {
+        matches!(
+            reference,
+            cm_core::application::SecretRefId::Connection { id, .. }
+                if connection_ids.contains(id)
+        )
+    })
 }
 fn wire_delete_credential(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
@@ -1837,10 +1998,7 @@ fn browser_credential_delete_supported(
     !browser_mode
         || (saved_credentials
             && secret_store
-            && matches!(
-                kind,
-                CredentialKind::Password | CredentialKind::SshKey
-            ))
+            && matches!(kind, CredentialKind::Password | CredentialKind::SshKey))
 }
 
 fn now_secs() -> i64 {
@@ -1959,6 +2117,81 @@ mod tests {
         fn try_recv(&self) -> Option<AppEvent> {
             self.0.borrow_mut().try_recv()
         }
+    }
+
+    #[test]
+    fn populated_group_confirmation_counts_subtree_and_blocks_inline_recovery() {
+        let root = GroupId::new(1);
+        let child = GroupId::new(2);
+        let connection = Connection::new(
+            ConnectionId::new(3),
+            Some(child),
+            "Saved profile".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings {
+                host: "host.example".into(),
+                port: 22,
+                username: "user".into(),
+                auth_method: SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut workspace = WorkspaceDto {
+            revision: cm_core::application::WorkspaceRevision(7),
+            recovery_required: Box::new([]),
+            connections: vec![connection],
+            groups: vec![
+                Group {
+                    id: root,
+                    parent_id: None,
+                    name: "Root".into(),
+                    sort: 0,
+                    default_credential: None,
+                },
+                Group {
+                    id: child,
+                    parent_id: Some(root),
+                    name: "Child".into(),
+                    sort: 0,
+                    default_credential: None,
+                },
+            ],
+            credentials: vec![],
+            credential_folders: vec![],
+        };
+
+        let (group_count, connection_count, connections) =
+            group_delete_impact(&workspace, root).expect("group exists");
+        assert_eq!((group_count, connection_count), (2, 1));
+        assert!(!group_delete_needs_individual_cleanup(
+            &workspace,
+            &connections
+        ));
+
+        workspace.connections[0].credential_source = Some(CredentialSource::Inline {
+            username: "user".into(),
+            domain: None,
+            has_secret: true,
+        });
+        assert!(group_delete_needs_individual_cleanup(
+            &workspace,
+            &connections
+        ));
+
+        workspace.connections[0].credential_source = None;
+        workspace.recovery_required = vec![cm_core::application::SecretRefId::Connection {
+            id: ConnectionId::new(3),
+            purpose: cm_core::CredentialPurpose::Password,
+        }]
+        .into_boxed_slice();
+        assert!(group_delete_needs_individual_cleanup(
+            &workspace,
+            &connections
+        ));
     }
 
     #[test]

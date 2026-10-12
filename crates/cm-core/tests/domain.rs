@@ -3,7 +3,7 @@
 //! These run as an external crate, so they exercise only the public API and, in
 //! particular, prove that `ConnectionRepository` is object-safe.
 
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionRepository, ConnectionSettings, Credential,
@@ -618,6 +618,62 @@ struct InMemoryRepo {
     next_conn_id: Mutex<i64>,
 }
 
+impl InMemoryRepo {
+    fn delete_group_subtree(
+        &self,
+        id: GroupId,
+        reject_inline_secrets: bool,
+    ) -> Result<(), RepositoryError> {
+        let mut groups = self.groups.lock().unwrap();
+        if !groups.iter().any(|group| group.id == id) {
+            return Err(RepositoryError::NotFound);
+        }
+        let mut subtree = HashSet::from([id]);
+        loop {
+            let previous_len = subtree.len();
+            for group in groups.iter() {
+                if group
+                    .parent_id
+                    .is_some_and(|parent| subtree.contains(&parent))
+                {
+                    subtree.insert(group.id);
+                }
+            }
+            if subtree.len() == previous_len {
+                break;
+            }
+        }
+
+        let mut connections = self.connections.lock().unwrap();
+        if reject_inline_secrets
+            && connections.iter().any(|connection| {
+                connection
+                    .group_id
+                    .is_some_and(|group| subtree.contains(&group))
+                    && matches!(
+                        connection.credential_source.as_ref(),
+                        Some(CredentialSource::Inline {
+                            has_secret: true,
+                            ..
+                        })
+                    )
+            })
+        {
+            return Err(RepositoryError::Conflict(
+                "group subtree contains connection-scoped secrets".to_owned(),
+            ));
+        }
+
+        connections.retain(|connection| {
+            !connection
+                .group_id
+                .is_some_and(|group| subtree.contains(&group))
+        });
+        groups.retain(|group| !subtree.contains(&group.id));
+        Ok(())
+    }
+}
+
 impl ConnectionRepository for InMemoryRepo {
     // --- Connections ---
 
@@ -709,8 +765,11 @@ impl ConnectionRepository for InMemoryRepo {
     }
 
     fn delete_group(&self, id: GroupId) -> Result<(), RepositoryError> {
-        self.groups.lock().unwrap().retain(|g| g.id != id);
-        Ok(())
+        self.delete_group_subtree(id, false)
+    }
+
+    fn delete_group_metadata_only(&self, id: GroupId) -> Result<(), RepositoryError> {
+        self.delete_group_subtree(id, true)
     }
 
     fn move_group(

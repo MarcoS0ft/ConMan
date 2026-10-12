@@ -226,6 +226,92 @@ impl SqliteRepository {
     }
 }
 
+fn delete_group_rows(
+    conn: &mut rusqlite::Connection,
+    id: GroupId,
+    reject_inline_secrets: bool,
+) -> Result<Vec<ConnectionId>, RepositoryError> {
+    let tx = conn.transaction().map_err(map_err)?;
+    let groups = {
+        let mut stmt = tx
+            .prepare(
+                "WITH RECURSIVE subtree(id, depth) AS (\
+                     SELECT id, 0 FROM groups WHERE id = ?1 \
+                     UNION ALL \
+                     SELECT g.id, subtree.depth + 1 \
+                     FROM groups g JOIN subtree ON g.parent_id = subtree.id\
+                 ) \
+                 SELECT id FROM subtree ORDER BY depth DESC, id DESC",
+            )
+            .map_err(map_err)?;
+        stmt.query_map([id.get()], |row| row.get::<_, i64>(0))
+            .map_err(map_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?
+    };
+    if groups.is_empty() {
+        return Err(RepositoryError::NotFound);
+    }
+
+    if reject_inline_secrets {
+        let has_inline_secret: bool = tx
+            .query_row(
+                "WITH RECURSIVE subtree(id) AS (\
+                     SELECT id FROM groups WHERE id = ?1 \
+                     UNION ALL \
+                     SELECT g.id FROM groups g \
+                     JOIN subtree ON g.parent_id = subtree.id\
+                 ) \
+                 SELECT EXISTS(\
+                     SELECT 1 FROM connections c \
+                     JOIN subtree ON c.group_id = subtree.id \
+                     WHERE c.cred_source_kind = 'inline' AND c.inline_has_secret != 0\
+                 )",
+                [id.get()],
+                |row| row.get(0),
+            )
+            .map_err(map_err)?;
+        if has_inline_secret {
+            return Err(RepositoryError::Conflict(
+                "group subtree contains connection-scoped secrets".to_owned(),
+            ));
+        }
+    }
+
+    let connection_ids = {
+        let mut stmt = tx
+            .prepare(
+                "WITH RECURSIVE subtree(id) AS (\
+                     SELECT id FROM groups WHERE id = ?1 \
+                     UNION ALL \
+                     SELECT g.id FROM groups g \
+                     JOIN subtree ON g.parent_id = subtree.id\
+                 ) \
+                 SELECT c.id FROM connections c \
+                 JOIN subtree ON c.group_id = subtree.id \
+                 ORDER BY c.id",
+            )
+            .map_err(map_err)?;
+        stmt.query_map([id.get()], |row| row.get::<_, i64>(0))
+            .map_err(map_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?
+    };
+
+    for connection_id in &connection_ids {
+        tx.execute("DELETE FROM connections WHERE id = ?1", [connection_id])
+            .map_err(map_err)?;
+    }
+    // The schema intentionally uses ON DELETE RESTRICT. Delete from leaves
+    // toward the selected root to preserve that invariant.
+    for group_id in groups {
+        tx.execute("DELETE FROM groups WHERE id = ?1", [group_id])
+            .map_err(map_err)?;
+    }
+    tx.commit().map_err(map_err)?;
+    Ok(connection_ids.into_iter().map(ConnectionId::new).collect())
+}
+
 // ConnectionRepository implementation
 
 impl ConnectionRepository for SqliteRepository {
@@ -440,67 +526,16 @@ impl ConnectionRepository for SqliteRepository {
     fn delete_group(&self, id: GroupId) -> Result<(), RepositoryError> {
         let deleted_connection_ids = {
             let mut conn = self.lock()?;
-            let tx = conn.transaction().map_err(map_err)?;
-
-            let groups = {
-                let mut stmt = tx
-                    .prepare(
-                        "WITH RECURSIVE subtree(id, depth) AS (\
-                             SELECT id, 0 FROM groups WHERE id = ?1 \
-                             UNION ALL \
-                             SELECT g.id, subtree.depth + 1 \
-                             FROM groups g JOIN subtree ON g.parent_id = subtree.id\
-                         ) \
-                         SELECT id FROM subtree ORDER BY depth DESC, id DESC",
-                    )
-                    .map_err(map_err)?;
-                stmt.query_map([id.get()], |row| row.get::<_, i64>(0))
-                    .map_err(map_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_err)?
-            };
-            if groups.is_empty() {
-                return Err(RepositoryError::NotFound);
-            }
-
-            let connection_ids = {
-                let mut stmt = tx
-                    .prepare(
-                        "WITH RECURSIVE subtree(id) AS (\
-                             SELECT id FROM groups WHERE id = ?1 \
-                             UNION ALL \
-                             SELECT g.id FROM groups g \
-                             JOIN subtree ON g.parent_id = subtree.id\
-                         ) \
-                         SELECT c.id FROM connections c \
-                         JOIN subtree ON c.group_id = subtree.id \
-                         ORDER BY c.id",
-                    )
-                    .map_err(map_err)?;
-                stmt.query_map([id.get()], |row| row.get::<_, i64>(0))
-                    .map_err(map_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_err)?
-            };
-
-            for connection_id in &connection_ids {
-                tx.execute("DELETE FROM connections WHERE id = ?1", [connection_id])
-                    .map_err(map_err)?;
-            }
-            // The schema intentionally uses ON DELETE RESTRICT. Delete from
-            // leaves toward the selected root to preserve that invariant.
-            for group_id in groups {
-                tx.execute("DELETE FROM groups WHERE id = ?1", [group_id])
-                    .map_err(map_err)?;
-            }
-            tx.commit().map_err(map_err)?;
-            connection_ids
-                .into_iter()
-                .map(ConnectionId::new)
-                .collect::<Vec<_>>()
+            delete_group_rows(&mut conn, id, false)?
         }; // release SQLite before touching the unrelated keychain backend
 
         self.cleanup_connection_secrets(deleted_connection_ids);
+        Ok(())
+    }
+
+    fn delete_group_metadata_only(&self, id: GroupId) -> Result<(), RepositoryError> {
+        let mut conn = self.lock()?;
+        delete_group_rows(&mut conn, id, true)?;
         Ok(())
     }
 

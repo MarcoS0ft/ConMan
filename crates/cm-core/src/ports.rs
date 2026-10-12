@@ -52,6 +52,12 @@ pub trait ConnectionRepository: Send + Sync {
     /// connection contained in that subtree.
     fn delete_group(&self, id: GroupId) -> Result<(), RepositoryError>;
 
+    /// Atomically deletes a group subtree without touching connection-scoped
+    /// secrets. Implementations must reject the operation when a descendant
+    /// connection has an inline secret; they must check this in the same
+    /// transaction that deletes the rows.
+    fn delete_group_metadata_only(&self, id: GroupId) -> Result<(), RepositoryError>;
+
     /// Moves a group to a new parent/sort position. Returns
     /// [`RepositoryError::Conflict`] if the move would create a cycle.
     fn move_group(
