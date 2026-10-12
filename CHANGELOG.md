@@ -21,7 +21,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 - Browser terminal paste through explicit clipboard gestures, with bounded
   session-bound uploads, native bracketed-paste handling and current-session
-  completion feedback. Packaged live qualification remains pending.
+  completion feedback. Chromium passed menu/shortcut paste into remote SSH and
+  paste after a mixed SSH/RDP transport interruption.
 - Browser cookie-session resume and 60-second native-session retention across
   transport loss, with authoritative session restoration and fresh surfaces.
   Packaged Chromium SSH interruption and refresh restored the same native PTY;

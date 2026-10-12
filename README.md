@@ -49,7 +49,8 @@ Terminal selection and visible-screen copy use explicit browser clipboard
 actions with a 1 MiB UTF-8 limit. Packaged Chromium selection and exact clipboard
 readback passed against a remote SSH session.
 Terminal Paste uses an explicit browser clipboard gesture and a bounded,
-session-bound transfer; packaged live qualification remains pending. Copy All
+session-bound transfer. Chromium passed menu and Ctrl+Shift+V paste into remote
+SSH, including paste after a mixed SSH/RDP transport interruption. Copy All
 Scrollback remains unavailable in the browser.
 Browser reload and temporary transport loss use cookie-session resume and a
 60-second native-session retention window. The client restores the authoritative
