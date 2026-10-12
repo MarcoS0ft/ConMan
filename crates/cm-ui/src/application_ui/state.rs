@@ -7,7 +7,7 @@ use cm_core::application::{
     Application, ApplicationControl, BootstrapDto, GatewayPreferences, RequestId, WorkspaceDto,
     WorkspaceMutation, WorkspaceRevision,
 };
-use cm_core::{ConnectionId, CredentialFolderId, GroupId};
+use cm_core::{ConnectionId, ConnectionSettings, CredentialFolderId, GroupId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditorKind {
@@ -133,6 +133,9 @@ pub(crate) struct UiState {
     pub browser_import_refresh_pending: Option<(String, u64)>,
     pub browser_import_refresh_last: Option<(String, u64)>,
     pub next_editor_instance: u64,
+    /// Hidden connection settings retained only while editing an unsaved
+    /// duplicate profile draft.
+    pub profile_duplicate_settings: Option<ConnectionSettings>,
     pub profile_editor: Option<EditorState>,
     pub group_editor: Option<EditorState>,
     pub credential_editor: Option<EditorState>,
@@ -183,6 +186,7 @@ impl UiState {
             browser_import_refresh_pending: None,
             browser_import_refresh_last: None,
             next_editor_instance: 0,
+            profile_duplicate_settings: None,
             profile_editor: None,
             group_editor: None,
             credential_editor: None,

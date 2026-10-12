@@ -760,6 +760,9 @@ fn reconcile_one_committed_editor(
     super::set_editor_pending(ui, ticket.kind, false);
     let identity_matches = apply_committed_identity(ui, ticket.kind, &committed.result);
     if identity_matches && active.edit_generation == ticket.edit_generation {
+        if ticket.kind == super::state::EditorKind::Profile {
+            state.profile_duplicate_settings = None;
+        }
         *state.editor_mut(ticket.kind) = None;
         close_editor(ui, ticket.kind);
     } else if !identity_matches {

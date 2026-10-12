@@ -74,6 +74,7 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
     wire_editor_tracking(ui, shared);
     wire_new_connection(ui, shared);
     wire_edit_connection(ui, shared);
+    wire_duplicate_connection(ui, shared);
     wire_profile_save(ui, shared);
     wire_new_group(ui, shared);
     wire_edit_group(ui, shared);
@@ -165,7 +166,12 @@ fn wire_editor_tracking(ui: &crate::AppWindow, shared: &SharedUiState) {
             let state = shared.clone();
             let weak = ui.as_weak();
             ui.$callback(move || {
-                *state.borrow_mut().editor_mut($kind) = None;
+                let mut state = state.borrow_mut();
+                if $kind == super::state::EditorKind::Profile {
+                    state.profile_duplicate_settings = None;
+                }
+                *state.editor_mut($kind) = None;
+                drop(state);
                 if let Some(ui) = weak.upgrade() {
                     super::set_editor_pending(&ui, $kind, false);
                 }
@@ -334,6 +340,7 @@ fn wire_new_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
         };
         let workspace = state.borrow().workspace.clone();
         let Some(workspace) = workspace else { return };
+        state.borrow_mut().profile_duplicate_settings = None;
         let form = ConnProfile {
             id: SharedString::default(),
             name: "New Connection".into(),
@@ -434,8 +441,105 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             inline_password: "".into(),
             inline_has_secret: has_secret,
         };
+        state.borrow_mut().profile_duplicate_settings = None;
         ui.set_profile_form(form);
         begin_editor(&state, &ui, super::state::EditorKind::Profile);
+        ui.set_profile_editor_open(true);
+    });
+}
+
+fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_duplicate_conn_row(move |raw| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(id) = crate::domain_ui_id::parse_connection_id(raw.as_str()) else {
+            return;
+        };
+        let Some(workspace) = state.borrow().workspace.clone() else {
+            super::push_toast(&ui, &state, "The workspace is still loading.");
+            return;
+        };
+        let Some(conn) = workspace.connections.iter().find(|conn| conn.id == id) else {
+            super::push_toast(&ui, &state, "This connection is no longer available.");
+            return;
+        };
+        if conn.kind == ConnectionKind::LocalTerminal
+            && !state.borrow().native_local_terminal_available
+        {
+            super::push_toast(
+                &ui,
+                &state,
+                "Local terminal profiles cannot be duplicated in this browser because their launch settings are unavailable.",
+            );
+            return;
+        }
+        if matches!(&conn.credential_source, Some(CredentialSource::Inline { .. })) {
+            super::push_toast(
+                &ui,
+                &state,
+                "This connection uses inline credentials that cannot be preserved by the browser. Replace them with a saved credential in Credentials before duplicating it.",
+            );
+            return;
+        }
+
+        let (kind, host, port, settings_username, auth_method, settings_domain, resolution) =
+            profile_values(conn);
+        let (cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
+            match &conn.credential_source {
+                Some(CredentialSource::Inline { .. }) => unreachable!("inline source rejected"),
+                Some(CredentialSource::Prompt) => (2, None, None, None, false),
+                Some(CredentialSource::Object(id)) => (0, Some(*id), None, None, false),
+                None => (0, None, None, None, false),
+            };
+        let username = inline_user.unwrap_or(settings_username);
+        let domain = inline_domain.unwrap_or(settings_domain);
+        let effective_credential = if cred_mode == 0 {
+            direct_cred.or_else(|| {
+                conn.group_id
+                    .and_then(|group_id| inherited_credential(group_id, &workspace.groups))
+            })
+        } else {
+            None
+        };
+        let form = ConnProfile {
+            id: SharedString::default(),
+            name: format!("{} (copy)", conn.name).into(),
+            group_id: conn
+                .group_id
+                .map(crate::domain_ui_id::group_id_text)
+                .unwrap_or_default(),
+            kind,
+            host: host.into(),
+            port: port.into(),
+            username: username.into(),
+            auth_method,
+            selected_cred_idx: credential_index(
+                direct_cred,
+                &workspace.credentials,
+                &workspace.credential_folders,
+            ),
+            effective_cred_name: effective_credential
+                .and_then(|id| workspace.credentials.iter().find(|credential| credential.id == id))
+                .map(|credential| credential.name.clone())
+                .unwrap_or_default()
+                .into(),
+            effective_cred_username: effective_credential
+                .and_then(|id| workspace.credentials.iter().find(|credential| credential.id == id))
+                .and_then(|credential| credential.username.clone())
+                .unwrap_or_default()
+                .into(),
+            effective_inherited: direct_cred.is_none() && effective_credential.is_some(),
+            selected_group_idx: group_index(conn.group_id, &workspace.groups),
+            rdp_domain: domain.into(),
+            rdp_resolution: resolution.into(),
+            cred_mode,
+            inline_password: SharedString::default(),
+            inline_has_secret: has_secret,
+        };
+        ui.set_profile_form(form);
+        begin_editor(&state, &ui, super::state::EditorKind::Profile);
+        state.borrow_mut().profile_duplicate_settings = Some(conn.settings.clone());
         ui.set_profile_editor_open(true);
     });
 }
@@ -557,18 +661,54 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             ui.set_profile_save_error(message.into());
             return;
         }
-        let settings = match profile_settings(&form, kind, existing) {
+        let direct = credential_at_index(
+            form.selected_cred_idx,
+            &workspace.credentials,
+            &workspace.credential_folders,
+        );
+        let ssh_key_ref = if kind == ConnectionKind::Ssh && form.auth_method == 0 {
+            if form.cred_mode != 0 {
+                ui.set_profile_save_error(
+                    "Public-key authentication requires a saved SSH-key credential in Reference mode."
+                        .into(),
+                );
+                return;
+            }
+            let effective_credential = direct.or_else(|| {
+                group_id.and_then(|id| inherited_credential(id, &workspace.groups))
+            });
+            let Some(credential_id) = effective_credential.filter(|id| {
+                workspace.credentials.iter().any(|credential| {
+                    credential.id == *id
+                        && matches!(
+                            credential.kind,
+                            CredentialKind::SshKey | CredentialKind::SshKeyWithPassphrase
+                        )
+                })
+            }) else {
+                ui.set_profile_save_error(
+                    "Select a saved SSH-key credential for public-key authentication.".into(),
+                );
+                return;
+            };
+            Some(cm_core::CredentialRef::new(
+                credential_id,
+                cm_core::CredentialPurpose::SshKey,
+            ))
+        } else {
+            None
+        };
+        let duplicate_settings = state.borrow().profile_duplicate_settings.clone();
+        let base_settings = existing
+            .map(|connection| &connection.settings)
+            .or(duplicate_settings.as_ref());
+        let settings = match profile_settings(&form, kind, base_settings, ssh_key_ref) {
             Ok(value) => value,
             Err(error) => {
                 super::push_toast(&ui, &state, &error);
                 return;
             }
         };
-        let direct = credential_at_index(
-            form.selected_cred_idx,
-            &workspace.credentials,
-            &workspace.credential_folders,
-        );
         let source = match form.cred_mode {
             1 => Some(CredentialSource::Inline {
                 username: form.username.trim().to_owned(),
@@ -633,7 +773,15 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             WorkspaceMutation::UpsertConnection {
                 value: connection,
                 secret_intent,
-                local_settings_intent: local_settings_intent(kind),
+                local_settings_intent: if id == ConnectionId::UNSAVED
+                    && duplicate_settings
+                        .as_ref()
+                        .is_some_and(|settings| matches!(settings, ConnectionSettings::Local(_)))
+                {
+                    LocalSettingsIntent::Replace
+                } else {
+                    local_settings_intent(kind)
+                },
             },
             correlation,
         );
@@ -647,24 +795,20 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
 fn profile_settings(
     form: &ConnProfile,
     kind: ConnectionKind,
-    existing: Option<&Connection>,
+    base_settings: Option<&ConnectionSettings>,
+    ssh_key_ref: Option<cm_core::CredentialRef>,
 ) -> Result<ConnectionSettings, String> {
-    let port = form
-        .port
-        .as_str()
-        .parse::<u16>()
-        .map_err(|_| "Port must be between 1 and 65535".to_owned())?;
     Ok(match kind {
         ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings {
             host: form.host.to_string(),
-            port,
+            port: profile_port(form)?,
             username: form.username.to_string(),
             auth_method: match form.auth_method {
                 0 => SshAuthMethod::PublicKey {
-                    key_ref: cm_core::CredentialRef::new(
-                        CredentialId::UNSAVED,
-                        cm_core::CredentialPurpose::SshKey,
-                    ),
+                    key_ref: ssh_key_ref.ok_or_else(|| {
+                        "Select a saved SSH-key credential for public-key authentication."
+                            .to_owned()
+                    })?,
                 },
                 2 => SshAuthMethod::Agent,
                 _ => SshAuthMethod::Password,
@@ -685,7 +829,7 @@ fn profile_settings(
             }
             ConnectionSettings::Rdp(RdpSettings {
                 host: form.host.to_string(),
-                port,
+                port: profile_port(form)?,
                 domain: if form.rdp_domain.trim().is_empty() {
                     None
                 } else {
@@ -698,23 +842,34 @@ fn profile_settings(
                 },
                 width,
                 height,
-                color_depth: 32,
+                color_depth: base_settings
+                    .and_then(|settings| match settings {
+                        ConnectionSettings::Rdp(settings) => Some(settings.color_depth),
+                        _ => None,
+                    })
+                    .unwrap_or(32),
             })
         }
         ConnectionKind::Telnet => ConnectionSettings::Telnet(TelnetSettings {
             host: form.host.trim().to_owned(),
-            port,
+            port: profile_port(form)?,
         }),
         ConnectionKind::LocalTerminal => ConnectionSettings::Local(
-            existing
-                .filter(|connection| connection.kind == kind)
-                .and_then(|connection| match &connection.settings {
+            base_settings
+                .and_then(|settings| match settings {
                     ConnectionSettings::Local(settings) => Some(settings.clone()),
                     _ => None,
                 })
                 .unwrap_or_default(),
         ),
     })
+}
+
+fn profile_port(form: &ConnProfile) -> Result<u16, String> {
+    form.port
+        .as_str()
+        .parse::<u16>()
+        .map_err(|_| "Port must be between 1 and 65535".to_owned())
 }
 
 fn local_settings_intent(kind: ConnectionKind) -> LocalSettingsIntent {
@@ -1932,7 +2087,7 @@ mod tests {
             group_id: "".into(),
             kind: 3,
             host: "".into(),
-            port: "22".into(),
+            port: "".into(),
             username: "".into(),
             auth_method: 0,
             selected_cred_idx: 0,
@@ -1980,7 +2135,8 @@ mod tests {
         let updated = profile_settings(
             &profile_form(),
             ConnectionKind::LocalTerminal,
-            Some(&existing),
+            Some(&existing.settings),
+            None,
         )
         .unwrap();
         assert_eq!(updated, ConnectionSettings::Local(original));
@@ -1988,7 +2144,7 @@ mod tests {
         // A new Local profile or a kind change starts with fresh local
         // settings rather than borrowing another profile's launch behavior.
         assert_eq!(
-            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, None).unwrap(),
+            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, None, None).unwrap(),
             ConnectionSettings::Local(LocalSettings::default())
         );
         let ssh = Connection::new(
@@ -2009,9 +2165,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            profile_settings(&profile_form(), ConnectionKind::LocalTerminal, Some(&ssh),).unwrap(),
+            profile_settings(
+                &profile_form(),
+                ConnectionKind::LocalTerminal,
+                Some(&ssh.settings),
+                None,
+            )
+            .unwrap(),
             ConnectionSettings::Local(LocalSettings::default())
         );
+    }
+
+    #[test]
+    fn duplicate_profile_settings_preserve_hidden_ssh_and_rdp_values() {
+        let key_ref =
+            cm_core::CredentialRef::new(CredentialId::new(83), cm_core::CredentialPurpose::SshKey);
+        let ssh_base = ConnectionSettings::Ssh(SshSettings {
+            host: "ssh.example".into(),
+            port: 22,
+            username: "alice".into(),
+            auth_method: SshAuthMethod::PublicKey {
+                key_ref: key_ref.clone(),
+            },
+        });
+        let mut ssh_form = profile_form();
+        ssh_form.kind = 0;
+        ssh_form.host = "ssh.example".into();
+        ssh_form.port = "22".into();
+        ssh_form.username = "alice".into();
+        ssh_form.auth_method = 0;
+        assert_eq!(
+            profile_settings(
+                &ssh_form,
+                ConnectionKind::Ssh,
+                Some(&ssh_base),
+                Some(key_ref),
+            )
+            .unwrap(),
+            ssh_base
+        );
+
+        let rdp_base = ConnectionSettings::Rdp(RdpSettings {
+            host: "rdp.example".into(),
+            port: 3389,
+            domain: Some("CORP".into()),
+            username: Some("alice".into()),
+            width: 1600,
+            height: 900,
+            color_depth: 16,
+        });
+        let mut rdp_form = profile_form();
+        rdp_form.kind = 1;
+        rdp_form.host = "rdp.example".into();
+        rdp_form.port = "3389".into();
+        rdp_form.username = "alice".into();
+        rdp_form.rdp_domain = "CORP".into();
+        rdp_form.rdp_resolution = "1600x900".into();
+        let ConnectionSettings::Rdp(duplicate) =
+            profile_settings(&rdp_form, ConnectionKind::Rdp, Some(&rdp_base), None).unwrap()
+        else {
+            panic!("expected RDP settings");
+        };
+        assert_eq!(duplicate.color_depth, 16);
     }
 
     #[test]

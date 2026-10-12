@@ -361,6 +361,53 @@ fn coordinate_credential_secret_upsert(
     .map(|changed| (id, changed))
 }
 
+/// Keep the SSH private-key reference stored in the connection settings in
+/// sync with the credential object that the connection will actually use.
+/// The reference arrives separately from `credential_source` on the wire, so
+/// trusting it would allow an unsaved (id 0) or unrelated keychain account to
+/// be persisted even when the user selected a saved credential.
+fn canonicalize_ssh_public_key_ref(
+    connection: &mut Connection,
+    groups: &[Group],
+    credentials: &[Credential],
+) -> Result<(), AppError> {
+    if !matches!(
+        &connection.settings,
+        ConnectionSettings::Ssh(SshSettings {
+            auth_method: SshAuthMethod::PublicKey { .. },
+            ..
+        })
+    ) {
+        return Ok(());
+    }
+
+    let credential_id =
+        cm_core::resolve_effective_credential(connection, groups).ok_or(AppError::Validation {
+            field: AppField::Credential,
+        })?;
+    let credential = credentials
+        .iter()
+        .find(|credential| credential.id == credential_id)
+        .ok_or(AppError::NotFound)?;
+    if !matches!(
+        credential.kind,
+        CredentialKind::SshKey | CredentialKind::SshKeyWithPassphrase
+    ) {
+        return Err(AppError::Validation {
+            field: AppField::Credential,
+        });
+    }
+    let ConnectionSettings::Ssh(SshSettings {
+        auth_method: SshAuthMethod::PublicKey { key_ref },
+        ..
+    }) = &mut connection.settings
+    else {
+        unreachable!("SSH public-key settings were checked above")
+    };
+    *key_ref = cm_core::CredentialRef::new(credential_id, CredentialPurpose::SshKey);
+    Ok(())
+}
+
 fn coordinate_password_delete(
     repository: &SqliteRepository,
     coordinator: &secret_mutations::SecretCoordinator,
@@ -3083,6 +3130,7 @@ impl WorkspaceCommandBackend {
             (_, LocalSettingsIntent::Replace) => {}
         }
         value.validate().map_err(map_connection_validation)?;
+        canonicalize_ssh_public_key_ref(&mut value, &snapshot.groups, &snapshot.credentials)?;
         if value
             .group_id
             .is_some_and(|group_id| !snapshot.groups.iter().any(|group| group.id == group_id))
@@ -3843,6 +3891,79 @@ mod tests {
     mod ssh_support;
 
     static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn ssh_public_key_connection_canonicalizes_selected_and_inherited_credential_refs() {
+        let credential_id = CredentialId::new(7);
+        let credentials = vec![Credential {
+            id: credential_id,
+            name: "selected key".into(),
+            kind: CredentialKind::SshKey,
+            folder_id: None,
+            username: Some("operator".into()),
+        }];
+        let make_connection = |source, group_id| Connection {
+            id: ConnectionId::UNSAVED,
+            group_id,
+            name: "SSH profile".into(),
+            kind: ConnectionKind::Ssh,
+            settings: ConnectionSettings::Ssh(SshSettings {
+                host: "host.example".into(),
+                port: 22,
+                username: "operator".into(),
+                auth_method: SshAuthMethod::PublicKey {
+                    key_ref: cm_core::CredentialRef::new(
+                        CredentialId::UNSAVED,
+                        CredentialPurpose::SshKey,
+                    ),
+                },
+            }),
+            credential_source: source,
+            sort: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let mut selected = make_connection(Some(CredentialSource::Object(credential_id)), None);
+        canonicalize_ssh_public_key_ref(&mut selected, &[], &credentials).unwrap();
+        let ConnectionSettings::Ssh(settings) = selected.settings else {
+            panic!("expected SSH settings")
+        };
+        assert_eq!(
+            settings.auth_method,
+            SshAuthMethod::PublicKey {
+                key_ref: cm_core::CredentialRef::new(credential_id, CredentialPurpose::SshKey)
+            }
+        );
+
+        let group_id = GroupId::new(3);
+        let groups = vec![Group {
+            id: group_id,
+            parent_id: None,
+            name: "keys".into(),
+            sort: 0,
+            default_credential: Some(credential_id),
+        }];
+        let mut inherited = make_connection(None, Some(group_id));
+        canonicalize_ssh_public_key_ref(&mut inherited, &groups, &credentials).unwrap();
+        let ConnectionSettings::Ssh(settings) = inherited.settings else {
+            panic!("expected SSH settings")
+        };
+        assert_eq!(
+            settings.auth_method,
+            SshAuthMethod::PublicKey {
+                key_ref: cm_core::CredentialRef::new(credential_id, CredentialPurpose::SshKey)
+            }
+        );
+
+        let mut prompt = make_connection(Some(CredentialSource::Prompt), None);
+        assert!(matches!(
+            canonicalize_ssh_public_key_ref(&mut prompt, &[], &credentials),
+            Err(AppError::Validation {
+                field: AppField::Credential
+            })
+        ));
+    }
 
     fn config_path() -> PathBuf {
         let dir = std::env::current_dir()

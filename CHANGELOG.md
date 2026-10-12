@@ -102,6 +102,11 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ### Fixed
 
+- Saved SSH public-key profiles resolve their selected or inherited key credential
+  before persistence, preventing invalid references from blocking workspace loading.
+- Browser Duplicate opens a new profile draft and preserves hidden settings;
+  unsupported inline credentials and browser Local copies show an actionable error.
+
 - Keep split-pane keyboard focus and session actions on the clicked pane when
   the pointer crosses another pane, and balance captured input on focus changes.
 - Search the entire retained terminal history when starting a new Find query.
