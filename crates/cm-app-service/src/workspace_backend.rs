@@ -5888,7 +5888,9 @@ mod tests {
                 Capability::Search,
                 Capability::Import,
                 Capability::Export,
+                #[cfg(target_os = "linux")]
                 Capability::SecretStore,
+                #[cfg(target_os = "linux")]
                 Capability::SavedCredentials,
             ]
         );
@@ -7930,6 +7932,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn deleting_inline_connection_removes_its_secret_and_replays_the_committed_outcome() {
         let (mut backend, path, _) = backend();
         let target_id = backend

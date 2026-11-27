@@ -193,8 +193,8 @@ mod tests {
         assert_eq!(provider.trust_store_paths, paths);
 
         let known_hosts = format!("{:?}", provider.ssh_known_hosts());
-        assert!(known_hosts.contains(&paths.ssh_known_hosts.display().to_string()));
-        assert!(!known_hosts.contains(".ssh/known_hosts"));
+        assert!(known_hosts.contains(&format!("{:?}", paths.ssh_known_hosts)));
+        assert!(known_hosts.contains("user_path: None"));
 
         let cert_store = provider.rdp_cert_store().unwrap();
         cert_store
