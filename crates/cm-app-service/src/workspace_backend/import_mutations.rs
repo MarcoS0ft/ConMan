@@ -117,9 +117,10 @@ pub(crate) struct ImportJournal {
 }
 
 impl ImportJournal {
+    #[cfg(target_os = "linux")]
     pub(super) fn open(
         journal: Journal,
-        registry: Arc<super::secret_mutations::DegradedRegistry>,
+        _registry: Arc<super::secret_mutations::DegradedRegistry>,
     ) -> Result<Self, ()> {
         let batch = Self {
             journal,
@@ -168,18 +169,18 @@ impl ImportJournal {
                     state.remove_file(RECOVERY_TEMP_NAME).map_err(|_| ())?;
                 }
             }
-            registry.replace_import_references(refs.into_iter().collect());
+            _registry.replace_import_references(refs.into_iter().collect());
             Ok(batch)
         }
         #[cfg(not(target_os = "linux"))]
         Err(())
     }
 
-    fn read_named(&self, name: &str) -> Result<Option<BatchDocument>, ()> {
+    fn read_named(&self, _name: &str) -> Result<Option<BatchDocument>, ()> {
         match &self.journal.state {
             #[cfg(target_os = "linux")]
             JournalState::Linux(state) => state
-                .read_file(name, MAX_JOURNAL_BYTES)
+                .read_file(_name, MAX_JOURNAL_BYTES)
                 .map_err(|_| ())?
                 .map(|bytes| parse_document(&bytes))
                 .transpose(),
@@ -277,16 +278,16 @@ impl ImportJournal {
         let _ = self.atomic_replace(JOURNAL_NAME, TEMP_NAME, &bytes);
     }
 
-    fn atomic_replace(&self, target: &str, temporary: &str, bytes: &[u8]) -> Result<(), ()> {
+    fn atomic_replace(&self, _target: &str, _temporary: &str, _bytes: &[u8]) -> Result<(), ()> {
         match &self.journal.state {
             #[cfg(target_os = "linux")]
             JournalState::Linux(state) => {
                 #[cfg(test)]
                 let write_number = self.write_count.fetch_add(1, Ordering::SeqCst) + 1;
                 let result = state.atomic_replace_with(
-                    target,
-                    temporary,
-                    bytes,
+                    _target,
+                    _temporary,
+                    _bytes,
                     MAX_JOURNAL_BYTES,
                     |stage| {
                         #[cfg(test)]
@@ -1111,6 +1112,7 @@ impl ImportSecretCoordinator for ImportCoordinator {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parse_document(bytes: &[u8]) -> Result<BatchDocument, ()> {
     if bytes.len() > MAX_JOURNAL_BYTES {
         return Err(());

@@ -4043,7 +4043,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-    use cm_core::application::{ApplicationMailbox, SecretChange, UnknownOutcomeReason};
+    #[cfg(target_os = "linux")]
+    use cm_core::application::SecretChange;
+    use cm_core::application::{ApplicationMailbox, UnknownOutcomeReason};
     use cm_core::{
         AccentColor, ConnectionId, ConnectionSettings, CredentialFolder, CredentialFolderId,
         CredentialId, Density, GroupId, LocalSettings, RdpSettings, SshAuthMethod, SshSettings,

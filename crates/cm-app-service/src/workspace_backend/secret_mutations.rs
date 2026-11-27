@@ -355,14 +355,14 @@ pub fn prepare_credential_access_guard(
             inner: Arc::clone(&raw_store),
             registry: Arc::clone(&registry),
         });
-        return Ok(PreparedCredentialAccess {
+        Ok(PreparedCredentialAccess {
             raw_store,
             guarded_store,
             registry,
             journal: None,
             import_journal: None,
             capability: SecretMutationCapability::Unavailable,
-        });
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -524,6 +524,7 @@ pub(super) enum JournalState {
     #[cfg(target_os = "linux")]
     Linux(cm_platform::private_state::GatewayPrivateState),
     #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)]
     Unsupported,
 }
 
@@ -541,12 +542,12 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn read_bytes_optional(
         &self,
-        name: &str,
+        _name: &str,
     ) -> Result<Option<Vec<u8>>, CredentialAccessInitError> {
         match &self.state {
             #[cfg(target_os = "linux")]
             JournalState::Linux(state) => state
-                .read_file(name, MAX_JOURNAL_BYTES)
+                .read_file(_name, MAX_JOURNAL_BYTES)
                 .map_err(|_| CredentialAccessInitError::invalid_journal()),
             #[cfg(not(target_os = "linux"))]
             JournalState::Unsupported => Err(CredentialAccessInitError::invalid_journal()),
@@ -618,8 +619,8 @@ impl Journal {
 
     fn write_at(
         &self,
-        target: &str,
-        temporary: &str,
+        _target: &str,
+        _temporary: &str,
         document: &JournalDocument,
     ) -> Result<(), ()> {
         #[cfg(all(test, target_os = "linux"))]
@@ -632,8 +633,8 @@ impl Journal {
             #[cfg(target_os = "linux")]
             JournalState::Linux(state) => {
                 let result = state.atomic_replace_with(
-                    target,
-                    temporary,
+                    _target,
+                    _temporary,
                     &bytes,
                     MAX_JOURNAL_BYTES,
                     |stage| {
@@ -679,7 +680,7 @@ impl Journal {
             )?;
         }
         self.write(&JournalDocument::empty())?;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if self.fail_cleanup(1) {
             return Err(());
         }
