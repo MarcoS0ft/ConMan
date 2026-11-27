@@ -6828,6 +6828,21 @@ mod tests {
         // window key event; this proves the FocusScope routes input, not just
         // that the active-tab property or focus-request counter changed.
         i_slint_backend_testing::mock_elapsed_time(LocalDuration::from_millis(2));
+        // The SSH surface also posts a layout resize while it is mounted.
+        // Check and consume it before testing commands caused by window keys.
+        while let Some((_, command)) = app.0.borrow_mut().take_command() {
+            assert!(
+                matches!(
+                    command,
+                    AppCommand::ResizeSession {
+                        session_id,
+                        session_generation,
+                        ..
+                    } if session_id == ssh.id && session_generation == ssh.generation
+                ),
+                "only the SSH layout resize may precede the window key"
+            );
+        }
         ui.window()
             .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
         ui.window()
