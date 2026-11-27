@@ -497,9 +497,7 @@ impl ApplicationUiController {
         let request = self._config.application.submit(AppCommand::Bootstrap)?;
         {
             let mut state = self.state.borrow_mut();
-            state
-                .pending
-                .insert(request, PendingUiAction::Bootstrap);
+            state.pending.insert(request, PendingUiAction::Bootstrap);
             state.bootstrap_completed_request = None;
         }
         self.bootstrap_request = Some(request);
@@ -536,14 +534,10 @@ impl ApplicationUiController {
             if !state.pending.contains_key(&request) {
                 self.bootstrap_request = None;
                 if state.bootstrap_completed_request == Some(request) {
-                    let bootstrap_sessions = state
-                        .bootstrap
-                        .as_ref()
-                        .map(|value| value.sessions.clone());
+                    let bootstrap_sessions =
+                        state.bootstrap.as_ref().map(|value| value.sessions.clone());
                     drop(state);
-                    if let (Some(ui), Some(bootstrap)) =
-                        (self._ui.upgrade(), bootstrap_sessions)
-                    {
+                    if let (Some(ui), Some(bootstrap)) = (self._ui.upgrade(), bootstrap_sessions) {
                         sessions::reconcile_bootstrap_roster(&ui, &self.state, &bootstrap);
                         self.bootstrap_completed = true;
                     }

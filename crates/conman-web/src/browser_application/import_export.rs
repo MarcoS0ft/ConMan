@@ -454,11 +454,12 @@ impl ImportExportState {
         gateway_epoch: CanonicalUuid,
         lease_generation: u64,
     ) -> Option<CommandEnvelope> {
-        let timed_out = self.query_commit_now || matches!(
-            self.operation.as_ref(),
-            Some(Operation::Committing(commit))
-                if now_ms.saturating_sub(commit.started_ms) >= PREVIEW_TTL_MS
-        );
+        let timed_out = self.query_commit_now
+            || matches!(
+                self.operation.as_ref(),
+                Some(Operation::Committing(commit))
+                    if now_ms.saturating_sub(commit.started_ms) >= PREVIEW_TTL_MS
+            );
         if !timed_out {
             return None;
         }
@@ -1530,14 +1531,12 @@ impl BrowserApplication {
                 if let Some(request_id) = self.transport.random_uuid() {
                     let gateway_epoch = shared.gateway_epoch.clone();
                     let lease_generation = shared.lease_generation;
-                    shared
-                        .import_export
-                        .begin_commit_outcome_query(
-                            now_ms,
-                            request_id,
-                            gateway_epoch,
-                            lease_generation,
-                        )
+                    shared.import_export.begin_commit_outcome_query(
+                        now_ms,
+                        request_id,
+                        gateway_epoch,
+                        lease_generation,
+                    )
                 } else {
                     None
                 }

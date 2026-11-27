@@ -235,4 +235,3 @@ export class SecretUploadObserver {
     return { truncated: this.#truncated, records: this.#records.map((row) => ({ ...row })), pending: [...this.#ready].map(([transferId, item]) => ({ transferId, purpose: item.purpose, binaryRecords: item.binaryCount, acknowledged: item.acknowledged, committed: item.committed })), credentialIds: [...this.#commits.values()], mutations: this.#mutations.map((item) => ({ ...item })), workspace: this.#workspace && structuredClone(this.#workspace) };
   }
 }
-

@@ -1290,11 +1290,7 @@ mod tests {
 
         assert_eq!(before, after);
         assert_eq!(
-            manager.authenticate_http_session(
-                &login.cookie,
-                Some(&login.csrf_token),
-                true,
-            ),
+            manager.authenticate_http_session(&login.cookie, Some(&login.csrf_token), true,),
             Err(AuthError::InvalidCsrf)
         );
         manager

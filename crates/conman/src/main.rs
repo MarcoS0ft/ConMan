@@ -1070,8 +1070,9 @@ mod demo_seed_gating_tests {
         let db_path = directory.path().join("ds-test.sqlite");
         let config_path = directory.path().join("conman.ini");
         let raw_secrets: Arc<dyn cm_core::CredentialStore> = Arc::new(KeyringStore::new());
-        let secrets = cm_app_service::prepare_credential_access_guard(raw_secrets, directory.path())?
-            .guarded_store();
+        let secrets =
+            cm_app_service::prepare_credential_access_guard(raw_secrets, directory.path())?
+                .guarded_store();
         let repo =
             Arc::new(SqliteRepository::open(&db_path)?.with_credential_store(Arc::clone(&secrets)));
         let connection_repo: Arc<dyn cm_core::ConnectionRepository> = repo.clone();
