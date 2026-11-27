@@ -646,11 +646,11 @@ mod tests {
 
     use crate::ProcessChallengeClock;
     use crate::SessionStatus;
-    #[cfg(feature = "engine-libghostty")]
+    #[cfg(all(unix, feature = "engine-libghostty"))]
     use crate::test_support::{LoopbackSshServer, SshServerConfig};
-    #[cfg(feature = "engine-libghostty")]
+    #[cfg(all(unix, feature = "engine-libghostty"))]
     use crate::{KnownHosts, SshTerminalSession};
-    #[cfg(feature = "engine-libghostty")]
+    #[cfg(all(unix, feature = "engine-libghostty"))]
     use cm_core::ssh::SshAuthInput;
 
     struct FakeSession {

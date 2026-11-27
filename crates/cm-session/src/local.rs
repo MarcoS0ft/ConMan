@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 
 use cm_core::TerminalOptions;
 use cm_core::latest::latest_channel;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use cm_core::terminal::KeyEvent;
 use cm_core::terminal::{GridSnapshot, TerminalSize};
 use cm_core::{LocalSettings, SessionCancelHandle, StreamStagingBudget};

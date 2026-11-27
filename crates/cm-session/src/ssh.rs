@@ -298,24 +298,65 @@ fn bounded_known_hosts_snapshot(path: &Path) -> std::io::Result<Option<tempfile:
 }
 
 fn read_bounded_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    let path_metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    #[cfg(windows)]
+    let file = {
+        let absolute_path = if path.is_absolute() {
+            None
+        } else {
+            Some(std::env::current_dir()?.join(path))
+        };
+        let path = absolute_path.as_deref().unwrap_or(path);
+        match cm_platform::secure_temp::open_regular_file_nofollow(path) {
+            Ok(file) => file,
+            Err(cm_platform::secure_temp::SecureTempError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "trust store exists but cannot be opened safely",
+                        ));
+                    }
+                    Err(path_error) if path_error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => {
+                return Err(std::io::Error::other(error));
+            }
+        }
     };
-    if !path_metadata.file_type().is_file() {
+    #[cfg(not(windows))]
+    let file = {
+        let path_metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !path_metadata.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trust store is not a regular file",
+            ));
+        }
+
+        let file = std::fs::File::open(path)?;
+        let opened_metadata = file.metadata()?;
+        if !opened_metadata.is_file() || !same_file_identity(&path_metadata, &opened_metadata) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trust store changed while opening",
+            ));
+        }
+        file
+    };
+    if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "trust store is not a regular file",
-        ));
-    }
-
-    let file = std::fs::File::open(path)?;
-    let opened_metadata = file.metadata()?;
-    if !opened_metadata.is_file() || !same_file_identity(&path_metadata, &opened_metadata) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "trust store changed while opening",
         ));
     }
     let mut bytes = Vec::with_capacity(MAX_KNOWN_HOSTS_FILE_BYTES + 1);
@@ -330,27 +371,14 @@ fn read_bounded_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(not(windows))]
 fn same_file_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
         before.dev() == after.dev() && before.ino() == after.ino()
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        matches!(
-            (
-                before.volume_serial_number(),
-                after.volume_serial_number(),
-                before.file_index(),
-                after.file_index()
-            ),
-            (Some(before_volume), Some(after_volume), Some(before_index), Some(after_index))
-                if before_volume == after_volume && before_index == after_index
-        )
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         before.is_file() && after.is_file() && before.len() == after.len()
     }
