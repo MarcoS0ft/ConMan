@@ -5055,9 +5055,7 @@ impl BrowserApplication {
             .iter()
             .find_map(|(wire_id, pending)| (pending.local_id == id).then_some(wire_id.clone()))
             .and_then(|wire_id| {
-                let Some(request) = shared.by_wire_id.get(&wire_id) else {
-                    return None;
-                };
+                let request = shared.by_wire_id.get(&wire_id)?;
                 if let PendingKind::TerminalPaste {
                     session_id,
                     generation,
@@ -5393,16 +5391,16 @@ impl BrowserApplication {
             None
         };
         let secret_transfer_id = if command_requires_secret_upload(&command) {
-            if command_replaces_password(&command) || command_replaces_ssh_key(&command) {
-                if !secret_store_available {
-                    self.finish_request(
-                        id,
-                        Err(AppError::CapabilityUnavailable {
-                            capability: Capability::SecretStore,
-                        }),
-                    );
-                    return;
-                }
+            if (command_replaces_password(&command) || command_replaces_ssh_key(&command))
+                && !secret_store_available
+            {
+                self.finish_request(
+                    id,
+                    Err(AppError::CapabilityUnavailable {
+                        capability: Capability::SecretStore,
+                    }),
+                );
+                return;
             }
             match self.transport.random_uuid() {
                 Some(value) => Some(value),
