@@ -480,14 +480,14 @@ impl TerminalRenderer {
     #[must_use]
     pub fn cell_at_contained_surface(
         &self,
-        x: f32,
-        y: f32,
-        surface_width: f32,
-        surface_height: f32,
-        image_width: f32,
-        image_height: f32,
+        point: (f32, f32),
+        surface_size: (f32, f32),
+        image_size: (f32, f32),
         clamp_outside: bool,
     ) -> Option<(u16, u16)> {
+        let (x, y) = point;
+        let (surface_width, surface_height) = surface_size;
+        let (image_width, image_height) = image_size;
         let cols = self.last_size.cols;
         let rows = self.last_size.rows;
         if cols == 0
@@ -1456,15 +1456,15 @@ mod tests {
         ));
 
         assert_eq!(
-            renderer.cell_at_contained_surface(4.0, 20.0, 976.0, 734.0, 720.0, 432.0, false),
+            renderer.cell_at_contained_surface((4.0, 20.0), (976.0, 734.0), (720.0, 432.0), false),
             None,
         );
         assert_eq!(
-            renderer.cell_at_contained_surface(4.0, 382.0, 976.0, 734.0, 720.0, 432.0, false),
+            renderer.cell_at_contained_surface((4.0, 382.0), (976.0, 734.0), (720.0, 432.0), false),
             Some((12, 0)),
         );
         assert_eq!(
-            renderer.cell_at_contained_surface(4.0, 20.0, 976.0, 734.0, 720.0, 432.0, true),
+            renderer.cell_at_contained_surface((4.0, 20.0), (976.0, 734.0), (720.0, 432.0), true),
             Some((0, 0)),
         );
     }

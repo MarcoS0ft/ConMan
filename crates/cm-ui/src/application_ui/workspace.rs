@@ -1862,10 +1862,7 @@ fn wire_delete_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                     .groups
                     .iter()
                     .find(|group| group.id == id)
-                    .map_or_else(
-                        || SharedString::default(),
-                        |group| group.name.clone().into(),
-                    ),
+                    .map_or_else(SharedString::default, |group| group.name.clone().into()),
             );
             ui.set_delete_confirm_is_group(true);
             ui.set_delete_confirm_group_count(group_count as i32);

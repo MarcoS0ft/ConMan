@@ -1040,17 +1040,17 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         let mut remaining = None;
         let mut group_removed = false;
         if let Some(group_id) = group_id {
-            if let Some(group) = state.sessions.pane_groups.get_mut(&group_id) {
-                if let Some(pane_index) = group.panes.iter().position(|pane| *pane == key) {
-                    group.panes.remove(pane_index);
-                    if group.panes.is_empty() {
-                        group_removed = true;
-                    } else {
-                        if group.focused >= group.panes.len() {
-                            group.focused = group.panes.len() - 1;
-                        }
-                        remaining = Some((group.panes.len(), group.focused, group.row_id));
+            if let Some(group) = state.sessions.pane_groups.get_mut(&group_id)
+                && let Some(pane_index) = group.panes.iter().position(|pane| *pane == key)
+            {
+                group.panes.remove(pane_index);
+                if group.panes.is_empty() {
+                    group_removed = true;
+                } else {
+                    if group.focused >= group.panes.len() {
+                        group.focused = group.panes.len() - 1;
                     }
+                    remaining = Some((group.panes.len(), group.focused, group.row_id));
                 }
             }
             if group_removed {
@@ -1743,12 +1743,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                         .filter(|(width, height)| *width > 0.0 && *height > 0.0)
                         .and_then(|(width, height)| {
                             view.renderer.cell_at_contained_surface(
-                                x,
-                                y,
-                                surface_width as f32,
-                                surface_height as f32,
-                                width,
-                                height,
+                                (x, y),
+                                (surface_width, surface_height),
+                                (width, height),
                                 view.selection.has_pointer_capture(),
                             )
                         })
@@ -1759,8 +1756,8 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                                     view.renderer.cell_at_surface(
                                         x,
                                         y,
-                                        surface_width as f32,
-                                        surface_height as f32,
+                                        surface_width,
+                                        surface_height,
                                     )
                                 })
                         })
@@ -8926,7 +8923,8 @@ mod tests {
             },
         );
 
-        let first = snapshot("A");
+        let mut first = snapshot("A");
+        Arc::make_mut(&mut first).mouse_tracking = true;
         handle_notification(
             &ui,
             &shared,

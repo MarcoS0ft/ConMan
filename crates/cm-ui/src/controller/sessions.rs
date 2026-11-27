@@ -1095,12 +1095,9 @@ fn wire_pointer(ctx: &Ctx) {
                                 .filter(|(width, height)| *width > 0.0 && *height > 0.0)
                                 .and_then(|(width, height)| {
                                     tab.renderer.cell_at_contained_surface(
-                                        x,
-                                        y,
-                                        surface_w,
-                                        surface_h,
-                                        width,
-                                        height,
+                                        (x, y),
+                                        (surface_w, surface_h),
+                                        (width, height),
                                         captured.is_some(),
                                     )
                                 })
