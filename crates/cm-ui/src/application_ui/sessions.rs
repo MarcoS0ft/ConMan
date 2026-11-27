@@ -8987,7 +8987,10 @@ mod tests {
             matches!(command, AppCommand::SessionInput { session_id, session_generation, .. } if session_id == key.id && session_generation == key.generation)
         );
 
-        ui.invoke_pointer(1, 1, 1.0, 1.0, 0, 640.0, 480.0);
+        // The narrow 2×1 rendered frame is centered with `contain`; use the
+        // surface center so this callback test clicks the image, not a side
+        // letterbox region.
+        ui.invoke_pointer(1, 1, 320.0, 240.0, 0, 640.0, 480.0);
         assert!(matches!(
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SessionInput {
