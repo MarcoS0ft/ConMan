@@ -3077,11 +3077,10 @@ impl WorkspaceCommandBackend {
                                 | secret_mutations::Operation::Delete
                         )
                     });
-                if current.is_none() && pending_cleanup.is_some() {
+                if let (None, Some((reference, operation))) = (current, pending_cleanup) {
                     let Some(coordinator) = self.secret_coordinator.clone() else {
                         unreachable!()
                     };
-                    let (reference, operation) = pending_cleanup.expect("checked above");
                     let cm_core::application::SecretRefId::Credential { purpose, .. } = reference
                     else {
                         unreachable!("credential cleanup reference was checked above")
