@@ -48,8 +48,8 @@ def build(args: argparse.Namespace) -> None:
 
     run(["cargo", "build", "--locked", "--release", "--target", stamp.NATIVE_TARGET,
          "-p", "conman-gateway", "--bin", "conman-gateway"])
-    run(["cargo", "build", "--locked", "--release", "--target", stamp.WASM_TARGET,
-         "-p", "conman-web", "--lib"])
+    run(["cargo", "rustc", "--locked", "--release", "--target", stamp.WASM_TARGET,
+         "-p", "conman-web", "--lib", "--crate-type", "cdylib"])
     generated = output / "generated"
     run([str(bindgen), "--target", "web", "--out-dir", str(generated),
          "--out-name", "conman_web",
