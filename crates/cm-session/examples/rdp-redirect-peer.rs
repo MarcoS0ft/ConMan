@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use peer::{PeerStep, run_active_peer};
+use peer::{PeerStep, REDIRECT_CANARY, run_active_peer};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -50,7 +50,7 @@ async fn run() -> Result<(), &'static str> {
     );
     let initial_addr = initial.local_addr().map_err(|_| "initial_addr")?;
     let canary_addr = std::net::SocketAddr::new(
-        "::1".parse().expect("IPv6 loopback address"),
+        REDIRECT_CANARY.parse().expect("loopback canary address"),
         initial_addr.port(),
     );
     let canary = Arc::new(
@@ -345,7 +345,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn canary_watcher_counts_a_connection_before_stop() {
-        let listener = Arc::new(TcpListener::bind("[::1]:0").await.unwrap());
+        let listener = Arc::new(
+            TcpListener::bind(std::net::SocketAddr::new(
+                REDIRECT_CANARY.parse().unwrap(),
+                0,
+            ))
+            .await
+            .unwrap(),
+        );
         let counter = Arc::new(AtomicUsize::new(0));
         let watcher = spawn_accept_counter(Arc::clone(&listener), Arc::clone(&counter));
         let _client = TcpStream::connect(listener.local_addr().unwrap())

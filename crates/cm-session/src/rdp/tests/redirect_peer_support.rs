@@ -42,6 +42,12 @@ use tokio_rustls::TlsAcceptor;
 pub(super) const USER_CHANNEL_ID: u16 = 1002;
 const IO_CHANNEL_ID: u16 = 1003;
 const SHARE_ID: u32 = 0x0001_0000;
+// macOS does not assign the other addresses in the IPv4 loopback range.
+#[cfg(target_os = "macos")]
+pub(super) const REDIRECT_CANARY: &str = "::1";
+#[cfg(not(target_os = "macos"))]
+pub(super) const REDIRECT_CANARY: &str = "127.0.0.2";
+
 pub(super) const PEER_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,7 +643,7 @@ pub(super) async fn run_active_peer(
 
     timeout(
         PEER_STEP_TIMEOUT,
-        tls.write_all(&make_enhanced_redirect_pdu("::1")),
+        tls.write_all(&make_enhanced_redirect_pdu(REDIRECT_CANARY)),
     )
     .await
     .expect("redirect delivery is bounded")
