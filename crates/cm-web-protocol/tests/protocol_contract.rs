@@ -426,13 +426,20 @@ fn frozen_reply_and_notification_goldens_parse_and_serialize_canonically() {
         assert_eq!(encoded, line.as_bytes());
     }
 
-    for line in include_str!("fixtures/invalid_replies_notifications.jsonl").lines() {
+    for (line_number, line) in include_str!("fixtures/invalid_replies_notifications.jsonl")
+        .lines()
+        .enumerate()
+    {
         let accepted = if line.contains("\"notification\":") {
             cm_web_protocol::parse_notification(line.as_bytes()).is_ok()
         } else {
             cm_web_protocol::parse_reply(line.as_bytes()).is_ok()
         };
-        assert!(!accepted, "invalid reply/notification golden was accepted");
+        assert!(
+            !accepted,
+            "invalid reply/notification golden {} was accepted",
+            line_number + 1
+        );
     }
 }
 

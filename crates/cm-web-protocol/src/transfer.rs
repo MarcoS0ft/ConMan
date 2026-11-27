@@ -400,6 +400,12 @@ pub const PERMIT_TTL_MS: u64 = 30_000;
 pub const ASSEMBLY_IDLE_TTL_MS: u64 = 5_000;
 pub const TOMBSTONE_TTL_MS: u64 = 600_000;
 
+fn empty_slots<T>(len: usize) -> Box<[Option<T>]> {
+    let mut slots = Vec::with_capacity(len);
+    slots.resize_with(len, || None);
+    slots.into_boxed_slice()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransferSocketId(u64);
 
@@ -1284,16 +1290,17 @@ struct LateCancelBinding {
     direction: TransferDirection,
 }
 
-// WIRE2 keeps tombstones in a fixed process-wide array. Keep the new binding
-// bounded to the reviewed 64-byte per-entry ceiling (256 KiB for 4,096 slots).
+// WIRE2 keeps tombstones in a fixed-length, heap-backed process-wide table.
+// Keep the binding bounded to the reviewed 64-byte per-entry ceiling
+// (256 KiB for 4,096 slots).
 const _: () = assert!(std::mem::size_of::<Option<Tombstone>>() <= 64);
 
 /// Process-wide WIRE2 owner. Keep one instance in the gateway/browser actor;
 /// dropping it releases every live reservation and zeroizes retained payloads.
 pub struct TransferRegistry {
-    sockets: [Option<SocketState>; MAX_AUTHENTICATED_CONNECTIONS],
-    permits: [Option<PermitEntry>; MAX_PROCESS_PERMITS],
-    tombstones: [Option<Tombstone>; MAX_PROCESS_TOMBSTONES],
+    sockets: Box<[Option<SocketState>]>,
+    permits: Box<[Option<PermitEntry>]>,
+    tombstones: Box<[Option<Tombstone>]>,
     next_socket_id: u64,
     reserved_bytes: Arc<AtomicUsize>,
     frame_staging_bytes: Arc<AtomicUsize>,
@@ -1341,9 +1348,9 @@ impl Drop for TransferRegistry {
 impl TransferRegistry {
     pub fn new() -> Self {
         Self {
-            sockets: std::array::from_fn(|_| None),
-            permits: std::array::from_fn(|_| None),
-            tombstones: std::array::from_fn(|_| None),
+            sockets: empty_slots(MAX_AUTHENTICATED_CONNECTIONS),
+            permits: empty_slots(MAX_PROCESS_PERMITS),
+            tombstones: empty_slots(MAX_PROCESS_TOMBSTONES),
             next_socket_id: 1,
             reserved_bytes: Arc::new(AtomicUsize::new(0)),
             frame_staging_bytes: Arc::new(AtomicUsize::new(0)),
@@ -3457,6 +3464,15 @@ mod tests {
         let slot_bytes = std::mem::size_of::<Option<Tombstone>>();
         assert!(slot_bytes <= 64);
         assert!(MAX_PROCESS_TOMBSTONES * slot_bytes <= 256 * 1024);
+
+        let registry = TransferRegistry::new();
+        assert_eq!(registry.sockets.len(), MAX_AUTHENTICATED_CONNECTIONS);
+        assert_eq!(registry.permits.len(), MAX_PROCESS_PERMITS);
+        assert_eq!(registry.tombstones.len(), MAX_PROCESS_TOMBSTONES);
+        assert!(std::mem::size_of_val(&registry) < 256);
+
+        let expired = ExpirationBatch::new();
+        assert_eq!(expired.items.len(), MAX_PROCESS_PERMITS);
     }
 
     #[test]
