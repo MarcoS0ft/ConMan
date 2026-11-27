@@ -2951,27 +2951,26 @@ async fn handle_command_text(
                 )
                 .await;
             }
-            if let Some(permit) = pending.permit() {
-                if state
+            if let Some(permit) = pending.permit()
+                && state
                     .transfers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .register_permit(transfer_socket, permit, monotonic_ms())
                     .is_err()
-                {
-                    return send_wire_reply(
-                        socket,
-                        &request_id,
-                        &state.gateway_epoch,
-                        lease_generation,
-                        None,
-                        Some(wire_error(
-                            WireErrorCode::ResourceLimit,
-                            "challenge answer transfer is unavailable",
-                        )),
-                    )
-                    .await;
-                }
+            {
+                return send_wire_reply(
+                    socket,
+                    &request_id,
+                    &state.gateway_epoch,
+                    lease_generation,
+                    None,
+                    Some(wire_error(
+                        WireErrorCode::ResourceLimit,
+                        "challenge answer transfer is unavailable",
+                    )),
+                )
+                .await;
             }
             if !send_keyboard_interactive_ready(
                 socket,

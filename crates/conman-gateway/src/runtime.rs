@@ -893,14 +893,14 @@ mod backend_adapter_tests {
             .expect("valid bootstrap command");
         let mut backend = BoxedBackend(Box::new(AsyncCompletionBackend {
             completion: Some(BackendCommandCompletion {
-                request_id: request_id.clone(),
+                request_id,
                 result: Ok(cm_core::application::AppResult::ViewportSet),
             }),
         }));
 
         assert!(matches!(
             backend.execute_with_completion(
-                request_id.clone(),
+                request_id,
                 None,
                 AppCommand::Bootstrap,
                 cm_app_service::OpenSessionExecutionContext::default(),

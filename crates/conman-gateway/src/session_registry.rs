@@ -265,10 +265,15 @@ impl SessionRegistry {
     ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
         let until = now + SESSION_RETAIN_GRACE;
         let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
-        let mut next = 0;
-        for entry in self.entries.iter_mut().flatten().filter(|entry| {
-            entry.owner == owner && entry.accepts_input && entry.retained_until.is_none()
-        }) {
+        for (next, entry) in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|entry| {
+                entry.owner == owner && entry.accepts_input && entry.retained_until.is_none()
+            })
+            .enumerate()
+        {
             entry.accepts_input = false;
             entry.challenge = None;
             entry.close_acknowledgeable = false;
@@ -276,7 +281,6 @@ impl SessionRegistry {
             entry.retain_close_receipt = false;
             entry.retained_until = Some(until);
             aliases[next] = Some(SessionAlias::from(*entry));
-            next += 1;
         }
         aliases
     }
@@ -291,12 +295,17 @@ impl SessionRegistry {
         now: Instant,
     ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
         let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
-        let mut next = 0;
-        for entry in self.entries.iter_mut().flatten().filter(|entry| {
-            entry.owner.auth_session_id == auth_session_id
-                && new_owner.auth_session_id == auth_session_id
-                && entry.retained_until.is_some_and(|until| now < until)
-        }) {
+        for (next, entry) in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|entry| {
+                entry.owner.auth_session_id == auth_session_id
+                    && new_owner.auth_session_id == auth_session_id
+                    && entry.retained_until.is_some_and(|until| now < until)
+            })
+            .enumerate()
+        {
             entry.owner = new_owner;
             entry.accepts_input = true;
             entry.challenge = None;
@@ -305,7 +314,6 @@ impl SessionRegistry {
             entry.retain_close_receipt = true;
             entry.retained_until = None;
             aliases[next] = Some(SessionAlias::from(*entry));
-            next += 1;
         }
         aliases
     }
@@ -342,19 +350,18 @@ impl SessionRegistry {
         now: Instant,
     ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
         let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
-        let mut next = 0;
-        for entry in self
+        for (next, entry) in self
             .entries
             .iter_mut()
             .flatten()
             .filter(|entry| entry.retained_until.is_some_and(|until| now >= until))
+            .enumerate()
         {
             entry.retained_until = None;
             entry.accepts_input = false;
             entry.challenge = None;
             entry.retain_close_receipt = false;
             aliases[next] = Some(SessionAlias::from(*entry));
-            next += 1;
         }
         aliases
     }
@@ -385,16 +392,20 @@ impl SessionRegistry {
         auth_session_id: Uuid,
     ) -> [Option<SessionAlias>; MAX_LIVE_SESSION_BINDINGS] {
         let mut aliases = [None; MAX_LIVE_SESSION_BINDINGS];
-        let mut next = 0;
-        for entry in self.entries.iter_mut().flatten().filter(|entry| {
-            entry.owner.auth_session_id == auth_session_id && entry.retained_until.is_some()
-        }) {
+        for (next, entry) in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|entry| {
+                entry.owner.auth_session_id == auth_session_id && entry.retained_until.is_some()
+            })
+            .enumerate()
+        {
             entry.retained_until = None;
             entry.accepts_input = false;
             entry.challenge = None;
             entry.retain_close_receipt = false;
             aliases[next] = Some(SessionAlias::from(*entry));
-            next += 1;
         }
         aliases
     }
