@@ -51,7 +51,7 @@ fn initial_bitmap_update_is_a_bounded_valid_share_data_update() {
 
 #[test]
 fn redirect_fixture_has_valid_tls_mcs_and_server_redirect_lengths() {
-    let packet = make_enhanced_redirect_pdu("127.0.0.2");
+    let packet = make_enhanced_redirect_pdu("::1");
     let McsMessage::SendDataIndication(indication) = decode_mcs(&packet) else {
         panic!("server redirect is carried by an MCS SendDataIndication");
     };
@@ -80,7 +80,7 @@ fn redirect_fixture_has_valid_tls_mcs_and_server_redirect_lengths() {
     assert_eq!(u32::from_le_bytes(redirect[8..12].try_into().unwrap()), 1);
     let address_len =
         usize::try_from(u32::from_le_bytes(redirect[12..16].try_into().unwrap())).unwrap();
-    let expected_address = "127.0.0.2"
+    let expected_address = "::1"
         .encode_utf16()
         .chain(std::iter::once(0))
         .flat_map(u16::to_le_bytes)
@@ -110,7 +110,7 @@ async fn active_tls_redirect_fails_closed_without_second_dial() {
     );
     let initial_addr = initial.local_addr().expect("initial listener address");
     let canary_addr = std::net::SocketAddr::new(
-        "127.0.0.2".parse().expect("loopback canary address"),
+        "::1".parse().expect("IPv6 loopback canary address"),
         initial_addr.port(),
     );
     let canary = TcpListener::bind(canary_addr)

@@ -50,7 +50,7 @@ async fn run() -> Result<(), &'static str> {
     );
     let initial_addr = initial.local_addr().map_err(|_| "initial_addr")?;
     let canary_addr = std::net::SocketAddr::new(
-        "127.0.0.2".parse().expect("constant loopback address"),
+        "::1".parse().expect("IPv6 loopback address"),
         initial_addr.port(),
     );
     let canary = Arc::new(
@@ -345,7 +345,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn canary_watcher_counts_a_connection_before_stop() {
-        let listener = Arc::new(TcpListener::bind("127.0.0.2:0").await.unwrap());
+        let listener = Arc::new(TcpListener::bind("[::1]:0").await.unwrap());
         let counter = Arc::new(AtomicUsize::new(0));
         let watcher = spawn_accept_counter(Arc::clone(&listener), Arc::clone(&counter));
         let _client = TcpStream::connect(listener.local_addr().unwrap())

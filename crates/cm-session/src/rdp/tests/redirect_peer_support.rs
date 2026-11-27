@@ -637,7 +637,7 @@ pub(super) async fn run_active_peer(
 
     timeout(
         PEER_STEP_TIMEOUT,
-        tls.write_all(&make_enhanced_redirect_pdu("127.0.0.2")),
+        tls.write_all(&make_enhanced_redirect_pdu("::1")),
     )
     .await
     .expect("redirect delivery is bounded")

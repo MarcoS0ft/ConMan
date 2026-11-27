@@ -418,6 +418,7 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
     let (reply_tx, reply_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (flood_tx, flood_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept TELNET client");
         let mut startup = [0_u8; 21];
@@ -446,6 +447,9 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
             responses.extend_from_slice(&buffer[..count]);
         }
         reply_tx.send(responses).expect("send VT responses");
+        release_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("keep peer alive until the final surface is observed");
     });
 
     let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
@@ -463,6 +467,7 @@ fn hostile_vt_query_saturation_makes_progress_and_delivers_final_snapshot() {
         responses.iter().filter(|&&byte| byte == b'R').count() >= QUERY_COUNT,
         "all VT queries must receive replies"
     );
+    release_tx.send(()).expect("release TELNET peer");
     server.join().expect("TELNET server thread");
     assert!(matches!(
         wait_for_terminal_status(&session),
