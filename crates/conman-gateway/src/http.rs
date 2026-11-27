@@ -9501,7 +9501,10 @@ mod authority_tests {
                 // completed claim reply carries the newly adopted lease.
                 assert_eq!(
                     reply.lease_generation.0,
-                    second_bootstrap.bootstrap.lease_generation.0 + 1
+                    second_bootstrap.bootstrap.lease_generation.0 + 1,
+                    "control claim reply has stale lease context: result={:?}, error={:?}",
+                    reply.result.0,
+                    reply.error.0
                 );
                 assert!(matches!(
                     reply.result.0,
@@ -9816,6 +9819,17 @@ mod authority_tests {
                     second_bootstrap_rx
                         .await
                         .expect("replacement socket bootstrapped read-only");
+                    // Workspace bootstrap reserves the full result budget
+                    // until its writer receipt is processed by the owner.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while bridge.result_pool_used() != 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect(
+                        "replacement bootstrap result reservation was settled before control claim",
+                    );
                     assert_eq!(
                         lease
                             .state

@@ -722,7 +722,7 @@ mod trust_store_tests {
                 fs::set_permissions(path.join(".conman"), fs::Permissions::from_mode(0o700))
                     .unwrap();
             }
-            Self(path)
+            Self(fs::canonicalize(path).unwrap())
         }
     }
 

@@ -896,6 +896,11 @@ impl std::fmt::Debug for BridgeSubmission {
 }
 
 impl BridgeSender {
+    #[cfg(test)]
+    pub(crate) fn result_pool_used(&self) -> usize {
+        self.result_pool.used()
+    }
+
     pub(crate) fn register_notification_writer(
         &self,
         owner: SessionOwner,
