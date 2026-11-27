@@ -4493,24 +4493,20 @@ impl BrowserApplication {
                 .clipboard_uploads
                 .remove(&request_id)
                 .ok_or(WireAdapterError::UnknownTransfer)?;
+            // Clipboard authority can be revoked after this command was
+            // accepted but before its Ready arrives. Keep this pending
+            // upload long enough for the branch below to send Cancel.
             if pending.transfer_id != transfer_id
                 || pending.authority.gateway_epoch != gateway_epoch
                 || pending.authority.lease_generation != lease_generation
                 || pending.authority.session_generation != session_generation
+                || pending.authority.socket != self.socket.get()
                 || shared
                     .session_ids
                     .get(&wire_session_id)
                     .is_none_or(|(local, generation)| {
                         *local != pending.authority.session_id || *generation != session_generation
                     })
-                || Self::text_paste_authority_from(
-                    &shared,
-                    self.socket.get(),
-                    pending.target,
-                    pending.authority.session_id,
-                    pending.authority.session_generation,
-                )
-                .is_none_or(|authority| authority != pending.authority)
             {
                 return Err(WireAdapterError::StaleConnection);
             }
@@ -8075,10 +8071,11 @@ mod tests {
     #[test]
     fn session_input_rejects_unknown_and_stale_sessions_and_maps_rdp_events() {
         use cm_core::{Key, KeyEvent, KeyModifiers, SessionInput};
+        use cm_web_protocol::SessionInputDto;
 
         let wire = idempotency_id();
         let local = cm_core::SessionId(7);
-        let sessions = HashMap::from([(wire, (local, 4))]);
+        let sessions = HashMap::from([(wire.clone(), (local, 4))]);
         let input = SessionInput::Key(KeyEvent {
             key: Key::Enter,
             mods: KeyModifiers::default(),
@@ -8105,12 +8102,31 @@ mod tests {
             map(local, 3, input.clone()),
             Err(AppError::StaleSession)
         ));
-        assert!(matches!(
-            map(local, 4, SessionInput::Paste(b"paste".to_vec())),
-            Err(AppError::CapabilityUnavailable {
-                capability: cm_core::application::Capability::GatewayTerminal,
-            })
-        ));
+        let paste_transfer_id = idempotency_id();
+        let paste = wire_command(
+            AppCommand::SessionInput {
+                session_id: local,
+                session_generation: 4,
+                input: SessionInput::Paste(b"paste".to_vec()),
+            },
+            &HashMap::new(),
+            &sessions,
+            &HashMap::new(),
+            Some(paste_transfer_id.clone()),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            paste.command,
+            CommandDto::SessionInput {
+                input: SessionInputDto::Paste {
+                    transfer_id: paste_transfer_id,
+                },
+            }
+        );
+        assert_eq!(paste.session_id, Some(wire.clone()));
+        assert_eq!(paste.session_generation, Some(4));
+        assert_eq!(paste.clipboard_upload.as_deref(), Some("paste"));
         let rdp = map(
             local,
             4,
