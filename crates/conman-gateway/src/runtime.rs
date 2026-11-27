@@ -711,10 +711,7 @@ mod trust_store_tests {
 
     impl Workspace {
         fn new() -> Self {
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .expect("isolated target directory is configured");
-            let root = target.join("gateway-trust-store-tests");
+            let root = std::env::temp_dir().join("conman-gateway-trust-store-tests");
             fs::create_dir_all(&root).unwrap();
             let path = root.join(uuid::Uuid::new_v4().to_string());
             fs::create_dir(&path).unwrap();

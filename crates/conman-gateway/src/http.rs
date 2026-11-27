@@ -8517,7 +8517,14 @@ mod authority_tests {
                                 copy_on_select: false,
                                 confirm_close_active_tab: true,
                             },
-                            sessions: Vec::new(),
+                            sessions: vec![cm_core::application::SessionDto {
+                                id: SessionId(0x773),
+                                generation: 7,
+                                kind: cm_core::ConnectionKind::Ssh,
+                                status: cm_core::application::ApplicationSessionStatus::Connected,
+                                saved_connection_id: None,
+                                rdp_resize_ready: false,
+                            }],
                             limits: cm_core::application::EffectiveLimits {
                                 max_sessions: 8,
                                 max_rdp_sessions: 8,
@@ -9390,6 +9397,7 @@ mod authority_tests {
     fn websocket_quick_connect_reconnect_case(
         address: std::net::SocketAddr,
         cookie: String,
+        second_cookie: String,
         first_ticket: String,
         second_ticket_rx: tokio::sync::oneshot::Receiver<String>,
         build_id: cm_web_protocol::BuildId,
@@ -9454,7 +9462,7 @@ mod authority_tests {
         let second_ticket = second_ticket_rx
             .blocking_recv()
             .expect("replacement WebSocket receives a fresh one-use ticket");
-        let mut second_stream = open_authenticated_test_websocket(address, &cookie);
+        let mut second_stream = open_authenticated_test_websocket(address, &second_cookie);
         let second_bootstrap =
             authenticate_test_websocket(&mut second_stream, &second_ticket, &build_id);
         assert_eq!(
@@ -9610,6 +9618,10 @@ mod authority_tests {
             .login("owner", "test only".to_owned(), None)
             .await
             .unwrap();
+        let second_login = auth
+            .login("owner", "test only".to_owned(), None)
+            .await
+            .unwrap();
         let auth_session_id = auth
             .authenticate_http_session(&login.cookie, None, false)
             .unwrap();
@@ -9639,6 +9651,24 @@ mod authority_tests {
             )
             .expect("register existing saved session");
 
+        let terminal_stream = Arc::new(Mutex::new(TerminalStreamRegistry::new(
+            cm_core::StreamStagingBudget::native_gateway(),
+        )));
+        terminal_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(
+                crate::streaming::terminal::TerminalSessionKey {
+                    auth_session_id: saved_owner.auth_session_id,
+                    socket_instance: saved_owner.socket_instance,
+                    lease_generation: saved_owner.lease_generation,
+                    wire_session_id: saved_wire_id.clone(),
+                    session_generation: 7,
+                },
+                SessionId(0x773),
+            )
+            .expect("register native terminal stream for saved SSH session");
+
         let gateway_epoch = CanonicalUuid(Uuid::from_u128(0x774));
         let (shutdown_tx, shutdown) = watch::channel(false);
         let state = HttpState {
@@ -9650,9 +9680,7 @@ mod authority_tests {
             gateway_epoch,
             lease: Arc::clone(&lease),
             transfers: Arc::new(Mutex::new(TransferRegistry::new())),
-            terminal_stream: Arc::new(Mutex::new(TerminalStreamRegistry::new(
-                cm_core::StreamStagingBudget::native_gateway(),
-            ))),
+            terminal_stream,
             rdp_stream: Arc::new(Mutex::new(RdpFrameStreamRegistry::new(
                 cm_core::StreamStagingBudget::native_gateway(),
             ))),
@@ -9696,6 +9724,7 @@ mod authority_tests {
         let (third_ready_tx, third_ready_rx) = tokio::sync::oneshot::channel();
         let (cancel_third_tx, cancel_third_rx) = tokio::sync::oneshot::channel();
         let cookie = login.cookie.clone();
+        let second_cookie = second_login.cookie.clone();
         let build_id = state.package.build_id().clone();
         let (owner_stop_tx, owner_stop_rx) = tokio::sync::oneshot::channel();
         let local = tokio::task::LocalSet::new();
@@ -9728,6 +9757,7 @@ mod authority_tests {
                         websocket_quick_connect_reconnect_case(
                             address,
                             cookie,
+                            second_cookie,
                             first_ticket,
                             second_ticket_rx,
                             build_id,
@@ -9777,7 +9807,10 @@ mod authority_tests {
                     );
                     assert_eq!(service_state.borrow().cancellations, 1);
                     second_ticket_tx
-                        .send(auth.issue_ticket(&login.cookie, &login.csrf_token).unwrap())
+                        .send(
+                            auth.issue_ticket(&second_login.cookie, &second_login.csrf_token)
+                                .unwrap(),
+                        )
                         .expect("issue fresh ticket after the first is consumed");
                     open_second_tx.send(()).expect("open replacement WebSocket");
                     second_bootstrap_rx
