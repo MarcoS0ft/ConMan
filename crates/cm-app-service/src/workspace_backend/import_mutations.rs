@@ -308,7 +308,7 @@ impl ImportJournal {
                     },
                 );
                 if result.is_err() {
-                    let _ = state.remove_file(temporary);
+                    let _ = state.remove_file(_temporary);
                     Err(())
                 } else {
                     Ok(())

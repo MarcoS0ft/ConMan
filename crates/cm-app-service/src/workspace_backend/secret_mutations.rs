@@ -312,7 +312,7 @@ impl PreparedCredentialAccess {
         Ok(refs.into_boxed_slice())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn degraded_id(&self) -> Option<(CredentialId, bool)> {
         self.registry
             .get()
@@ -325,7 +325,7 @@ impl PreparedCredentialAccess {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_import_references_for_test(
         &self,
         references: impl IntoIterator<Item = CredentialRef>,
@@ -656,7 +656,7 @@ impl Journal {
                     },
                 );
                 if result.is_err() {
-                    let _ = state.remove_file(temporary);
+                    let _ = state.remove_file(_temporary);
                     Err(())
                 } else {
                     Ok(())
@@ -797,7 +797,7 @@ impl SecretCoordinator {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn begin_entry(
         &self,
         id: CredentialId,
@@ -895,7 +895,7 @@ impl SecretCoordinator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn target_for(id: CredentialId) -> String {
     target_for_reference(SecretRefId::Credential {
         id,
@@ -1036,7 +1036,7 @@ fn reject_existing_private_state(workspace: &Path) -> Result<(), CredentialAcces
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
