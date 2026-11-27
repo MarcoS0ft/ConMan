@@ -206,6 +206,7 @@ mod imp {
     ///
     /// Uses the generated `windows` binding for
     /// `Win32::Graphics::Dwm::DwmGetColorizationColor`.
+    #[allow(unsafe_code)] // Win32 writes through the two local output pointers.
     pub(super) fn read() -> Option<AccentColor> {
         let mut color: u32 = 0;
         let mut opaque_blend = windows::core::BOOL(0);

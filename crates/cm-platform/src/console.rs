@@ -96,6 +96,7 @@ pub fn stderr_supports_ansi() -> bool {
 /// The implementation is compiled only on Windows and requires a Windows
 /// build to exercise.
 #[cfg(windows)]
+#[allow(unsafe_code)] // The Win32 console bindings require unsafe calls.
 fn enable_vt_stderr() -> bool {
     use windows::Win32::System::Console::{
         CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
