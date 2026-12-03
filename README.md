@@ -8,12 +8,8 @@ actions in one native application.
 The companion `conmanctl` program provides a scriptable interface for listing,
 importing, and exporting connections and configuration. Saved connections live
 in SQLite, credentials use the operating system's credential store, and user
-preferences remain in an editable `conman.ini` file.
-
-Native terminal search reads retained history in bounded pages and reports stale,
-expired or limited results with an explicit retry. Copy All uses a separate
-bounded terminal export. Browser history search is enabled for SSH and Telnet;
-packaged live qualification remains pending.
+preferences remain in an editable `conman.ini` file. Desktop terminals support
+history search and copying the entire scrollback.
 
 ## Project status
 
@@ -24,94 +20,37 @@ use semantic `vMAJOR.MINOR.PATCH` tags.
 See the [changelog](CHANGELOG.md) for dated development checkpoints and pending
 changes.
 
-The development tree also includes an experimental WebAssembly browser client
-and a headless `conman-gateway`. The gateway owns sessions and network access;
-the desktop application does not need to run alongside it. Initial web support
-covers saved SSH and Telnet connections and up to two RDP sessions using saved
-password credentials, within eight sessions overall. Each RDP surface is bounded
-to 1920 × 1080 and their combined pixel budget is 4,147,200. Concurrent live RDP
-was verified in Chromium against two distinct Windows destinations: keyboard input,
-resizing, text clipboard, and closing one session while its sibling remained
-active all passed. Broad performance and soak testing, plus cross-browser
-qualification, remain pending. Sessions have independent tabs, background frame
-updates and authentication prompts; closing one preserves the others. Split
-dividers adjust pane sizes. Restored saved sessions use their connection names
-when those profiles remain in the workspace.
-Browser Quick Connect supports SSH and RDP passwords when the gateway advertises
-the corresponding capabilities. It opens a temporary session without saving a
-connection or writing the password to the operating-system credential store.
-Uploads reserve a session slot and are canceled when authentication or control
-is lost. Chromium live RDP Quick Connect reached the Windows desktop and closed
-the session with native resource cleanup verified. SSH Quick Connect also
-connected to a temporary SSH server with a real Bash PTY; command entry and
-output were visually confirmed in Chromium through the packaged WebAssembly
-client and native gateway. Chromium also reached a real remote SSH destination
-and visibly executed a PowerShell command through the native gateway.
-Saved SSH password authentication uses the gateway credential store. Terminal
-history search is enabled for SSH and Telnet; remote SSH history search has
-passed packaged Chromium walkthroughs. Saved Telnet sessions also passed command
-execution, resizing, history search, selection/copy, paste, split-session use,
-and recovery after browser refresh and transport interruption.
-Terminal selection and visible-screen copy use explicit browser clipboard
-actions with a 1 MiB UTF-8 limit. Packaged Chromium selection and exact clipboard
-readback passed against a remote SSH session.
-Terminal Paste uses an explicit browser clipboard gesture and a bounded,
-session-bound transfer. Chromium passed menu and Ctrl+Shift+V paste into remote
-SSH, including paste after a mixed SSH/RDP transport interruption. Copy All
-Scrollback remains unavailable in the browser.
-Browser reload and temporary transport loss use cookie-session resume and a
-60-second native-session retention window. The client restores the authoritative
-session roster and fresh terminal/RDP surfaces without replaying input or
-mutations. Packaged Chromium SSH interruption and refresh restored the same PTY
-and accepted fresh input. A mixed SSH/RDP transport interruption also restored
-both sessions and accepted fresh terminal and remote Windows keyboard input. Logout, expiry
-and gateway restart end sessions.
-For saved passwords, create a Password credential in Credentials and select it
-by Reference in the connection profile. Inline credentials are unavailable in
-browser profiles. Saved SSH profiles also offer Keyboard Interactive
-authentication: enter the SSH username and answer the server prompts when connecting.
-This mode uses Prompt credentials and does not read a saved password. Chromium
-answered two masked prompts and executed a command in a real Bash terminal.
-First-connection host-key acceptance followed by the authentication prompts also passed.
-Quick Connect disables Local when the gateway does not advertise terminal
-support and shows the reason in the dialog.
-The browser UI supports bounded saved Password and unencrypted SSH-key
-credential creation, replacement, clearing, and deletion. Chromium connected to a real SSH destination with a browser-managed
-key, duplicated the saved profile and restored both sessions after page refresh.
-SSH-key deletion removed both the workspace credential and its OS-store secret.
-Passphrase-protected key editing and deletion remain unavailable. These operations
-use the headless gateway's operating-system credential store; on Linux, the
-gateway needs durable private state and an available, unlocked Secret Service
-provider. Browser RDP pixel resizing follows the active pane's size and display
-scale after DisplayControl becomes ready and the first desktop bitmap arrives,
-within 1920 × 1080. Chromium passed
-pane-size and display-scale changes with acknowledged native frames and visible
-input afterward, initial pane sizing, and fresh reopen.
-Browser RDP text clipboard uses explicit Paste text and Copy offered text
-actions with a 1 MiB UTF-8 limit. Choose Paste text to send the browser clipboard,
-then press Ctrl+V in the remote application. To copy back, copy in the remote
-application and choose Copy offered text. Chromium passed a bidirectional round trip
-with visible Windows Notepad delivery and exact browser clipboard readback
-using origin clipboard permissions and paced fixture input. Chromium qualification
-passed the saved password workflow, including an RDP connection using the created credential.
-The browser supports additive ConMan JSON imports up to 16 MiB, with a bounded
-preview and an explicit commit, followed by a refreshed workspace, plus
-secret-free JSON export through an explicit download action. Secret-bearing imports require durable gateway recovery state
-and an available credential store. Uncertain commits are queried rather than
-retried; unresolved secrets remain guarded until explicitly replaced, cleared,
-or deleted. Chromium qualification passed secret-bearing preview/cancellation,
-secret-free commit with workspace refresh, and export/download. A separate
-Chromium campaign passed a password-bearing import, exact credential-store
-persistence across gateway restart, secret-free export, and deletion through
-the browser UI with native-store absence verified. The workspace recovery
-summary includes guarded import and credential references, including references
-whose metadata is absent. Removing an orphaned entry requires confirmation.
-Linux service tests verify recovery after SIGKILL at durable import boundaries;
-packaged browser crash recovery remains unverified live.
-See the [browser build and test guide](spikes/p13-browser-tools/README.md)
-for the development workflow and qualification limits.
-See the [Linux gateway setup guide](docs/gateway-setup.md) for owner provisioning,
-HTTPS deployment, persistent workspace setup and service management.
+## Browser client (experimental)
+
+ConMan can run in a browser through a headless `conman-gateway`. The gateway
+runs the sessions and connects to remote hosts. It can start on Linux without
+a desktop login, including when using saved credentials.
+
+- **Connections:** Open saved SSH, Telnet, and RDP profiles, or use Quick
+  Connect for a temporary SSH or RDP session with a password.
+- **Sessions:** Use tabs and resizable split panes. The gateway supports up to
+  eight sessions, including up to two RDP sessions at 1920 × 1080 each. A page
+  reload or brief network interruption can restore active sessions within 60
+  seconds. Signing out or restarting the gateway ends those sessions.
+- **Terminal and clipboard:** Search SSH and Telnet history, copy selected or
+  visible text, and paste from the browser clipboard. RDP supports explicit
+  text copy and paste. Copy All Scrollback is available on desktop.
+- **Credentials:** Save passwords or unencrypted SSH keys in **Credentials**
+  and select them by reference in the profile. SSH keyboard-interactive
+  authentication uses the server's prompts. Browser profiles do not support
+  inline credentials or management of passphrase-protected keys.
+- **Import and export:** Preview additive ConMan JSON imports up to 16 MiB and
+  confirm before applying them. JSON exports exclude secrets. Importing secrets
+  requires an available credential store and persistent gateway state.
+
+Chromium testing covered SSH, Telnet, concurrent RDP sessions, and reopening a
+saved SSH connection after a gateway cold boot. Broader browser compatibility
+and performance qualification are pending.
+
+See the [Linux gateway setup guide](docs/gateway-setup.md) for HTTPS, owner
+setup, and unattended startup. The
+[browser build and test guide](spikes/p13-browser-tools/README.md) covers
+packaging and detailed qualification.
 
 ## Downloads
 
