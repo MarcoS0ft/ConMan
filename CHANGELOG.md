@@ -17,6 +17,17 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+ConMan 0.3 introduces an experimental browser client for Chromium and a Linux
+x86_64 gateway. The Fedora 43 RPM installs the matched gateway and WebAssembly
+client. The setup assistant configures the first owner, allowed destinations,
+and unattended keyring startup. A separate web archive supports hosting the
+same client behind an existing HTTPS reverse proxy.
+
+- [Install the Linux gateway](https://github.com/MarcoS0ft/ConMan/blob/v0.3.0/docs/gateway-setup.md)
+- [Integrate the standalone web client](https://github.com/MarcoS0ft/ConMan/blob/v0.3.0/docs/web-client-integration.md)
+
 - Provision a dedicated Linux gateway keyring with an encrypted systemd unlock
   credential for unattended startup and reboot recovery. The headless service
   restarts after keyring failure and stays unavailable when its wallet or unlock
@@ -660,7 +671,8 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 - Automate Zig/terminal-library setup and copy the Windows terminal DLL beside
   the executable during builds.
 
-[Unreleased]: https://github.com/MarcoS0ft/ConMan/compare/50042eeaa8...HEAD
+[Unreleased]: https://github.com/MarcoS0ft/ConMan/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/MarcoS0ft/ConMan/compare/v0.2.0...v0.3.0
 [0.1.0-dev.406+g50042eeaa8]: https://github.com/MarcoS0ft/ConMan/commit/50042eeaa8850447c960cad0bde1a7afe9256385
 [0.1.0-dev.368+ga3009e882c]: https://github.com/MarcoS0ft/ConMan/commit/a3009e882ca179e652de2923f336fede634d9bff
 [0.1.0-dev.363+g3622ba33bb]: https://github.com/MarcoS0ft/ConMan/commit/3622ba33bb5b01884e42165e590aef88cdf74caa

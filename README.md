@@ -47,10 +47,12 @@ Chromium testing covered SSH, Telnet, concurrent RDP sessions, and reopening a
 saved SSH connection after a gateway cold boot. Broader browser compatibility
 and performance qualification are pending.
 
-See the [Linux gateway setup guide](docs/gateway-setup.md) for HTTPS, owner
-setup, and unattended startup. The
-[browser build and test guide](spikes/p13-browser-tools/README.md) covers
-packaging and detailed qualification.
+The Fedora 43 x86_64 gateway RPM includes the browser client. Install it and
+run `sudo conman-gateway-setup` to configure the owner, allowed destinations,
+and unattended startup. The [gateway setup guide](docs/gateway-setup.md)
+covers HTTPS, manual installation, and recovery. If you serve the separate
+web archive, follow the [web integration guide](docs/web-client-integration.md)
+to connect it to the matching gateway.
 
 ## Downloads
 
@@ -59,6 +61,9 @@ Rolling builds are published on the [Releases](../../releases) page for:
 - Linux x86_64: DEB, RPM, AppImage, portable archive, and static-musl archive.
 - macOS arm64: Developer ID-signed and notarized DMG, including `conmanctl`.
 - Windows x86_64: Velopack Setup/MSI packages and portable ZIP.
+
+Stable releases from 0.3 also include the experimental Linux gateway RPM and
+the standalone WebAssembly client archive.
 
 Each release includes SHA-256 checksums. Linux and Windows release executables
 are UPX-compressed and verified during packaging; macOS executables are signed

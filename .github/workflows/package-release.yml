@@ -281,6 +281,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends cpio rpm2cpio
+          else
+            sudo dnf install -y cpio rpm
+          fi
           # The browser stamp rejects compiler and profile overrides.
           unset RUSTFLAGS CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
           build_root=$(mktemp -d "$RUNNER_TEMP/conman-browser.XXXXXX")
@@ -300,7 +305,7 @@ jobs:
             --wasm-bindgen "$build_root/tools/bin/wasm-bindgen" \
             --cargo-target-dir "$PWD/target" \
             --output "$build_root/build"
-          scripts/package/gateway/build-release.sh "$build_root/build/package" "$PWD/dist/packages"
+          python3 scripts/package/gateway/build-release.py "$build_root/build/package" "$PWD/dist/packages"
 
       - name: Build ad-hoc-signed macOS app and DMG
         if: runner.os == 'macOS' && !inputs.sign_macos
