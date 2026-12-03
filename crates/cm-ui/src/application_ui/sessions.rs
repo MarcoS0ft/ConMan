@@ -19,7 +19,7 @@ use cm_core::{
     TerminalSearchId, TerminalSearchMatch, TerminalSearchOutcome, TerminalSearchReply,
     application::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
-        ChallengeResponse, RequestId, SessionId, SessionTarget,
+        ChallengeResponse, RequestId, SessionId, SessionTarget, SubmitError,
     },
     terminal::{GridSnapshot, TerminalSize},
 };
@@ -40,6 +40,29 @@ const MAX_SEARCH_QUERY_BYTES: usize = 4 * 1024;
 const MAX_SEARCH_MATCHES: usize = 5_000;
 const SEARCH_DEADLINE: LocalDuration = LocalDuration::from_secs(2);
 const MAX_TERMINAL_COPY_BYTES: usize = 1024 * 1024;
+const MAX_RDP_INPUT_BATCH: usize = 128;
+
+#[derive(Default)]
+struct RdpInputBatch {
+    queued: Vec<RdpInputEvent>,
+    in_flight: Option<RequestId>,
+    overflow_reported: bool,
+}
+
+impl RdpInputBatch {
+    fn enqueue(&mut self, events: &[RdpInputEvent]) -> bool {
+        let replace_move = matches!(self.queued.last(), Some(RdpInputEvent::MouseMove { .. }))
+            && matches!(events.first(), Some(RdpInputEvent::MouseMove { .. }));
+        if self.queued.len() + events.len() - usize::from(replace_move) > MAX_RDP_INPUT_BATCH {
+            return false;
+        }
+        if replace_move {
+            self.queued.pop();
+        }
+        self.queued.extend_from_slice(events);
+        true
+    }
+}
 
 #[repr(C)]
 struct SharedVectorHeaderLayout {
@@ -334,6 +357,7 @@ pub(crate) struct SessionUiState {
     pending: HashMap<RequestId, SessionAction>,
     quick_connect_pending: Option<RequestId>,
     rdp_pointer_capture: Option<RdpPointerCapture>,
+    rdp_input_batches: HashMap<SessionKey, RdpInputBatch>,
     /// Exact accepted RDP key-down transitions, retained per session so
     /// changing active tabs can balance all keys without cross-target input.
     pressed_rdp_keys: HashMap<SessionKey, HashSet<(u8, bool)>>,
@@ -390,8 +414,7 @@ pub(super) fn suspend_for_reconnect(ui: &slint::Weak<AppWindow>, shared: &Shared
         state.sessions.challenge = None;
         state.sessions.pending_challenges.clear();
         state.sessions.early_status.clear();
-        state.sessions.pressed_rdp_keys.clear();
-        state.sessions.rdp_pointer_capture = None;
+        state.sessions.clear_rdp_input();
         state.sessions.terminal_search = TerminalSearchUiState::default();
         (terminal, rdp)
     };
@@ -697,8 +720,10 @@ impl SessionUiState {
         Some(TabGroupId(id))
     }
 
-    pub(super) fn clear_rdp_pointer_capture(&mut self) {
+    pub(super) fn clear_rdp_input(&mut self) {
         self.rdp_pointer_capture = None;
+        self.rdp_input_batches.clear();
+        self.pressed_rdp_keys.clear();
     }
 
     fn allocate_tab_row_id(&mut self, used: &HashSet<i32>) -> i32 {
@@ -744,7 +769,9 @@ fn request_close_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey
         .sessions
         .view(key)
         .is_some_and(|view| view.kind == ConnectionKind::Rdp);
-    if is_rdp && !release_session_inputs(ui, shared, key) {
+    if is_rdp
+        && (!release_session_inputs(ui, shared, key) || !flush_rdp_input_batch(ui, shared, key))
+    {
         super::push_toast(
             ui,
             shared,
@@ -1062,6 +1089,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
             }
         }
         state.sessions.pressed_rdp_keys.remove(&key);
+        state.sessions.rdp_input_batches.remove(&key);
         let retired = if was_active {
             state.sessions.current.take()
         } else {
@@ -3670,21 +3698,39 @@ fn submit_rdp_events_for_key(
     if events.is_empty() {
         return true;
     }
-    let tracked_events = events.clone();
-    let submitted = submit_session(
-        ui,
-        shared,
-        AppCommand::SessionInput {
-            session_id: key.id,
-            session_generation: key.generation,
-            input: cm_core::SessionInput::Rdp(events),
-        },
-        SessionAction::Input(key),
-    );
-    if submitted.is_some() {
+    let accepted = if cfg!(target_arch = "wasm32") {
+        let (accepted, warn) = {
+            let mut state = shared.borrow_mut();
+            let batch = state.sessions.rdp_input_batches.entry(key).or_default();
+            let accepted = batch.enqueue(&events);
+            let warn = !accepted
+                && events
+                    .iter()
+                    .any(|event| !matches!(event, RdpInputEvent::MouseMove { .. }))
+                && !std::mem::replace(&mut batch.overflow_reported, true);
+            (accepted, warn)
+        };
+        if warn {
+            super::push_toast(
+                ui,
+                shared,
+                "Remote input is queued. Wait briefly before typing again.",
+            );
+        }
+        accepted
+    } else {
+        submit_session(
+            ui,
+            shared,
+            rdp_input_command(key, events.clone()),
+            SessionAction::Input(key),
+        )
+        .is_some()
+    };
+    if accepted {
         let mut state = shared.borrow_mut();
         let pressed = state.sessions.pressed_rdp_keys.entry(key).or_default();
-        for event in tracked_events {
+        for event in events {
             match event {
                 RdpInputEvent::KeyDown { scancode, extended } => {
                     pressed.insert((scancode, extended));
@@ -3699,7 +3745,80 @@ fn submit_rdp_events_for_key(
             state.sessions.pressed_rdp_keys.remove(&key);
         }
     }
-    submitted.is_some()
+    accepted
+}
+
+fn rdp_input_command(key: SessionKey, events: Vec<RdpInputEvent>) -> AppCommand {
+    AppCommand::SessionInput {
+        session_id: key.id,
+        session_generation: key.generation,
+        input: cm_core::SessionInput::Rdp(events),
+    }
+}
+
+// The browser UI polls every frame. Wait for admission of the previous batch
+// before sending more input so network or rendering stalls cannot fill the
+// application's shared request queue with mouse movements.
+pub(super) fn flush_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
+    let ready = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .rdp_input_batches
+            .iter()
+            .filter(|(_, batch)| batch.in_flight.is_none() && !batch.queued.is_empty())
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>()
+    };
+    for key in ready {
+        flush_rdp_input_batch(ui, shared, key);
+    }
+}
+
+fn flush_rdp_input_batch(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> bool {
+    let mut state = shared.borrow_mut();
+    let Some(batch) = state.sessions.rdp_input_batches.get(&key) else {
+        return true;
+    };
+    if batch.queued.is_empty() {
+        return true;
+    }
+    if state.control != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+        || !state
+            .sessions
+            .view(key)
+            .is_some_and(|view| view.status == "connected")
+    {
+        state.sessions.rdp_input_batches.remove(&key);
+        return false;
+    }
+    match state
+        .application
+        .submit(rdp_input_command(key, batch.queued.clone()))
+    {
+        Ok(request) => {
+            let batch = state.sessions.rdp_input_batches.get_mut(&key).unwrap();
+            batch.queued.clear();
+            batch.in_flight = Some(request);
+            batch.overflow_reported = false;
+            state
+                .sessions
+                .pending
+                .insert(request, SessionAction::Input(key));
+            true
+        }
+        Err(SubmitError::QueueFull) => false,
+        Err(error) => {
+            state.sessions.rdp_input_batches.remove(&key);
+            drop(state);
+            super::push_toast(
+                ui,
+                shared,
+                &format!("Remote input could not be sent: {error:?}"),
+            );
+            false
+        }
+    }
 }
 
 fn open_saved_connection(
@@ -4450,6 +4569,14 @@ pub(super) fn handle_completion(
         }
         return false;
     };
+    if let SessionAction::Input(key) = &action {
+        let mut state = shared.borrow_mut();
+        if let Some(batch) = state.sessions.rdp_input_batches.get_mut(key)
+            && batch.in_flight == Some(request)
+        {
+            batch.in_flight = None;
+        }
+    }
     match (action, result) {
         (
             SessionAction::Open {
@@ -5806,6 +5933,85 @@ mod tests {
         }));
         assert!(handle_completion(ui, shared, request, &opened));
         SessionKey { id, generation }
+    }
+
+    #[test]
+    fn browser_rdp_input_batches_preserve_transitions_while_admission_is_delayed() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(1), 1);
+        let enqueue = |events: &[RdpInputEvent]| {
+            assert!(
+                shared
+                    .borrow_mut()
+                    .sessions
+                    .rdp_input_batches
+                    .entry(key)
+                    .or_default()
+                    .enqueue(events)
+            );
+        };
+        enqueue(&[RdpInputEvent::MouseMove { x: 0, y: 0 }]);
+        flush_rdp_inputs(&ui, &shared);
+        let (request, _) = app.0.borrow_mut().take_command().unwrap();
+        for x in 1..250 {
+            enqueue(&[RdpInputEvent::MouseMove { x, y: 1 }]);
+            flush_rdp_inputs(&ui, &shared);
+        }
+        enqueue(&[
+            RdpInputEvent::MouseDown {
+                button: cm_core::RdpMouseButton::Left,
+                x: 249,
+                y: 1,
+            },
+            RdpInputEvent::KeyDown {
+                scancode: 30,
+                extended: false,
+            },
+        ]);
+        enqueue(&[RdpInputEvent::MouseMove { x: 255, y: 2 }]);
+        enqueue(&[
+            RdpInputEvent::KeyUp {
+                scancode: 30,
+                extended: false,
+            },
+            RdpInputEvent::MouseUp {
+                button: cm_core::RdpMouseButton::Left,
+                x: 255,
+                y: 2,
+            },
+        ]);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            request,
+            &Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+        ));
+        flush_rdp_inputs(&ui, &shared);
+        let (_, command) = app.0.borrow_mut().take_command().unwrap();
+        let AppCommand::SessionInput {
+            session_id,
+            session_generation,
+            input: cm_core::SessionInput::Rdp(events),
+        } = command
+        else {
+            panic!("expected RDP input")
+        };
+        assert_eq!((session_id, session_generation), (key.id, key.generation));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RdpInputEvent::MouseMove { x: 249, y: 1 },
+                RdpInputEvent::MouseDown { .. },
+                RdpInputEvent::KeyDown { scancode: 30, .. },
+                RdpInputEvent::MouseMove { x: 255, y: 2 },
+                RdpInputEvent::KeyUp { scancode: 30, .. },
+                RdpInputEvent::MouseUp { .. },
+            ]
+        ));
     }
 
     fn open_test_ssh_session(

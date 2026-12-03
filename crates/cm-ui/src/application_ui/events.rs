@@ -35,6 +35,9 @@ pub(super) fn drain_events_with_observer(
             AppEvent::Notification(notification) => handle_notification(&ui, state, notification),
         }
     }
+    if cfg!(target_arch = "wasm32") {
+        super::sessions::flush_rdp_inputs(&ui, state);
+    }
 }
 
 pub(super) fn handle_completion(
@@ -931,7 +934,7 @@ fn handle_notification(
                     state.control = Some(control);
                 }
                 if control != ApplicationControl::ControlledByThisApplication {
-                    state.sessions.clear_rdp_pointer_capture();
+                    state.sessions.clear_rdp_input();
                 }
                 (
                     was_writable,
@@ -969,7 +972,7 @@ fn handle_notification(
                 state.authority_latched_closed = true;
                 state.control = None;
                 state.control_request = None;
-                state.sessions.clear_rdp_pointer_capture();
+                state.sessions.clear_rdp_input();
             }
             super::sessions::invalidate_rdp_geometry(shared);
             ui.set_workspace_writable(false);
