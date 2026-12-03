@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "cm-app-service"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-core",
  "cm-platform",
@@ -1161,11 +1161,11 @@ dependencies = [
 
 [[package]]
 name = "cm-build-info"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cm-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "click-rs",
  "cm-build-info",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "cm-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "cm-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-core",
  "dirs",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "cm-secrets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-core",
  "dbus-secret-service",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "cm-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-core",
  "cm-platform",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "cm-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "cm-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "cm-core",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "cm-update"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cm-core",
@@ -1318,11 +1318,11 @@ dependencies = [
 
 [[package]]
 name = "cm-update-macos"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cm-web-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "conman"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-app-service",
  "cm-build-info",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "conman-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "conman-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-core",
  "cm-ui",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "conmanctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cm-cli",
  "serde_json",

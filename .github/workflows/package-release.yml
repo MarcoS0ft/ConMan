@@ -269,6 +269,39 @@ jobs:
           scripts/package/linux/build-portable-container.sh dist/packages
           scripts/package/linux/build-static-container.sh dist/packages
 
+      - name: Set up Node.js for the browser package
+        if: runner.os == 'Linux' && inputs.release_channel == 'stable'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build matched gateway and WebAssembly release assets
+        if: runner.os == 'Linux' && inputs.release_channel == 'stable'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The browser stamp rejects compiler and profile overrides.
+          unset RUSTFLAGS CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          build_root=$(mktemp -d "$RUNNER_TEMP/conman-browser.XXXXXX")
+          trap 'rm -r "$build_root"' EXIT
+          ghostty_ref=fdbf9ff3a31d7531b691cb49c98fc465a1a503a0
+          git init -q "$build_root/ghostty"
+          git -C "$build_root/ghostty" fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$ghostty_ref"
+          git -C "$build_root/ghostty" checkout -q --detach FETCH_HEAD
+          rustup target add wasm32-unknown-unknown --toolchain 1.96.0
+          cargo install --locked --version 0.2.126 --root "$build_root/tools" wasm-bindgen-cli
+          npm ci --ignore-scripts --prefix scripts/package/browser
+          mkdir -p target dist/packages
+          python3 scripts/package/browser/build.py \
+            --source-root "$PWD" \
+            --ghostty-source "$build_root/ghostty" \
+            --zig "$(command -v zig)" \
+            --wasm-bindgen "$build_root/tools/bin/wasm-bindgen" \
+            --cargo-target-dir "$PWD/target" \
+            --output "$build_root/build"
+          scripts/package/gateway/build-release.sh "$build_root/build/package" "$PWD/dist/packages"
+
       - name: Build ad-hoc-signed macOS app and DMG
         if: runner.os == 'macOS' && !inputs.sign_macos
         shell: bash
