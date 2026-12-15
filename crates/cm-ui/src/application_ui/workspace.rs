@@ -74,6 +74,9 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
             && let Some(ui) = weak.upgrade()
         {
             ui.set_active_panel(index);
+            if ui.get_sidebar_collapsed() {
+                ui.set_sidebar_collapsed(false);
+            }
         }
     });
     let weak = ui.as_weak();

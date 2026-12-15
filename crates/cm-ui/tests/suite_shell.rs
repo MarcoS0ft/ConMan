@@ -818,10 +818,36 @@ fn activity_bar_accessible_checked_tracks_active_panel_and_sidebar() {
     assert!(!checked("AppWindow::keys-panel-btn"));
     assert!(checked("AppWindow::settings-panel-btn"));
 
+    let toggle = find_by_id(&h.ui, "AppWindow::sidebar-toggle-btn");
     assert!(!checked("AppWindow::sidebar-toggle-btn"));
-    find_by_id(&h.ui, "AppWindow::sidebar-toggle-btn").invoke_accessible_default_action();
+    assert_eq!(
+        toggle.accessible_label().as_deref(),
+        Some("Hide side panel")
+    );
+
+    toggle.invoke_accessible_default_action();
     assert!(h.ui.get_sidebar_collapsed());
-    assert!(checked("AppWindow::sidebar-toggle-btn"));
+    assert!(
+        !checked("AppWindow::sidebar-toggle-btn"),
+        "sidebar toggle is an action and must never expose the selected/active state"
+    );
+    assert_eq!(
+        toggle.accessible_label().as_deref(),
+        Some("Show side panel")
+    );
+    assert!(!checked("AppWindow::connections-panel-btn"));
+    assert!(!checked("AppWindow::keys-panel-btn"));
+    assert!(!checked("AppWindow::settings-panel-btn"));
+
+    // Clicking a panel button while collapsed expands the sidebar to that panel.
+    find_by_id(&h.ui, "AppWindow::keys-panel-btn").invoke_accessible_default_action();
+    assert!(!h.ui.get_sidebar_collapsed());
+    assert!(checked("AppWindow::keys-panel-btn"));
+    assert!(!checked("AppWindow::sidebar-toggle-btn"));
+    assert_eq!(
+        toggle.accessible_label().as_deref(),
+        Some("Hide side panel")
+    );
 }
 
 // ── Tab context menu / Home pill (element-reachable pieces) ─────────

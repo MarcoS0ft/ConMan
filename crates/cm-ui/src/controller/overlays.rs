@@ -29,6 +29,12 @@ fn wire_select_panel(ctx: &Ctx) {
                 if let Err(e) = svc.save_active_panel(idx) {
                     tracing::warn!("save active_panel: {e}");
                 }
+                if ui.get_sidebar_collapsed() {
+                    ui.set_sidebar_collapsed(false);
+                    if let Err(e) = svc.save_sidebar_collapsed(false) {
+                        tracing::warn!("save sidebar_collapsed: {e}");
+                    }
+                }
             }
         }
     });

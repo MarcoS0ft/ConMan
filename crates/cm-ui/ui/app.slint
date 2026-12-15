@@ -2658,27 +2658,25 @@ export component AppWindow inherits Window {
                     padding-bottom: Theme.space-2;
                     spacing: Theme.space-1;
                     connections-panel-btn := ActivityBarButton {
-                        glyph: "\u{F0317}"; active: active-panel == 0;
+                        glyph: "\u{F0317}"; active: !root.sidebar-collapsed && active-panel == 0;
                         tooltip: "Connections";
                         clicked => { root.select-panel(0); }
                     }
                     keys-panel-btn := ActivityBarButton {
-                        glyph: "\u{EB11}"; active: active-panel == 1;
+                        glyph: "\u{EB11}"; active: !root.sidebar-collapsed && active-panel == 1;
                         tooltip: "Credentials";
                         clicked => { root.select-panel(1); }
                     }
                     Rectangle { vertical-stretch: 1; }
                     settings-panel-btn := ActivityBarButton {
-                        glyph: "\u{F0493}"; active: active-panel == 2;
+                        glyph: "\u{F0493}"; active: !root.sidebar-collapsed && active-panel == 2;
                         tooltip: "Settings";
                         clicked => { root.select-panel(2); }
                     }
-                    // path ("Toggle sidebar" in the command palette). Same glyph as
-                    // that palette action (cod-three_bars); `active` mirrors the
-                    // current collapsed state so the rail lights up when hidden.
+                    // Sidebar toggle is an action, never an active panel.
                     sidebar-toggle-btn := ActivityBarButton {
-                        glyph: "\u{EB6A}"; active: root.sidebar-collapsed;
-                        tooltip: "Toggle sidebar";
+                        glyph: "\u{EB6A}"; active: false;
+                        tooltip: root.sidebar-collapsed ? "Show side panel" : "Hide side panel";
                         clicked => { root.toggle-sidebar(); }
                     }
                 }
