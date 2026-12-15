@@ -28,6 +28,7 @@ fn panes_suite() {
     split_h_then_v_grows_pane_count();
     focus_move_updates_active_pane();
     broadcast_toggle_and_target_menu();
+    broadcast_bar_and_badge_split_icon_and_label_elements();
     connect_in_split_is_refused_when_agent_mode_lacks_execute_scope();
     telnet_connect_in_split_dispatches_and_marks_insecure();
     promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch();
@@ -165,6 +166,77 @@ fn broadcast_toggle_and_target_menu() {
         "1 of 3 panes",
         "selecting exactly Pane 2 must produce an honest \"1 of 3 panes\" label"
     );
+}
+
+/// P14.2 Item 1: broadcast bar and status-bar badge expose separate icon
+/// (`Theme.font-family-icons`) and readable text label elements, and no
+/// `.slint` `Text` element mixes a private-use icon glyph with a text font.
+fn broadcast_bar_and_badge_split_icon_and_label_elements() {
+    let (h, _repo, _provider) = harness();
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+
+    let bar_icon = find_by_id(&h.ui, "AppWindow::broadcast-bar-icon");
+    let bar_label = find_by_id(&h.ui, "AppWindow::broadcast-bar-label");
+    assert_eq!(bar_icon.accessible_label().as_deref(), Some("\u{EAAD}"));
+    assert_eq!(
+        bar_label.accessible_label().as_deref(),
+        Some("Broadcast on")
+    );
+
+    let badge_icon = find_by_id(&h.ui, "AppWindow::broadcast-badge-icon");
+    let badge_label = find_by_id(&h.ui, "AppWindow::broadcast-badge-label");
+    assert_eq!(badge_icon.accessible_label().as_deref(), Some("\u{EAAD}"));
+    assert_eq!(
+        badge_label.accessible_label().as_deref(),
+        Some("BC · all panes")
+    );
+
+    // Source-level guard: every Text block carrying a PUA codepoint literal
+    // (`\u{E...}` / `\u{F0...}`) in app.slint, components.slint, or screens
+    // must bind `Theme.font-family-icons`.
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let mut slint_files = vec![ui_dir.join("app.slint"), ui_dir.join("components.slint")];
+    for entry in std::fs::read_dir(ui_dir.join("screens")).expect("read ui/screens") {
+        let path = entry.expect("screen dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("slint") {
+            slint_files.push(path);
+        }
+    }
+    for path in slint_files {
+        let src = std::fs::read_to_string(&path).expect("read slint file");
+        let bytes = src.as_bytes();
+        let mut idx = 0usize;
+        while let Some(rel) = src[idx..].find("Text {") {
+            let start = idx + rel;
+            let mut depth = 0usize;
+            let mut end = start;
+            for (offset, &b) in bytes[start..].iter().enumerate() {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + offset + 1;
+                        break;
+                    }
+                }
+            }
+            let block = &src[start..end];
+            let has_pua = block.contains("\\u{E")
+                || block.contains("\\u{e")
+                || block.contains("\\u{F0")
+                || block.contains("\\u{f0");
+            if has_pua {
+                assert!(
+                    block.contains("Theme.font-family-icons"),
+                    "Text block in {} contains a private-use glyph without Theme.font-family-icons:\n{block}",
+                    path.display()
+                );
+            }
+            idx = end.max(start + 6);
+        }
+    }
 }
 
 /// "Connect in split" establishes a live

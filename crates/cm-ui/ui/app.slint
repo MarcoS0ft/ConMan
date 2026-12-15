@@ -3547,13 +3547,23 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         padding-left: Theme.space-4; padding-right: Theme.space-4;
                         spacing: Theme.space-3;
-                        Text {
-                            text: "\u{EAAD}  Broadcast on";
-                            color: Theme.color-accent;
-                            font-size: Theme.font-sm;
-                            font-family: Theme.font-family;
-                            font-weight: 600;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+                            broadcast-bar-icon := Text {
+                                text: "\u{EAAD}";
+                                color: Theme.color-accent;
+                                font-size: Theme.icon-sm;
+                                font-family: Theme.font-family-icons;
+                                vertical-alignment: center;
+                            }
+                            broadcast-bar-label := Text {
+                                text: "Broadcast on";
+                                color: Theme.color-accent;
+                                font-size: Theme.font-sm;
+                                font-family: Theme.font-family;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                         }
                         // the active target ("never silent"), clickable to
                         // change it. Implicit width from the HorizontalLayout
@@ -3837,8 +3847,8 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
                             spacing: Theme.space-1;
-                            Text { text: "\u{EAAD}"; color: Theme.color-text-secondary; font-size: Theme.font-xs;
-                                font-family: Theme.font-family-mono; vertical-alignment: center; }
+                            detached-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-text-secondary; font-size: Theme.icon-xs;
+                                font-family: Theme.font-family-icons; vertical-alignment: center; }
                             Text { text: detached-count + " detached"; color: Theme.color-text-secondary;
                                 font-size: Theme.font-xs; font-family: Theme.font-family; vertical-alignment: center; }
                         }
@@ -3860,7 +3870,10 @@ export component AppWindow inherits Window {
                         background: Theme.color-broadcast-edge;
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
-                            Text { text: "\u{EAAD} BC · " + root.broadcast-target-label; color: Theme.color-base; font-size: Theme.font-xs;
+                            spacing: Theme.space-1;
+                            broadcast-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-base; font-size: Theme.icon-xs;
+                                font-family: Theme.font-family-icons; vertical-alignment: center; }
+                            broadcast-badge-label := Text { text: "BC · " + root.broadcast-target-label; color: Theme.color-base; font-size: Theme.font-xs;
                                 font-family: Theme.font-family-mono; font-weight: 700; vertical-alignment: center; }
                         }
                         broadcast-badge-btn := TouchArea {
@@ -3883,9 +3896,16 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
                             spacing: Theme.space-1;
+                            if update-ready && update-action == 0 : update-badge-icon := Text {
+                                text: "\u{E8AC}";
+                                color: Theme.color-accent;
+                                font-size: Theme.icon-xs;
+                                font-family: Theme.font-family-icons;
+                                vertical-alignment: center;
+                            }
                             Text {
                                 text: update-ready && update-action == 0
-                                    ? "\u{E8AC} Restart to update"
+                                    ? "Restart to update"
                                     : update-version == ""
                                         ? "Update"
                                         : "Update " + update-version;
