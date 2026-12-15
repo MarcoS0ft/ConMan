@@ -2581,6 +2581,7 @@ export component AppWindow inherits Window {
     callback delete-cred-row(string, bool);  // id, is_folder
 
     callback key-input(string, int, int);
+    callback global-ctrl-shift-key(string /* text */, int /* special */) -> bool;
     callback pointer(int, int, length, length, int, length, length);
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
@@ -2594,6 +2595,18 @@ export component AppWindow inherits Window {
     callback rdp-key-down(string /* text */, int /* special */, int /* mods */);
     callback rdp-key-up(string /* text */, int /* special */, int /* mods */);
     callback rdp-release-keys();
+
+    pure function is-ctrl-shift-chord(e: KeyEvent) -> bool {
+        e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta
+    }
+
+    pure function ctrl-shift-special(text: string) -> int {
+        (text == Key.UpArrow) ? 5
+        : (text == Key.DownArrow) ? 6
+        : (text == Key.LeftArrow) ? 7
+        : (text == Key.RightArrow) ? 8
+        : 0
+    }
 
     // ── Main shell ───────────────────────────────────────────────
     // Two-column shell: a full-height NAV column (activity bar + side panel,
@@ -2623,6 +2636,10 @@ export component AppWindow inherits Window {
             } else if (root.tab-navigation-key(e) == accept) {
                 accept
             } else if (root.tab-shortcut-chord-active) {
+                accept
+            } else if (root.launchpad-open && !root.session-actions-open
+                && root.is-ctrl-shift-chord(e)
+                && root.global-ctrl-shift-key(e.text, root.ctrl-shift-special(e.text))) {
                 accept
             } else {
                 reject

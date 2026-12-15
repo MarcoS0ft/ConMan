@@ -445,6 +445,12 @@ struct State {
     /// Same paired- for direct RDP callback entry points (including
     /// introspection/automation calls that bypass Slint's global capture).
     close_modal_rdp_keys: BTreeSet<(String, i32)>,
+    /// RDP key-downs consumed by the reserved Ctrl+Shift layer whose matching
+    /// key-ups must also be suppressed before reaching the remote session.
+    suppressed_rdp_shortcut_keys: BTreeSet<(String, i32)>,
+    /// True after a modifier (or modified key) was forwarded to an RDP session
+    /// and before `rdp-release-keys` cleared remote modifier state.
+    rdp_modifiers_held: bool,
     /// Set immediately before a confirmed quit hides the native window. A
     /// second close request (some backends emit one while hiding) must not
     /// reopen the confirmation dialog.
@@ -878,6 +884,8 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         pending_close: None,
         close_modal_global_keys: BTreeSet::new(),
         close_modal_rdp_keys: BTreeSet::new(),
+        suppressed_rdp_shortcut_keys: BTreeSet::new(),
+        rdp_modifiers_held: false,
         quit_confirmed: false,
         update_restart_deadline: None,
         terminal_theme: stored_settings.terminal_theme,

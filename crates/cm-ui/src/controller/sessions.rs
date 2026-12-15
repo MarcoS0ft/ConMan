@@ -34,6 +34,7 @@ pub(super) struct PendingTerminalBufferCopy {
 
 pub(super) fn wire_sessions(ctx: &Ctx) {
     wire_key_input(ctx);
+    wire_global_ctrl_shift_key(ctx);
     wire_session_actions(ctx);
     wire_pointer(ctx);
     wire_rdp_pointer(ctx);
@@ -88,69 +89,24 @@ fn wire_key_input(ctx: &Ctx) {
             }
 
             // ──: Ctrl+Shift shortcut layer (reserved by GUI_DESIGN §5) ──
-            // These are intercepted before forwarding to the session so they
-            // never reach the remote shell. The terminal FocusScope passes all
-            // Ctrl+Shift events to `key-input` (only Ctrl+K is intercepted in
-            // Slint); we catch them here.
-            let ctrl_shift =
-                mods & (input::MOD_CTRL | input::MOD_SHIFT) == (input::MOD_CTRL | input::MOD_SHIFT);
+            // Intercepted before forwarding to the session so these chords
+            // never reach the remote shell. Shared via `classify_ctrl_shift_shortcut`
+            // and `dispatch_ctrl_shift_shortcut` with the RDP and Home/global
+            // paths; text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
+            let ctrl_shift = mods
+                & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META)
+                == (input::MOD_CTRL | input::MOD_SHIFT);
             if ctrl_shift {
                 let t = text.as_str();
+                if dispatch_ctrl_shift_shortcut(
+                    &state,
+                    &tab_model_kb,
+                    &ui,
+                    classify_ctrl_shift_shortcut(special, t),
+                ) {
+                    return;
+                }
                 match (special, t) {
-                    // Ctrl+Shift+F → open the terminal search overlay
-                    //. Closing it is handled inside
-                    // `search::handle_search_key`, reached via the
-                    // `terminal_search_open` check above once it's open.
-                    (0, "f" | "F") => {
-                        search::open_search(&ui, &state);
-                        return;
-                    }
-                    // Ctrl+Shift+\ or Ctrl+Shift+| → H-split.
-                    (0, "\\" | "|") => {
-                        panes::do_split(&state, &tab_model_kb, &ui, PaneLayout::HSplit);
-                        return;
-                    }
-                    // Ctrl+Shift+- or Ctrl+Shift+_ → V-split.
-                    (0, "-" | "_") => {
-                        panes::do_split(&state, &tab_model_kb, &ui, PaneLayout::VSplit);
-                        return;
-                    }
-                    // Ctrl+Shift+B → toggle broadcast.
-                    (0, "b" | "B") => {
-                        panes::toggle_broadcast(&state, &ui);
-                        return;
-                    }
-                    // Ctrl+Shift+Up/Down/Left/Right → move focus using real
-                    // pane geometry (`focus_dir` picks the nearest
-                    // pane in that screen direction, not merely "prev/next
-                    // id" — correct once panes are arranged in more than one
-                    // row/column, which a plain delta could not do).
-                    (5, _) => {
-                        return dispatch_focus_dir(&state, &ui, FocusDir::Up);
-                    }
-                    (6, _) => {
-                        return dispatch_focus_dir(&state, &ui, FocusDir::Down);
-                    }
-                    (7, _) => {
-                        return dispatch_focus_dir(&state, &ui, FocusDir::Left);
-                    }
-                    (8, _) => {
-                        return dispatch_focus_dir(&state, &ui, FocusDir::Right);
-                    }
-                    // Ctrl+Shift+W → close focused pane (detach = false → shutdown).
-                    (0, "w" | "W") => {
-                        if let Some(pane_id) = panes::focused_pane_id(&state) {
-                            close::request_pane_close(&state, &tab_model_kb, &ui, pane_id);
-                        }
-                        return;
-                    }
-                    // Ctrl+Shift+D → detach session (keep session alive).
-                    (0, "d" | "D") => {
-                        if let Some(pane_id) = panes::focused_pane_id(&state) {
-                            panes::do_close_pane(&state, &tab_model_kb, &ui, pane_id, true);
-                        }
-                        return;
-                    }
                     // Ctrl+Shift+C → copy the focused pane's selection.
                     (0, "c" | "C") if focused_pane_is_terminal(&state.borrow()) => {
                         do_copy(&state);
@@ -162,23 +118,6 @@ fn wire_key_input(ctx: &Ctx) {
                         return;
                     }
                     _ => {}
-                }
-                // — direct shortcuts on this same reserved layer, kept
-                // as a separate pure classifier (`classify_ctrl_shift_shortcut`) so
-                // the dispatch decision is unit-testable without a live UI/session.
-                match classify_ctrl_shift_shortcut(special, t) {
-                    CtrlShiftAction::NewTab => {
-                        ui.invoke_new_tab();
-                        return;
-                    }
-                    // Goes through the real `toggle-sidebar` callback (not a bare
-                    // property flip) so the collapsed state persists the same as
-                    // the chrome button does.
-                    CtrlShiftAction::ToggleSidebar => {
-                        ui.invoke_toggle_sidebar();
-                        return;
-                    }
-                    CtrlShiftAction::None => {}
                 }
             }
 
@@ -314,27 +253,131 @@ fn dispatch_focus_dir(state: &Rc<RefCell<State>>, ui: &AppWindow, dir: FocusDir)
     ui.set_active_pane(new_focus as i32);
 }
 
-/// The new Ctrl+Shift shortcuts, as a pure `(special, text)` ->
-/// action classifier - kept separate from `wire_key_input`'s dispatch so the
-/// decision is unit-testable without a live `AppWindow`/session `State`.
-/// `special`/`text` are the same encoding `TerminalSurface.key-pressed`
-/// packs in `app.slint` (see `crate::input::map_key`'s doc comment).
-#[derive(Debug, PartialEq, Eq)]
+fn wire_global_ctrl_shift_key(ctx: &Ctx) {
+    ctx.ui.on_global_ctrl_shift_key({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |text, special| {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if close::guard_terminal_key(&state, &ui, special) || ui.get_session_actions_open() {
+                return false;
+            }
+            let action = classify_ctrl_shift_shortcut(special, text.as_str());
+            dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
+        }
+    });
+}
+
+/// Reserved Ctrl+Shift shortcut layer (shared across terminal, RDP, and Home
+/// focus contexts), as a pure `(special, text)` -> action classifier so the
+/// dispatch decision is unit-testable without a live `AppWindow`/session `State`.
+/// `special`/`text` use the same encoding packed by `TerminalSurface` /
+/// `RdpSurface` / `global-shortcuts` in `app.slint`. Text-editing chords
+/// (`Ctrl+Shift+C/V`) are intentionally excluded and remain terminal-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CtrlShiftAction {
+    /// Ctrl+Shift+\ or Ctrl+Shift+| — horizontal split (side-by-side).
+    SplitHorizontal,
+    /// Ctrl+Shift+- or Ctrl+Shift+_ — vertical split (top/bottom).
+    SplitVertical,
+    /// Ctrl+Shift+B — toggle input broadcast.
+    ToggleBroadcast,
+    /// Ctrl+Shift+W — close focused pane (or active tab when unsplit).
+    ClosePane,
+    /// Ctrl+Shift+D — detach focused session.
+    DetachSession,
+    /// Ctrl+Shift+Arrows — move pane focus in a screen direction.
+    FocusPane(FocusDir),
     /// Ctrl+Shift+T — open a new local tab.
     NewTab,
     /// Ctrl+Shift+E — toggle the side panel.
     ToggleSidebar,
-    /// Not one of this layer's direct shortcuts (falls through to the older
-    /// split/broadcast/close/detach/focus-move arms, or to the session).
+    /// Ctrl+Shift+F — toggle terminal scrollback search.
+    ToggleSearch,
+    /// Not one of the reserved layer's shortcuts.
     None,
 }
 
 pub(super) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShiftAction {
     match (special, text) {
+        (0, "\\" | "|") => CtrlShiftAction::SplitHorizontal,
+        (0, "-" | "_") => CtrlShiftAction::SplitVertical,
+        (0, "b" | "B") => CtrlShiftAction::ToggleBroadcast,
+        (0, "w" | "W") => CtrlShiftAction::ClosePane,
+        (0, "d" | "D") => CtrlShiftAction::DetachSession,
+        (5, _) => CtrlShiftAction::FocusPane(FocusDir::Up),
+        (6, _) => CtrlShiftAction::FocusPane(FocusDir::Down),
+        (7, _) => CtrlShiftAction::FocusPane(FocusDir::Left),
+        (8, _) => CtrlShiftAction::FocusPane(FocusDir::Right),
         (0, "t" | "T") => CtrlShiftAction::NewTab,
         (0, "e" | "E") => CtrlShiftAction::ToggleSidebar,
+        (0, "f" | "F") => CtrlShiftAction::ToggleSearch,
         _ => CtrlShiftAction::None,
+    }
+}
+
+/// Unified dispatcher for the reserved `Ctrl+Shift` layer, called from
+/// `wire_key_input` (terminal), `wire_rdp_key_down` (RDP), and
+/// `wire_global_ctrl_shift_key` (Home). Returns `true` when the action was
+/// consumed.
+pub(super) fn dispatch_ctrl_shift_shortcut(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    action: CtrlShiftAction,
+) -> bool {
+    match action {
+        CtrlShiftAction::SplitHorizontal => {
+            panes::do_split(state, tab_model, ui, PaneLayout::HSplit);
+            true
+        }
+        CtrlShiftAction::SplitVertical => {
+            panes::do_split(state, tab_model, ui, PaneLayout::VSplit);
+            true
+        }
+        CtrlShiftAction::ToggleBroadcast => {
+            panes::toggle_broadcast(state, ui);
+            true
+        }
+        CtrlShiftAction::ClosePane => {
+            if let Some(pane_id) = panes::focused_pane_id(state) {
+                close::request_pane_close(state, tab_model, ui, pane_id);
+            }
+            true
+        }
+        CtrlShiftAction::DetachSession => {
+            if let Some(pane_id) = panes::focused_pane_id(state) {
+                panes::do_close_pane(state, tab_model, ui, pane_id, true);
+            }
+            true
+        }
+        CtrlShiftAction::FocusPane(dir) => {
+            dispatch_focus_dir(state, ui, dir);
+            true
+        }
+        CtrlShiftAction::NewTab => {
+            ui.invoke_new_tab();
+            true
+        }
+        // Goes through the real `toggle-sidebar` callback (not a bare
+        // property flip) so the collapsed state persists the same as
+        // the chrome button does.
+        CtrlShiftAction::ToggleSidebar => {
+            ui.invoke_toggle_sidebar();
+            true
+        }
+        CtrlShiftAction::ToggleSearch => {
+            if ui.get_terminal_search_open() {
+                search::close_search(ui, state);
+            } else if !ui.get_launchpad_open() && focused_pane_is_terminal(&state.borrow()) {
+                search::open_search(ui, state);
+            }
+            true
+        }
+        CtrlShiftAction::None => false,
     }
 }
 
@@ -2062,6 +2105,7 @@ fn send_to_focused_pane(tab: &Tab, input: SessionInput) {
 fn wire_rdp_key_down(ctx: &Ctx) {
     ctx.ui.on_rdp_key_down({
         let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
         let weak = ctx.ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
@@ -2071,11 +2115,34 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if ui.get_session_actions_open() {
                 return;
             }
-            let st = state.borrow();
-            if let Some(tab) = st.tabs.get(st.active) {
+            let ctrl_shift = mods
+                & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META)
+                == (input::MOD_CTRL | input::MOD_SHIFT);
+            if ctrl_shift {
+                let action = classify_ctrl_shift_shortcut(special, text.as_str());
+                if action != CtrlShiftAction::None {
+                    let release_modifiers = {
+                        let mut st = state.borrow_mut();
+                        st.suppressed_rdp_shortcut_keys
+                            .insert((text.to_string(), special));
+                        st.rdp_modifiers_held
+                    };
+                    if release_modifiers {
+                        ui.invoke_rdp_release_keys();
+                    }
+                    dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action);
+                    return;
+                }
+            }
+            let mut st = state.borrow_mut();
+            let active = st.active;
+            if let Some(tab) = st.tabs.get(active) {
                 let events = input::map_rdp_key_down(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
+                    if input::is_modifier_special(special) || mods != 0 {
+                        st.rdp_modifiers_held = true;
+                    }
                 }
             }
         }
@@ -2089,6 +2156,13 @@ fn wire_rdp_key_up(ctx: &Ctx) {
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
             if close::guard_rdp_key_up(&state, &ui, text.as_str(), special) {
+                return;
+            }
+            if state
+                .borrow_mut()
+                .suppressed_rdp_shortcut_keys
+                .remove(&(text.to_string(), special))
+            {
                 return;
             }
             if ui.get_session_actions_open() {
@@ -2112,7 +2186,8 @@ fn wire_rdp_release_keys(ctx: &Ctx) {
     ctx.ui.on_rdp_release_keys({
         let state = ctx.state.clone();
         move || {
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
+            st.rdp_modifiers_held = false;
             // Focus loss can be caused by a tab switch whose controller state
             // has already advanced to the destination tab. Release every live
             // RDP pane instead of guessing which tab used to own focus. These
@@ -5604,10 +5679,75 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_unrelated_keys_fall_through() {
-        assert_eq!(classify_ctrl_shift_shortcut(0, "z"), CtrlShiftAction::None);
-        assert_eq!(classify_ctrl_shift_shortcut(0, "\\"), CtrlShiftAction::None);
-        assert_eq!(classify_ctrl_shift_shortcut(5, ""), CtrlShiftAction::None);
+    fn ctrl_shift_reserved_layer_classifies_all_chords() {
+        for text in ["\\", "|"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::SplitHorizontal
+            );
+        }
+        for text in ["-", "_"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::SplitVertical
+            );
+        }
+        for text in ["b", "B"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ToggleBroadcast
+            );
+        }
+        for text in ["w", "W"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ClosePane
+            );
+        }
+        for text in ["d", "D"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::DetachSession
+            );
+        }
+        assert_eq!(
+            classify_ctrl_shift_shortcut(5, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Up)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(6, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Down)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(7, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Left)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(8, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Right)
+        );
+        for text in ["f", "F"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ToggleSearch
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_clipboard_and_unrelated_keys_stay_out_of_global_layer() {
+        // Text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
+        for text in ["c", "C", "v", "V", "z", "Z"] {
+            assert_eq!(classify_ctrl_shift_shortcut(0, text), CtrlShiftAction::None);
+        }
+        // Slint modifier tokens must never match any shortcut.
+        for token in '\u{f}'..='\u{18}' {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, &token.to_string()),
+                CtrlShiftAction::None
+            );
+        }
+        assert_eq!(classify_ctrl_shift_shortcut(9, ""), CtrlShiftAction::None);
     }
 
     #[test]

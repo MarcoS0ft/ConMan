@@ -120,7 +120,7 @@ pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     refresh_search_ui(ui, state);
 }
 
-fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     ui.set_terminal_search_open(false);
     let mut st = state.borrow_mut();
     let active = st.active;
