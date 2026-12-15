@@ -382,6 +382,16 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     pane_model.set_vec(build_pane_cells(tab, primary_target, st.scroll_rev));
 }
 
+fn pane_kind_tag(kind: &str, is_remote: bool) -> &str {
+    if !kind.is_empty() {
+        kind
+    } else if !is_remote {
+        "LOCAL"
+    } else {
+        ""
+    }
+}
+
 fn build_pane_cells(
     tab: &mut Tab,
     primary_target: Option<(u32, u32)>,
@@ -493,10 +503,33 @@ fn build_pane_cells(
                     .and_then(|ep| ep.session.rdp_cursor()),
             )
         };
+        let (title, kind) = if rect.pane == 0 {
+            let title = if !tab.title.is_empty() {
+                tab.title.as_str()
+            } else if !tab.identity.is_empty() {
+                tab.identity.as_str()
+            } else {
+                "Local shell"
+            };
+            (title, pane_kind_tag(&tab.kind, tab.is_remote))
+        } else if let Some(ep) = tab.extra_panes.get(rect.pane - 1) {
+            let title = if !ep.title.is_empty() {
+                ep.title.as_str()
+            } else if !ep.identity.is_empty() {
+                ep.identity.as_str()
+            } else {
+                "Local shell"
+            };
+            (title, pane_kind_tag(&ep.kind, ep.is_remote))
+        } else {
+            ("", "")
+        };
         out.push(crate::PaneCell {
             pane: rect.pane as i32,
             session_id: String::new().into(),
             session_generation: String::new().into(),
+            title: title.into(),
+            kind: kind.into(),
             x: rect.x,
             y: rect.y,
             w: rect.w,
@@ -1631,6 +1664,7 @@ fn promote_extra_to_primary(tab: &mut Tab, ep_idx: usize, primary_title: &mut St
     std::mem::swap(&mut tab.origin_connection_id, &mut ep.origin_connection_id);
     std::mem::swap(&mut tab.identity, &mut ep.identity);
     std::mem::swap(primary_title, &mut ep.title);
+    tab.title = primary_title.clone();
     std::mem::swap(&mut tab.insecure_transport, &mut ep.insecure_transport);
     std::mem::swap(&mut tab.kind, &mut ep.kind);
     std::mem::swap(&mut tab.connect_started, &mut ep.connect_started);
@@ -1864,6 +1898,7 @@ pub(super) fn reattach_session(
             // renders; `identity` mirrors what's pushed to
             // `set_session_identity` just below.
             identity: label.clone(),
+            title: format!("[r] {label}"),
             kind: kind.clone(),
             insecure_transport,
             // I2: same reasoning as `kind` above - reattach never sees
@@ -2093,6 +2128,7 @@ mod tests {
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
             identity: String::new(),
+            title: "Local shell".to_owned(),
             kind: String::new(),
             insecure_transport: false,
             connect_started: std::time::Instant::now(),

@@ -2495,6 +2495,7 @@ fn apply_saved_profile_label(
         // by duplicate/session persistence, not compatibility title state.
         tab.origin_connection_id = origin_connection_id;
         tab.identity = label.to_owned();
+        tab.title = label.to_owned();
         tab_count_before
     };
 

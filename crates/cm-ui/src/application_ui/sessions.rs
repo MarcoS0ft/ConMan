@@ -867,6 +867,15 @@ fn set_tab_image(ui: &AppWindow, index: usize, image: Image) {
     }
 }
 
+fn connection_kind_tag(kind: ConnectionKind) -> &'static str {
+    match kind {
+        ConnectionKind::Ssh => "SSH",
+        ConnectionKind::Rdp => "RDP",
+        ConnectionKind::Telnet => "TELNET",
+        ConnectionKind::LocalTerminal => "LOCAL",
+    }
+}
+
 fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
     let model = {
         let state = shared.borrow();
@@ -930,6 +939,8 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     pane: index as i32,
                     session_id: view.key.id.0.to_string().into(),
                     session_generation: view.key.generation.to_string().into(),
+                    title: view.title.clone().into(),
+                    kind: connection_kind_tag(view.kind).into(),
                     x,
                     y,
                     w,

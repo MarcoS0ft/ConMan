@@ -364,6 +364,7 @@ pub(super) fn push_tab(
         broadcast_saved_groups: Vec::new(),
         search: super::search::SearchState::default(),
         identity,
+        title: title.clone(),
         kind: kind.clone(),
         insecure_transport,
         connect_started: std::time::Instant::now(),

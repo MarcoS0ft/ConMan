@@ -67,6 +67,8 @@ export struct PaneCell {
     pane: int,
     session-id: string,
     session-generation: string,
+    title: string,
+    kind: string,
     x: float,
     y: float,
     w: float,
@@ -1623,6 +1625,11 @@ component PaneSlot inherits Rectangle {
     in property <image>  frame;
     in property <string> session-id;
     in property <string> session-generation;
+    in property <string> title: "";
+    in property <string> kind: "";
+    in property <bool>   split-available: false;
+    in property <bool>   can-split: false;
+    in property <bool>   detach-available: false;
     in property <int> geometry-refresh: 0;
     in property <bool>   is-focused;
     in property <int>    pane-index;
@@ -1636,6 +1643,9 @@ component PaneSlot inherits Rectangle {
     // no affordance to show there at all.
     in property <bool>   show-disconnect: false;
     callback pane-focused(int);   // tell the parent which pane was clicked
+    callback split-right();
+    callback split-down();
+    callback open-actions();
     callback key-input(string, int, int);   // terminal panes
     callback key-down(string, int, int);    // RDP panes
     callback key-up(string, int, int);      // RDP panes
@@ -1659,18 +1669,51 @@ component PaneSlot inherits Rectangle {
     // real id), not the repeater's own iteration index.
     callback pane-disconnect(int);
 
-    // Hairline border always visible (panes are placed edge-to-edge with no
-    // separate divider rectangle — 's absolutely-positioned N-way
-    // layout replaces the old HorizontalLayout/VerticalLayout dividers);
-    // accent + thicker when focused.
-    border-width: root.is-focused ? 1.5px : 1px;
-    border-color: root.is-focused ? Theme.color-accent : Theme.color-stroke;
+    // Hover-reveal latch + grace timer for the chrome action strip (same idiom
+    // as `ConnectionRow` so moving from the chrome body onto a conditionally
+    // mounted button never flickers or drops the strip).
+    property <bool> chrome-body-hover: false;
+    property <bool> split-right-hover: false;
+    property <bool> split-down-hover: false;
+    property <bool> actions-hover: false;
+    property <bool> close-hover: false;
+    property <bool> action-hover-live: root.chrome-body-hover
+        || root.split-right-hover || root.split-down-hover
+        || root.actions-hover || root.close-hover;
+    property <bool> action-hover-held: false;
+    property <bool> show-chrome-actions: root.is-focused
+        || root.action-hover-live || root.action-hover-held;
+
+    changed action-hover-live => {
+        if (root.action-hover-live) {
+            root.action-hover-held = true;
+            hover-transfer-timer.stop();
+        } else {
+            hover-transfer-timer.start();
+        }
+    }
+
+    hover-transfer-timer := Timer {
+        interval: 100ms;
+        running: false;
+        triggered => {
+            hover-transfer-timer.stop();
+            if (!root.action-hover-live) {
+                root.action-hover-held = false;
+            }
+        }
+    }
+
+    // Comfortable Cards (C1): rounded card clip when split; border painted by
+    // the top non-interactive perimeter overlay below so opaque frames and
+    // chrome never paint over the border stroke.
+    border-radius: root.show-disconnect ? Theme.radius-sm : 0px;
     clip: true;
 
     // Split-pane actions live in an explicit chrome row. Keeping this inset
     // outside `pane-content` is important: an overlaid TouchArea steals real
     // terminal/RDP pointer input, while a merely painted overlay hides cells.
-    property <length> chrome-height: root.show-disconnect ? 28px : 0px;
+    property <length> chrome-height: root.show-disconnect ? Theme.pane-chrome-height : 0px;
 
     pane-content := Rectangle {
         x: 0px;
@@ -1745,43 +1788,169 @@ component PaneSlot inherits Rectangle {
             rev: root.scroll-rev;
             scrub(f) => { root.scrub(f); }
         }
+
+        // Non-interactive unfocused scrim: follows `Theme.terminal-dark`
+        // (independent of shell `dark-mode`) and uses `#00000038` over RDP.
+        // Plain Rectangle with no TouchArea so pointer/wheel reach the surface.
+        if !root.is-focused && root.show-disconnect : pane-inactive-scrim := Rectangle {
+            x: 0px; y: 0px;
+            width: 100%; height: 100%;
+            background: root.is-rdp
+                ? Theme.color-pane-inactive-scrim-rdp
+                : Theme.color-pane-inactive-scrim;
+        }
     }
 
-    // per-pane disconnect affordance. Always visible in a split,
-    // but now in reserved chrome rather than layered over session pixels.
+    // Split-pane header chrome (only shown when split). Declared after
+    // `pane-content` without `clip: true` so `tooltip-below: true` tooltips
+    // float cleanly below the header buttons over `pane-content`.
     if root.show-disconnect : pane-chrome := Rectangle {
         x: 0px; y: 0px;
         width: 100%; height: root.chrome-height;
-        background: Theme.color-strip;
+        background: Theme.color-elevated;
+
+        if root.is-focused : pane-active-bar := Rectangle {
+            x: 0px; y: 0px;
+            width: 100%; height: 2px;
+            background: Theme.color-accent;
+        }
+
         HorizontalLayout {
-            padding-left: Theme.space-1;
+            padding-left: Theme.space-2;
             padding-right: Theme.space-1;
-            if root.status == "error" : Text {
-                text: "Connection failed";
-                color: Theme.color-error;
-                vertical-alignment: center;
-                font-size: Theme.font-xs;
+            spacing: Theme.space-1;
+
+            // Non-overlapping clickable header body: pressing anywhere outside
+            // the action buttons focuses this pane.
+            chrome-body := Rectangle {
+                horizontal-stretch: 1;
+                chrome-touch := TouchArea {
+                    changed has-hover => { root.chrome-body-hover = self.has-hover; }
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            root.pane-focused(root.pane-index);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    VerticalLayout {
+                        alignment: center;
+                        StatusDot { state: root.status; diameter: 6px; }
+                    }
+                    pane-title := Text {
+                        text: root.title;
+                        color: root.is-focused ? Theme.color-text : Theme.color-text-secondary;
+                        font-size: Theme.font-xs;
+                        font-family: Theme.font-family;
+                        font-weight: root.is-focused ? 600 : 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        min-width: 0px;
+                    }
+                    if root.status == "error" : Text {
+                        text: "Connection failed";
+                        color: Theme.color-error-foreground;
+                        vertical-alignment: center;
+                        font-size: Theme.font-xs;
+                        font-family: Theme.font-family;
+                    }
+                    if root.status == "connecting" : Text {
+                        text: "Connecting…";
+                        color: Theme.color-text-secondary;
+                        vertical-alignment: center;
+                        font-size: Theme.font-xs;
+                        font-family: Theme.font-family;
+                    }
+                    if root.kind != "" : VerticalLayout {
+                        alignment: center;
+                        KindTag { text: root.kind; }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+                }
             }
-            if root.status == "connecting" : Text {
-                text: "Connecting…";
-                color: Theme.color-text-secondary;
-                vertical-alignment: center;
-                font-size: Theme.font-xs;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            IconButton {
-                glyph: "\u{EA76}"; // cod-close - same glyph as the tab strip's close button
-                size: 24px;
-                glyph-size: Theme.icon-xs;
-                tooltip: "Disconnect this pane";
-                clicked => { root.pane-disconnect(root.pane-index); }
+
+            // Adjacent, non-overlapping action-button strip. Split + "…" reveal
+            // on pane hover/focus; ✕ stays always visible.
+            HorizontalLayout {
+                spacing: Theme.gap-hairline;
+                alignment: center;
+                if root.show-chrome-actions && root.split-available : VerticalLayout {
+                    alignment: center;
+                    pane-split-right-btn := IconButton {
+                        glyph: "\u{EB56}";
+                        size: Theme.icon-btn;
+                        glyph-size: Theme.icon-xs;
+                        enabled: root.can-split;
+                        tooltip: "Split right";
+                        tooltip-below: true;
+                        tooltip-align-right: true;
+                        clicked => { root.split-right(); }
+                        hover-changed(h) => { root.split-right-hover = h; }
+                    }
+                }
+                if root.show-chrome-actions && root.split-available : VerticalLayout {
+                    alignment: center;
+                    pane-split-down-btn := IconButton {
+                        glyph: "\u{EB57}";
+                        size: Theme.icon-btn;
+                        glyph-size: Theme.icon-xs;
+                        enabled: root.can-split;
+                        tooltip: "Split down";
+                        tooltip-below: true;
+                        tooltip-align-right: true;
+                        clicked => { root.split-down(); }
+                        hover-changed(h) => { root.split-down-hover = h; }
+                    }
+                }
+                if root.show-chrome-actions : VerticalLayout {
+                    alignment: center;
+                    pane-actions-btn := IconButton {
+                        glyph: "\u{F01D8}"; // md-dots-horizontal
+                        size: Theme.icon-btn;
+                        glyph-size: Theme.icon-xs;
+                        tooltip: "Pane actions";
+                        tooltip-below: true;
+                        tooltip-align-right: true;
+                        clicked => { root.open-actions(); }
+                        hover-changed(h) => { root.actions-hover = h; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    pane-disconnect-btn := IconButton {
+                        glyph: "\u{EA76}"; // cod-close - same glyph as the tab strip's close button
+                        size: Theme.icon-btn;
+                        glyph-size: Theme.icon-xs;
+                        tooltip: "Disconnect this pane";
+                        tooltip-below: true;
+                        tooltip-align-right: true;
+                        clicked => { root.pane-disconnect(root.pane-index); }
+                        hover-changed(h) => { root.close-hover = h; }
+                    }
+                }
             }
         }
+
         Rectangle {
             x: 0px; y: parent.height - 1px;
             width: 100%; height: 1px;
             background: Theme.color-stroke;
         }
+    }
+
+    // Crisp card border painted above chrome and content; transparent with no
+    // TouchArea so it never intercepts input or covers interior pixels.
+    pane-card-border := Rectangle {
+        x: 0px; y: 0px;
+        width: 100%; height: 100%;
+        border-radius: root.show-disconnect ? Theme.radius-sm : 0px;
+        border-width: root.is-focused ? 2px : 1px;
+        border-color: root.is-focused ? Theme.color-accent : Theme.color-stroke;
+        background: transparent;
     }
 }
 
@@ -2185,6 +2354,17 @@ export component AppWindow inherits Window {
     // Authoritative split-pane limit seeded from `cm_session::MAX_PANES` by the
     // native controller (never hardcoded in Slint).
     in property <int>  max-panes: 1;
+    // Active-tab split eligibility shared by the tab strip, pane headers, and
+    // session actions menu. A single-pane tab has an empty `pane-cells` model,
+    // so length 0 counts as one pane.
+    property <int> active-pane-count: max(1, root.pane-cells.length);
+    property <bool> active-tab-is-session:
+        root.active-tab >= 0
+        && root.active-tab < root.tabs.length
+        && !root.tabs[root.active-tab].is-home
+        && !root.launchpad-open;
+    property <bool> can-split-active-tab:
+        root.active-tab-is-session && root.active-pane-count < root.max-panes;
     // Set by the browser adapter from the active gateway bootstrap and
     // Quick Connect request state. Native composition keeps the old form.
     in property <bool> qc-browser-password-only: false;
@@ -3320,18 +3500,36 @@ export component AppWindow inherits Window {
             tab-strip := Rectangle {
                 height: 40px;
                 background: Theme.color-strip;
+                // Compact 26px strip buttons when split controls are shown so
+                // the tab viewport still fits a full 180px tab alongside the
+                // 4-button right cluster + overflow arrows at the 900px /
+                // 480px-sidebar boundary; when hidden (browser), keep
+                // `Theme.control-height` so the layout equals the original.
+                property <length> strip-btn-size:
+                    root.pane-split-available ? 26px : Theme.control-height;
+                property <length> strip-btn-gap:
+                    root.pane-split-available ? 2px : Theme.space-1;
+                // Single source of truth for the right-hand cluster width (buttons
+                // + inter-button gaps + right margin).
+                property <int> right-cluster-count: 2 + (root.pane-split-available ? 2 : 0);
+                property <length> right-cluster-width:
+                    Theme.space-1
+                    + self.right-cluster-count * self.strip-btn-size
+                    + (self.right-cluster-count - 1) * self.strip-btn-gap;
                 // Compare against the stable no-navigation viewport. Every
                 // child below is absolutely positioned, so showing the
                 // controls cannot feed back into this Rectangle's layout
                 // width (the loop produced by a conditional HorizontalLayout).
                 property <bool> has-overflow: root.tab-strip-content-width
-                    > self.width - Theme.control-height * 2 - Theme.space-1 * 4;
+                    > self.width - self.right-cluster-width - Theme.space-1 * 2;
 
                 if tab-strip.has-overflow : tab-scroll-left-btn := IconButton {
                     x: Theme.space-1;
                     y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
                     glyph: "\u{EAB5}";
                     tooltip: "Previous tab";
+                    tooltip-below: true;
                     clicked => {
                         root.request-tab-select(max(0, root.active-tab - 1));
                     }
@@ -3339,14 +3537,14 @@ export component AppWindow inherits Window {
 
                 tabs-viewport := Rectangle {
                     x: tab-strip.has-overflow
-                        ? Theme.space-1 * 2 + Theme.control-height
+                        ? Theme.space-1 * 2 + tab-strip.strip-btn-size
                         : Theme.space-1;
                     y: Theme.space-1;
                     width: max(
                         0px,
-                        parent.width - self.x - Theme.control-height * 2 - Theme.space-1 * 3
+                        parent.width - self.x - tab-strip.right-cluster-width - Theme.space-1
                             - (tab-strip.has-overflow
-                                ? Theme.control-height + Theme.space-1
+                                ? tab-strip.strip-btn-size + Theme.space-1
                                 : 0px));
                     height: parent.height - Theme.space-1 * 2;
                     clip: true;
@@ -3396,20 +3594,47 @@ export component AppWindow inherits Window {
                 }
 
                 if tab-strip.has-overflow : tab-scroll-right-btn := IconButton {
-                    x: parent.width - Theme.control-height * 3 - Theme.space-1 * 3;
+                    x: parent.width - tab-strip.right-cluster-width - tab-strip.strip-btn-size - Theme.space-1;
                     y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
                     glyph: "\u{EAB6}";
                     tooltip: "Next tab";
+                    tooltip-below: true;
                     clicked => {
                         root.request-tab-select(min(tabs.length - 1, root.active-tab + 1));
                     }
                 }
 
-                session-actions-btn := IconButton {
-                    x: parent.width - Theme.control-height * 2 - Theme.space-1 * 2;
+                if root.pane-split-available : split-right-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 4 - tab-strip.strip-btn-gap * 3;
                     y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EB56}"; // cod-split-horizontal
+                    tooltip: "Split right";
+                    tooltip-below: true;
+                    enabled: root.can-split-active-tab;
+                    clicked => { root.split-pane-h(); }
+                }
+
+                if root.pane-split-available : split-down-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 3 - tab-strip.strip-btn-gap * 2;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EB57}"; // cod-split-vertical
+                    tooltip: "Split down";
+                    tooltip-below: true;
+                    enabled: root.can-split-active-tab;
+                    clicked => { root.split-pane-v(); }
+                }
+
+                session-actions-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 2 - tab-strip.strip-btn-gap;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
                     glyph: "\u{F01D8}"; // md-dots-horizontal
                     tooltip: "Session actions";
+                    tooltip-below: true;
+                    tooltip-align-right: true;
                     accessible-label: "Session actions";
                     clicked => { root.open-session-actions(); }
                 }
@@ -3417,8 +3642,11 @@ export component AppWindow inherits Window {
                 new-tab-btn := IconButton {
                     x: parent.width - Theme.space-1 - self.width;
                     y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
                     glyph: "\u{EA60}";
                     tooltip: "New tab";
+                    tooltip-below: true;
+                    tooltip-align-right: true;
                     clicked => { root.new-tab(); }
                 }
             }
@@ -3485,65 +3713,91 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ── N-way split: one PaneSlot per `pane-cells` entry,
-                // absolutely positioned from Rust-computed fractional
-                // geometry (`PaneGroup::rects`) —
-                // 2-pane HSplit/VSplit branches. Each cell carries its own
-                // `is-rdp` flag, so a split can freely mix terminal and RDP
-                // panes (RDP-in-pane support).
-                if pane-cells.length > 1 : Rectangle {
+                // ── N-way split: Comfortable Cards (C1) — one inset PaneSlot
+                // per `pane-cells` entry over a recessed `Theme.color-strip`
+                // backdrop with `Theme.pane-split-gutter` (4px) outer margins
+                // and inter-pane gutters. Each cell carries its own `is-rdp`
+                // flag, so a split can freely mix terminal and RDP panes.
+                if pane-cells.length > 1 : pane-area := Rectangle {
                     vertical-stretch: 1;
+                    background: Theme.color-strip;
                     clip: true;
-                    for cell[idx] in root.pane-cells : PaneSlot {
-                        x: cell.x * parent.width;
-                        y: cell.y * parent.height;
-                        width: cell.w * parent.width;
-                        height: cell.h * parent.height;
-                        frame: cell.frame;
-                        status: cell.status;
-                        session-id: cell.session-id;
-                        session-generation: cell.session-generation;
-                        geometry-refresh: root.rdp-geometry-refresh;
-                        is-rdp: cell.is-rdp;
-                        cursor: cell.cursor;
-                        is-focused: root.active-pane == cell.pane;
-                        focus-request: root.session-focus-request;
-                        pane-index: cell.pane;
-                        scrollback-len: cell.scrollback-len;
-                        scroll-offset: cell.scroll-offset;
-                        view-rows: cell.view-rows;
-                        scroll-rev: cell.scroll-rev;
-                        always-show-scrollbar: root.settings-always-show-scrollbar;
-                        scrub(f) => { root.pane-scroll-scrub(cell.pane, f); }
-                        // a split (more than one cell) is the only
-                        // time there's another pane to fall back to.
-                        show-disconnect: root.pane-cells.length > 1;
-                        pane-focused(i) => { root.pane-focused(i); }
-                        key-input(t, s, m) => { root.key-input(t, s, m); }
-                        key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
-                        key-up(t, s, m) => { root.rdp-key-up(t, s, m); }
-                        rdp-release-keys => { root.rdp-release-keys(); }
-                        pointer(b, k, px, py, m, w, h) => { root.pointer(b, k, px, py, m, w, h); }
-                        scroll(dx, dy) => { root.scroll(dx, dy); }
-                        rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
-                        rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
-                        resized(w, h) => { root.pane-resized(cell.pane, w, h); }
-                        geometry-changed(id, generation, x, y, w, h) => {
-                            root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
+
+                    pane-cards-area := Rectangle {
+                        x: Theme.pane-split-gutter / 2;
+                        y: Theme.pane-split-gutter / 2;
+                        width: max(0px, parent.width - Theme.pane-split-gutter);
+                        height: max(0px, parent.height - Theme.pane-split-gutter);
+                        background: transparent;
+
+                        for cell[idx] in root.pane-cells : PaneSlot {
+                            x: cell.x * parent.width + Theme.pane-split-gutter / 2;
+                            y: cell.y * parent.height + Theme.pane-split-gutter / 2;
+                            width: max(0px, cell.w * parent.width - Theme.pane-split-gutter);
+                            height: max(0px, cell.h * parent.height - Theme.pane-split-gutter);
+                            title: cell.title;
+                            kind: cell.kind;
+                            split-available: root.pane-split-available;
+                            can-split: root.can-split-active-tab;
+                            detach-available: root.pane-detach-available;
+                            frame: cell.frame;
+                            status: cell.status;
+                            session-id: cell.session-id;
+                            session-generation: cell.session-generation;
+                            geometry-refresh: root.rdp-geometry-refresh;
+                            is-rdp: cell.is-rdp;
+                            cursor: cell.cursor;
+                            is-focused: root.active-pane == cell.pane;
+                            focus-request: root.session-focus-request;
+                            pane-index: cell.pane;
+                            scrollback-len: cell.scrollback-len;
+                            scroll-offset: cell.scroll-offset;
+                            view-rows: cell.view-rows;
+                            scroll-rev: cell.scroll-rev;
+                            always-show-scrollbar: root.settings-always-show-scrollbar;
+                            scrub(f) => { root.pane-scroll-scrub(cell.pane, f); }
+                            // a split (more than one cell) is the only
+                            // time there's another pane to fall back to.
+                            show-disconnect: root.pane-cells.length > 1;
+                            pane-focused(i) => { root.pane-focused(i); }
+                            split-right => {
+                                root.pane-focused(cell.pane);
+                                root.split-pane-h();
+                            }
+                            split-down => {
+                                root.pane-focused(cell.pane);
+                                root.split-pane-v();
+                            }
+                            open-actions => {
+                                root.pane-focused(cell.pane);
+                                root.open-session-actions();
+                            }
+                            key-input(t, s, m) => { root.key-input(t, s, m); }
+                            key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
+                            key-up(t, s, m) => { root.rdp-key-up(t, s, m); }
+                            rdp-release-keys => { root.rdp-release-keys(); }
+                            pointer(b, k, px, py, m, w, h) => { root.pointer(b, k, px, py, m, w, h); }
+                            scroll(dx, dy) => { root.scroll(dx, dy); }
+                            rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
+                            rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
+                            resized(w, h) => { root.pane-resized(cell.pane, w, h); }
+                            geometry-changed(id, generation, x, y, w, h) => {
+                                root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
+                            }
+                            pane-disconnect(i) => { root.pane-disconnect(i); }
                         }
-                        pane-disconnect(i) => { root.pane-disconnect(i); }
-                    }
-                    for divider[idx] in root.pane-dividers : PaneDividerHandle {
-                        split: divider.split;
-                        is-vertical: divider.is-vertical;
-                        x-fraction: divider.x;
-                        y-fraction: divider.y;
-                        extent: divider.extent;
-                        axis-extent: divider.axis-extent;
-                        ratio: divider.ratio;
-                        area-width: parent.width;
-                        area-height: parent.height;
-                        moved(split, ratio) => { root.pane-divider-moved(split, ratio); }
+                        for divider[idx] in root.pane-dividers : PaneDividerHandle {
+                            split: divider.split;
+                            is-vertical: divider.is-vertical;
+                            x-fraction: divider.x;
+                            y-fraction: divider.y;
+                            extent: divider.extent;
+                            axis-extent: divider.axis-extent;
+                            ratio: divider.ratio;
+                            area-width: parent.width;
+                            area-height: parent.height;
+                            moved(split, ratio) => { root.pane-divider-moved(split, ratio); }
+                        }
                     }
                 }
 

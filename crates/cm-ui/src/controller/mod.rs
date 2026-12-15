@@ -384,6 +384,10 @@ struct Tab {
     /// never connected/been named (never shown, since `overlay_connecting`/
     /// `overlay_error` gate whether it's rendered at all).
     identity: String,
+    /// Display title for pane 0 (kept in sync with `TabItem::title` and
+    /// preserved across primary-pane promotion so split headers always name
+    /// pane 0 accurately).
+    title: String,
     /// #3: this tab's protocol label ("SSH"/"RDP"), cached alongside
     /// `identity` for the same reason - feeds `ConnectingOverlay`'s `kind`
     /// text. Empty for local-shell tabs (which never show it: `kind == ""`
