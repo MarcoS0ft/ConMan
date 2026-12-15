@@ -292,7 +292,7 @@ def step_quick_connect_ssh(client: McpClient, window_handle: str, report: Report
     try:
         opened = click_id_until(
             client, window_handle, "AppWindow::quick-connect-btn",
-            {"accessibleLabel": "New SSH connection dialog"},
+            {"accessibleLabel": "Quick connect — SSH dialog"},
         )
         if opened.get("_attempts", 1) > 1:
             report.record(step + ":click-retry", "pass", f"Quick connect needed {opened['_attempts']} click attempts to open")
