@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import hashlib
 import json
 import os
@@ -392,6 +393,37 @@ def add_package_file(staging: Path, relative: str, data: bytes, aggregate: list[
     return digest(data)
 
 
+def reject_embedded_build_paths(
+    payloads: dict[str, bytes],
+    roots: Iterable[str | Path],
+) -> None:
+    """Reject packaged binaries or generated runtime assets containing builder paths."""
+    needles: list[bytes] = []
+    seen: set[str] = set()
+    for raw in roots:
+        raw_text = os.fspath(raw)
+        if not raw_text:
+            continue
+        normalized = str(Path(raw_text)).rstrip("/\\")
+        if (
+            not normalized
+            or len(normalized) < 8
+            or normalized == "/build"
+            or normalized.startswith("/build/")
+        ):
+            continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        needles.append(normalized.encode("utf-8"))
+        needles.append(normalized.encode("utf-16-le"))
+
+    for artifact, content in payloads.items():
+        for needle in needles:
+            if needle in content:
+                fail(f"packaged artifact contains an embedded build path: {artifact}")
+
+
 def assemble(args: argparse.Namespace) -> None:
     source_root = Path(args.source_root).resolve(strict=True)
     stamp_value, build_id = verify_source_stamp(source_root, Path(args.stamp).resolve(strict=True))
@@ -434,6 +466,27 @@ def assemble(args: argparse.Namespace) -> None:
     gateway_bytes = read_regular(gateway_source_root, gateway_source_rel)
     generated_bytes = {relative: read_regular(generated_root, relative) for relative in sorted(expected_generated)}
     generated_root_resolved = generated_root.resolve(strict=True)
+    artifact_payloads = {
+        GATEWAY_REL: gateway_bytes,
+        **{f"assets/pkg/{relative}": data for relative, data in generated_bytes.items()},
+    }
+    forbidden_roots: list[str | Path] = list(
+        dict.fromkeys(
+            [
+                source_root,
+                gateway_source_root,
+                gateway_source_root.resolve(strict=False),
+                generated_root_resolved,
+                os.environ.get("HOME", ""),
+                os.environ.get("USERPROFILE", ""),
+                os.environ.get("CARGO_HOME", ""),
+                os.environ.get("GITHUB_WORKSPACE", ""),
+                os.environ.get("RUNNER_TEMP", ""),
+                *(getattr(args, "forbid_path", None) or []),
+            ]
+        )
+    )
+    reject_embedded_build_paths(artifact_payloads, forbidden_roots)
 
     output_parent = staging.parent
     output_parent.mkdir(parents=True, exist_ok=True)
@@ -651,6 +704,12 @@ def main() -> int:
     assemble_parser.add_argument("--gateway-binary", required=True)
     assemble_parser.add_argument("--wasm-bindgen-dir", required=True)
     assemble_parser.add_argument("--staging", required=True)
+    assemble_parser.add_argument(
+        "--forbid-path",
+        action="append",
+        default=[],
+        help="additional builder-specific path prefix forbidden in packaged binaries/WASM/JS",
+    )
     assemble_parser.set_defaults(func=command_assemble)
     verify_parser = subs.add_parser("verify", help="verify private index, all package bytes, and public manifest")
     verify_parser.add_argument("--package-root", required=True)

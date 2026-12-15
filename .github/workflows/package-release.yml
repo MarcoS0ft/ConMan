@@ -119,6 +119,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends \
               binutils \
+              cpio \
               desktop-file-utils \
               pkg-config \
               libfontconfig1-dev \
@@ -130,10 +131,12 @@ jobs:
               libxkbcommon-dev \
               openssh-client \
               podman \
-              rpm
+              rpm \
+              rpm2cpio
           elif command -v dnf >/dev/null 2>&1; then
             sudo dnf install -y \
               binutils \
+              cpio \
               desktop-file-utils \
               pkgconf-pkg-config \
               fontconfig-devel \
@@ -144,6 +147,7 @@ jobs:
               libxkbcommon-devel \
               openssh-clients \
               podman \
+              rpm \
               rpm-build
           else
             echo "Unsupported Linux package manager" >&2
@@ -224,9 +228,29 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s scripts/dist -p 'test_*.py' -v
 
+      - name: Set up Node.js for browser and web client tests
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
       - name: Test Linux packaging contracts
         if: runner.os == 'Linux'
         run: scripts/package/linux/test-packaging.sh
+
+      - name: Test browser, gateway, and web client contracts
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --prefix scripts/package/browser
+          python3 -m unittest discover -s scripts/package/browser/tests -p 'test_*.py' -v
+          npm test --prefix scripts/package/browser
+          python3 -m unittest discover -s scripts/package/gateway/tests -p 'test_*.py' -v
+          node --test crates/conman-web/tests/*.mjs
 
       - name: Test macOS CLI installer contract
         if: runner.os == 'macOS'
@@ -269,43 +293,18 @@ jobs:
           scripts/package/linux/build-portable-container.sh dist/packages
           scripts/package/linux/build-static-container.sh dist/packages
 
-      - name: Set up Node.js for the browser package
-        if: runner.os == 'Linux' && inputs.release_channel == 'stable'
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22'
-          package-manager-cache: false
-
       - name: Build matched gateway and WebAssembly release assets
         if: runner.os == 'Linux' && inputs.release_channel == 'stable'
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           set -euo pipefail
-          if command -v apt-get >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends cpio rpm2cpio
-          else
-            sudo dnf install -y cpio rpm
+          gateway_args=(dist/packages)
+          if [ -n "${EXPECTED_VERSION}" ]; then
+            gateway_args+=(--version "${EXPECTED_VERSION}")
           fi
-          # The browser stamp rejects compiler and profile overrides.
-          unset RUSTFLAGS CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
-          build_root=$(mktemp -d "$RUNNER_TEMP/conman-browser.XXXXXX")
-          trap 'rm -r "$build_root"' EXIT
-          ghostty_ref=fdbf9ff3a31d7531b691cb49c98fc465a1a503a0
-          git init -q "$build_root/ghostty"
-          git -C "$build_root/ghostty" fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$ghostty_ref"
-          git -C "$build_root/ghostty" checkout -q --detach FETCH_HEAD
-          rustup target add wasm32-unknown-unknown --toolchain 1.96.0
-          cargo install --locked --version 0.2.126 --root "$build_root/tools" wasm-bindgen-cli
-          npm ci --ignore-scripts --prefix scripts/package/browser
-          mkdir -p target dist/packages
-          python3 scripts/package/browser/build.py \
-            --source-root "$PWD" \
-            --ghostty-source "$build_root/ghostty" \
-            --zig "$(command -v zig)" \
-            --wasm-bindgen "$build_root/tools/bin/wasm-bindgen" \
-            --cargo-target-dir "$PWD/target" \
-            --output "$build_root/build"
-          python3 scripts/package/gateway/build-release.py "$build_root/build/package" "$PWD/dist/packages"
+          scripts/package/gateway/build-release-container.sh "${gateway_args[@]}"
 
       - name: Build ad-hoc-signed macOS app and DMG
         if: runner.os == 'macOS' && !inputs.sign_macos

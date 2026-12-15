@@ -9,6 +9,9 @@ addresses, account names, or machine-specific paths.
 
 - Linux x86_64: DEB, RPM, AppImage, UPX-compressed portable archive, and a
   separately built static-musl archive containing `conman` and `conmanctl`.
+  Stable releases additionally publish the matched headless browser gateway RPM
+  (`conman-gateway-<version>-1.x86_64.rpm`), the standalone WebAssembly client
+  archive (`conman-web-<version>.tar.gz`), and `SHA256SUMS-conman-web-gateway`.
 - macOS arm64: a signed `ConMan.app` inside a DMG, with an opt-in installer for
   `/usr/local/bin/conmanctl`. Downloadable rolling builds and stable tags use
   the organization Developer ID and notarization secrets; packaging fails
@@ -44,13 +47,22 @@ Run these commands from the repository root:
 ```text
 scripts/package/linux/build-portable-container.sh dist/packages
 scripts/package/linux/build-static-container.sh dist/packages
+scripts/package/gateway/build-release-container.sh dist/packages
 scripts/package/macos/release.sh --target-dir target/release --output-dir dist/packages --sign-identity -
 scripts/package/windows/bootstrap-velopack.ps1
 scripts/package/windows/build.ps1 -StageDir dist/stage -OutputDir dist/packages
 ```
 
-The Linux entrypoints use digest-pinned baseline containers. The macOS and
-Windows entrypoints consume native release binaries. Windows first uses
-`scripts/dist/prepare_release.py` to produce its verified staging tree.
-Platform-specific prerequisites and validation commands are documented in each
-platform directory.
+The Linux entrypoints use digest-pinned baseline containers. For the headless
+gateway and WebAssembly client, `scripts/package/gateway/build-release-container.sh`
+builds inside `packaging/linux/Containerfile.gateway` (Debian 12 / `glibc >= 2.36`
+baseline) by orchestrating `scripts/package/browser/build.py` (matched gateway
+binary + WebAssembly package with deterministic path remapping) followed by
+`scripts/package/gateway/build-release.py` (RPM, standalone `conman-web`
+tarball, and `SHA256SUMS-conman-web-gateway`). Both lower-level Python
+entrypoints can also be invoked directly on a host with the pinned toolchains;
+see `scripts/package/browser/README.md` and `scripts/package/gateway/README.md`.
+The macOS and Windows entrypoints consume native release binaries. Windows
+first uses `scripts/dist/prepare_release.py` to produce its verified staging
+tree. Platform-specific prerequisites and validation commands are documented in
+each platform directory.

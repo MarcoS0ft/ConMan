@@ -1,0 +1,53 @@
+FROM docker.io/library/rust@sha256:d99f7b31f49909348dc59b51f3c95d1efded1701ffb222f095aaab7de3c4abd8
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ZIG_VERSION=0.15.2
+ARG ZIG_SHA256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+ARG NODE_VERSION=22.23.4
+ARG NODE_SHA256=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce
+ARG WASM_BINDGEN_VERSION=0.2.126
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cpio \
+        curl \
+        file \
+        git \
+        pkg-config \
+        python3 \
+        rpm \
+        rpm2cpio \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup toolchain install 1.96.0 --profile minimal \
+        --component clippy --component rustfmt \
+    && rustup target add wasm32-unknown-unknown --toolchain 1.96.0 \
+    && cargo +1.96.0 install --locked \
+        --version "${WASM_BINDGEN_VERSION}" \
+        --root /opt/wasm-bindgen \
+        wasm-bindgen-cli \
+    && rm -rf "${CARGO_HOME:-/usr/local/cargo}/registry" "${CARGO_HOME:-/usr/local/cargo}/git" \
+    && wasm_bindgen_version=$(/opt/wasm-bindgen/bin/wasm-bindgen --version) \
+    && test "$wasm_bindgen_version" = "wasm-bindgen ${WASM_BINDGEN_VERSION}" \
+    && curl -fsSL --retry 3 \
+        -o /tmp/zig.tar.xz \
+        "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+    && printf '%s  %s\n' "$ZIG_SHA256" /tmp/zig.tar.xz | sha256sum -c - \
+    && mkdir -p /opt/zig \
+    && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 \
+    && rm /tmp/zig.tar.xz \
+    && zig_version=$(/opt/zig/zig version) \
+    && test "$zig_version" = "$ZIG_VERSION" \
+    && curl -fsSL --retry 3 \
+        -o /tmp/node.tar.xz \
+        "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+    && printf '%s  %s\n' "$NODE_SHA256" /tmp/node.tar.xz | sha256sum -c - \
+    && mkdir -p /opt/node \
+    && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
+    && rm /tmp/node.tar.xz \
+    && node_version=$(/opt/node/bin/node --version) \
+    && test "$node_version" = "v${NODE_VERSION}"
+
+ENV PATH="/opt/zig:/opt/node/bin:/opt/wasm-bindgen/bin:${PATH}"

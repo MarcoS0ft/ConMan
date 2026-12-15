@@ -17,7 +17,7 @@ entries into `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`, matching the Cargo version a
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-02
+## [0.3.0] - 2026-12-14
 
 ConMan 0.3 introduces an experimental browser client for Chromium and a Linux
 x86_64 gateway. The Fedora 43 RPM installs the matched gateway and WebAssembly
@@ -34,6 +34,9 @@ same client behind an existing HTTPS reverse proxy.
   credential is missing or invalid. Verified on a desktop-less Fedora 43 VM.
 
 ### Fixed
+
+- Batch and coalesce browser RDP mouse and keyboard input with admission pacing
+  while preserving pointer-button and key-release events.
 
 - Preserve the actual terminal protocol when restoring sessions after browser
   refresh or transport interruption.

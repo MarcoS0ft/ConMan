@@ -62,5 +62,35 @@ class CargoConfigPolicyTests(unittest.TestCase):
                     stamp.check_cargo_configs(root)
 
 
+class OverrideEnvironmentPolicyTests(unittest.TestCase):
+    def _clean_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {"PATH": os.environ.get("PATH", "")}
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_rejects_forbidden_override_environment_variables(self):
+        rejected = (
+            ("RUSTFLAGS", "--remap-path-prefix=/tmp/a=/build/a"),
+            ("CARGO_ENCODED_RUSTFLAGS", "--remap-path-prefix=/tmp/a=/build/a"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_PROFILE_DEV_DEBUG", "0"),
+            ("LIBGHOSTTY_VT_SYS_CPU", "x86_64_v2"),
+        )
+        for name, value in rejected:
+            with self.subTest(variable=name):
+                with patch.dict(os.environ, self._clean_env({name: value}), clear=True):
+                    with self.assertRaisesRegex(stamp.StampError, name):
+                        stamp.check_override_environment()
+
+    def test_allows_libghostty_vt_sys_cache_root(self):
+        with patch.dict(
+            os.environ,
+            self._clean_env({"LIBGHOSTTY_VT_SYS_CACHE_ROOT": "/tmp/conman-zig-cache"}),
+            clear=True,
+        ):
+            stamp.check_override_environment()
+
+
 if __name__ == "__main__":
     unittest.main()

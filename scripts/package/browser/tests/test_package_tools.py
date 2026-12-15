@@ -291,6 +291,149 @@ class PackageToolTests(unittest.TestCase):
                 with self.assertRaisesRegex(pt.PackageError, "scanner output exceeds"):
                     pt.run_module_scanner(root, root / "scanner.mjs")
 
+    def test_reject_embedded_build_paths_detects_utf8_and_utf16le_and_allows_remapped_build_roots(self):
+        leaked_root = "/home/builder/secret-checkout"
+        # Neutral /build/* prefixes are explicitly allowed.
+        pt.reject_embedded_build_paths(
+            {
+                "bin/conman-gateway": b"/build/conman/src/main.rs /build/cargo/pkg /build/home/.x",
+                "assets/pkg/conman_web_bg.wasm": b"\x00asm/build/conman/crates/conman-web",
+                "assets/pkg/conman_web.js": b'new URL("conman_web_bg.wasm", import.meta.url);\n',
+            },
+            ["/build", "/build/conman", "/build/cargo", "/build/home", leaked_root, "", "/short"],
+        )
+
+        cases = (
+            ("bin/conman-gateway", leaked_root.encode("utf-8")),
+            ("bin/conman-gateway", leaked_root.encode("utf-16-le")),
+            ("assets/pkg/conman_web_bg.wasm", leaked_root.encode("utf-8")),
+            ("assets/pkg/conman_web_bg.wasm", leaked_root.encode("utf-16-le")),
+            ("assets/pkg/conman_web.js", leaked_root.encode("utf-8")),
+            ("assets/pkg/conman_web.js", leaked_root.encode("utf-16-le")),
+        )
+        for artifact, leaked_bytes in cases:
+            with self.subTest(artifact=artifact, encoding="utf-16-le" if b"\x00" in leaked_bytes else "utf-8"):
+                payloads = {
+                    "bin/conman-gateway": b"clean-gateway",
+                    "assets/pkg/conman_web_bg.wasm": b"clean-wasm",
+                    "assets/pkg/conman_web.js": b"clean-js",
+                }
+                payloads[artifact] = b"prefix-" + leaked_bytes + b"-suffix"
+                with self.assertRaises(pt.PackageError) as ctx:
+                    pt.reject_embedded_build_paths(payloads, [leaked_root + "/"])
+                self.assertIn(artifact, str(ctx.exception))
+                self.assertNotIn(leaked_root, str(ctx.exception))
+
+    def test_assemble_rejects_embedded_paths_across_gateway_wasm_and_js(self):
+        for target_kind, encoding in (
+            ("gateway", "utf-8"),
+            ("gateway", "utf-16-le"),
+            ("wasm", "utf-8"),
+            ("wasm", "utf-16-le"),
+            ("js", "utf-8"),
+            ("js", "utf-16-le"),
+        ):
+            with self.subTest(target=target_kind, encoding=encoding):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    source = root / "source-checkout"
+                    assets = source / "crates/conman-web/assets"
+                    assets.mkdir(parents=True)
+                    (assets / "index.html").write_bytes(b"<!doctype html>\n")
+                    (assets / "bootstrap.css").write_bytes(b"body{}\n")
+                    (assets / "auth-protocol.mjs").write_bytes(
+                        b"const WIRE_SCHEMA = 2;\n"
+                        b"const MAX_MANIFEST_HASHES = 513;\n"
+                        b"if (manifest.schema !== WIRE_SCHEMA) throw new Error();\n"
+                    )
+                    (assets / "bootstrap.js").write_bytes(
+                        b'const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";\n'
+                    )
+                    forbid_extra = "/srv/private-builder/ghostty-src"
+                    leaked_bytes = forbid_extra.encode(encoding)
+                    binary = root / "conman-gateway"
+                    binary.write_bytes(
+                        b"gateway-" + leaked_bytes if target_kind == "gateway" else b"gateway-clean"
+                    )
+                    stamp_path = root / "stamp.json"
+                    stamp_path.write_bytes(b"test stamp")
+                    generated = root / "wasm-bindgen"
+                    generated.mkdir()
+                    (generated / "conman_web_bg.wasm").write_bytes(
+                        b"\x00asm" + leaked_bytes if target_kind == "wasm" else b"\x00asm-clean"
+                    )
+                    js_clean = b'new URL("conman_web_bg.wasm", import.meta.url);\n'
+                    if target_kind == "js":
+                        if encoding == "utf-8":
+                            js_bytes = js_clean + b"// " + leaked_bytes + b"\n"
+                        else:
+                            js_bytes = js_clean + b"/* " + leaked_bytes + b" */\n"
+                    else:
+                        js_bytes = js_clean
+                    (generated / "conman_web.js").write_bytes(js_bytes)
+                    staging = root / "package"
+                    args = argparse.Namespace(
+                        source_root=str(source),
+                        stamp=str(stamp_path),
+                        gateway_binary=str(binary),
+                        wasm_bindgen_dir=str(generated),
+                        staging=str(staging),
+                        forbid_path=[forbid_extra],
+                    )
+                    with patch.object(pt, "verify_source_stamp", return_value=({}, "a" * 64)), \
+                         patch.object(pt, "run_module_scanner", return_value=["conman_web.js"]):
+                        with self.assertRaises(pt.PackageError) as ctx:
+                            pt.assemble(args)
+                    expected_artifact = {
+                        "gateway": "bin/conman-gateway",
+                        "wasm": "assets/pkg/conman_web_bg.wasm",
+                        "js": "assets/pkg/conman_web.js",
+                    }[target_kind]
+                    self.assertIn(expected_artifact, str(ctx.exception))
+                    self.assertNotIn(forbid_extra, str(ctx.exception))
+                    self.assertFalse(staging.exists())
+
+    def test_assemble_allows_remapped_build_paths_in_gateway_wasm_and_js(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source-checkout"
+            assets = source / "crates/conman-web/assets"
+            assets.mkdir(parents=True)
+            (assets / "index.html").write_bytes(b"<!doctype html>\n")
+            (assets / "bootstrap.css").write_bytes(b"body{}\n")
+            (assets / "auth-protocol.mjs").write_bytes(
+                b"const WIRE_SCHEMA = 2;\n"
+                b"const MAX_MANIFEST_HASHES = 513;\n"
+                b"if (manifest.schema !== WIRE_SCHEMA) throw new Error();\n"
+            )
+            (assets / "bootstrap.js").write_bytes(
+                b'const EXPECTED_BUILD_ID = "__CONMAN_BROWSER_BUILD_ID__";\n'
+            )
+            binary = root / "conman-gateway"
+            binary.write_bytes(b"gateway:/build/conman/src:/build/cargo/reg:/build/home/.x")
+            stamp_path = root / "stamp.json"
+            stamp_path.write_bytes(b"test stamp")
+            generated = root / "wasm-bindgen"
+            generated.mkdir()
+            (generated / "conman_web_bg.wasm").write_bytes(
+                b"\x00asm:/build/conman/crates/conman-web:/build/cargo:/build/home"
+            )
+            (generated / "conman_web.js").write_bytes(
+                b'new URL("conman_web_bg.wasm", import.meta.url);\n// /build/conman\n'
+            )
+            staging = root / "package"
+            args = argparse.Namespace(
+                source_root=str(source),
+                stamp=str(stamp_path),
+                gateway_binary=str(binary),
+                wasm_bindgen_dir=str(generated),
+                staging=str(staging),
+                forbid_path=["/build/conman", "/build/cargo", "/build/home"],
+            )
+            with patch.object(pt, "verify_source_stamp", return_value=({}, "a" * 64)):
+                pt.assemble(args)
+            self.assertTrue((staging / pt.GATEWAY_REL).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
