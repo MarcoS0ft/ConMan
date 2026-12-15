@@ -1076,4 +1076,77 @@ mod tests {
             "Import action must exist"
         );
     }
+
+    #[test]
+    fn palette_split_vocabulary_keywords_and_multi_token_matching() {
+        let split_labels: Vec<String> = filter_palette_actions("split", &[], &[])
+            .into_iter()
+            .map(|a| a.label.to_string())
+            .collect();
+        assert_eq!(split_labels, vec!["Split right", "Split down"]);
+
+        let horiz = filter_palette_actions("horizontal", &[], &[]);
+        assert_eq!(horiz.len(), 1);
+        assert_eq!(horiz[0].label.as_str(), "Split right");
+
+        let vert = filter_palette_actions("vertical", &[], &[]);
+        assert_eq!(vert.len(), 1);
+        assert_eq!(vert[0].label.as_str(), "Split down");
+
+        let multi_split = filter_palette_actions("split horiz", &[], &[]);
+        assert_eq!(multi_split.len(), 1);
+        assert_eq!(multi_split[0].label.as_str(), "Split right");
+
+        let multi_detach = filter_palette_actions("pane detach", &[], &[]);
+        assert_eq!(multi_detach.len(), 1);
+        assert_eq!(multi_detach[0].label.as_str(), "Detach session");
+
+        let multi_close = filter_palette_actions("pane close", &[], &[]);
+        assert!(
+            multi_close.iter().any(|a| a.label.as_str() == "Close pane"),
+            "multi-token query 'pane close' must match Close pane"
+        );
+        assert_eq!(multi_close[0].label.as_str(), "Close pane");
+
+        let tabs = vec![
+            (0usize, "shell 1".to_owned()),
+            (1usize, "web-01".to_owned()),
+        ];
+        let multi_tab = filter_palette_actions("tab shell", &[], &tabs);
+        assert!(
+            multi_tab
+                .iter()
+                .any(|a| a.label.as_str() == "Switch to: shell 1"),
+            "order-independent multi-token query must match TABS entries"
+        );
+    }
+
+    #[test]
+    fn palette_payload_disambiguates_duplicate_tab_and_detached_titles() {
+        let tabs = vec![(0usize, "shell".to_owned()), (1usize, "shell".to_owned())];
+        let detached = vec!["prod [pane 1]".to_owned(), "prod [pane 1]".to_owned()];
+        let entries =
+            filter_palette_entries_for("", &detached, &tabs, sessions::FocusedSessionKind::None);
+        let tab_payloads: Vec<PalettePayload> = entries
+            .iter()
+            .filter(|(a, _)| a.label.as_str() == "Switch to: shell")
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(
+            tab_payloads,
+            vec![PalettePayload::SelectTab(0), PalettePayload::SelectTab(1)]
+        );
+        let detached_payloads: Vec<PalettePayload> = entries
+            .iter()
+            .filter(|(a, _)| a.label.as_str() == "Reattach: prod [pane 1]")
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(
+            detached_payloads,
+            vec![
+                PalettePayload::ReattachDetached(0),
+                PalettePayload::ReattachDetached(1),
+            ]
+        );
+    }
 }

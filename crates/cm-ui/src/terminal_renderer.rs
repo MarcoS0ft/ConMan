@@ -1895,6 +1895,90 @@ mod tests {
         assert_eq!(px_at(&after, 0, 0), TerminalTheme::light().bg);
     }
 
+    #[test]
+    fn draw_cursor_block_is_solid_when_focused_and_hollow_outline_when_unfocused() {
+        let theme = TerminalTheme::dark();
+        let mut r = TerminalRenderer::new(16.0, 1.0, theme.clone());
+        let cell = mk("X", Color::Default, Color::Default, CellAttrs::empty(), 1);
+        let cursor = CursorState {
+            row: 0,
+            col: 0,
+            visible: true,
+            shape: CursorShape::Block,
+        };
+        let s = snap(1, 1, vec![cell], cursor);
+        let (w, h) = r.pixel_size(s.size);
+        let cw = r.cell_metrics().cell_w;
+        let ch_h = r.cell_metrics().cell_h;
+
+        let baseline = r.render_to_full(
+            &snap(
+                1,
+                1,
+                vec![mk(
+                    "X",
+                    Color::Default,
+                    Color::Default,
+                    CellAttrs::empty(),
+                    1,
+                )],
+                blank_cursor(),
+            ),
+            w,
+            h,
+            None,
+            &[],
+            None,
+            true,
+        );
+        let focused = r.render_to_full(&s, w, h, None, &[], None, true);
+        let unfocused = r.render_to_full(&s, w, h, None, &[], None, false);
+
+        // Focused block cursor fills cell pixels (including interior background
+        // pixels around the glyph) with `theme.cursor`.
+        let mut focused_interior_cursor_px = 0usize;
+        for y in 1..ch_h.saturating_sub(1) {
+            for x in 1..cw.saturating_sub(1) {
+                if px_at(&focused, x, y) == theme.cursor {
+                    focused_interior_cursor_px += 1;
+                }
+            }
+        }
+        assert!(
+            focused_interior_cursor_px > 0,
+            "focused CursorShape::Block must paint interior pixels with theme.cursor"
+        );
+
+        // Unfocused block cursor paints a 1px outline along all four edges in
+        // `theme.cursor` and preserves every interior pixel (glyph + cell bg)
+        // identically to the cursorless baseline.
+        for x in 0..cw {
+            assert_eq!(px_at(&unfocused, x, 0), theme.cursor, "top edge x={x}");
+            assert_eq!(
+                px_at(&unfocused, x, ch_h - 1),
+                theme.cursor,
+                "bottom edge x={x}"
+            );
+        }
+        for y in 0..ch_h {
+            assert_eq!(px_at(&unfocused, 0, y), theme.cursor, "left edge y={y}");
+            assert_eq!(
+                px_at(&unfocused, cw - 1, y),
+                theme.cursor,
+                "right edge y={y}"
+            );
+        }
+        for y in 1..ch_h.saturating_sub(1) {
+            for x in 1..cw.saturating_sub(1) {
+                assert_eq!(
+                    px_at(&unfocused, x, y),
+                    px_at(&baseline, x, y),
+                    "unfocused hollow cursor must preserve interior pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
     /// profiling aid: a warm 80x24 ASCII grid should reuse the per-renderer atlas.
     #[test]
     #[ignore = "profiling aid; run explicitly with --ignored --nocapture"]

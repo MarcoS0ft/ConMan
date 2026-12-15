@@ -57,6 +57,7 @@ fn shell_suite() {
     telnet_reconnect_respects_execute_gate();
     tab_accessible_value_tracks_status_and_pane_count();
     activity_bar_accessible_checked_tracks_active_panel_and_sidebar();
+    tab_strip_split_buttons_gating_and_max_panes_toast();
 }
 
 fn home_only_does_not_trigger_active_connection_quit_warning() {
@@ -1345,5 +1346,107 @@ fn telnet_reconnect_respects_execute_gate() {
             .ui
             .get_error_reason()
             .contains("execute scope not granted")
+    );
+}
+
+fn tab_strip_split_buttons_gating_and_max_panes_toast() {
+    // Browser/unwired default: capability flags start false and split buttons are absent.
+    let raw_ui = cm_ui::AppWindow::new().expect("AppWindow::new");
+    assert!(!raw_ui.get_pane_split_available());
+    assert!(!raw_ui.get_pane_detach_available());
+    assert!(find_by_id_opt(&raw_ui, "AppWindow::split-right-btn").is_none());
+    assert!(find_by_id_opt(&raw_ui, "AppWindow::split-down-btn").is_none());
+
+    // On Home tab, native split buttons exist but are disabled.
+    let (home_h, _repo, _provider) = harness_with(false);
+    let home_right = find_by_id(&home_h.ui, "AppWindow::split-right-btn");
+    let home_down = find_by_id(&home_h.ui, "AppWindow::split-down-btn");
+    assert_eq!(
+        home_right.accessible_label().as_deref(),
+        Some("Split right")
+    );
+    assert_eq!(home_down.accessible_label().as_deref(), Some("Split down"));
+    assert_eq!(
+        home_right.accessible_enabled(),
+        Some(false),
+        "Split right must be disabled on Home"
+    );
+    assert_eq!(
+        home_down.accessible_enabled(),
+        Some(false),
+        "Split down must be disabled on Home"
+    );
+
+    // On a session tab, Split right / Split down are enabled and grow panes 1 -> 2 -> 3.
+    let (h, _repo, _provider) = harness();
+    assert_eq!(h.ui.get_max_panes() as usize, cm_session::MAX_PANES);
+    let split_right = find_by_id(&h.ui, "AppWindow::split-right-btn");
+    let split_down = find_by_id(&h.ui, "AppWindow::split-down-btn");
+    assert_eq!(split_right.accessible_enabled(), Some(true));
+    assert_eq!(split_down.accessible_enabled(), Some(true));
+
+    split_right.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(0).expect("tab 0").pane_count,
+        2,
+        "Split right must grow pane count to 2"
+    );
+
+    split_down.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(0).expect("tab 0").pane_count,
+        3,
+        "Split down must grow pane count to 3"
+    );
+
+    // Grow to MAX_PANES; tab-strip split buttons become disabled.
+    while (h.ui.get_tabs().row_data(0).expect("tab 0").pane_count as usize) < cm_session::MAX_PANES
+    {
+        split_right.invoke_accessible_default_action();
+        pump_ticks(1);
+    }
+    assert_eq!(
+        h.ui.get_tabs().row_data(0).expect("tab 0").pane_count as usize,
+        cm_session::MAX_PANES
+    );
+    assert_eq!(
+        split_right.accessible_enabled(),
+        Some(false),
+        "Split right must be disabled at MAX_PANES"
+    );
+    assert_eq!(
+        split_down.accessible_enabled(),
+        Some(false),
+        "Split down must be disabled at MAX_PANES"
+    );
+
+    // Hitting the limit through the command palette emits the single limit toast.
+    let toasts_before = h.ui.get_toasts().row_count();
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("split right");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(&palette, "Split right — Side-by-side panes")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+
+    let toasts = h.ui.get_toasts();
+    assert_eq!(
+        toasts.row_count(),
+        toasts_before + 1,
+        "hitting MAX_PANES via palette must emit exactly one toast"
+    );
+    let expected_msg = format!(
+        "This tab already has the maximum of {} panes.",
+        cm_session::MAX_PANES
+    );
+    assert_eq!(
+        toasts
+            .row_data(toasts.row_count() - 1)
+            .expect("limit toast")
+            .message
+            .as_str(),
+        expected_msg.as_str()
     );
 }

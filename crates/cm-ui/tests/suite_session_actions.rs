@@ -19,6 +19,7 @@ fn contextual_session_actions_suite() {
 
     terminal_menu_and_split_targeting();
     rdp_menu_and_split_targeting();
+    pane_section_gating_and_actionless_session_tab();
 }
 
 fn open_menu(ui: &cm_ui::AppWindow) -> i_slint_backend_testing::ElementHandle {
@@ -324,6 +325,63 @@ fn rdp_menu_and_split_targeting() {
         before_modal_keys,
         "modal-owned RDP down/up events must never reach the destination"
     );
+}
+
+fn pane_section_gating_and_actionless_session_tab() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    // Single-pane native session tab: Split right, Split down, Detach session,
+    // Broadcast input are present; Close pane is absent until split.
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Split right").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Split down").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Close pane").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Detach session").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Stop broadcast").is_none());
+
+    // Activating Broadcast input closes the menu and flips label to Stop broadcast.
+    find_descendant_by_label(&menu, "Broadcast input").invoke_accessible_default_action();
+    assert!(!h.ui.get_session_actions_open());
+    assert!(h.ui.get_broadcast_active());
+
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Stop broadcast").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_none());
+    find_descendant_by_label(&menu, "Stop broadcast").invoke_accessible_default_action();
+    assert!(!h.ui.get_broadcast_active());
+
+    // After splitting, Close pane appears in the menu.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+
+    // Capability gating: disabling pane-split-available / pane-detach-available
+    // removes Split right / Split down / Detach session from the menu.
+    h.ui.set_pane_split_available(false);
+    h.ui.set_pane_detach_available(false);
+    pump_ticks(1);
+    assert!(find_descendant_by_label_opt(&menu, "Split right").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Split down").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Detach session").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
+
+    // Re-enable split/detach and verify menu still opens and stays compact
+    // when neither terminal nor RDP actions are active on a session tab.
+    h.ui.set_pane_split_available(true);
+    h.ui.set_pane_detach_available(true);
+    h.ui.set_session_actions_terminal(false);
+    h.ui.set_session_actions_rdp(false);
+    h.ui.set_session_actions_open(true);
+    pump_ticks(1);
+    let menu = find_by_id(&h.ui, "AppWindow::session-actions-menu");
+    assert!(find_descendant_by_label_opt(&menu, "Split right").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
 }
 
 fn assert_compact_anchored_menu(

@@ -14,6 +14,11 @@ use support::{find_by_id, harness, nth_by_id, pump_ticks};
 fn command_palette_keeps_groups_and_selection_visible() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
 
+    groups_and_selection_stay_visible();
+    split_keywords_multi_token_and_duplicate_tab_payload_dispatch();
+}
+
+fn groups_and_selection_stay_visible() {
     let (h, _repo, _provider) = harness();
     h.ui.window()
         .set_size(slint::LogicalSize::new(900.0, 600.0));
@@ -90,6 +95,65 @@ fn command_palette_keeps_groups_and_selection_visible() {
         button: PointerEventButton::Left,
     });
     assert!(!h.ui.get_palette_open(), "outside click must still dismiss");
+}
+
+fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    let labels_for = |query: &str| -> Vec<String> {
+        h.ui.invoke_open_palette();
+        find_by_id(&h.ui, "CommandPalette::input").set_accessible_value(query);
+        let actions = h.ui.get_palette_actions();
+        let out: Vec<String> = (0..actions.row_count())
+            .filter_map(|i| actions.row_data(i).map(|a| a.label.to_string()))
+            .collect();
+        h.ui.set_palette_open(false);
+        out
+    };
+
+    assert_eq!(labels_for("split"), vec!["Split right", "Split down"]);
+    assert_eq!(labels_for("horizontal"), vec!["Split right"]);
+    assert_eq!(labels_for("vertical"), vec!["Split down"]);
+    assert_eq!(labels_for("split horiz"), vec!["Split right"]);
+    assert_eq!(labels_for("pane detach"), vec!["Detach session"]);
+
+    // Two tabs sharing the exact same title must dispatch unambiguously by
+    // index via `PalettePayload::SelectTab`.
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    let tabs = h.ui.get_tabs();
+    assert_eq!(tabs.row_count(), 2);
+    for idx in 0..2 {
+        let mut row = tabs.row_data(idx).expect("tab row");
+        row.title = "duplicate-shell".into();
+        tabs.set_row_data(idx, row);
+    }
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 0);
+
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("duplicate-shell");
+    let actions = h.ui.get_palette_actions();
+    assert_eq!(actions.row_count(), 2);
+    assert_eq!(
+        actions.row_data(0).expect("row 0").label.as_str(),
+        "Switch to: duplicate-shell"
+    );
+    assert_eq!(
+        actions.row_data(1).expect("row 1").label.as_str(),
+        "Switch to: duplicate-shell"
+    );
+    // Activate the SECOND duplicate entry -> must switch to tab 1, not tab 0!
+    nth_by_id(&h.ui, "CommandPalette::action-row", 1).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        1,
+        "PalettePayload::SelectTab must select the second identically titled tab"
+    );
 }
 
 fn dispatch_text(ui: &cm_ui::AppWindow, text: &str) {

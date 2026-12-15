@@ -18,7 +18,7 @@
 mod support;
 
 use i_slint_backend_testing::ElementRoot;
-use slint::Model;
+use slint::{ComponentHandle, Model};
 use support::{
     find_by_id, find_descendant_by_label, find_singleton, harness, pump_ticks, pump_until,
 };
@@ -37,6 +37,9 @@ fn panes_suite() {
     promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch();
     asynchronous_telnet_split_failure_is_visible_before_collapse();
     pane_disconnect_closes_the_targeted_pane_and_collapses_the_split();
+    pane_cells_carry_title_and_kind_across_split_and_promotion();
+    pane_header_actions_focuses_pane_and_menu_close_pane_removes_it();
+    inactive_pane_scrim_follows_terminal_dark_independently_of_shell_theme();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -564,4 +567,194 @@ fn asynchronous_telnet_split_failure_is_visible_before_collapse() {
         }),
         "the asynchronous failure reason must remain visible after collapse"
     );
+}
+
+fn pane_cells_carry_title_and_kind_across_split_and_promotion() {
+    let (h, repo, _provider) = harness();
+
+    // Launch a saved SSH profile as pane 0.
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "Edge SSH".into();
+    ssh_form.host = "edge-ssh.example".into();
+    ssh_form.username = "ops".into();
+    ssh_form.auth_method = 2;
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+    let ssh_row = repo
+        .list_connections()
+        .expect("list connections")
+        .iter()
+        .position(|c| c.name == "Edge SSH")
+        .expect("Edge SSH row");
+    h.ui.invoke_row_activated(ssh_row as i32);
+    pump_ticks(1);
+
+    // Split in a saved Telnet profile as pane 1, then a local split as pane 2.
+    h.ui.invoke_new_connection("".into());
+    let mut telnet_form = h.ui.get_profile_form();
+    telnet_form.name = "Console Telnet".into();
+    telnet_form.kind = 2;
+    telnet_form.host = "console-telnet.example".into();
+    telnet_form.port = "23".into();
+    h.ui.set_profile_form(telnet_form);
+    h.ui.invoke_profile_save();
+    let telnet_id = repo
+        .list_connections()
+        .expect("list connections")
+        .into_iter()
+        .find(|c| c.name == "Console Telnet")
+        .expect("Console Telnet")
+        .id
+        .get();
+
+    h.ui.invoke_connect_in_split_row(telnet_id.to_string().into());
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 3);
+    let cell_by_pane = |pane_id: i32| {
+        (0..cells.row_count())
+            .filter_map(|i| cells.row_data(i))
+            .find(|c| c.pane == pane_id)
+            .unwrap_or_else(|| panic!("missing pane {pane_id}"))
+    };
+    assert_eq!(cell_by_pane(0).title.as_str(), "Edge SSH");
+    assert_eq!(cell_by_pane(0).kind.as_str(), "SSH");
+    assert_eq!(cell_by_pane(1).title.as_str(), "Console Telnet");
+    assert_eq!(cell_by_pane(1).kind.as_str(), "TELNET");
+    assert_eq!(cell_by_pane(2).title.as_str(), "Local shell");
+    assert_eq!(cell_by_pane(2).kind.as_str(), "LOCAL");
+
+    // Close pane 0: pane 1 ("Console Telnet") promotes to pane 0, pane 2 shifts to pane 1.
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+
+    let cells_after = h.ui.get_pane_cells();
+    assert_eq!(cells_after.row_count(), 2);
+    let after_by_pane = |pane_id: i32| {
+        (0..cells_after.row_count())
+            .filter_map(|i| cells_after.row_data(i))
+            .find(|c| c.pane == pane_id)
+            .unwrap_or_else(|| panic!("missing promoted pane {pane_id}"))
+    };
+    assert_eq!(after_by_pane(0).title.as_str(), "Console Telnet");
+    assert_eq!(after_by_pane(0).kind.as_str(), "TELNET");
+    assert_eq!(after_by_pane(1).title.as_str(), "Local shell");
+    assert_eq!(after_by_pane(1).kind.as_str(), "LOCAL");
+}
+
+fn pane_header_actions_focuses_pane_and_menu_close_pane_removes_it() {
+    let (h, _repo, _provider) = harness();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_pane(), 1, "split focuses new pane 1");
+
+    // Focus pane 0 so its hover/focus-revealed "…" button is mounted, then focus
+    // pane 1 while checking pane 1's "…" button, and test focusing via header "…".
+    // Move pointer onto pane 0's chrome body while pane 1 is focused so pane 0's
+    // "…" reveals even when unfocused, then invoke it: it must focus pane 0 first
+    // and open SessionActionsMenu.
+    let panes: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&h.ui, "PaneSlot")
+            .collect();
+    assert_eq!(panes.len(), 2);
+    let pane0_chrome = panes[0]
+        .query_descendants()
+        .match_id("PaneSlot::chrome-body")
+        .find_first()
+        .expect("pane 0 chrome-body");
+    let pos = pane0_chrome.absolute_position();
+    let size = pane0_chrome.size();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(
+                pos.x + size.width / 2.0,
+                pos.y + size.height / 2.0,
+            ),
+        });
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "hover alone must not steal focus"
+    );
+
+    let pane0_actions = find_descendant_by_label(&panes[0], "Pane actions");
+    pane0_actions.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        0,
+        "pane-header '…' must focus its pane before opening the menu"
+    );
+    assert!(
+        h.ui.get_session_actions_open(),
+        "pane-header '…' must open SessionActionsMenu"
+    );
+
+    // Invoke "Close pane" from the menu; it routes through `pane-disconnect(active-pane)`.
+    let menu = find_by_id(&h.ui, "AppWindow::session-actions-menu");
+    find_descendant_by_label(&menu, "Close pane").invoke_accessible_default_action();
+    assert!(!h.ui.get_session_actions_open());
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(
+        active_tab_pane_count(&h),
+        1,
+        "Close pane menu entry must remove the focused pane"
+    );
+}
+
+fn inactive_pane_scrim_follows_terminal_dark_independently_of_shell_theme() {
+    let (h, _repo, _provider) = harness();
+    let theme = h.ui.global::<cm_ui::Theme>();
+
+    // Dark shell + dark terminal -> dark canvas with 0.30 alpha.
+    theme.set_dark_mode(true);
+    theme.set_terminal_dark(true);
+    let dark_dark = theme.get_color_pane_inactive_scrim().to_argb_u8();
+    assert_eq!(
+        (dark_dark.red, dark_dark.green, dark_dark.blue),
+        (0x0a, 0x0c, 0x10)
+    );
+    assert!(
+        (dark_dark.alpha as i32 - 77).abs() <= 2,
+        "expected ~0.30 alpha, got {}",
+        dark_dark.alpha
+    );
+
+    // Light shell + dark terminal -> MUST stay dark canvas with 0.30 alpha (never color-base!).
+    theme.set_dark_mode(false);
+    theme.set_terminal_dark(true);
+    let light_dark = theme.get_color_pane_inactive_scrim().to_argb_u8();
+    assert_eq!(
+        light_dark, dark_dark,
+        "scrim must follow terminal-dark, not dark-mode"
+    );
+
+    // Dark shell + light terminal -> white canvas with 0.22 alpha.
+    theme.set_dark_mode(true);
+    theme.set_terminal_dark(false);
+    let dark_light = theme.get_color_pane_inactive_scrim().to_argb_u8();
+    assert_eq!(
+        (dark_light.red, dark_light.green, dark_light.blue),
+        (0xff, 0xff, 0xff)
+    );
+    assert!(
+        (dark_light.alpha as i32 - 56).abs() <= 2,
+        "expected ~0.22 alpha, got {}",
+        dark_light.alpha
+    );
+
+    // Light shell + light terminal -> identical to dark shell + light terminal.
+    theme.set_dark_mode(false);
+    theme.set_terminal_dark(false);
+    let light_light = theme.get_color_pane_inactive_scrim().to_argb_u8();
+    assert_eq!(light_light, dark_light);
 }
