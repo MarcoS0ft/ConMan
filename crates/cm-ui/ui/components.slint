@@ -54,22 +54,23 @@ export component StatusDot {
 export component StatusPill {
   in property <string> state: "disconnected";
   in property <string> text: "";
+  in property <bool>   is-home: false;
 
   // read-only status text — role `text` (not interactive), label tracks
   // Qualified `AccessibleRole.text` (not bare `text`) — this component has its
   // own `text` property, which would otherwise shadow the enum value.
   accessible-role: AccessibleRole.text;
-  accessible-label: root.text;
+  accessible-label: root.is-home ? "Home" : root.text;
 
   HorizontalLayout {
     spacing: Theme.space-2;
     alignment: start;
-    VerticalLayout {
+    if !root.is-home : VerticalLayout {
       alignment: center;
       StatusDot { state: root.state; }
     }
     Text {
-      text: root.text;
+      text: root.is-home ? "Home" : root.text;
       color: Theme.color-text-secondary;
       font-size: Theme.font-sm;
       font-family: Theme.font-family;

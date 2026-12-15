@@ -872,12 +872,34 @@ fn home_tab_is_flagged_is_home_and_a_new_local_tab_is_not() {
         h.ui.get_tabs().row_data(0).expect("home tab row").is_home,
         "the Launchpad-fronted Home tab must be flagged is-home"
     );
+    assert_eq!(
+        nth_by_id(&h.ui, "AppWindow::tab-item", 0)
+            .accessible_value()
+            .as_deref(),
+        Some(""),
+        "Home tab accessible-value must be empty"
+    );
+    let pill = find_singleton(&h.ui, "StatusPill");
+    assert_eq!(pill.accessible_label().as_deref(), Some("Home"));
+    assert!(
+        pill.query_descendants()
+            .match_type_name("StatusDot")
+            .find_first()
+            .is_none(),
+        "Home status pill must hide StatusDot"
+    );
 
     find_by_id(&h.ui, "AppWindow::new-tab-btn").invoke_accessible_default_action();
     assert_eq!(tab_count(&h.ui), 2);
     assert!(
         !h.ui.get_tabs().row_data(1).expect("new tab row").is_home,
         "a plain new local-shell tab must NOT be flagged is-home"
+    );
+    assert_eq!(
+        nth_by_id(&h.ui, "AppWindow::tab-item", 1)
+            .accessible_value()
+            .as_deref(),
+        Some("connected")
     );
 }
 

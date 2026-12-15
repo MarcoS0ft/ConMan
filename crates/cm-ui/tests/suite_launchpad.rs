@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use i_slint_backend_testing::ElementHandle;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use support::{find_by_id, harness_with, pump_ticks};
+use support::{find_by_id, find_singleton, harness_with, nth_by_id, pump_ticks};
 
 #[test]
 fn launchpad_suite() {
@@ -54,7 +54,31 @@ fn empty_tab_shows_launchpad_while_connected() {
     assert_eq!(
         h.ui.get_session_status().as_str(),
         "connected",
-        "the empty/Launchpad tab is a live, connected local shell, not a disconnected placeholder"
+        "the empty/Launchpad tab is backed by a live local shell, not a disconnected placeholder"
+    );
+
+    // P14.2 Item 4: Home must not present itself as a connected session.
+    // The status pill shows "Home" with no status dot, and the Home tab's
+    // accessible-value is empty.
+    let pill = find_singleton(&h.ui, "StatusPill");
+    assert_eq!(
+        pill.accessible_label().as_deref(),
+        Some("Home"),
+        "Home status pill must read \"Home\", not \"Connected · Home\""
+    );
+    assert!(
+        pill.query_descendants()
+            .match_type_name("StatusDot")
+            .find_first()
+            .is_none(),
+        "Home status pill must not render a StatusDot"
+    );
+    assert_eq!(
+        nth_by_id(&h.ui, "AppWindow::tab-item", 0)
+            .accessible_value()
+            .as_deref(),
+        Some(""),
+        "Home tab accessible-value must be empty"
     );
 }
 
@@ -101,6 +125,21 @@ fn new_tab_button_opens_a_live_shell_not_launchpad() {
     assert!(
         !h.ui.get_launchpad_open(),
         "the new tab opened by the + button must be a live shell, not another Launchpad"
+    );
+    let pill = find_singleton(&h.ui, "StatusPill");
+    assert!(
+        pill.accessible_label()
+            .as_deref()
+            .is_some_and(|label| label.starts_with("Connected · ")),
+        "a real shell tab must restore the Connected status pill, got {:?}",
+        pill.accessible_label()
+    );
+    assert!(
+        pill.query_descendants()
+            .match_type_name("StatusDot")
+            .find_first()
+            .is_some(),
+        "a real shell tab must render a StatusDot in the status pill"
     );
 }
 

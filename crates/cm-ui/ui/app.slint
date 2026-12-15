@@ -726,9 +726,10 @@ component Tab inherits Rectangle {
     accessible-label: root.title;
     // Status and pane count were the only useful fields exposed solely by the
     // retired legacy socket. Keep them available to semantic automation.
-    accessible-value: root.pane-count > 1
-        ? root.status + " · " + root.pane-count + " panes"
-        : root.status;
+    accessible-value: root.is-home ? ""
+        : root.pane-count > 1
+            ? root.status + " · " + root.pane-count + " panes"
+            : root.status;
     accessible-item-index: root.item-index;
     accessible-item-count: root.item-count;
     accessible-item-selected: root.active;
@@ -3802,6 +3803,7 @@ export component AppWindow inherits Window {
                         alignment: center;
                         StatusPill {
                             state: session-status;
+                            is-home: active-tab >= 0 && active-tab < tabs.length && tabs[active-tab].is-home;
                             // of a hardcoded "Connected · " prefix — a Failed/Disconnected
                             // tab used to read "Connected · host" while showing a red dot.
                             text: session-identity == "" ? "No active session"
