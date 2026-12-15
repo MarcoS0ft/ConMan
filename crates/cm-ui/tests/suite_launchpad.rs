@@ -11,9 +11,12 @@ mod support;
 
 use std::rc::Rc;
 
-use i_slint_backend_testing::ElementHandle;
+use i_slint_backend_testing::{ElementHandle, ElementRoot};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use support::{find_by_id, find_singleton, harness_with, nth_by_id, pump_ticks};
+use support::{
+    find_by_id, find_by_id_opt, find_descendant_by_label, find_singleton, harness_with, nth_by_id,
+    pump_ticks,
+};
 
 #[test]
 fn launchpad_suite() {
@@ -21,6 +24,7 @@ fn launchpad_suite() {
 
     empty_tab_shows_launchpad_while_connected();
     home_shows_the_branded_wordmark();
+    recent_empty_and_no_match_states();
     launchpad_scrolls_at_compact_height();
     new_tab_button_opens_a_live_shell_not_launchpad();
     empty_tab_is_titled_home_not_shell_n();
@@ -31,6 +35,57 @@ fn home_shows_the_branded_wordmark() {
     pump_ticks(1);
     assert!(h.ui.get_launchpad_open());
     find_by_id(&h.ui, "Launchpad::launchpad-wordmark");
+}
+
+/// P14.2 Item 5: when recents and query are both empty, hide the RECENT header
+/// and show the EmptyState ("No recent connections" / "Connections you open
+/// will appear here."). When a query yields no matches, show "No matches".
+fn recent_empty_and_no_match_states() {
+    let (h, _repo, _provider) = harness_with(false);
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open());
+    assert_eq!(h.ui.get_launchpad_recents().row_count(), 0);
+    assert!(h.ui.get_launchpad_query().is_empty());
+
+    assert!(
+        find_by_id_opt(&h.ui, "Launchpad::recent-header").is_none(),
+        "RECENT header must be hidden when recents and query are empty"
+    );
+    let empty = find_by_id(&h.ui, "Launchpad::launchpad-empty-state");
+    find_descendant_by_label(&empty, "No recent connections");
+    find_descendant_by_label(&empty, "Connections you open will appear here.");
+    assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-no-matches").is_none());
+
+    // Type a query with no matching connections.
+    find_descendant_by_label(&h.ui.root_element(), "Search or connect")
+        .set_accessible_value("nonexistent-host");
+    pump_ticks(1);
+    assert_eq!(h.ui.get_launchpad_recents().row_count(), 0);
+    assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-empty-state").is_none());
+    let no_matches = find_by_id(&h.ui, "Launchpad::launchpad-no-matches");
+    find_descendant_by_label(&no_matches, "No matches");
+
+    // Clear query and populate recents: RECENT header returns and both empty
+    // states disappear.
+    find_descendant_by_label(&h.ui.root_element(), "Search or connect").set_accessible_value("");
+    h.ui.set_launchpad_recents(ModelRc::from(Rc::new(VecModel::from(vec![
+        cm_ui::RecentItem {
+            id: "1".into(),
+            name: "prod-web".into(),
+            meta: "just now".into(),
+            kind: "SSH".into(),
+            status: "disconnected".into(),
+        },
+    ]))));
+    pump_ticks(1);
+    assert_eq!(
+        find_by_id(&h.ui, "Launchpad::recent-header")
+            .accessible_label()
+            .as_deref(),
+        Some("RECENT")
+    );
+    assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-empty-state").is_none());
+    assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-no-matches").is_none());
 }
 
 /// J1/W10: a non-first-launch start with nothing to restore lands on the

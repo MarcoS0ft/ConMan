@@ -4,7 +4,7 @@
 // import { Launchpad, RecentItem } from "screens/launchpad.slint";
 
 import { Theme } from "../theme.slint";
-import { StatusDot } from "../components.slint";
+import { StatusDot, EmptyState } from "../components.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct RecentItem {
@@ -71,8 +71,22 @@ export component Launchpad inherits Rectangle {
             }
 
             // Group header — Theme.font-xs token (was 10px literal).
-            Text { text: "RECENT"; color: Theme.color-text-disabled; font-size: Theme.font-xs;
-                font-family: Theme.font-family; font-weight: 700; letter-spacing: 0.6px; }
+            if recents.length > 0 || query != "" : recent-header := Text {
+                text: "RECENT"; color: Theme.color-text-disabled; font-size: Theme.font-xs;
+                font-family: Theme.font-family; font-weight: 700; letter-spacing: 0.6px;
+            }
+
+            if recents.length == 0 && query == "" : launchpad-empty-state := EmptyState {
+                glyph: "\u{F0317}";
+                title: "No recent connections";
+                subtitle: "Connections you open will appear here.";
+            }
+
+            if recents.length == 0 && query != "" : launchpad-no-matches := EmptyState {
+                glyph: "\u{F0349}";
+                title: "No matches";
+                subtitle: "No connections match your search.";
+            }
 
             for item[idx] in recents : recent-item-row := Rectangle {
             height: 50px;
