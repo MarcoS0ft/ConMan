@@ -2770,9 +2770,10 @@ mod tests {
         assert_eq!(published.load(Ordering::Acquire), 2);
 
         // Part B: explicit cancel (shutdown flag / remote.close()) does NOT
-        // publish an extra snapshot on exit.
+        // publish an extra snapshot on exit even when a second chunk has
+        // already been ingested and marked `dirty_snapshot = true`.
         let (admission, consumer) = crate::admission::channel();
-        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
         let (remote_tx, remote_rx) = crate::remote::channel();
         let (snapshot_tx, snapshot_rx) =
             cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
@@ -2783,6 +2784,12 @@ mod tests {
             published: Arc::clone(&published),
             notify: Some(pub_tx),
         };
+        let (dsr_tx, dsr_rx) = std::sync::mpsc::channel();
+        let transport = RecordingTransport {
+            write_signal: Some(dsr_tx),
+            ..RecordingTransport::default()
+        };
+        let transport_written = Arc::clone(&transport.written);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
         let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
@@ -2798,7 +2805,7 @@ mod tests {
             run_engine_owner(
                 TerminalSize { rows: 24, cols: 80 },
                 TerminalOptions::default(),
-                RecordingTransport::default(),
+                transport,
                 &controls,
                 &sink,
                 &ready_tx,
@@ -2818,13 +2825,47 @@ mod tests {
                 .expect("leading snapshot"),
             1
         );
-        let _ = snapshot_rx.try_recv_latest().unwrap();
+        let first_snap = snapshot_rx
+            .try_recv_latest()
+            .unwrap()
+            .expect("leading snapshot present");
+
+        // Feed a second chunk within < 8 ms containing a DSR query (\x1b[6n])
+        // and synchronize on its transport response so we know deterministically
+        // that the owner ingested chunk 2 and marked `dirty_snapshot = true`
+        // BEFORE explicit cancellation fires.
+        remote_tx
+            .send(b"DROPPED-ON-CANCEL\x1b[6n".to_vec())
+            .unwrap();
+        dsr_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("owner must ingest chunk 2 and emit DSR reply before cancel");
 
         shutdown.store(true, Ordering::Release);
         remote_tx.close();
+        let _ = control_tx.send(Msg::Shutdown);
         worker.join().unwrap();
         admission.close();
-        assert_eq!(published.load(Ordering::Acquire), 1);
+
+        assert!(
+            transport_written.lock().unwrap().ends_with(b"R"),
+            "DSR cursor-position reply proves chunk 2 was ingested before cancel"
+        );
+        assert_eq!(
+            published.load(Ordering::Acquire),
+            1,
+            "explicit cancel must not publish a redundant trailing snapshot"
+        );
+        assert!(
+            snapshot_rx.try_recv_latest().is_err(),
+            "no trailing snapshot may be queued after explicit cancel"
+        );
+        let first_text = snapshot_text(&first_snap);
+        assert!(first_text.contains("BEFORE-CANCEL"));
+        assert!(
+            !first_text.contains("DROPPED-ON-CANCEL"),
+            "final published snapshot must exclude cancelled chunk 2:\n{first_text}"
+        );
     }
 
     #[test]

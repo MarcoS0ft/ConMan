@@ -513,6 +513,76 @@ fn hostile_vt_query_saturation_shutdown_remains_prompt() {
     server.join().expect("TELNET server thread");
 }
 
+#[test]
+fn fast_eof_after_two_bursts_flushes_tail_snapshot() {
+    for iteration in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TELNET loopback");
+        let port = listener.local_addr().expect("listener address").port();
+        let (burst2_tx, burst2_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept TELNET client");
+            stream.set_nodelay(true).expect("TCP_NODELAY on server");
+            let mut startup = [0_u8; 21];
+            stream.read_exact(&mut startup).expect("read startup");
+            stream
+                .write_all(b"TELNET_FAST_EOF_BURST_1\r\n")
+                .expect("write burst 1");
+            stream.flush().expect("flush burst 1");
+            burst2_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("wait for leading snapshot before burst 2");
+            stream
+                .write_all(b"TELNET_FAST_EOF_BURST_2_TAIL\r\n")
+                .expect("write burst 2");
+            stream.flush().expect("flush burst 2");
+            // Immediate clean EOF within < 8 ms of leading snapshot #1.
+            drop(stream);
+        });
+
+        let session = TelnetTerminalSession::connect(&settings(port), size(), test_staging())
+            .expect("start session");
+        wait_for_connected(&session);
+        wait_for_text(&session, "TELNET_FAST_EOF_BURST_1");
+
+        // Trigger burst 2 + immediate peer close inside the 8 ms coalesce window.
+        burst2_tx.send(()).expect("release burst 2 and EOF");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut last_snapshot = None;
+        loop {
+            match session.snapshots().try_recv_latest() {
+                Ok(Some(snapshot)) => last_snapshot = Some(snapshot),
+                Ok(None) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "iteration {iteration}: snapshot channel did not close on peer EOF"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let final_snapshot = last_snapshot.unwrap_or_else(|| {
+            panic!("iteration {iteration}: expected final flushed snapshot after burst 2 EOF")
+        });
+        assert!(
+            snapshot_contains(&final_snapshot, "TELNET_FAST_EOF_BURST_1"),
+            "iteration {iteration}: missing burst 1 in final snapshot"
+        );
+        assert!(
+            snapshot_contains(&final_snapshot, "TELNET_FAST_EOF_BURST_2_TAIL"),
+            "iteration {iteration}: missing burst 2 tail in final snapshot"
+        );
+        assert!(matches!(
+            wait_for_terminal_status(&session),
+            SessionStatus::Disconnected
+        ));
+        server.join().expect("TELNET server thread");
+        session.shutdown();
+    }
+}
+
 /// Opt-in live interoperability smoke. Endpoint and login material come only
 /// from the environment so lab details and credentials never enter source or
 /// test output. The command must be harmless and its expected output marker

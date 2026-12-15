@@ -123,8 +123,7 @@ impl ControlSource for TelnetControlSource {
             if let Some(bytes) = self.remote_rx.try_recv() {
                 return Ok(Some(Msg::Bytes(bytes)));
             }
-            let remote_disconnected = self.remote_rx.is_finished();
-            if ui_disconnected && remote_disconnected {
+            if self.remote_rx.is_finished() {
                 return Err(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -142,12 +141,7 @@ impl ControlSource for TelnetControlSource {
             };
             match result {
                 Ok(message) => return Ok(Some(message)),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    if ui_disconnected && remote_disconnected {
-                        return Err(());
-                    }
-                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
             }
         }
     }
@@ -174,7 +168,9 @@ impl ControlSource for TelnetControlSource {
     }
 
     fn should_flush_on_close(&self) -> bool {
-        self.remote_rx.is_finished() && !self.remote_rx.is_cancelled()
+        self.remote_rx.is_finished()
+            && !self.remote_rx.is_cancelled()
+            && !self.shutdown.load(Ordering::Acquire)
     }
 }
 
@@ -335,6 +331,7 @@ impl TelnetTerminalSession {
                             SessionStatus::Failed(format!("runtime: {error}")),
                         );
                         driver_admission.close();
+                        driver_remote.close();
                         driver_shutdown_flag.store(true, Ordering::Release);
                         let _ = driver_shutdown_tx.send(true);
                         return;
@@ -352,7 +349,6 @@ impl TelnetTerminalSession {
                 ));
                 driver_admission.close();
                 driver_remote.finish();
-                driver_shutdown_flag.store(true, Ordering::Release);
                 let _ = driver_shutdown_tx.send(true);
                 shutdown_runtime(runtime);
             })
@@ -939,8 +935,108 @@ mod tests {
         );
         remote_tx.finish();
         assert!(source.should_flush_on_close());
+        // Clean EOF terminates recv_msg_timeout even while ui_tx is still alive.
+        assert!(source.recv_msg_timeout(Duration::from_millis(10)).is_err());
+        source.shutdown.store(true, Ordering::Release);
+        assert!(!source.should_flush_on_close());
+        source.shutdown.store(false, Ordering::Release);
         remote_tx.close();
         assert!(!source.should_flush_on_close());
+    }
+
+    #[test]
+    fn telnet_control_source_fast_eof_drains_and_flushes_both_bursts() {
+        struct NullTransport;
+        impl Transport for NullTransport {
+            fn write(&mut self, _bytes: &[u8]) {}
+            fn resize(&mut self, _size: TerminalSize) {}
+        }
+
+        fn snapshot_text(snapshot: &GridSnapshot) -> String {
+            snapshot
+                .cells
+                .chunks(usize::from(snapshot.size.cols))
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| {
+                            if cell.grapheme.is_empty() {
+                                " "
+                            } else {
+                                cell.grapheme.as_str()
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        let (_ui_tx, ui_rx) = mpsc::sync_channel::<Msg>(4);
+        let (remote_tx, remote_rx) = remote::channel();
+        let (admission_tx, admission_rx) = admission::channel();
+        let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let owner_shutdown = Arc::clone(&shutdown);
+        let staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let start = Instant::now();
+        let owner = thread::spawn(move || {
+            let control = TelnetControlSource {
+                ui_rx,
+                remote_rx,
+                admission: admission_rx,
+                shutdown: owner_shutdown,
+                pending_control: RefCell::new(None),
+            };
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                NullTransport,
+                &control,
+                &snapshot_tx,
+                &ready_tx,
+                start,
+                &staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("owner ready channel")
+            .expect("engine init");
+
+        // Burst 1 triggers the leading-edge snapshot immediately.
+        remote_tx
+            .send(b"TELNET_UNIT_BURST_1\r\n".to_vec())
+            .expect("send burst 1");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let first = loop {
+            if let Ok(Some(snap)) = snapshot_rx.try_recv_latest() {
+                break snap;
+            }
+            assert!(Instant::now() < deadline, "leading snapshot timed out");
+            thread::yield_now();
+        };
+        assert!(snapshot_text(&first).contains("TELNET_UNIT_BURST_1"));
+
+        // Burst 2 arrives < 8 ms later and the peer closes cleanly while _ui_tx
+        // remains alive and shutdown_flag stays false.
+        remote_tx
+            .send(b"TELNET_UNIT_BURST_2_TAIL\r\n".to_vec())
+            .expect("send burst 2");
+        admission_tx.close();
+        remote_tx.finish();
+
+        owner.join().expect("owner exits cleanly on remote EOF");
+
+        let final_snap = snapshot_rx
+            .try_recv_latest()
+            .expect("final snapshot available before channel close")
+            .expect("dirty snapshot flushed on Telnet clean EOF");
+        let text = snapshot_text(&final_snap);
+        assert!(
+            text.contains("TELNET_UNIT_BURST_1") && text.contains("TELNET_UNIT_BURST_2_TAIL"),
+            "expected both bursts in final snapshot:\n{text}"
+        );
     }
 
     #[test]
