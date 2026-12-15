@@ -26,20 +26,34 @@ pub(super) fn wire_tabs(ctx: &Ctx) {
     wire_surface_resized(ctx);
 }
 
+/// Request Slint `FocusScope` transfer to the currently active session surface
+/// or focused split pane after conditional-surface/pane bindings settle.
+/// Skips transfer if a modal opened or an editable field gained focus after
+/// this transition was scheduled.
+pub(super) fn defer_focus_active_session(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    let editable_rev = ui.get_editable_focus_revision();
+    slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_close_confirm_open()
+            || ui.get_palette_open()
+            || (ui.get_editable_focus_active() && ui.get_editable_focus_revision() != editable_rev)
+        {
+            return;
+        }
+        ui.invoke_focus_active_session();
+    });
+}
+
 fn wire_request_tab_select(ctx: &Ctx) {
     ctx.ui.on_request_tab_select({
         let weak = ctx.ui.as_weak();
         move |idx| {
             let Some(ui) = weak.upgrade() else { return };
             ui.invoke_select_tab(idx);
-            let weak = ui.as_weak();
             // Let the selector's frame/conditional-surface bindings settle
             // before focusing the newly active surface or pane.
-            slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.invoke_focus_active_session();
-                }
-            });
+            defer_focus_active_session(&ui);
         }
     });
 }
@@ -492,6 +506,7 @@ fn spawn_local_tab(
         launchpad::refresh_recents(state, ui);
     } else {
         ui.set_launchpad_open(false);
+        defer_focus_active_session(ui);
     }
 }
 

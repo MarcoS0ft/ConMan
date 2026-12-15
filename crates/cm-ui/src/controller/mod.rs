@@ -445,9 +445,12 @@ struct State {
     /// Same paired- for direct RDP callback entry points (including
     /// introspection/automation calls that bypass Slint's global capture).
     close_modal_rdp_keys: BTreeSet<(String, i32)>,
-    /// RDP key-downs consumed by the reserved Ctrl+Shift layer whose matching
-    /// key-ups must also be suppressed before reaching the remote session.
-    suppressed_rdp_shortcut_keys: BTreeSet<(String, i32)>,
+    /// Physical PS/2 scancodes `(scancode, extended)` for RDP key-downs
+    /// consumed by the reserved Ctrl+Shift layer whose matching key-ups must
+    /// also be suppressed before reaching the remote session. Keyed by
+    /// scancode rather than `(text, special)` so releasing Shift before the
+    /// main key (`'_'` → `'-'`, `'B'` → `'b'`, `'|'` → `'\\'`) still matches.
+    suppressed_rdp_shortcut_keys: BTreeSet<(u8, bool)>,
     /// True after a modifier (or modified key) was forwarded to an RDP session
     /// and before `rdp-release-keys` cleared remote modifier state.
     rdp_modifiers_held: bool,

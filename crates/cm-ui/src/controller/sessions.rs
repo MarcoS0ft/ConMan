@@ -242,15 +242,27 @@ fn wire_key_input(ctx: &Ctx) {
 /// move focus in the active tab's pane group by screen direction
 /// (`Ctrl⇧Arrows`) and push the new focused pane id to the UI.
 fn dispatch_focus_dir(state: &Rc<RefCell<State>>, ui: &AppWindow, dir: FocusDir) {
-    let new_focus = {
+    let (old_focus, new_focus) = {
         let mut st = state.borrow_mut();
         let active = st.active;
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
-        tab.pane_group.focus_dir(dir)
+        let old_focus = tab.pane_group.focused();
+        let new_focus = tab.pane_group.focus_dir(dir);
+        (old_focus, new_focus)
     };
     ui.set_active_pane(new_focus as i32);
+    if new_focus != old_focus {
+        tabs::defer_focus_active_session(ui);
+    }
+}
+
+fn active_tab_is_home(state: &Rc<RefCell<State>>, ui: &AppWindow) -> bool {
+    ui.get_launchpad_open() || {
+        let st = state.borrow();
+        st.tabs.get(st.active).is_some_and(|tab| tab.is_empty)
+    }
 }
 
 fn wire_global_ctrl_shift_key(ctx: &Ctx) {
@@ -266,6 +278,11 @@ fn wire_global_ctrl_shift_key(ctx: &Ctx) {
                 return false;
             }
             let action = classify_ctrl_shift_shortcut(special, text.as_str());
+            // Let Ctrl+Shift+Arrow pass through on Home / editable inputs for
+            // standard word-by-word selection in LineEdit.
+            if matches!(action, CtrlShiftAction::FocusPane(_)) {
+                return false;
+            }
             dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
         }
     });
@@ -331,11 +348,15 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
 ) -> bool {
     match action {
         CtrlShiftAction::SplitHorizontal => {
-            panes::do_split(state, tab_model, ui, PaneLayout::HSplit);
+            if !active_tab_is_home(state, ui) {
+                panes::do_split(state, tab_model, ui, PaneLayout::HSplit);
+            }
             true
         }
         CtrlShiftAction::SplitVertical => {
-            panes::do_split(state, tab_model, ui, PaneLayout::VSplit);
+            if !active_tab_is_home(state, ui) {
+                panes::do_split(state, tab_model, ui, PaneLayout::VSplit);
+            }
             true
         }
         CtrlShiftAction::ToggleBroadcast => {
@@ -349,12 +370,17 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
             true
         }
         CtrlShiftAction::DetachSession => {
-            if let Some(pane_id) = panes::focused_pane_id(state) {
+            if !active_tab_is_home(state, ui)
+                && let Some(pane_id) = panes::focused_pane_id(state)
+            {
                 panes::do_close_pane(state, tab_model, ui, pane_id, true);
             }
             true
         }
         CtrlShiftAction::FocusPane(dir) => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
             dispatch_focus_dir(state, ui, dir);
             true
         }
@@ -372,7 +398,7 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
         CtrlShiftAction::ToggleSearch => {
             if ui.get_terminal_search_open() {
                 search::close_search(ui, state);
-            } else if !ui.get_launchpad_open() && focused_pane_is_terminal(&state.borrow()) {
+            } else if !active_tab_is_home(state, ui) && focused_pane_is_terminal(&state.borrow()) {
                 search::open_search(ui, state);
             }
             true
@@ -2121,14 +2147,15 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if ctrl_shift {
                 let action = classify_ctrl_shift_shortcut(special, text.as_str());
                 if action != CtrlShiftAction::None {
-                    let release_modifiers = {
-                        let mut st = state.borrow_mut();
-                        st.suppressed_rdp_shortcut_keys
-                            .insert((text.to_string(), special));
-                        st.rdp_modifiers_held
-                    };
+                    let release_modifiers = state.borrow().rdp_modifiers_held;
                     if release_modifiers {
                         ui.invoke_rdp_release_keys();
+                    }
+                    if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
+                        state
+                            .borrow_mut()
+                            .suppressed_rdp_shortcut_keys
+                            .insert(scancode);
                     }
                     dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action);
                     return;
@@ -2140,6 +2167,9 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                 let events = input::map_rdp_key_down(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
+                    if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
+                        st.suppressed_rdp_shortcut_keys.remove(&scancode);
+                    }
                     if input::is_modifier_special(special) || mods != 0 {
                         st.rdp_modifiers_held = true;
                     }
@@ -2158,10 +2188,11 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             if close::guard_rdp_key_up(&state, &ui, text.as_str(), special) {
                 return;
             }
-            if state
-                .borrow_mut()
-                .suppressed_rdp_shortcut_keys
-                .remove(&(text.to_string(), special))
+            if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special)
+                && state
+                    .borrow_mut()
+                    .suppressed_rdp_shortcut_keys
+                    .remove(&scancode)
             {
                 return;
             }
@@ -2188,6 +2219,7 @@ fn wire_rdp_release_keys(ctx: &Ctx) {
         move || {
             let mut st = state.borrow_mut();
             st.rdp_modifiers_held = false;
+            st.suppressed_rdp_shortcut_keys.clear();
             // Focus loss can be caused by a tab switch whose controller state
             // has already advanced to the destination tab. Release every live
             // RDP pane instead of guessing which tab used to own focus. These
@@ -5748,6 +5780,37 @@ mod tests {
             );
         }
         assert_eq!(classify_ctrl_shift_shortcut(9, ""), CtrlShiftAction::None);
+    }
+
+    #[test]
+    fn ctrl_shift_shifted_and_unshifted_pairs_share_physical_ps2_scancodes() {
+        for (shifted, unshifted) in [
+            ("|", "\\"),
+            ("_", "-"),
+            ("B", "b"),
+            ("W", "w"),
+            ("D", "d"),
+            ("T", "t"),
+            ("E", "e"),
+            ("F", "f"),
+        ] {
+            let shifted_sc = input::char_to_ps2_scancode(shifted, 0);
+            let unshifted_sc = input::char_to_ps2_scancode(unshifted, 0);
+            assert!(
+                shifted_sc.is_some(),
+                "reserved shortcut {shifted:?} must have a PS/2 scancode"
+            );
+            assert_eq!(
+                shifted_sc, unshifted_sc,
+                "shifted {shifted:?} and unshifted {unshifted:?} must resolve to the same physical PS/2 scancode"
+            );
+        }
+        for special in [5, 6, 7, 8] {
+            assert!(
+                input::char_to_ps2_scancode("", special).is_some(),
+                "arrow special {special} must have a PS/2 scancode"
+            );
+        }
     }
 
     #[test]

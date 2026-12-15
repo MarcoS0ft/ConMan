@@ -17,10 +17,14 @@ import { LineEdit } from "std-widgets.slint";
 // shortcut code never needs to know which screen or field is active.
 export global EditableFocus {
   out property <bool> active: self.owner-count > 0;
+  out property <int> revision: 0;
   property <int> owner-count: 0;
   callback report(bool);
   report(focused) => {
     self.owner-count = max(0, self.owner-count + (focused ? 1 : -1));
+    if (focused) {
+      self.revision += 1;
+    }
   }
 }
 

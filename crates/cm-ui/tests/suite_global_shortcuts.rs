@@ -171,16 +171,24 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
     home_reserved_ctrl_shift_chords_dispatch_globally();
 }
 
-/// P14.2 Item 8: dispatching the reserved Ctrl+Shift split chord through the
-/// RDP key path with a scripted RDP pane focused grows the pane count and
-/// forwards no key to the remote session; real modifier sequences release held
-/// remote modifiers cleanly; and terminal-only Ctrl+Shift+C still passes
-/// through to RDP.
+/// P14.2 Item 8 + review fixes:
+/// - Dispatching the reserved Ctrl+Shift split chords through the RDP key path
+///   grows the pane count, forwards no key to RDP, releases held modifiers, and
+///   transfers Slint FocusScope ownership so subsequent WindowEvent typing
+///   reaches the newly focused pane without clicking.
+/// - Releasing Shift before the main key (`'_'` -> `'-'`, `'B'` -> `'b'`) still
+///   suppresses the matching key-up via physical PS/2 scancodes.
+/// - `rdp_release_keys` clears suppression so subsequent Shift+key presses
+///   deliver both KeyDown and KeyUp cleanly.
+/// - `Ctrl+Shift+Arrows` between mixed RDP and Terminal panes transfers Slint
+///   FocusScope ownership in both directions, and `Ctrl+Shift+D` returns focus
+///   to the surviving pane.
+/// - Terminal-only `Ctrl+Shift+C` still forwards to RDP.
 fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     let (h, _repo, provider) = harness();
 
     h.ui.invoke_quick_connect();
-    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_kind(1); // RDP (session_id = 1; startup local tab is 0)
     h.ui.set_qc_host("rdp-ctrl-shift.example.invalid".into());
     h.ui.set_qc_username("synthetic-user".into());
     h.ui.set_qc_secret("synthetic-password".into());
@@ -194,7 +202,8 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     let rdp_events_before = provider.rdp_keyboard_events().len();
 
     // 1. Direct RDP key path for Ctrl+Shift+\ (MOD_CTRL=1 | MOD_SHIFT=4):
-    // must grow pane count 1 -> 2 and forward zero keys to the RDP session.
+    // must grow pane count 1 -> 2, forward zero keys to RDP, and transfer
+    // Slint FocusScope ownership to the new terminal pane (session_id = 2).
     h.ui.invoke_rdp_key_down("\\".into(), 0, 1 | 4);
     h.ui.invoke_rdp_key_up("\\".into(), 0, 1 | 4);
     pump_ticks(1);
@@ -203,19 +212,100 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
         2,
         "Ctrl+Shift+\\ through RDP key path must split the pane"
     );
+    assert_eq!(h.ui.get_active_pane(), 1);
     assert_eq!(
         provider.rdp_keyboard_events().len(),
         rdp_events_before,
         "consumed Ctrl+Shift+\\ must forward no key to the RDP session"
     );
 
-    // 2. Focus the RDP pane (pane 0) again and send a real physical modifier +
-    // key WindowEvent sequence for Ctrl+Shift+- (V-split): pane count grows
-    // 2 -> 3, no '-'/'_' scancode (0x0C) leaks, and held Ctrl/Shift modifiers
-    // are released cleanly via rdp-release-keys.
-    h.ui.invoke_pane_focused(0);
+    // Without clicking, WindowEvent typing must land in the new terminal pane (session 2).
+    let rdp_before_split_type = provider.rdp_keyboard_events_for(1).len();
+    let term_pane1_before = provider.terminal_key_events_for(2).len();
+    dispatch_text(&h.ui, "q");
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        term_pane1_before + 1,
+        "WindowEvent typing after Ctrl+Shift+\\ must reach the newly focused terminal pane"
+    );
+    assert_eq!(
+        provider.rdp_keyboard_events_for(1).len(),
+        rdp_before_split_type,
+        "typing in the new split terminal pane must not reach RDP"
+    );
+
+    // 2. Ctrl+Shift+Left from the split terminal pane must transfer Slint
+    // FocusScope ownership back to pane 0 (RDP, session 1).
+    dispatch_ctrl_shift_key(&h.ui, Key::LeftArrow);
     pump_ticks(1);
-    focus_rdp_without_advancing_session_timer(&h.ui);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        0,
+        "Ctrl+Shift+Left must move focus back to the RDP pane"
+    );
+    let rdp_before_z = provider.rdp_keyboard_events_for(1).len();
+    let term_before_z = provider.terminal_key_events_for(2).len();
+    dispatch_text(&h.ui, "z");
+    let rdp_z_events = &provider.rdp_keyboard_events_for(1)[rdp_before_z..];
+    assert!(
+        rdp_z_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown {
+                scancode: 0x2C,
+                extended: false
+            }
+        )) && rdp_z_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyUp {
+                scancode: 0x2C,
+                extended: false
+            }
+        )),
+        "WindowEvent typing after Ctrl+Shift+Left must reach the RDP pane: {rdp_z_events:?}"
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        term_before_z,
+        "typing after Ctrl+Shift+Left to RDP must not reach the terminal pane"
+    );
+
+    // 3. Ctrl+Shift+Right from the focused RDP pane must transfer Slint
+    // FocusScope ownership back to pane 1 (Terminal, session 2) without leaking
+    // RightArrow (0x4D) to RDP.
+    let rdp_before_right = provider.rdp_keyboard_events_for(1).len();
+    dispatch_ctrl_shift_key(&h.ui, Key::RightArrow);
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "Ctrl+Shift+Right from RDP must move focus to the terminal pane"
+    );
+    let rdp_right_events = &provider.rdp_keyboard_events_for(1)[rdp_before_right..];
+    assert!(
+        !rdp_right_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x4D, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x4D, .. }
+        )),
+        "consumed Ctrl+Shift+Right must never leak RightArrow to RDP: {rdp_right_events:?}"
+    );
+    let term_before_m = provider.terminal_key_events_for(2).len();
+    dispatch_text(&h.ui, "m");
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        term_before_m + 1,
+        "WindowEvent typing after Ctrl+Shift+Right must reach the terminal pane"
+    );
+
+    // 4. Move back to RDP pane 0 via Ctrl+Shift+Left and verify Shift-first
+    // release suppression on a real physical WindowEvent sequence for
+    // Ctrl+Shift+- (pressed as '_', Shift released BEFORE '-' key-up):
+    // pane count grows 2 -> 3 (spawning session 3), zero '-'/'_' scancode
+    // (0x0C) leaks, held Ctrl/Shift are released, and WindowEvent typing
+    // reaches the new pane (session 3).
+    dispatch_ctrl_shift_key(&h.ui, Key::LeftArrow);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 0);
     let before_physical = provider.rdp_keyboard_events().len();
     h.ui.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Control.into(),
@@ -225,11 +315,12 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     });
     h.ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: "_".into() });
-    h.ui.window()
-        .dispatch_event(WindowEvent::KeyReleased { text: "_".into() });
+    // Release Shift BEFORE the main key so key-released arrives unshifted ('-').
     h.ui.window().dispatch_event(WindowEvent::KeyReleased {
         text: Key::Shift.into(),
     });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "-".into() });
     h.ui.window().dispatch_event(WindowEvent::KeyReleased {
         text: Key::Control.into(),
     });
@@ -240,6 +331,7 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
         3,
         "Ctrl+Shift+- via WindowEvent on focused RDP pane must split the pane"
     );
+    assert_eq!(h.ui.get_active_pane(), 2);
     let physical_events = &provider.rdp_keyboard_events()[before_physical..];
     assert!(
         !physical_events.iter().any(|ev| matches!(
@@ -247,7 +339,7 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
             RdpInputEvent::KeyDown { scancode: 0x0C, .. }
                 | RdpInputEvent::KeyUp { scancode: 0x0C, .. }
         )),
-        "consumed '-'/'_' key must never reach RDP: {physical_events:?}"
+        "consumed '-'/'_' key must never reach RDP even when Shift is released first: {physical_events:?}"
     );
     assert!(
         physical_events.iter().any(|ev| matches!(
@@ -265,10 +357,111 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
         )),
         "held Ctrl and Shift must be released on RDP after a consumed chord: {physical_events:?}"
     );
+    let term_pane2_before = provider.terminal_key_events_for(3).len();
+    dispatch_text(&h.ui, "v");
+    assert_eq!(
+        provider.terminal_key_events_for(3).len(),
+        term_pane2_before + 1,
+        "WindowEvent typing after Ctrl+Shift+- must reach the newly focused pane (session 3)"
+    );
 
-    // 3. Text-editing chords (Ctrl+Shift+C) stay terminal-only and still reach RDP.
-    h.ui.invoke_pane_focused(0);
+    // 5. Closing/detaching pane 2 via Ctrl+Shift+D must transfer Slint
+    // FocusScope ownership to the surviving focused pane.
+    dispatch_ctrl_shift_text(&h.ui, "D");
     pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(rdp_tab_idx).unwrap().pane_count,
+        2,
+        "Ctrl+Shift+D must detach the focused split pane"
+    );
+    let surviving_pane = h.ui.get_active_pane();
+    if surviving_pane == 0 {
+        let before_surviving = provider.rdp_keyboard_events_for(1).len();
+        dispatch_text(&h.ui, "k");
+        assert!(
+            provider.rdp_keyboard_events_for(1)[before_surviving..]
+                .iter()
+                .any(|ev| matches!(ev, RdpInputEvent::KeyDown { scancode: 0x25, .. })),
+            "WindowEvent typing after do_close_pane must reach surviving RDP pane"
+        );
+    } else {
+        let before_surviving = provider.terminal_key_events_for(2).len();
+        dispatch_text(&h.ui, "k");
+        assert_eq!(
+            provider.terminal_key_events_for(2).len(),
+            before_surviving + 1,
+            "WindowEvent typing after do_close_pane must reach surviving terminal pane"
+        );
+        // Move focus back to RDP pane 0 for the remaining RDP key-suppression checks.
+        dispatch_ctrl_shift_key(&h.ui, Key::LeftArrow);
+        pump_ticks(1);
+    }
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    // 6. Shift-released-before-key on direct RDP callbacks ('B' down -> 'b' up)
+    // must suppress the unshifted KeyUp and leak nothing.
+    let before_b_chord = provider.rdp_keyboard_events_for(1).len();
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 4);
+    h.ui.invoke_rdp_key_up("b".into(), 0, 1);
+    let b_chord_events = &provider.rdp_keyboard_events_for(1)[before_b_chord..];
+    assert!(
+        !b_chord_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x30, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x30, .. }
+        )),
+        "Shift-released-before-'b' key-up must stay suppressed: {b_chord_events:?}"
+    );
+    // Toggle broadcast back off cleanly.
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 4);
+    h.ui.invoke_rdp_key_up("B".into(), 0, 1 | 4);
+    assert!(!h.ui.get_broadcast_active());
+
+    // 7. Focus loss (`rdp_release_keys`) must clear pending suppression entries
+    // itself (verified by an immediate KeyUp after release_keys AND a full
+    // subsequent Shift+B KeyDown+KeyUp pair).
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 4);
+    // Simulate focus loss before KeyUp arrives.
+    h.ui.invoke_rdp_release_keys();
+    let before_post_release_up = provider.rdp_keyboard_events_for(1).len();
+    h.ui.invoke_rdp_key_up("B".into(), 0, 4);
+    assert!(
+        provider.rdp_keyboard_events_for(1)[before_post_release_up..]
+            .iter()
+            .any(|ev| matches!(
+                ev,
+                RdpInputEvent::KeyUp {
+                    scancode: 0x30,
+                    extended: false
+                }
+            )),
+        "rdp_release_keys itself must clear suppressed_rdp_shortcut_keys"
+    );
+    let before_normal_shift_b = provider.rdp_keyboard_events_for(1).len();
+    h.ui.invoke_rdp_key_down("B".into(), 0, 4);
+    h.ui.invoke_rdp_key_up("B".into(), 0, 4);
+    let normal_shift_b = &provider.rdp_keyboard_events_for(1)[before_normal_shift_b..];
+    assert!(
+        normal_shift_b.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown {
+                scancode: 0x30,
+                extended: false
+            }
+        )) && normal_shift_b.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyUp {
+                scancode: 0x30,
+                extended: false
+            }
+        )),
+        "rdp_release_keys must clear suppression so subsequent Shift+B delivers both KeyDown and KeyUp: {normal_shift_b:?}"
+    );
+    // Clean up broadcast state.
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 4);
+    h.ui.invoke_rdp_key_up("B".into(), 0, 1 | 4);
+
+    // 8. Text-editing chords (Ctrl+Shift+C) stay terminal-only and still reach RDP.
     let before_copy = provider.rdp_keyboard_events().len();
     h.ui.invoke_rdp_key_down("C".into(), 0, 1 | 4);
     h.ui.invoke_rdp_key_up("C".into(), 0, 1 | 4);
@@ -285,16 +478,91 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     );
 }
 
-/// P14.2 Item 8: on Home (Launchpad focused, including its search LineEdit),
-/// the window-level `global-shortcuts` scope dispatches the reserved
-/// Ctrl+Shift layer cleanly without editing the search box.
+/// P14.2 Item 8 + review fixes: on Home (Launchpad focused, including its
+/// search LineEdit):
+/// - `Ctrl+Shift+\`, `Ctrl+Shift+-`, and `Ctrl+Shift+D` are no-ops that leave
+///   pane count at 1 and spawn no background shells.
+/// - `Ctrl+Shift+Left`/`Right` are NOT consumed by `global-ctrl-shift-key`
+///   (`returns false`), preserving word selection in `LineEdit`.
+/// - `Ctrl+Shift+E`, `Ctrl+Shift+B`, and `Ctrl+Shift+T` dispatch cleanly, and
+///   `Ctrl+Shift+T` transfers Slint FocusScope ownership so subsequent
+///   `WindowEvent` typing reaches the newly opened local terminal tab.
 fn home_reserved_ctrl_shift_chords_dispatch_globally() {
-    let (h, _repo, _provider) = harness_with(false);
+    let (h, _repo, provider) = harness_with(false);
     pump_ticks(1);
     assert!(h.ui.get_launchpad_open(), "starts on Home / Launchpad");
 
     let search_input = find_descendant_by_label(&h.ui.root_element(), "Search or connect");
     focus_element_without_advancing_session_timer(&h.ui, &search_input);
+
+    // Finding #3(a): split and detach shortcuts on Home must be no-ops that
+    // keep pane_count == 1 and spawn zero background shells.
+    let spawns_before = provider.local_spawn_count();
+    let home_tab_idx = h.ui.get_active_tab() as usize;
+    assert_eq!(
+        h.ui.get_tabs().row_data(home_tab_idx).unwrap().pane_count,
+        1
+    );
+
+    dispatch_ctrl_shift_text(&h.ui, "|");
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(home_tab_idx).unwrap().pane_count,
+        1,
+        "Ctrl+Shift+\\ on Home must not split the hidden shell"
+    );
+    assert_eq!(
+        provider.local_spawn_count(),
+        spawns_before,
+        "Ctrl+Shift+\\ on Home must spawn no background shell"
+    );
+
+    dispatch_ctrl_shift_text(&h.ui, "_");
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(home_tab_idx).unwrap().pane_count,
+        1,
+        "Ctrl+Shift+- on Home must not split the hidden shell"
+    );
+    assert_eq!(
+        provider.local_spawn_count(),
+        spawns_before,
+        "Ctrl+Shift+- on Home must spawn no background shell"
+    );
+
+    dispatch_ctrl_shift_text(&h.ui, "D");
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(home_tab_idx).unwrap().pane_count,
+        1,
+        "Ctrl+Shift+D on Home must leave pane count at 1"
+    );
+    assert_eq!(
+        provider.local_spawn_count(),
+        spawns_before,
+        "Ctrl+Shift+D on Home must spawn no background shell"
+    );
+    assert_eq!(
+        h.ui.get_detached_count(),
+        0,
+        "Ctrl+Shift+D on Home must not detach the hidden Home shell"
+    );
+    assert_eq!(
+        h.ui.get_launchpad_query().as_str(),
+        "",
+        "no-op Ctrl+Shift+\\/- /D on Home must not type into Launchpad search"
+    );
+
+    // Finding #3(b): Ctrl+Shift+Left/Right on Home must NOT be consumed by
+    // wire_global_ctrl_shift_key so LineEdit word selection continues to work.
+    assert!(
+        !h.ui.invoke_global_ctrl_shift_key("".into(), 7),
+        "Ctrl+Shift+Left on Home must return false (unconsumed)"
+    );
+    assert!(
+        !h.ui.invoke_global_ctrl_shift_key("".into(), 8),
+        "Ctrl+Shift+Right on Home must return false (unconsumed)"
+    );
 
     // Ctrl+Shift+E toggles the side panel from Home.
     let collapsed_before = h.ui.get_sidebar_collapsed();
@@ -323,7 +591,8 @@ fn home_reserved_ctrl_shift_chords_dispatch_globally() {
     pump_ticks(1);
     assert!(!h.ui.get_broadcast_active());
 
-    // Ctrl+Shift+T opens a new local tab from Home.
+    // Ctrl+Shift+T opens a new local tab from Home and transfers Slint
+    // FocusScope ownership so WindowEvent typing immediately reaches it.
     let tabs_before = h.ui.get_tabs().row_count();
     dispatch_ctrl_shift_text(&h.ui, "T");
     pump_ticks(1);
@@ -332,6 +601,36 @@ fn home_reserved_ctrl_shift_chords_dispatch_globally() {
         tabs_before + 1,
         "Ctrl+Shift+T must open a new local tab from Home"
     );
+    assert!(
+        !h.ui.get_launchpad_open(),
+        "Ctrl+Shift+T must leave Launchpad and show the new terminal"
+    );
+    let new_tab_keys_before = provider.terminal_key_events_for(1).len();
+    dispatch_text(&h.ui, "a");
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        new_tab_keys_before + 1,
+        "WindowEvent typing after Ctrl+Shift+T from Home must reach the new terminal tab"
+    );
+}
+
+fn dispatch_ctrl_shift_key(ui: &cm_ui::AppWindow, key: Key) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
 }
 
 fn dispatch_ctrl_shift_text(ui: &cm_ui::AppWindow, text: &str) {

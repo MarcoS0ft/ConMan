@@ -797,6 +797,9 @@ fn reserve_split_slot(state: &Rc<RefCell<State>>, layout: PaneLayout) -> Option<
     let primary_surface = (st.surface_w, st.surface_h);
     let (incumbent_pane_idx, incumbent_has_chrome, surface_w, surface_h, new_pane_idx) = {
         let tab = st.tabs.get_mut(active)?;
+        if tab.is_empty {
+            return None;
+        }
         let incumbent_pane_idx = tab.pane_group.focused();
         let incumbent_has_chrome = tab.pane_group.count() > 1;
         let (surface_w, surface_h) = if incumbent_pane_idx == 0 {
@@ -1037,6 +1040,7 @@ fn commit_split_pane(
     ui.set_session_insecure(insecure);
     rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
+    tabs::defer_focus_active_session(ui);
 }
 
 /// Split the active tab's pane group, spawning a new local terminal in the
@@ -1755,6 +1759,7 @@ pub(super) fn do_close_pane(
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
+    tabs::defer_focus_active_session(ui);
 }
 
 /// Reattach a previously detached session to a new tab.

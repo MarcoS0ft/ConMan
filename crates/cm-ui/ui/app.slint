@@ -2280,6 +2280,8 @@ export component AppWindow inherits Window {
     // key event; ownership lasts through the final Ctrl release.
     property <bool> tab-shortcut-chord-active: false;
     property <int> session-focus-request: 0;
+    out property <bool> editable-focus-active: EditableFocus.active;
+    out property <int> editable-focus-revision: EditableFocus.revision;
     property <int> tab-drag-source: -1;
     property <int> tab-drag-target: -1;
     callback tab-navigation-key(KeyEvent) -> EventResult;

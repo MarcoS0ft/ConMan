@@ -219,6 +219,7 @@ pub(crate) struct MockSessionProvider {
     // not just that the resulting tab looks failed (which a normal connect
     // error would also produce). A plain call count is enough; nothing needs
     // the individual call's arguments.
+    local_spawn_calls: AtomicUsize,
     ssh_connect_calls: AtomicUsize,
     rdp_connect_calls: AtomicUsize,
     telnet_connect_calls: AtomicUsize,
@@ -263,6 +264,7 @@ impl MockSessionProvider {
     pub(crate) fn new(terminal_staging: StreamStagingBudget) -> Arc<Self> {
         Arc::new(Self {
             next_remote_status: Mutex::new(Arc::new(Mutex::new(SessionStatus::Connected))),
+            local_spawn_calls: AtomicUsize::new(0),
             ssh_connect_calls: AtomicUsize::new(0),
             rdp_connect_calls: AtomicUsize::new(0),
             telnet_connect_calls: AtomicUsize::new(0),
@@ -293,6 +295,11 @@ impl MockSessionProvider {
             .next_remote_status
             .lock()
             .expect("MockSessionProvider.next_remote_status poisoned") = cell;
+    }
+
+    /// Total `spawn_local` calls handled so far.
+    pub(crate) fn local_spawn_count(&self) -> usize {
+        self.local_spawn_calls.load(Ordering::SeqCst)
     }
 
     /// Total `connect_ssh` calls handled so far -- the execute-gate tests'
@@ -572,6 +579,7 @@ impl SessionProvider for MockSessionProvider {
         _size: TerminalSize,
         _options: cm_core::TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
+        self.local_spawn_calls.fetch_add(1, Ordering::SeqCst);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new(
             Arc::new(Mutex::new(SessionStatus::Connected)),
@@ -600,6 +608,7 @@ impl SessionProvider for MockSessionProvider {
             .lock()
             .expect("MockSessionProvider.next_remote_status poisoned")
             .clone();
+        self.local_spawn_calls.fetch_add(1, Ordering::SeqCst);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new(
             cell,
@@ -622,6 +631,7 @@ impl SessionProvider for MockSessionProvider {
             .lock()
             .expect("MockSessionProvider.next_remote_status poisoned")
             .clone();
+        self.local_spawn_calls.fetch_add(1, Ordering::SeqCst);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new(
             cell,
@@ -649,6 +659,7 @@ impl SessionProvider for MockSessionProvider {
             .lock()
             .expect("MockSessionProvider.next_remote_status poisoned")
             .clone();
+        self.local_spawn_calls.fetch_add(1, Ordering::SeqCst);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new_rdp(
             cell,
