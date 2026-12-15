@@ -93,6 +93,14 @@ fn plural_connections(count: usize) -> &'static str {
     }
 }
 
+fn plural_shells(count: usize) -> &'static str {
+    if count == 1 { "shell" } else { "shells" }
+}
+
+fn tab_all_local(tab: &Tab) -> bool {
+    !tab.is_remote && tab.extra_panes.iter().all(|pane| !pane.is_remote)
+}
+
 fn show_confirmation(
     state: &Rc<RefCell<State>>,
     ui: &AppWindow,
@@ -198,6 +206,7 @@ pub(super) fn request_tab_close(
             tab.is_empty,
             tab_active_count(tab),
             st.confirm_close_active_tab,
+            tab_all_local(tab),
         )
     };
     if target.1 {
@@ -225,6 +234,21 @@ pub(super) fn request_tab_close(
         .row_data(idx)
         .map(|item| item.title.to_string())
         .unwrap_or_else(|| "this tab".to_owned());
+    let message = if target.4 {
+        format!(
+            "\"{label}\" has {} running {}. Closing the tab will terminate {}.",
+            target.2,
+            plural_shells(target.2),
+            if target.2 == 1 { "it" } else { "them" }
+        )
+    } else {
+        format!(
+            "\"{label}\" has {} active {}. Closing the tab will disconnect {}.",
+            target.2,
+            plural_connections(target.2),
+            if target.2 == 1 { "it" } else { "them" }
+        )
+    };
     show_confirmation(
         state,
         ui,
@@ -234,12 +258,7 @@ pub(super) fn request_tab_close(
             endpoint_id: None,
         },
         "Close active connection?",
-        format!(
-            "\"{label}\" has {} active {}. Closing the tab will disconnect {}.",
-            target.2,
-            plural_connections(target.2),
-            if target.2 == 1 { "it" } else { "them" }
-        ),
+        message,
         "Close tab",
         true,
     );
@@ -316,14 +335,19 @@ pub(super) fn request_pane_close(
         let Some(tab) = st.tabs.get(st.active) else {
             return;
         };
-        let endpoint_id = if pane_id == 0 {
-            Some(tab.endpoint_id)
+        let pane_info = if pane_id == 0 {
+            let title = tab_model
+                .row_data(st.active)
+                .map(|item| item.title.to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| tab.identity.clone());
+            Some((tab.endpoint_id, tab.is_remote, title))
         } else {
             tab.extra_panes
                 .get(pane_id - 1)
-                .map(|pane| pane.endpoint_id)
+                .map(|pane| (pane.endpoint_id, pane.is_remote, pane.title.clone()))
         };
-        let Some(endpoint_id) = endpoint_id else {
+        let Some((endpoint_id, is_remote, pane_title)) = pane_info else {
             return;
         };
         (
@@ -331,12 +355,19 @@ pub(super) fn request_pane_close(
             endpoint_id,
             pane_active(tab, endpoint_id),
             st.confirm_close_active_tab,
+            is_remote,
+            pane_title,
         )
     };
     if !target.2 || !target.3 {
         panes::do_close_pane(state, tab_model, ui, pane_id, false);
         return;
     }
+    let message = if target.4 {
+        format!("\"{}\" will be disconnected.", target.5)
+    } else {
+        format!("The shell in \"{}\" will be terminated.", target.5)
+    };
     show_confirmation(
         state,
         ui,
@@ -345,9 +376,9 @@ pub(super) fn request_pane_close(
             tab_num: Some(target.0),
             endpoint_id: Some(target.1),
         },
-        "Disconnect active connection?",
-        "Closing this pane will terminate its active connection.".to_owned(),
-        "Disconnect",
+        "Close this pane?",
+        message,
+        "Close pane",
         true,
     );
 }
@@ -386,7 +417,7 @@ pub(super) fn request_update_restart(state: &Rc<RefCell<State>>, ui: &AppWindow)
             },
             "Restart to complete update?",
             format!(
-                "ConMan has {active} active {}. Restarting will disconnect {} before applying the update.",
+                "Connection Manager has {active} active {}. Restarting will disconnect {} before applying the update.",
                 plural_connections(active),
                 if active == 1 { "it" } else { "them" }
             ),

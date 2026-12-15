@@ -62,6 +62,7 @@ fn update_actions_use_the_platform_handoff_without_closing_sessions() {
     drop(h);
 
     for completion in [
+        CompletionAction::RestartToApply,
         CompletionAction::FinishInSystemInstaller,
         CompletionAction::OpenDownloadedArtifact,
         CompletionAction::OpenReleasePage,
@@ -134,16 +135,29 @@ fn update_actions_use_the_platform_handoff_without_closing_sessions() {
         wait_for(|| h.ui.get_update_ready());
         assert!(h.ui.get_update_enabled());
         h.ui.invoke_update_primary();
-        if completion == CompletionAction::ManagedExternally {
+        if completion == CompletionAction::RestartToApply {
+            assert!(h.ui.get_close_confirm_open());
+            assert_eq!(
+                h.ui.get_close_confirm_title().as_str(),
+                "Restart to complete update?"
+            );
+            assert_eq!(
+                h.ui.get_close_confirm_message().as_str(),
+                "Connection Manager has 1 active connection. Restarting will disconnect it before applying the update."
+            );
+            h.ui.invoke_close_confirm_cancel();
             assert!(commands.lock().unwrap().is_empty());
+        } else if completion == CompletionAction::ManagedExternally {
+            assert!(commands.lock().unwrap().is_empty());
+            assert!(!h.ui.get_close_confirm_open());
         } else {
             wait_for(|| !commands.lock().unwrap().is_empty());
             assert!(matches!(
                 commands.lock().unwrap().as_slice(),
                 [BackendCommand::BeginCompletion { .. }]
             ));
+            assert!(!h.ui.get_close_confirm_open());
         }
-        assert!(!h.ui.get_close_confirm_open());
         drop(h);
         drop(worker);
     }

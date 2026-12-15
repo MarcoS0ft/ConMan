@@ -80,6 +80,12 @@ fn quick_connect_ssh_default_manifest() {
         0,
         "quick-connect defaults to SSH (kind 0)"
     );
+    let qc = find_singleton(&h.ui, "QuickConnectForm");
+    assert_eq!(
+        qc.accessible_label().as_deref(),
+        Some("Quick connect — SSH dialog")
+    );
+    find_descendant_by_label(&qc, "Quick connect — SSH");
 
     find_by_id(&h.ui, "QuickConnectForm::qc-host-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-username-field");
@@ -122,6 +128,11 @@ fn quick_connect_rdp_manifest_and_kind_switch() {
 
     assert_eq!(h.ui.get_qc_kind(), 1, "kind switch to RDP did not take");
     assert_eq!(
+        qc.accessible_label().as_deref(),
+        Some("Quick connect — RDP dialog")
+    );
+    find_descendant_by_label(&qc, "Quick connect — RDP");
+    assert_eq!(
         h.ui.get_qc_port().as_str(),
         "3389",
         "kind switch to RDP must update the untouched port default (22 -> 3389)"
@@ -156,6 +167,11 @@ fn quick_connect_telnet_manifest_warning_and_port_rules() {
     pump_ticks(1);
 
     assert_eq!(h.ui.get_qc_kind(), 2);
+    assert_eq!(
+        qc.accessible_label().as_deref(),
+        Some("Quick connect — Telnet dialog")
+    );
+    find_descendant_by_label(&qc, "Quick connect — Telnet");
     assert_eq!(h.ui.get_qc_port().as_str(), "23");
     find_by_id(&h.ui, "QuickConnectForm::qc-host-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-port-field");
@@ -203,6 +219,11 @@ fn quick_connect_local_manifest() {
     pump_ticks(1);
 
     assert_eq!(h.ui.get_qc_kind(), 3);
+    assert_eq!(
+        qc.accessible_label().as_deref(),
+        Some("Quick connect — Local shell dialog")
+    );
+    find_descendant_by_label(&qc, "Quick connect — Local shell");
     find_by_id(&h.ui, "QuickConnectForm::qc-local-program-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-local-args-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-local-cwd-field");

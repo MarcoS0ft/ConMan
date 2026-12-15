@@ -37,6 +37,7 @@ fn shell_suite() {
     home_close_uses_home_specific_confirmation();
     home_only_does_not_trigger_active_connection_quit_warning();
     close_confirmation_cancel_and_dont_ask();
+    close_confirmation_wording_distinguishes_shells_and_remote_panes();
     close_confirmation_owns_terminal_keyboard();
     native_window_close_requests_confirmation();
     closing_remote_tab_terminates_instead_of_detaching();
@@ -258,6 +259,86 @@ fn close_confirmation_cancel_and_dont_ask() {
     h.ui.invoke_close_tab(0);
     assert!(h.ui.get_close_confirm_open());
     assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close Home tab?");
+    h.ui.invoke_close_confirm_cancel();
+}
+
+/// P14.2 Item 7: close confirmations name the target pane, distinguish local
+/// shells from remote connections, and keep mixed tabs on connection wording.
+fn close_confirmation_wording_distinguishes_shells_and_remote_panes() {
+    let (h, _repo, provider) = harness();
+
+    // 1. Single local-shell tab close.
+    h.ui.invoke_close_tab(0);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "\"shell 1\" has 1 running shell. Closing the tab will terminate it."
+    );
+    h.ui.invoke_close_confirm_cancel();
+
+    // 2. All-local multi-pane tab close & individual local pane close.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    h.ui.invoke_close_tab(0);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "\"shell 1\" has 2 running shells. Closing the tab will terminate them."
+    );
+    h.ui.invoke_close_confirm_cancel();
+
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close this pane?");
+    assert_eq!(h.ui.get_close_confirm_action_label().as_str(), "Close pane");
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "The shell in \"shell 1\" will be terminated."
+    );
+    h.ui.invoke_close_confirm_cancel();
+
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close this pane?");
+    assert_eq!(h.ui.get_close_confirm_action_label().as_str(), "Close pane");
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "The shell in \"Local shell\" will be terminated."
+    );
+    h.ui.invoke_close_confirm_cancel();
+
+    // 3. Mixed remote + local tab keeps active-connection wording, and closing
+    // the remote pane names it with disconnect wording.
+    let cell = connect_ssh_via_quick_connect(&h, &provider, "prod-ssh");
+    *cell.lock().expect("status lock poisoned") = SessionStatus::Connected;
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    let remote_idx = h.ui.get_active_tab();
+    let remote_label =
+        h.ui.get_tabs()
+            .row_data(remote_idx as usize)
+            .expect("remote tab row")
+            .title
+            .to_string();
+
+    h.ui.invoke_close_tab(remote_idx);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        format!(
+            "\"{remote_label}\" has 2 active connections. Closing the tab will disconnect them."
+        )
+    );
+    h.ui.invoke_close_confirm_cancel();
+
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close this pane?");
+    assert_eq!(h.ui.get_close_confirm_action_label().as_str(), "Close pane");
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        format!("\"{remote_label}\" will be disconnected.")
+    );
     h.ui.invoke_close_confirm_cancel();
 }
 

@@ -73,9 +73,9 @@ export component QuickConnectForm inherits Rectangle {
     // "<Title> dialog" label (the contract's rule). Title text is dynamic
     // per kind, so the label follows it.
     accessible-role: groupbox;
-    accessible-label: (root.kind == 0 ? "New SSH connection"
-        : root.kind == 1 ? "New RDP connection"
-        : root.kind == 2 ? "New Telnet connection" : "New local shell") + " dialog";
+    accessible-label: (root.kind == 0 ? "Quick connect — SSH"
+        : root.kind == 1 ? "Quick connect — RDP"
+        : root.kind == 2 ? "Quick connect — Telnet" : "Quick connect — Local shell") + " dialog";
 
     // 24px clear space at each side on narrow windows; desktop dialogs retain
     // their established 520px width.
@@ -120,10 +120,10 @@ export component QuickConnectForm inherits Rectangle {
         // Title.
         HorizontalLayout {
             Text {
-                text: root.kind == 0 ? "New SSH connection"
-                    : root.kind == 1 ? "New RDP connection"
-                    : root.kind == 2 ? "New Telnet connection"
-                    : "New local shell";
+                text: root.kind == 0 ? "Quick connect — SSH"
+                    : root.kind == 1 ? "Quick connect — RDP"
+                    : root.kind == 2 ? "Quick connect — Telnet"
+                    : "Quick connect — Local shell";
                 color: Theme.color-text;
                 font-size: Theme.font-lg;
                 font-family: Theme.font-family;
