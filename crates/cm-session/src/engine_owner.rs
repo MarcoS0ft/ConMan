@@ -7,6 +7,7 @@
 //! how a resize is applied to the transport; that is captured by [`Transport`].
 
 use cm_core::latest::LatestSender;
+use std::cell::RefCell;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -218,6 +219,20 @@ fn staged_snapshot(
 /// the plain receiver adapter remains for isolated owner-loop tests.
 pub(crate) trait ControlSource {
     fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()>;
+
+    /// Non-blocking pull of the next remote output chunk during a bounded
+    /// burst drain. Must yield (`None`) whenever shutdown, admitted input, or
+    /// a control message is pending without dropping any control message.
+    fn try_recv_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Returns `true` when `recv_msg_timeout` returned `Err(())` due to a
+    /// clean remote-EOF drain rather than an explicit shutdown/cancellation,
+    /// so a pending coalesced snapshot must be flushed before owner exit.
+    fn should_flush_on_close(&self) -> bool {
+        false
+    }
 }
 
 impl ControlSource for Receiver<Msg> {
@@ -228,6 +243,10 @@ impl ControlSource for Receiver<Msg> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
         }
     }
+
+    fn should_flush_on_close(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) struct AdmissionControlSource<'a> {
@@ -235,6 +254,24 @@ pub(crate) struct AdmissionControlSource<'a> {
     pub admission: &'a AdmissionConsumer,
     pub remote: &'a RemoteReceiver,
     pub shutdown: Option<&'a AtomicBool>,
+    pending_control: RefCell<Option<Msg>>,
+}
+
+impl<'a> AdmissionControlSource<'a> {
+    pub(crate) fn new(
+        controls: &'a Receiver<Msg>,
+        admission: &'a AdmissionConsumer,
+        remote: &'a RemoteReceiver,
+        shutdown: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            controls,
+            admission,
+            remote,
+            shutdown,
+            pending_control: RefCell::new(None),
+        }
+    }
 }
 
 impl ControlSource for AdmissionControlSource<'_> {
@@ -247,13 +284,14 @@ impl ControlSource for AdmissionControlSource<'_> {
             {
                 return Err(());
             }
+            if let Some(message) = self.pending_control.borrow_mut().take() {
+                return Ok(Some(message));
+            }
             if let Some(command) = self.admission.recv_timeout(std::time::Duration::ZERO) {
                 return Ok(Some(Msg::Admitted(command)));
             }
-            let mut deferred_control = None;
             match self.controls.try_recv() {
-                Ok(Msg::Shutdown) => return Ok(Some(Msg::Shutdown)),
-                Ok(message) => deferred_control = Some(message),
+                Ok(message) => return Ok(Some(message)),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -263,9 +301,6 @@ impl ControlSource for AdmissionControlSource<'_> {
             if self.remote.is_finished() {
                 return Err(());
             }
-            if let Some(message) = deferred_control {
-                return Ok(Some(message));
-            }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Ok(None);
@@ -274,12 +309,56 @@ impl ControlSource for AdmissionControlSource<'_> {
             if let Some(command) = self.admission.recv_timeout(wait) {
                 return Ok(Some(Msg::Admitted(command)));
             }
-            if let Some(bytes) = self.remote.recv_timeout(wait) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(bytes) = self
+                .remote
+                .recv_timeout(remaining.min(std::time::Duration::from_millis(1)))
+            {
                 return Ok(Some(Msg::Bytes(bytes)));
             }
         }
     }
+
+    fn try_recv_bytes(&self) -> Option<Vec<u8>> {
+        if self
+            .shutdown
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        if self.admission.has_pending() {
+            return None;
+        }
+        if self.pending_control.borrow().is_some() {
+            return None;
+        }
+        match self.controls.try_recv() {
+            Ok(message) => {
+                *self.pending_control.borrow_mut() = Some(message);
+                return None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+        }
+        self.remote.try_recv()
+    }
+
+    fn should_flush_on_close(&self) -> bool {
+        self.remote.is_finished()
+            && !self.remote.is_cancelled()
+            && !self
+                .shutdown
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
 }
+
+/// Byte budget per contiguous VT burst drain (8 full `REMOTE_CHUNK_BYTES` chunks).
+const BURST_DRAIN_MAX_BYTES: usize = 64 * 1024;
+/// Explicit chunk-count bound for each burst drain (CONVENTIONS §2 bounded loops).
+const BURST_DRAIN_MAX_CHUNKS: usize = crate::remote::REMOTE_QUEUE_ITEMS;
+/// Trailing-edge dirty-snapshot coalescing window (~120 Hz ceiling, half of
+/// `cm-ui`'s 16 ms redraw interval).
+const SNAPSHOT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
 
 const SEARCH_QUERY_BYTES: usize = 4 * 1024;
 const SEARCH_NORMALIZED_BYTES: usize = 16 * 1024;
@@ -1059,15 +1138,23 @@ enum ExportProgress {
 fn owner_wait_timeout(
     search: &TerminalSearchState,
     export: Option<&TerminalBufferExportJob>,
+    dirty_snapshot: bool,
+    last_snapshot_at: Option<Instant>,
 ) -> std::time::Duration {
-    export.map_or(search.next_timeout(), |job| {
+    let mut timeout = export.map_or(search.next_timeout(), |job| {
         let remaining = job
             .started
             .checked_add(SEARCH_STREAM_TTL)
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_default();
         search.next_timeout().min(remaining).min(OWNER_IDLE_POLL)
-    })
+    });
+    if dirty_snapshot {
+        let coalesce_remaining = SNAPSHOT_COALESCE_WINDOW
+            .saturating_sub(last_snapshot_at.map_or(std::time::Duration::ZERO, |t| t.elapsed()));
+        timeout = timeout.min(coalesce_remaining);
+    }
+    timeout
 }
 
 /// Advance one export slice without holding the owner against input/output.
@@ -1184,6 +1271,48 @@ fn advance_buffer_export_with_limits(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn publish_snapshot<T: Transport, S: SnapshotSink>(
+    engine: &LibghosttyEngine,
+    offset: u32,
+    terminal_staging: &StreamStagingBudget,
+    transport: &mut T,
+    snapshot_tx: &S,
+    start: Instant,
+    logged_nonempty: &mut bool,
+    dirty_snapshot: &mut bool,
+    last_snapshot_at: &mut Option<Instant>,
+) -> bool {
+    let Some(snapshot) = staged_snapshot(engine, offset, terminal_staging) else {
+        transport.resource_limit_exceeded();
+        return false;
+    };
+    if !*logged_nonempty && snapshot.cells.iter().any(|c| !c.grapheme.is_empty()) {
+        timing(start, "owner: first NON-EMPTY snapshot");
+        // D4/§5.3: parallel `debug!` (the existing `timing`
+        // trace line above is untouched - this promotes the same
+        // event to a level an operator can see without full trace
+        // spam). This loop is shared by local PTY *and* SSH
+        // sessions (both call `run_engine_owner`), so the message
+        // says "terminal", not "local" - ttfr_ms (time to first
+        // rendered content) is exactly as meaningful for an SSH
+        // shell as a local one, and this is distinct from the
+        // SSH driver's own "ssh: shell ready" connect_ms (channel
+        // opened, before any output has necessarily arrived).
+        tracing::debug!(
+            ttfr_ms = start.elapsed().as_secs_f64() * 1000.0,
+            "terminal: shell ready"
+        );
+        *logged_nonempty = true;
+    }
+    if !snapshot_tx.send_snapshot(snapshot) {
+        return false;
+    }
+    *dirty_snapshot = false;
+    *last_snapshot_at = Some(Instant::now());
+    true
+}
+
 /// Engine-owner loop: construct the engine, report readiness, then process
 /// control messages until `Shutdown` / channel close. Identical for every
 /// transport; the `transport` parameter is the only variation point.
@@ -1219,17 +1348,25 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
     let mut scroll = ScrollState::Tail;
     let mut terminal_search = TerminalSearchState::default();
     let mut terminal_buffer_export: Option<TerminalBufferExportJob> = None;
+    let mut dirty_snapshot = false;
+    let mut last_snapshot_at: Option<Instant> = None;
 
     macro_rules! publish_snapshot {
-        ($offset:expr) => {{
-            let Some(snapshot) = staged_snapshot(&engine, $offset, terminal_staging) else {
-                transport.resource_limit_exceeded();
-                break;
-            };
-            if !snapshot_tx.send_snapshot(snapshot) {
+        ($offset:expr) => {
+            if !publish_snapshot(
+                &engine,
+                $offset,
+                terminal_staging,
+                &mut transport,
+                snapshot_tx,
+                start,
+                &mut logged_nonempty,
+                &mut dirty_snapshot,
+                &mut last_snapshot_at,
+            ) {
                 break;
             }
-        }};
+        };
     }
 
     loop {
@@ -1257,62 +1394,77 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 }
             }
         }
+        if dirty_snapshot
+            && last_snapshot_at.is_none_or(|t| t.elapsed() >= SNAPSHOT_COALESCE_WINDOW)
+        {
+            publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
+        }
         let msg = match control_rx.recv_msg_timeout(owner_wait_timeout(
             &terminal_search,
             terminal_buffer_export.as_ref(),
+            dirty_snapshot,
+            last_snapshot_at,
         )) {
             Ok(Some(message)) => message,
             Ok(None) => {
                 terminal_search.expire_due(Instant::now());
                 continue;
             }
-            Err(()) => break,
+            Err(()) => {
+                if dirty_snapshot && control_rx.should_flush_on_close() {
+                    publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
+                }
+                break;
+            }
         };
         terminal_search.expire_due(Instant::now());
         match msg {
-            Msg::Bytes(bytes) => {
-                if !logged_feed {
-                    timing(start, &format!("owner: first feed ({} bytes)", bytes.len()));
-                    logged_feed = true;
+            Msg::Bytes(first) => {
+                let mut fed_in_burst = 0usize;
+                let mut chunk = first;
+                let mut failed = false;
+                for chunk_index in 0..BURST_DRAIN_MAX_CHUNKS {
+                    if !logged_feed {
+                        timing(start, &format!("owner: first feed ({} bytes)", chunk.len()));
+                        logged_feed = true;
+                    }
+                    if engine.feed(&chunk).is_err() {
+                        transport.resource_limit_exceeded();
+                        failed = true;
+                        break;
+                    }
+                    // Forward any replies the engine produced to host queries (e.g. the
+                    // DSR cursor-position report). ConPTY blocks ~3 s at startup waiting
+                    // for these (B7); remote shells benefit from the same prompt reply.
+                    // Flushed per chunk so the engine's bounded response buffer can
+                    // never overflow across a 64 KiB burst.
+                    let responses = engine.take_responses();
+                    if engine.take_response_overflowed() {
+                        transport.resource_limit_exceeded();
+                        failed = true;
+                        break;
+                    }
+                    transport.write(&responses);
+                    fed_in_burst = fed_in_burst.saturating_add(chunk.len());
+                    if fed_in_burst >= BURST_DRAIN_MAX_BYTES
+                        || chunk_index + 1 == BURST_DRAIN_MAX_CHUNKS
+                    {
+                        break;
+                    }
+                    let Some(next) = control_rx.try_recv_bytes() else {
+                        break;
+                    };
+                    chunk = next;
                 }
-                if engine.feed(&bytes).is_err() {
-                    transport.resource_limit_exceeded();
+                if failed {
                     break;
                 }
-                // Forward any replies the engine produced to host queries (e.g. the
-                // DSR cursor-position report). ConPTY blocks ~3 s at startup waiting
-                // for these (B7); remote shells benefit from the same prompt reply.
-                let responses = engine.take_responses();
-                if engine.take_response_overflowed() {
-                    transport.resource_limit_exceeded();
-                    break;
-                }
-                transport.write(&responses);
-                let offset = scroll.effective_offset(engine.scrollback_len());
-                let Some(snap) = staged_snapshot(&engine, offset, terminal_staging) else {
-                    transport.resource_limit_exceeded();
-                    break;
-                };
-                if !logged_nonempty && snap.cells.iter().any(|c| !c.grapheme.is_empty()) {
-                    timing(start, "owner: first NON-EMPTY snapshot");
-                    // D4/§5.3: parallel `debug!` (the existing `timing`
-                    // trace line above is untouched - this promotes the same
-                    // event to a level an operator can see without full trace
-                    // spam). This loop is shared by local PTY *and* SSH
-                    // sessions (both call `run_engine_owner`), so the message
-                    // says "terminal", not "local" - ttfr_ms (time to first
-                    // rendered content) is exactly as meaningful for an SSH
-                    // shell as a local one, and this is distinct from the
-                    // SSH driver's own "ssh: shell ready" connect_ms (channel
-                    // opened, before any output has necessarily arrived).
-                    tracing::debug!(
-                        ttfr_ms = start.elapsed().as_secs_f64() * 1000.0,
-                        "terminal: shell ready"
-                    );
-                    logged_nonempty = true;
-                }
-                if !snapshot_tx.send_snapshot(snap) {
-                    break; // consumer gone
+                if !dirty_snapshot
+                    && last_snapshot_at.is_none_or(|t| t.elapsed() >= SNAPSHOT_COALESCE_WINDOW)
+                {
+                    publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
+                } else {
+                    dirty_snapshot = true;
                 }
             }
             #[cfg(test)]
@@ -1681,12 +1833,7 @@ mod tests {
         let written = transport.written.clone();
         let start = Instant::now();
         let worker = std::thread::spawn(move || {
-            let controls = AdmissionControlSource {
-                controls: &control_rx,
-                admission: &consumer,
-                remote: &remote_rx,
-                shutdown: None,
-            };
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
             run_engine_owner(
                 TerminalSize { rows: 24, cols: 80 },
                 TerminalOptions::default(),
@@ -1787,12 +1934,7 @@ mod tests {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let start = Instant::now();
         let worker = std::thread::spawn(move || {
-            let controls = AdmissionControlSource {
-                controls: &control_rx,
-                admission: &consumer,
-                remote: &remote_rx,
-                shutdown: None,
-            };
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
             run_engine_owner(
                 TerminalSize { rows: 4, cols: 10 },
                 TerminalOptions::default(),
@@ -1869,7 +2011,7 @@ mod tests {
         for m in messages {
             control_tx.send(m).unwrap();
         }
-        control_tx.send(Msg::Shutdown).unwrap();
+        drop(control_tx);
 
         run_engine_owner(
             TerminalSize { rows: 24, cols: 80 },
@@ -2270,13 +2412,16 @@ mod tests {
         let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
         let revision = TerminalContentRevision::new(std::num::NonZeroU64::MIN);
         let job = TerminalBufferExportJob::new(reply_tx, revision);
-        let timeout = owner_wait_timeout(&search, Some(&job));
+        let timeout = owner_wait_timeout(&search, Some(&job), false, None);
         assert!(!timeout.is_zero());
         assert!(timeout <= OWNER_IDLE_POLL);
 
+        let dirty_timeout = owner_wait_timeout(&search, Some(&job), true, Some(Instant::now()));
+        assert!(dirty_timeout <= SNAPSHOT_COALESCE_WINDOW);
+
         let mut expired = job;
         expired.started = Instant::now() - SEARCH_STREAM_TTL;
-        assert!(owner_wait_timeout(&search, Some(&expired)).is_zero());
+        assert!(owner_wait_timeout(&search, Some(&expired), false, None).is_zero());
     }
 
     // ──: Msg::SetScroll and bounded search via a fresh engine-owner ────
@@ -2294,7 +2439,7 @@ mod tests {
         for m in messages {
             control_tx.send(m).unwrap();
         }
-        control_tx.send(Msg::Shutdown).unwrap();
+        drop(control_tx);
 
         run_engine_owner(
             TerminalSize { rows, cols },
@@ -2424,5 +2569,589 @@ mod tests {
         msgs.push(Msg::Resize(TerminalSize { rows: 4, cols: 10 }));
         let snaps = drive_snapshots(4, 10, msgs);
         assert_eq!(snaps.last().unwrap().scroll_offset, 0);
+    }
+
+    // ── P14.15a: burst-drain, leading/trailing coalescing, EOF flush ───────
+
+    struct CountingSnapshotSink {
+        inner: LatestSender<StagedArc<GridSnapshot>>,
+        published: Arc<std::sync::atomic::AtomicUsize>,
+        notify: Option<Sender<usize>>,
+    }
+
+    impl SnapshotSink for CountingSnapshotSink {
+        fn send_snapshot(&self, snapshot: StagedArc<GridSnapshot>) -> bool {
+            if !self.inner.send_snapshot(snapshot) {
+                return false;
+            }
+            let count = self.published.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some(notify) = &self.notify {
+                let _ = notify.send(count);
+            }
+            true
+        }
+    }
+
+    fn snapshot_text(snapshot: &GridSnapshot) -> String {
+        snapshot
+            .cells
+            .chunks(usize::from(snapshot.size.cols))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        if cell.grapheme.is_empty() {
+                            " "
+                        } else {
+                            cell.grapheme.as_str()
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn leading_edge_publishes_immediately_and_trailing_burst_coalesces() {
+        let (admission, consumer) = crate::admission::channel();
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (pub_tx, pub_rx) = std::sync::mpsc::channel();
+        let sink = CountingSnapshotSink {
+            inner: snapshot_tx,
+            published: Arc::clone(&published),
+            notify: Some(pub_tx),
+        };
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                RecordingTransport::default(),
+                &controls,
+                &sink,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        // Leading-edge: chunk 1 on an idle owner publishes immediately (0 ms coalesce wait).
+        remote_tx.send(b"CHUNK-1\r\n".to_vec()).unwrap();
+        let first_count = pub_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("leading-edge snapshot");
+        assert_eq!(first_count, 1);
+        let first = snapshot_rx
+            .try_recv_latest()
+            .unwrap()
+            .expect("leading snapshot present");
+        assert!(snapshot_text(&first).contains("CHUNK-1"));
+
+        // Trailing-edge: chunks 2..=6 fed immediately within < 8 ms coalesce
+        // into a single merged snapshot once SNAPSHOT_COALESCE_WINDOW elapses.
+        let burst_started = Instant::now();
+        for idx in 2..=6 {
+            remote_tx
+                .send(format!("CHUNK-{idx}\r\n").into_bytes())
+                .unwrap();
+        }
+        let burst_send_elapsed = burst_started.elapsed();
+
+        let second_count = pub_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("trailing coalesced snapshot");
+        // Allow time for any stray duplicate publication to settle if broken.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let final_count = published.load(Ordering::Acquire);
+        let merged = snapshot_rx
+            .try_recv_latest()
+            .unwrap()
+            .expect("merged trailing snapshot present");
+        let text = snapshot_text(&merged);
+        for idx in 1..=6 {
+            assert!(
+                text.contains(&format!("CHUNK-{idx}")),
+                "missing CHUNK-{idx} in merged snapshot:\n{text}"
+            );
+        }
+        if burst_send_elapsed < SNAPSHOT_COALESCE_WINDOW / 2 {
+            assert_eq!(
+                second_count, 2,
+                "chunks 2..=6 sent within {burst_send_elapsed:?} should coalesce into snapshot #2"
+            );
+            assert_eq!(
+                final_count, 2,
+                "no extra intermediate snapshots should be published for a coalesced burst"
+            );
+        } else {
+            assert!(
+                final_count < 6,
+                "expected coalescing (< 6 snapshots), got {final_count}"
+            );
+        }
+
+        control_tx.send(Msg::Shutdown).unwrap();
+        worker.join().unwrap();
+        admission.close();
+    }
+
+    #[test]
+    fn fast_eof_flushes_dirty_snapshot_before_exit_and_cancel_does_not() {
+        // Part A: clean EOF via remote.finish() < 8 ms after leading snapshot
+        // MUST flush the final dirty snapshot before run_engine_owner exits.
+        let (admission, consumer) = crate::admission::channel();
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (pub_tx, pub_rx) = std::sync::mpsc::channel();
+        let sink = CountingSnapshotSink {
+            inner: snapshot_tx,
+            published: Arc::clone(&published),
+            notify: Some(pub_tx),
+        };
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                RecordingTransport::default(),
+                &controls,
+                &sink,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        remote_tx.send(b"LEADING-LINE\r\n".to_vec()).unwrap();
+        assert_eq!(
+            pub_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("leading snapshot"),
+            1
+        );
+        let _ = snapshot_rx.try_recv_latest().unwrap();
+
+        // Feed a second chunk within < 8 ms and immediately signal clean EOF.
+        remote_tx.send(b"TAIL-EOF-MARKER\r\n".to_vec()).unwrap();
+        remote_tx.finish();
+        worker.join().unwrap();
+        admission.close();
+
+        let final_snap = snapshot_rx
+            .try_recv_latest()
+            .expect("snapshot channel should still deliver final frame before close")
+            .expect("final dirty snapshot must be flushed on clean EOF");
+        let text = snapshot_text(&final_snap);
+        assert!(
+            text.contains("TAIL-EOF-MARKER"),
+            "final EOF snapshot missed tail output:\n{text}"
+        );
+        assert_eq!(published.load(Ordering::Acquire), 2);
+
+        // Part B: explicit cancel (shutdown flag / remote.close()) does NOT
+        // publish an extra snapshot on exit.
+        let (admission, consumer) = crate::admission::channel();
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (pub_tx, pub_rx) = std::sync::mpsc::channel();
+        let sink = CountingSnapshotSink {
+            inner: snapshot_tx,
+            published: Arc::clone(&published),
+            notify: Some(pub_tx),
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let controls = AdmissionControlSource::new(
+                &control_rx,
+                &consumer,
+                &remote_rx,
+                Some(&worker_shutdown),
+            );
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                RecordingTransport::default(),
+                &controls,
+                &sink,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        remote_tx.send(b"BEFORE-CANCEL\r\n".to_vec()).unwrap();
+        assert_eq!(
+            pub_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("leading snapshot"),
+            1
+        );
+        let _ = snapshot_rx.try_recv_latest().unwrap();
+
+        shutdown.store(true, Ordering::Release);
+        remote_tx.close();
+        worker.join().unwrap();
+        admission.close();
+        assert_eq!(published.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn burst_drain_preempts_for_admitted_input_and_preserves_control_messages() {
+        /// Wraps `AdmissionControlSource` to record bytes drained per burst and
+        /// optionally inject admitted input + control messages mid-burst.
+        struct BurstSpyControlSource<'a, F: Fn(usize)> {
+            inner: AdmissionControlSource<'a>,
+            burst_sizes: RefCell<Vec<usize>>,
+            current_burst_bytes: RefCell<usize>,
+            try_recv_calls: RefCell<usize>,
+            on_try_recv: F,
+        }
+
+        impl<F: Fn(usize)> ControlSource for BurstSpyControlSource<'_, F> {
+            fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()> {
+                let prev = self.current_burst_bytes.replace(0);
+                if prev > 0 {
+                    self.burst_sizes.borrow_mut().push(prev);
+                }
+                let result = self.inner.recv_msg_timeout(timeout);
+                if let Ok(Some(Msg::Bytes(ref bytes))) = result {
+                    *self.current_burst_bytes.borrow_mut() = bytes.len();
+                }
+                result
+            }
+
+            fn try_recv_bytes(&self) -> Option<Vec<u8>> {
+                let call_idx = {
+                    let mut calls = self.try_recv_calls.borrow_mut();
+                    *calls += 1;
+                    *calls
+                };
+                (self.on_try_recv)(call_idx);
+                let next = self.inner.try_recv_bytes();
+                if let Some(ref bytes) = next {
+                    *self.current_burst_bytes.borrow_mut() += bytes.len();
+                }
+                next
+            }
+
+            fn should_flush_on_close(&self) -> bool {
+                self.inner.should_flush_on_close()
+            }
+        }
+
+        // Phase 1: 16 full 8 KiB chunks (128 KiB) with mid-burst Ctrl+C
+        // (admitted) + Msg::SearchTerminal (controls) injection.
+        let (admission, consumer) = crate::admission::channel();
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        for idx in 0..crate::remote::REMOTE_QUEUE_ITEMS as u8 {
+            let mut buf = Vec::with_capacity(crate::remote::REMOTE_CHUNK_BYTES);
+            buf.resize(crate::remote::REMOTE_CHUNK_BYTES, b'A' + (idx % 26));
+            remote_tx.send(buf).unwrap();
+        }
+        remote_tx.finish();
+
+        let (search_reply_tx, search_reply_rx) = std::sync::mpsc::channel();
+        let search_id = TerminalSearchId([0x42; 16]);
+        let search_op = TerminalSearchOperation::Cancel { search_id };
+
+        let (snapshot_tx, _snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let transport = RecordingTransport::default();
+        let written = transport.written.clone();
+
+        let inject_admission = admission.clone();
+        let inject_control = control_tx.clone();
+        let search_reply_cell = RefCell::new(Some((search_op, search_reply_tx)));
+
+        // Inject Ctrl+C on the 2nd try_recv_bytes call (mid-burst #1) and
+        // inject SearchTerminal on the 4th try_recv_bytes call (mid-burst #2,
+        // exercising the pending_control lookahead slot without admission).
+        let spy = BurstSpyControlSource {
+            inner: AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None),
+            burst_sizes: RefCell::new(Vec::new()),
+            current_burst_bytes: RefCell::new(0),
+            try_recv_calls: RefCell::new(0),
+            on_try_recv: move |call_idx| {
+                if call_idx == 2 {
+                    assert!(matches!(
+                        inject_admission.try_admit(
+                            cm_core::SessionCommand::Input(cm_core::SessionInput::Key(KeyEvent {
+                                key: Key::Char('c'),
+                                mods: cm_core::terminal::KeyModifiers {
+                                    ctrl: true,
+                                    ..Default::default()
+                                },
+                            })),
+                            cm_core::SessionKind::Terminal,
+                        ),
+                        cm_core::AdmissionResult::Accepted { .. }
+                    ));
+                } else if call_idx == 4
+                    && let Some((operation, reply)) = search_reply_cell.borrow_mut().take()
+                {
+                    inject_control
+                        .send(Msg::SearchTerminal { operation, reply })
+                        .unwrap();
+                }
+            },
+        };
+
+        run_engine_owner(
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+            transport,
+            &spy,
+            &snapshot_tx,
+            &ready_tx,
+            Instant::now(),
+            &terminal_staging,
+        );
+        ready_rx.try_recv().unwrap().expect("engine init");
+        admission.close();
+
+        // Every burst must respect <= BURST_DRAIN_MAX_BYTES, and the first
+        // burst must have been preempted early (at 2 chunks = 16 KiB) by Ctrl+C.
+        let bursts = spy.burst_sizes.borrow();
+        assert!(!bursts.is_empty());
+        assert!(
+            bursts.iter().all(|&b| b <= BURST_DRAIN_MAX_BYTES),
+            "a burst exceeded BURST_DRAIN_MAX_BYTES: {bursts:?}"
+        );
+        assert_eq!(
+            bursts[0],
+            2 * crate::remote::REMOTE_CHUNK_BYTES,
+            "first burst should yield immediately on admitted Ctrl+C: {bursts:?}"
+        );
+        assert_eq!(
+            bursts.iter().sum::<usize>(),
+            crate::remote::REMOTE_QUEUE_ITEMS * crate::remote::REMOTE_CHUNK_BYTES,
+            "all 128 KiB must be drained without dropping bytes"
+        );
+        assert_eq!(
+            *written.lock().unwrap(),
+            b"\x03",
+            "admitted Ctrl+C must be delivered to transport"
+        );
+        assert_eq!(
+            search_reply_rx
+                .try_recv()
+                .expect("SearchTerminal stashed in pending_control must never be dropped"),
+            TerminalSearchReply::Cancelled { search_id }
+        );
+
+        // Phase 2: 16 full 8 KiB chunks with NO interruptions must still split
+        // cleanly into bursts of <= BURST_DRAIN_MAX_BYTES (two 64 KiB bursts).
+        let (admission, consumer) = crate::admission::channel();
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        for _ in 0..crate::remote::REMOTE_QUEUE_ITEMS {
+            let mut buf = Vec::with_capacity(crate::remote::REMOTE_CHUNK_BYTES);
+            buf.resize(crate::remote::REMOTE_CHUNK_BYTES, b'X');
+            remote_tx.send(buf).unwrap();
+        }
+        remote_tx.finish();
+        let (snapshot_tx, _snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let spy = BurstSpyControlSource {
+            inner: AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None),
+            burst_sizes: RefCell::new(Vec::new()),
+            current_burst_bytes: RefCell::new(0),
+            try_recv_calls: RefCell::new(0),
+            on_try_recv: |_| {},
+        };
+        run_engine_owner(
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+            RecordingTransport::default(),
+            &spy,
+            &snapshot_tx,
+            &ready_tx,
+            Instant::now(),
+            &terminal_staging,
+        );
+        ready_rx.try_recv().unwrap().expect("engine init");
+        admission.close();
+        assert_eq!(
+            *spy.burst_sizes.borrow(),
+            vec![BURST_DRAIN_MAX_BYTES, BURST_DRAIN_MAX_BYTES]
+        );
+    }
+
+    #[test]
+    fn burst_drain_flushes_dsr_responses_per_chunk_without_overflowing() {
+        // Each 8 KiB chunk contains 2,048 DSR queries (b"\x1b[6n"), producing
+        // 12,288 bytes of replies (< 64 KiB cap per chunk). Across 6 chunks in
+        // one 48 KiB burst, total replies are 73,728 bytes (> 64 KiB cap),
+        // proving responses are flushed after every chunk inside the burst.
+        const QUERIES_PER_CHUNK: usize = crate::remote::REMOTE_CHUNK_BYTES / 4;
+        const CHUNK_COUNT: usize = 6;
+        let query_chunk: Vec<u8> = b"\x1b[6n".repeat(QUERIES_PER_CHUNK);
+        assert_eq!(query_chunk.len(), crate::remote::REMOTE_CHUNK_BYTES);
+
+        let (admission, consumer) = crate::admission::channel();
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        for _ in 0..CHUNK_COUNT {
+            remote_tx.send(query_chunk.clone()).unwrap();
+        }
+        remote_tx.finish();
+
+        let (snapshot_tx, _snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let resource_failure = Arc::new(AtomicBool::new(false));
+        let transport = RecordingTransport {
+            written: Arc::new(Mutex::new(Vec::new())),
+            write_signal: None,
+            resource_failure: Some(Arc::clone(&resource_failure)),
+        };
+        let written = transport.written.clone();
+
+        let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+        run_engine_owner(
+            TerminalSize { rows: 24, cols: 80 },
+            TerminalOptions::default(),
+            transport,
+            &controls,
+            &snapshot_tx,
+            &ready_tx,
+            Instant::now(),
+            &terminal_staging,
+        );
+        ready_rx.try_recv().unwrap().expect("engine init");
+        admission.close();
+
+        assert!(
+            !resource_failure.load(Ordering::Acquire),
+            "per-chunk response flush must prevent engine response buffer overflow"
+        );
+        let expected_response_bytes = CHUNK_COUNT * QUERIES_PER_CHUNK * b"\x1b[1;1R".len();
+        assert!(expected_response_bytes > crate::libghostty::MAX_TERMINAL_RESPONSE_BYTES);
+        assert_eq!(written.lock().unwrap().len(), expected_response_bytes);
+    }
+
+    #[test]
+    fn ansi_flood_100k_lines_coalesces_snapshots_and_preserves_final_output() {
+        const TOTAL_LINES: usize = 100_000;
+        let mut payload = Vec::with_capacity(TOTAL_LINES * 128);
+        for i in 0..TOTAL_LINES {
+            use std::io::Write as _;
+            write!(
+                payload,
+                "\x1b[32mLINE {i:06}\x1b[0m: \x1b[36mconman-vt-byte-pump-benchmark-payload-0123456789abcdef\x1b[0m \x1b[33m[col=ansi-flood-12mib-stress-test]\x1b[0m\r\n"
+            )
+            .unwrap();
+        }
+        let total_bytes = payload.len();
+        let total_chunks = total_bytes.div_ceil(crate::remote::REMOTE_CHUNK_BYTES);
+
+        let (admission, consumer) = crate::admission::channel();
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        let (remote_tx, remote_rx) = crate::remote::channel();
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = CountingSnapshotSink {
+            inner: snapshot_tx,
+            published: Arc::clone(&published),
+            notify: None,
+        };
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+
+        let owner = std::thread::spawn(move || {
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                RecordingTransport::default(),
+                &controls,
+                &sink,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        let flood_started = Instant::now();
+        for part in payload.chunks(crate::remote::REMOTE_CHUNK_BYTES) {
+            let mut chunk = Vec::with_capacity(part.len());
+            chunk.extend_from_slice(part);
+            remote_tx.send(chunk).unwrap();
+        }
+        remote_tx.finish();
+        owner.join().unwrap();
+        let elapsed = flood_started.elapsed();
+        admission.close();
+
+        let snapshot_count = published.load(Ordering::Acquire);
+        let lines_per_sec = TOTAL_LINES as f64 / elapsed.as_secs_f64().max(1e-6);
+        let mib_per_sec =
+            (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "[P14.15a 100k-ANSI-flood] bytes={total_bytes} ({:.2} MiB) chunks={total_chunks} snapshots={snapshot_count} reduction={:.1}% elapsed={:.2}ms throughput={:.0} lines/s ({:.2} MiB/s)",
+            total_bytes as f64 / (1024.0 * 1024.0),
+            (1.0 - snapshot_count as f64 / total_chunks as f64) * 100.0,
+            elapsed.as_secs_f64() * 1000.0,
+            lines_per_sec,
+            mib_per_sec,
+        );
+
+        assert!(snapshot_count > 0);
+        assert!(
+            snapshot_count * 5 < total_chunks,
+            "expected substantial snapshot reduction during 100k-line flood: snapshots={snapshot_count}, chunks={total_chunks}"
+        );
+        let final_snap = snapshot_rx
+            .try_recv_latest()
+            .expect("final snapshot available")
+            .expect("final snapshot present");
+        let text = snapshot_text(&final_snap);
+        assert!(
+            text.contains("LINE 099999"),
+            "final snapshot missed last line of 100k flood:\n{text}"
+        );
     }
 }

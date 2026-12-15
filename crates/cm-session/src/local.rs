@@ -201,12 +201,8 @@ impl LocalTerminalSession {
         let owner_handle = thread::Builder::new()
             .name("vt-engine-owner".to_owned())
             .spawn(move || {
-                let controls = AdmissionControlSource {
-                    controls: &control_rx,
-                    admission: &admission_rx,
-                    remote: &remote_rx,
-                    shutdown: None,
-                };
+                let controls =
+                    AdmissionControlSource::new(&control_rx, &admission_rx, &remote_rx, None);
                 run_engine_owner(
                     size,
                     options,

@@ -617,12 +617,8 @@ impl SshTerminalSession {
                     resource_limit: Arc::clone(&resource_limit),
                 };
                 move || {
-                    let controls = AdmissionControlSource {
-                        controls: &control_rx,
-                        admission: &admission_rx,
-                        remote: &remote_rx,
-                        shutdown: None,
-                    };
+                    let controls =
+                        AdmissionControlSource::new(&control_rx, &admission_rx, &remote_rx, None);
                     run_engine_owner(
                         size,
                         options,

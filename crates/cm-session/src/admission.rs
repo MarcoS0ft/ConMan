@@ -203,6 +203,14 @@ impl AdmissionProducer {
 }
 
 impl AdmissionConsumer {
+    #[cfg(any(test, feature = "engine-libghostty"))]
+    pub(crate) fn has_pending(&self) -> bool {
+        match self.0.state.lock() {
+            Ok(state) => !state.queue.is_empty() || state.overflow.is_some() || state.closed,
+            Err(_) => true,
+        }
+    }
+
     pub(crate) fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AdmittedCommand> {
         let state = self.0.state.lock().ok()?;
         if !state.in_flight && (!state.queue.is_empty() || state.overflow.is_some()) {
@@ -695,5 +703,44 @@ mod tests {
             drop(item);
         }
         assert_eq!(rx.recv().unwrap().sequence, u64::MAX);
+    }
+
+    #[test]
+    fn has_pending_reports_queued_overflow_and_closed_without_consuming() {
+        let (tx, rx) = channel();
+        assert!(!rx.has_pending());
+
+        assert_eq!(
+            tx.try_admit(resize(), SessionKind::Terminal),
+            AdmissionResult::Accepted { sequence: 1 }
+        );
+        assert!(rx.has_pending());
+        // Checking `has_pending` must never consume the queued command.
+        assert!(rx.has_pending());
+        let first = rx.recv().unwrap();
+        assert_eq!(first.sequence, 1);
+        drop(first);
+        assert!(!rx.has_pending());
+
+        // Fill the primary queue plus the overflow reserve, then verify
+        // `has_pending` stays true until both lanes are empty.
+        for _ in 0..=MAX_ITEMS {
+            assert!(matches!(
+                tx.try_admit(resize(), SessionKind::Terminal),
+                AdmissionResult::Accepted { .. }
+            ));
+        }
+        for _ in 0..MAX_ITEMS {
+            let item = rx.recv().unwrap();
+            assert!(rx.has_pending());
+            drop(item);
+        }
+        assert!(rx.has_pending());
+        let last = rx.recv().unwrap();
+        drop(last);
+        assert!(!rx.has_pending());
+
+        tx.close();
+        assert!(rx.has_pending());
     }
 }

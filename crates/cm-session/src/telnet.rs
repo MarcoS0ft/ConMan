@@ -7,6 +7,7 @@
 
 mod codec;
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
@@ -98,6 +99,7 @@ struct TelnetControlSource {
     remote_rx: RemoteReceiver,
     admission: AdmissionConsumer,
     shutdown: Arc<AtomicBool>,
+    pending_control: RefCell<Option<Msg>>,
 }
 
 impl ControlSource for TelnetControlSource {
@@ -106,6 +108,9 @@ impl ControlSource for TelnetControlSource {
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(());
+            }
+            if let Some(message) = self.pending_control.borrow_mut().take() {
+                return Ok(Some(message));
             }
             if let Some(command) = self.admission.recv_timeout(Duration::ZERO) {
                 return Ok(Some(Msg::Admitted(command)));
@@ -145,6 +150,31 @@ impl ControlSource for TelnetControlSource {
                 }
             }
         }
+    }
+
+    fn try_recv_bytes(&self) -> Option<Vec<u8>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.admission.has_pending() {
+            return None;
+        }
+        if self.pending_control.borrow().is_some() {
+            return None;
+        }
+        match self.ui_rx.try_recv() {
+            Ok(message) => {
+                *self.pending_control.borrow_mut() = Some(message);
+                return None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return None,
+        }
+        self.remote_rx.try_recv()
+    }
+
+    fn should_flush_on_close(&self) -> bool {
+        self.remote_rx.is_finished() && !self.remote_rx.is_cancelled()
     }
 }
 
@@ -251,6 +281,7 @@ impl TelnetTerminalSession {
                     remote_rx,
                     admission: admission_rx,
                     shutdown: Arc::clone(&shutdown_flag),
+                    pending_control: RefCell::new(None),
                 };
                 let snapshots = snapshot_tx;
                 move || {
@@ -841,6 +872,7 @@ mod tests {
             remote_rx,
             admission,
             shutdown: Arc::new(AtomicBool::new(false)),
+            pending_control: RefCell::new(None),
         };
         remote_tx.send(b"remote".to_vec()).expect("queue remote");
         ui_tx.send(Msg::Paste(b"ui".to_vec())).expect("queue UI");
@@ -853,6 +885,62 @@ mod tests {
             source.recv_msg_timeout(Duration::from_millis(10)),
             Ok(Some(Msg::Bytes(bytes))) if bytes == b"remote"
         ));
+    }
+
+    #[test]
+    fn telnet_control_source_try_recv_bytes_yields_to_admission_and_preserves_ui_control() {
+        let (ui_tx, ui_rx) = mpsc::sync_channel(4);
+        let (remote_tx, remote_rx) = remote::channel();
+        let (admission_tx, admission) = admission::channel();
+        let source = TelnetControlSource {
+            ui_rx,
+            remote_rx,
+            admission,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            pending_control: RefCell::new(None),
+        };
+
+        remote_tx.send(b"chunk-1".to_vec()).expect("queue remote 1");
+        remote_tx.send(b"chunk-2".to_vec()).expect("queue remote 2");
+
+        // Admitted input preempts burst draining without dropping remote bytes.
+        assert!(matches!(
+            admission_tx.try_admit(
+                cm_core::SessionCommand::RefreshSurface,
+                cm_core::SessionKind::Terminal
+            ),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
+        assert!(source.try_recv_bytes().is_none());
+        assert!(matches!(
+            source.recv_msg_timeout(Duration::from_millis(10)),
+            Ok(Some(Msg::Admitted(_)))
+        ));
+
+        // A pending UI control message stops try_recv_bytes and is preserved
+        // lossless in pending_control for the next recv_msg_timeout call.
+        ui_tx
+            .send(Msg::Paste(b"keep-me".to_vec()))
+            .expect("queue UI");
+        assert!(source.try_recv_bytes().is_none());
+        assert!(matches!(
+            source.recv_msg_timeout(Duration::from_millis(10)),
+            Ok(Some(Msg::Paste(bytes))) if bytes == b"keep-me"
+        ));
+
+        // Remaining remote chunks drain cleanly, and clean EOF allows flush.
+        assert_eq!(
+            source.try_recv_bytes().as_deref(),
+            Some(b"chunk-1".as_slice())
+        );
+        assert_eq!(
+            source.try_recv_bytes().as_deref(),
+            Some(b"chunk-2".as_slice())
+        );
+        remote_tx.finish();
+        assert!(source.should_flush_on_close());
+        remote_tx.close();
+        assert!(!source.should_flush_on_close());
     }
 
     #[test]
