@@ -3539,7 +3539,7 @@ export component AppWindow inherits Window {
                 }
 
                 // ── Broadcast bar (always visible when active; never silent) ────
-                if broadcast-active : Rectangle {
+                if broadcast-active : broadcast-bar := Rectangle {
                     height: 46px;
                     background: Theme.color-elevated;
                     border-width: 1px;
@@ -3596,11 +3596,14 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         // Dismiss button.
-                        broadcast-off-btn := IconButton {
-                            glyph: "\u{EA76}";
-                            size: 24px; glyph-size: Theme.icon-sm;
-                            tooltip: "Turn off broadcast";
-                            clicked => { root.toggle-broadcast(); }
+                        VerticalLayout {
+                            alignment: center;
+                            broadcast-off-btn := IconButton {
+                                glyph: "\u{EA76}";
+                                size: 24px; glyph-size: Theme.icon-sm;
+                                tooltip: "Turn off broadcast";
+                                clicked => { root.toggle-broadcast(); }
+                            }
                         }
                     }
                 }
@@ -3863,17 +3866,17 @@ export component AppWindow inherits Window {
                     // names the active target, not just "BC"). Click opens the
                     // targeting menu; the dedicated dismiss button in the
                     // broadcast bar above still turns broadcast fully off.
-                    if broadcast-active : Rectangle {
+                    if broadcast-active : broadcast-badge := Rectangle {
                         y: (parent.height - self.height) / 2;
                         height: 18px;
                         border-radius: Theme.radius-sm - 2px;
-                        background: Theme.color-broadcast-edge;
+                        background: Theme.color-accent-subtle;
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
                             spacing: Theme.space-1;
-                            broadcast-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-base; font-size: Theme.icon-xs;
+                            broadcast-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-accent; font-size: Theme.icon-xs;
                                 font-family: Theme.font-family-icons; vertical-alignment: center; }
-                            broadcast-badge-label := Text { text: "BC · " + root.broadcast-target-label; color: Theme.color-base; font-size: Theme.font-xs;
+                            broadcast-badge-label := Text { text: "BC · " + root.broadcast-target-label; color: Theme.color-accent; font-size: Theme.font-xs;
                                 font-family: Theme.font-family-mono; font-weight: 700; vertical-alignment: center; }
                         }
                         broadcast-badge-btn := TouchArea {

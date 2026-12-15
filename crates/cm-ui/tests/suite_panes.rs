@@ -184,6 +184,25 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
         Some("Broadcast on")
     );
 
+    // P14.2 Item 2: broadcast bar dismiss button is vertically centered and
+    // symmetrically padded relative to the left side.
+    let bar = find_by_id(&h.ui, "AppWindow::broadcast-bar");
+    let off_btn = find_by_id(&h.ui, "AppWindow::broadcast-off-btn");
+    let bar_center_y = bar.absolute_position().y + bar.size().height / 2.0;
+    let btn_center_y = off_btn.absolute_position().y + off_btn.size().height / 2.0;
+    assert!(
+        (bar_center_y - btn_center_y).abs() <= 1.0,
+        "Turn off broadcast button must be vertically centered in broadcast bar \
+         (bar_center_y={bar_center_y}, btn_center_y={btn_center_y})"
+    );
+    let left_pad = bar_icon.absolute_position().x - bar.absolute_position().x;
+    let right_pad = (bar.absolute_position().x + bar.size().width)
+        - (off_btn.absolute_position().x + off_btn.size().width);
+    assert!(
+        (left_pad - right_pad).abs() <= 1.0,
+        "broadcast bar right padding ({right_pad}) must match left padding ({left_pad})"
+    );
+
     let badge_icon = find_by_id(&h.ui, "AppWindow::broadcast-badge-icon");
     let badge_label = find_by_id(&h.ui, "AppWindow::broadcast-badge-label");
     assert_eq!(badge_icon.accessible_label().as_deref(), Some("\u{EAAD}"));
