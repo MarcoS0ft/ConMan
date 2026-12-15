@@ -75,7 +75,7 @@ GHOSTTY_COMMIT=$(PYTHONDONTWRITEBYTECODE=1 python3 -c \
 if [ -n "${GHOSTTY_SOURCE_DIR:-}" ]; then
     [ -d "$GHOSTTY_SOURCE_DIR" ] || die "GHOSTTY_SOURCE_DIR is not a directory: ${GHOSTTY_SOURCE_DIR}"
     GHOSTTY_HOST_DIR=$(cd "$GHOSTTY_SOURCE_DIR" && pwd)
-    GHOSTTY_MOUNT="${GHOSTTY_HOST_DIR}:/conman-cache/ghostty:ro"
+    GHOSTTY_MOUNT="${GHOSTTY_HOST_DIR}:/conman-cache/ghostty:ro,z"
 else
     GHOSTTY_HOST_DIR="${CACHE_ROOT}/ghostty-${GHOSTTY_COMMIT}"
     mkdir -p "$GHOSTTY_HOST_DIR"

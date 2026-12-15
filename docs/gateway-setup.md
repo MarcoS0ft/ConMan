@@ -12,13 +12,13 @@ Install the RPM, then run the single setup command:
     sudo dnf install ./conman-gateway-0.3.0-1.x86_64.rpm
     sudo /usr/sbin/conman-gateway-setup
 
-Setup asks for the public HTTPS origin, then the permitted CIDRs, DNS names,
-and ports for SSH, Telnet, and RDP. Enter comma-separated values; leave any
-field blank to deny that category. RDP redirection stays disabled. Setup then
-prompts twice for the browser owner password, provisions a private GNOME
-Keyring with an encrypted systemd unlock credential, validates the config,
-starts the service, and checks its HTTP manifest endpoint. The password is
-never written to the config or command line.
+Setup first provisions a private GNOME Keyring with an encrypted systemd unlock
+credential, then prompts twice for the browser owner password. The password is
+never written to the config or command line. Setup then asks for the public
+HTTPS origin, followed by the permitted CIDRs, DNS names, and ports for SSH,
+Telnet, and RDP. Enter comma-separated values; leave any field blank to deny
+that category. RDP redirection stays disabled. Finally, setup validates the
+config, starts the service, and checks its HTTP manifest endpoint.
 
 The HTTPS origin must be the exact URL users open, without a path or trailing
 slash. The gateway listens only on 127.0.0.1:39080. Keep that port private and
