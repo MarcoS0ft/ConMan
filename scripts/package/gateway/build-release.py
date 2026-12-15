@@ -28,10 +28,27 @@ def version_from_workspace() -> str:
 
 
 def rpm_version(version: str) -> tuple[str, str]:
-    match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9A-Za-z.]+))?", version)
+    match = re.fullmatch(
+        r"([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?",
+        version,
+    )
     if not match:
         raise ValueError(f"version cannot be represented in an RPM: {version}")
-    return match.group(1), (match.group(2) or "1")
+    prerelease = match.group(2)
+    release = f"0.1.{prerelease}" if prerelease else "1"
+    return match.group(1), release
+
+
+def rpmbuild_command(top: Path, spec: Path) -> list[str]:
+    return [
+        "rpmbuild",
+        "--define",
+        f"_topdir {top}",
+        "--define",
+        "_buildhost build.conman.invalid",
+        "-bb",
+        str(spec),
+    ]
 
 
 def write_spec(path: Path, version: str, release: str) -> None:
@@ -41,8 +58,8 @@ Release:        {release}
 Summary:        ConMan headless browser gateway and web client
 License:        MIT AND Apache-2.0 AND OFL-1.1
 BuildArch:      x86_64
-Requires:       glibc >= 2.35
-Requires:       systemd
+Requires:       glibc >= 2.36
+Requires:       libgcc
 Requires:       python3
 Requires:       gnome-keyring
 Requires:       dbus-daemon
@@ -78,7 +95,8 @@ install -Dm0644 %{{_sourcedir}}/SymbolsNerdFont-LICENSE-MIT.txt %{{buildroot}}/u
 
 %post
 getent passwd conman-gateway >/dev/null || useradd --system --user-group --home-dir /var/lib/conman-gateway --create-home --shell /usr/sbin/nologin conman-gateway
-install -d -o root -g root -m 0755 /etc/conman-gateway /etc/credstore.encrypted
+install -d -o root -g root -m 0755 /etc/conman-gateway
+install -d -o root -g root -m 0700 /etc/credstore.encrypted
 systemctl daemon-reload >/dev/null 2>&1 || :
 
 %preun
@@ -133,6 +151,24 @@ def safe_tar_tree(root: Path, output: Path) -> None:
                 archive.addfile(info, stream)
 
 
+def stage_web_client(package: Path, web_stage: Path) -> None:
+    import json
+
+    shutil.copy2(package / "assets/index.html", web_stage / "index.html")
+    shutil.copytree(package / "assets", web_stage / "assets")
+    shutil.copy2(ROOT / "docs/web-client-integration.md", web_stage / "INTEGRATION.md")
+    index = json.loads((package / "private/package-index.json").read_text())
+    (web_stage / "BUILD-ID").write_text(index["build_id"] + "\n")
+    for source, name in (
+        (ROOT / "LICENSE-MIT", "LICENSE-MIT"),
+        (ROOT / "LICENSE-APACHE", "LICENSE-APACHE"),
+        (ROOT / "crates/cm-ui/assets/fonts/NOTICE.md", "FONT-NOTICE.md"),
+        (ROOT / "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt", "JetBrainsMono-OFL.txt"),
+        (ROOT / "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt", "SymbolsNerdFont-LICENSE-MIT.txt"),
+    ):
+        shutil.copy2(source, web_stage / name)
+
+
 def build(args: argparse.Namespace) -> None:
     package = Path(args.package).resolve(strict=True)
     output = Path(args.output).absolute()
@@ -167,8 +203,9 @@ def build(args: argparse.Namespace) -> None:
         )
         for source, name in sources:
             shutil.copy2(source, top / "SOURCES" / name)
-        write_spec(top / "SPECS/conman-gateway.spec", version_rpm, release)
-        subprocess.run(["rpmbuild", "--define", f"_topdir {top}", "-bb", str(top / "SPECS/conman-gateway.spec")], check=True)
+        spec = top / "SPECS/conman-gateway.spec"
+        write_spec(spec, version_rpm, release)
+        subprocess.run(rpmbuild_command(top, spec), check=True)
         rpm = next((top / "RPMS").rglob("*.rpm"), None)
         if rpm is None:
             raise RuntimeError("rpmbuild produced no RPM")
@@ -198,21 +235,7 @@ def build(args: argparse.Namespace) -> None:
 
     web_stage = Path(tempfile.mkdtemp(prefix="conman-web-stage-"))
     try:
-        shutil.copy2(package / "assets/index.html", web_stage / "index.html")
-        shutil.copytree(package / "assets", web_stage / "assets")
-        shutil.copy2(ROOT / "docs/web-client-integration.md", web_stage / "README.md")
-        web_stage.joinpath("README.md").rename(web_stage / "INTEGRATION.md")
-        import json
-        index = json.loads((package / "private/package-index.json").read_text())
-        (web_stage / "BUILD-ID").write_text(index["build_id"] + "\n")
-        for source, name in (
-            (ROOT / "LICENSE-MIT", "LICENSE-MIT"),
-            (ROOT / "LICENSE-APACHE", "LICENSE-APACHE"),
-            (ROOT / "crates/cm-ui/assets/fonts/NOTICE.md", "FONT-NOTICE.md"),
-            (ROOT / "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt", "JetBrainsMono-OFL.txt"),
-            (ROOT / "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt", "SymbolsNerdFont-LICENSE-MIT.txt"),
-        ):
-            shutil.copy2(source, web_stage / name)
+        stage_web_client(package, web_stage)
         web_archive = output / f"conman-web-{version}.tar.gz"
         safe_tar_tree(web_stage, web_archive)
     finally:

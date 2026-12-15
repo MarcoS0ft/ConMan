@@ -23,6 +23,8 @@ Example Caddy configuration:
             root * /srv/conman-web
             header Cache-Control no-cache
             header X-Content-Type-Options nosniff
+            header Referrer-Policy no-referrer
+            header X-Frame-Options DENY
             header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://connections.example.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
             encode gzip
             file_server

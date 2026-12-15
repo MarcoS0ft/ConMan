@@ -94,7 +94,8 @@ repository checkout with a verified package at the indicated path:
     sudo install -d -o root -g root -m 0755 \
       /usr/lib/conman-gateway /usr/lib/conman-gateway/release \
       /usr/libexec/conman-gateway \
-      /etc/conman-gateway /etc/credstore.encrypted
+      /etc/conman-gateway
+    sudo install -d -o root -g root -m 0700 /etc/credstore.encrypted
     sudo cp -R /PATH/TO/verified-package/. /usr/lib/conman-gateway/release/
     sudo install -o root -g root -m 0755 scripts/gateway/headless-launcher \
       /usr/libexec/conman-gateway/headless-launcher
