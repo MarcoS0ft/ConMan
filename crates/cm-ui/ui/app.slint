@@ -1,8 +1,9 @@
 // ConMan main application window.
 
 import { Theme } from "theme.slint";
+export { Theme }
 import {
-    StatusDot, StatusPill, IconButton, ActivityBarButton,
+    KindTag, StatusDot, StatusPill, IconButton, ActivityBarButton,
     PrimaryButton, SecondaryButton, EmptyState, Toast, EditableFocus
 } from "components.slint";
 import { CheckBox, ListView, Palette, LineEdit } from "std-widgets.slint";
@@ -1211,22 +1212,7 @@ component ConnectionRow inherits Rectangle {
 
                 if !data.is-group && data.kind != "" : VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        height: Theme.tag-height;
-                        border-radius: Theme.radius-xs;
-                        background: Theme.color-hover;
-                        HorizontalLayout {
-                            padding-left: 5px; padding-right: 5px;
-                            Text {
-                                text: data.kind;
-                                color: Theme.color-text-secondary;
-                                font-size: Theme.font-xxs;
-                                font-family: Theme.font-family-mono;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
+                    KindTag { text: data.kind; }
                 }
             }
         }
@@ -2194,6 +2180,11 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-args: "";
     in-out property <string> qc-local-cwd: "";
     in property <bool> local-terminal-available: true;
+    in property <bool> pane-split-available: false;   // split-pane-h/v are wired
+    in property <bool> pane-detach-available: false;  // detach-session is wired
+    // Authoritative split-pane limit seeded from `cm_session::MAX_PANES` by the
+    // native controller (never hardcoded in Slint).
+    in property <int>  max-panes: 1;
     // Set by the browser adapter from the active gateway bootstrap and
     // Quick Connect request state. Native composition keeps the old form.
     in property <bool> qc-browser-password-only: false;

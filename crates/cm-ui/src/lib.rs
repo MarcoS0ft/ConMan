@@ -51,8 +51,9 @@ mod generated_ui {
 }
 
 // Re-export the Slint-generated types used by the controller and by
-// cm-platform or tests. `Theme` is internal and not re-exported here;
-// appearance is driven via the alias properties on `AppWindow` instead.
+// cm-platform or tests. `Theme` is also re-exported so Rust reads shared
+// layout metrics (`pane-chrome-height`, `pane-split-gutter`) and tests can
+// verify token bindings directly without duplicating constants.
 pub use application_ui::{
     ApplicationUiController, BrowserClipboardGesturePort, BrowserClipboardSessionKey,
     BrowserClipboardStatus, BrowserClipboardUiObserver, BrowserClipboardUiState,
@@ -63,7 +64,7 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, TabItem, ToastEntry,
+    RemoteCursor, TabItem, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

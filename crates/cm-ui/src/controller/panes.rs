@@ -28,6 +28,9 @@ use super::HkQueue;
 use super::*;
 
 pub(super) fn wire_panes(ctx: &Ctx) {
+    ctx.ui.set_pane_split_available(true);
+    ctx.ui.set_pane_detach_available(true);
+    ctx.ui.set_max_panes(cm_session::MAX_PANES as i32);
     wire_toggle_broadcast(ctx);
     wire_split_pane_h(ctx);
     wire_split_pane_v(ctx);
@@ -854,38 +857,50 @@ fn endpoint_or_rollback(
     }
 }
 
-/// Logical height reserved above every split pane's session content. Keep in
-/// sync with `PaneSlot::chrome-height` in `ui/app.slint`.
-const SPLIT_PANE_CHROME_HEIGHT: f32 = 28.0;
+/// Read the authoritative split-pane chrome height and gutter metrics from
+/// `Theme` in `theme.slint` (`export { Theme };` in `app.slint`), avoiding
+/// hand-synced magic constants in Rust.
+fn split_pane_metrics(ui: &AppWindow) -> (f32, f32) {
+    let theme = ui.global::<crate::Theme>();
+    (
+        theme.get_pane_chrome_height(),
+        theme.get_pane_split_gutter(),
+    )
+}
 
 /// Session-content size of each half produced by splitting the focused pane.
-/// `surface_h` is the incumbent terminal/RDP content height, not its outer
-/// `PaneSlot` height. Existing split panes already exclude the chrome row, so
-/// reconstruct their outer height before splitting; every resulting child
-/// then reserves its own chrome row.
+/// `surface_w`/`surface_h` are the incumbent terminal/RDP content dimensions,
+/// not its outer `PaneSlot` card dimensions. When splitting a single-pane tab
+/// (`!incumbent_has_chrome`), the split container insets its card grid by
+/// `gutter / 2` on all four sides and each card retracts `gutter / 2` on all
+/// four sides (producing a `gutter` outer margin and `gutter` inter-pane gap).
+/// Existing split panes already exclude their `gutter` and `chrome_height`, so
+/// reconstruct their fractional grid cell before halving; every resulting child
+/// then subtracts its own `gutter` and `chrome_height`.
 fn split_pane_dims(
     layout: PaneLayout,
     surface_w: f32,
     surface_h: f32,
     incumbent_has_chrome: bool,
+    chrome_height: f32,
+    gutter: f32,
 ) -> (f32, f32) {
-    let outer_h = surface_h
-        + if incumbent_has_chrome {
-            SPLIT_PANE_CHROME_HEIGHT
-        } else {
-            0.0
-        };
-    let child_outer_w = match layout {
-        PaneLayout::HSplit => surface_w / 2.0,
-        PaneLayout::VSplit | PaneLayout::Single => surface_w,
+    let (cell_w, cell_h) = if incumbent_has_chrome {
+        (surface_w + gutter, surface_h + chrome_height + gutter)
+    } else {
+        (surface_w - gutter, surface_h - gutter)
     };
-    let child_outer_h = match layout {
-        PaneLayout::VSplit => outer_h / 2.0,
-        PaneLayout::HSplit | PaneLayout::Single => outer_h,
+    let child_cell_w = match layout {
+        PaneLayout::HSplit => cell_w / 2.0,
+        PaneLayout::VSplit | PaneLayout::Single => cell_w,
+    };
+    let child_cell_h = match layout {
+        PaneLayout::VSplit => cell_h / 2.0,
+        PaneLayout::HSplit | PaneLayout::Single => cell_h,
     };
     (
-        child_outer_w.max(1.0),
-        (child_outer_h - SPLIT_PANE_CHROME_HEIGHT).max(1.0),
+        (child_cell_w - gutter).max(1.0),
+        (child_cell_h - gutter - chrome_height).max(1.0),
     )
 }
 
@@ -1074,11 +1089,14 @@ fn do_local_split(
         slot.scale,
         util::terminal_theme_for(ui),
     );
+    let (chrome_height, gutter) = split_pane_metrics(ui);
     let (pane_w, pane_h) = split_pane_dims(
         layout,
         slot.surface_w,
         slot.surface_h,
         slot.incumbent_has_chrome,
+        chrome_height,
+        gutter,
     );
     let size = if pane_w > 0.0 && pane_h > 0.0 {
         util::grid_for(&renderer, pane_w, pane_h, slot.scale)
@@ -1183,11 +1201,14 @@ pub(super) fn connect_in_split(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
+            let (chrome_height, gutter) = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
+                chrome_height,
+                gutter,
             );
             let size = if pane_w > 0.0 && pane_h > 0.0 {
                 util::grid_for(&renderer, pane_w, pane_h, slot.scale)
@@ -1314,11 +1335,14 @@ pub(super) fn connect_in_split(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
+            let (chrome_height, gutter) = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
+                chrome_height,
+                gutter,
             );
             let size = if pane_w > 0.0 && pane_h > 0.0 {
                 util::grid_for(&renderer, pane_w, pane_h, slot.scale)
@@ -1448,11 +1472,14 @@ pub(super) fn connect_in_split(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
+            let (chrome_height, gutter) = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
+                chrome_height,
+                gutter,
             );
 
             // Connect-into-a-split-pane
@@ -2173,6 +2200,8 @@ mod tests {
             primary_surface.0,
             primary_surface.1,
             false,
+            28.0,
+            4.0,
         );
 
         // This is the synchronous operation performed by commit_split_pane;
@@ -2184,9 +2213,9 @@ mod tests {
             (primary_surface.1 * scale).round() as u32,
         );
         assert_eq!(old_target, (1800, 1200));
-        assert_eq!(committed_target, (900, 1158));
+        assert_eq!(committed_target, (891, 1146));
         assert_ne!(committed_target, old_target);
-        assert_eq!(primary_surface, (600.0, 772.0));
+        assert_eq!(primary_surface, (594.0, 764.0));
 
         let resize_calls = resized.lock().unwrap();
         assert_eq!(
@@ -2200,31 +2229,31 @@ mod tests {
 
     #[test]
     fn first_vertical_split_targets_half_outer_height_below_each_chrome() {
-        let (pane_w, pane_h) = split_pane_dims(PaneLayout::VSplit, 1200.0, 800.0, false);
-        assert_eq!((pane_w, pane_h), (1200.0, 372.0));
+        let (pane_w, pane_h) = split_pane_dims(PaneLayout::VSplit, 1200.0, 800.0, false, 28.0, 4.0);
+        assert_eq!((pane_w, pane_h), (1192.0, 366.0));
 
         let scale = 1.5;
         let target = (
             (pane_w * scale).round() as u32,
             (pane_h * scale).round() as u32,
         );
-        assert_eq!(target, (1800, 558));
+        assert_eq!(target, (1788, 549));
     }
 
     #[test]
     fn nested_vertical_split_reconstructs_outer_height_before_halving() {
-        // A pane with 772px of content is already inside an 800px PaneSlot:
-        // reconstruct that outer height, split it, then reserve 28px in each
-        // child. Subtracting chrome directly from 772 / 2 would be wrong.
-        let (pane_w, pane_h) = split_pane_dims(PaneLayout::VSplit, 600.0, 772.0, true);
-        assert_eq!((pane_w, pane_h), (600.0, 372.0));
+        // A pane with 594x764 of content sits inside a 598x796 fractional grid
+        // cell (4px gutter + 28px chrome): reconstruct that cell, split it,
+        // then subtract 4px gutter and 28px chrome in each child.
+        let (pane_w, pane_h) = split_pane_dims(PaneLayout::VSplit, 594.0, 764.0, true, 28.0, 4.0);
+        assert_eq!((pane_w, pane_h), (594.0, 366.0));
 
         let scale = 1.5;
         let target = (
             (pane_w * scale).round() as u32,
             (pane_h * scale).round() as u32,
         );
-        assert_eq!(target, (900, 558));
+        assert_eq!(target, (891, 549));
     }
 
     #[test]

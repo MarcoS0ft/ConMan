@@ -66,6 +66,11 @@ export global Theme {
   out property <color> color-terminal-bg: dark-mode ? #0a0c10 : #ffffff;
   out property <color> color-terminal-fg: dark-mode ? #c9ccd1 : #2b2f36;
   out property <color> color-terminal-canvas-bg: terminal-dark ? #0a0c10 : #ffffff;
+  // Unfocused split-pane scrim follows the terminal palette (`terminal-dark`),
+  // never `color-base`, so a dark terminal inside a light app shell stays crisp.
+  out property <color> color-pane-inactive-scrim:
+      color-terminal-canvas-bg.with-alpha(terminal-dark ? 0.30 : 0.22);
+  out property <color> color-pane-inactive-scrim-rdp: #00000038;
 
   // ── Text — hand-tuned per scheme for guaranteed contrast ───────────────────
   out property <color> color-text:           dark-mode ? #e7e9ee : #1b1e24;
@@ -185,4 +190,8 @@ export global Theme {
   // scrollable field columns pad their content by this much on the right so
   // the rail never overdraws field borders.
   out property <length> scrollbar-gutter: 14px;
+  // Split-pane chrome header height and Comfortable Cards gutter (single source
+  // of truth shared with Rust via `ui.global::<Theme>()`).
+  out property <length> pane-chrome-height: 28px;
+  out property <length> pane-split-gutter: space-1;
 }

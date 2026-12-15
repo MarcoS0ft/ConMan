@@ -28,6 +28,30 @@ export global EditableFocus {
   }
 }
 
+// ── KindTag ───────────────────────────────────────────────────────────────────
+// Compact uppercase protocol badge pill ("SSH", "RDP", "TELNET", "LOCAL")
+// shared between connection tree rows and split-pane headers.
+export component KindTag inherits Rectangle {
+  in property <string> text;
+
+  height: Theme.tag-height;
+  border-radius: Theme.radius-xs;
+  background: Theme.color-hover;
+
+  HorizontalLayout {
+    padding-left: 5px;
+    padding-right: 5px;
+    Text {
+      text: root.text;
+      color: Theme.color-text-secondary;
+      font-size: Theme.font-xxs;
+      font-family: Theme.font-family-mono;
+      font-weight: 600;
+      vertical-alignment: center;
+    }
+  }
+}
+
 // ── StatusDot ───────────────────────────────────────────────────────────────
 // Filled circle whose color reflects a session-state string. The single source of
 // truth for status → color (tab dot, tree row, status bar all use this).
@@ -92,8 +116,10 @@ export component IconButton {
   in property <length> glyph-size: 15px;
   in property <bool>   enabled: true;
   in property <color>  glyph-color: Theme.color-text-secondary;
-  // optional tooltip text shown above the button on hover.
+  // optional tooltip text shown above (or below when `tooltip-below`) the button on hover.
   in property <string> tooltip: "";
+  in property <bool> tooltip-below: false;
+  in property <bool> tooltip-align-right: false;
   // exposes this button's own hover state so a container (e.g. a
   // hoverable list row with an action-icon strip) can OR it together with
   // its own hover TouchArea - see `ConnectionRow` in app.slint for why a
@@ -120,9 +146,10 @@ export component IconButton {
   // IconButton instance that doesn't.
   accessible-role: button;
   accessible-label: root.tooltip;
+  accessible-enabled: root.enabled;
   // Real activation via accessibility APIs / the testing backend's
   // invoke_accessible_default_action (mirrors Slint's own Button widget).
-  accessible-action-default => { root.clicked(); }
+  accessible-action-default => { if root.enabled { root.clicked(); } }
 
   width: size;
   height: size;
@@ -151,13 +178,19 @@ export component IconButton {
   }
 
   // Tooltip pill — rendered only when hovering and tooltip text is set.
-  // Floats above the button via a negative y offset.
+  // Floats above the button by default, or below when `tooltip-below` is set
+  // (e.g. for top-edge tab-strip and split-pane header buttons).
   if touch.has-hover && root.tooltip != "" : Rectangle {
     height: 20px;
     min-width: tip-text.preferred-width + Theme.space-3 * 2;
-    // Center over the button, clamped to the left side to avoid clipping.
-    x: max(-root.x, (root.width - self.width) / 2);
-    y: -self.height - Theme.space-1;
+    // Center over the button (clamped left) or align flush with the right edge
+    // so right-aligned chrome/tab-strip buttons never clip past their container.
+    x: root.tooltip-align-right
+      ? root.width - self.width
+      : max(-root.x, (root.width - self.width) / 2);
+    y: root.tooltip-below
+      ? root.height + Theme.space-1
+      : -self.height - Theme.space-1;
     border-radius: Theme.radius-xs;
     background: Theme.color-overlay;
     border-width: 1px;
