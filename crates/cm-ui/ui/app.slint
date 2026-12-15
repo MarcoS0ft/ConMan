@@ -710,6 +710,8 @@ component Tab inherits Rectangle {
     // whether "Duplicate" has a target to relaunch - see
     // `TabItem::can_duplicate`'s doc comment (Rust side) for the exact rule.
     in property <bool>   can-duplicate: false;
+    in property <bool>   pane-split-available: false;
+    in property <bool>   can-split: false;
     callback clicked();
     callback closed();
     // the tab context menu's session actions - Home never wires
@@ -719,6 +721,8 @@ component Tab inherits Rectangle {
     callback reconnect-clicked();
     callback disconnect-clicked();
     callback duplicate-clicked();
+    callback split-right-clicked();
+    callback split-down-clicked();
     callback reordered(int);
     callback drag-began();
     callback drag-preview(int);
@@ -805,34 +809,6 @@ component Tab inherits Rectangle {
         }
     }
 
-    // right-click menu, mirroring the connection tree row's
-    // ContextMenuArea/Menu/MenuItem shape (app.slint's ConnectionRow,
-    // `if !data.is-group: MenuItem {...}` conditional-item pattern). Home
-    // suppresses every session item - there is no session to reconnect/
-    // disconnect/duplicate - but "Close" is still offered everywhere,
-    // mirroring `close-tab-btn`'s own always-present behavior.
-    ContextMenuArea {
-        Menu {
-            if !root.is-home : MenuItem {
-                title: "Reconnect";
-                activated => { root.reconnect-clicked(); }
-            }
-            if !root.is-home : MenuItem {
-                title: "Disconnect";
-                activated => { root.disconnect-clicked(); }
-            }
-            if !root.is-home && root.can-duplicate : MenuItem {
-                title: "Duplicate";
-                activated => { root.duplicate-clicked(); }
-            }
-            if !root.is-home : MenuSeparator {}
-            MenuItem {
-                title: "Close";
-                activated => { root.closed(); }
-            }
-        }
-    }
-
     HorizontalLayout {
         padding-left: Theme.space-3;
         padding-right: Theme.space-2;
@@ -890,6 +866,43 @@ component Tab inherits Rectangle {
             }
         }
     }
+
+    // right-click menu declared LAST (FrontToBack sibling order) so right-click
+    // reaches ContextMenuArea before `touch` grabs the pointer while left-click
+    // passes straight through to `touch` and `close-tab-btn`. Home suppresses
+    // session/split items but keeps "Close".
+    ContextMenuArea {
+        Menu {
+            if !root.is-home : MenuItem {
+                title: "Reconnect";
+                activated => { root.reconnect-clicked(); }
+            }
+            if !root.is-home : MenuItem {
+                title: "Disconnect";
+                activated => { root.disconnect-clicked(); }
+            }
+            if !root.is-home && root.can-duplicate : MenuItem {
+                title: "Duplicate";
+                activated => { root.duplicate-clicked(); }
+            }
+            if !root.is-home && root.pane-split-available : MenuSeparator {}
+            if !root.is-home && root.pane-split-available : MenuItem {
+                title: "Split right";
+                enabled: root.can-split;
+                activated => { root.split-right-clicked(); }
+            }
+            if !root.is-home && root.pane-split-available : MenuItem {
+                title: "Split down";
+                enabled: root.can-split;
+                activated => { root.split-down-clicked(); }
+            }
+            if !root.is-home : MenuSeparator {}
+            MenuItem {
+                title: "Close";
+                activated => { root.closed(); }
+            }
+        }
+    }
 }
 
 // ── ConnectionRow (depth-indent + hover CRUD buttons) ────────────────
@@ -908,7 +921,7 @@ component SessionActionItem inherits Rectangle {
     accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.activated(); } }
-    height: 34px;
+    height: 28px;
     border-radius: Theme.radius-sm;
     background: root.enabled && touch.has-hover ? Theme.color-hover : transparent;
 
@@ -947,6 +960,11 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> rdp-clipboard-paste-available;
     in property <bool> rdp-clipboard-copy-available;
     in property <string> rdp-clipboard-status;
+    in property <bool> pane-split-available: false;
+    in property <bool> can-split: false;
+    in property <bool> has-multiple-panes: false;
+    in property <bool> pane-detach-available: false;
+    in property <bool> broadcast-active: false;
     callback copy-selection();
     callback copy-visible();
     callback copy-all();
@@ -958,18 +976,31 @@ component SessionActionsMenu inherits Rectangle {
     callback rdp-release-modifiers();
     callback rdp-clipboard-paste();
     callback rdp-clipboard-copy();
+    callback split-right();
+    callback split-down();
+    callback close-pane();
+    callback detach-session();
+    callback toggle-broadcast();
 
     accessible-role: groupbox;
     accessible-label: "Session actions menu";
-    property <int> visible-action-count: (root.terminal
+    property <int> session-action-count: (root.terminal
         ? 3 + (root.terminal-copy-all-available ? 1 : 0)
             + (root.terminal-paste-available ? 1 : 0)
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
+    property <int> pane-action-count: (root.pane-split-available ? 2 : 0)
+        + (root.has-multiple-panes ? 1 : 0)
+        + (root.pane-detach-available ? 1 : 0)
+        + 1;
+    property <bool> has-pane-separator: root.session-action-count > 0 && root.pane-action-count > 0;
+    property <int> visible-action-count: root.session-action-count + root.pane-action-count;
+    property <int> layout-child-count: root.visible-action-count + (root.has-pane-separator ? 1 : 0);
     width: 270px;
     height: Theme.space-2 * 2
-        + root.visible-action-count * 34px
-        + max(0, root.visible-action-count - 1) * 1px;
+        + root.visible-action-count * 28px
+        + (root.has-pane-separator ? 9px : 0px)
+        + max(0, root.layout-child-count - 1) * 1px;
     background: Theme.color-overlay;
     border-radius: Theme.radius-md;
     border-width: 1px;
@@ -1039,6 +1070,43 @@ component SessionActionsMenu inherits Rectangle {
             wrap: word-wrap;
             width: parent.width - Theme.space-2 * 2;
             vertical-alignment: center;
+        }
+        if root.has-pane-separator : Rectangle {
+            height: 9px;
+            Rectangle {
+                x: Theme.space-2;
+                y: 4px;
+                width: parent.width - Theme.space-2 * 2;
+                height: 1px;
+                background: Theme.color-stroke;
+            }
+        }
+        if root.pane-split-available : SessionActionItem {
+            label: "Split right";
+            shortcut: "Ctrl+Shift+\\";
+            enabled: root.can-split;
+            activated => { root.split-right(); }
+        }
+        if root.pane-split-available : SessionActionItem {
+            label: "Split down";
+            shortcut: "Ctrl+Shift+-";
+            enabled: root.can-split;
+            activated => { root.split-down(); }
+        }
+        if root.has-multiple-panes : SessionActionItem {
+            label: "Close pane";
+            shortcut: "Ctrl+Shift+W";
+            activated => { root.close-pane(); }
+        }
+        if root.pane-detach-available : SessionActionItem {
+            label: "Detach session";
+            shortcut: "Ctrl+Shift+D";
+            activated => { root.detach-session(); }
+        }
+        SessionActionItem {
+            label: root.broadcast-active ? "Stop broadcast" : "Broadcast input";
+            shortcut: "Ctrl+Shift+B";
+            activated => { root.toggle-broadcast(); }
         }
     }
 }
@@ -3567,6 +3635,8 @@ export component AppWindow inherits Window {
                                 active: idx == active-tab;
                                 is-home: tab.is-home;
                                 can-duplicate: tab.can-duplicate;
+                                pane-split-available: root.pane-split-available;
+                                can-split: !tab.is-home && tab.pane-count < root.max-panes;
                                 item-index: idx;
                                 item-count: tabs.length;
                                 item-stride: 180px + Theme.space-1;
@@ -3588,6 +3658,14 @@ export component AppWindow inherits Window {
                                 reconnect-clicked => { root.tab-reconnect(idx); }
                                 disconnect-clicked => { root.tab-disconnect(idx); }
                                 duplicate-clicked => { root.tab-duplicate(idx); }
+                                split-right-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-h();
+                                }
+                                split-down-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-v();
+                                }
                             }
                         }
                     }
@@ -4496,6 +4574,11 @@ export component AppWindow inherits Window {
             rdp-clipboard-paste-available: root.rdp-clipboard-paste-available;
             rdp-clipboard-copy-available: root.rdp-clipboard-copy-available;
             rdp-clipboard-status: root.rdp-clipboard-status;
+            pane-split-available: root.pane-split-available;
+            can-split: root.can-split-active-tab;
+            has-multiple-panes: root.pane-cells.length > 1;
+            pane-detach-available: root.pane-detach-available;
+            broadcast-active: root.broadcast-active;
             copy-selection => { root.session-actions-open = false; root.session-copy-selection(); }
             copy-visible => { root.session-actions-open = false; root.session-copy-visible(); }
             copy-all => { root.session-actions-open = false; root.session-copy-all(); }
@@ -4517,6 +4600,14 @@ export component AppWindow inherits Window {
             rdp-clipboard-copy => {
                 root.session-actions-open = false; root.session-rdp-clipboard-copy();
             }
+            split-right => { root.session-actions-open = false; root.split-pane-h(); }
+            split-down => { root.session-actions-open = false; root.split-pane-v(); }
+            close-pane => {
+                root.session-actions-open = false;
+                root.pane-disconnect(root.active-pane);
+            }
+            detach-session => { root.session-actions-open = false; root.detach-session(); }
+            toggle-broadcast => { root.session-actions-open = false; root.toggle-broadcast(); }
         }
     }
 

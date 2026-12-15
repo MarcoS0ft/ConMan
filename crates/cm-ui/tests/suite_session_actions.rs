@@ -45,13 +45,13 @@ fn terminal_menu_and_split_targeting() {
     assert!(find_descendant_by_label_opt(&menu, "Paste").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Find").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Send Alt+Tab").is_none());
-    assert_compact_anchored_menu(&h.ui, &menu, "Find");
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
 
     h.ui.set_sidebar_collapsed(true);
     h.ui.window()
         .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(1);
-    assert_compact_anchored_menu(&h.ui, &menu, "Find");
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
     provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
         owner_content_revision: owner_revision(1),
         text: "captured primary scrollback".to_owned(),
@@ -178,13 +178,13 @@ fn rdp_menu_and_split_targeting() {
     assert!(find_descendant_by_label_opt(&menu, "Copy Visible Screen").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Paste text").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Copy offered text").is_some());
-    assert_compact_anchored_menu(&h.ui, &menu, "Copy offered text");
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
 
     h.ui.set_sidebar_collapsed(true);
     h.ui.window()
         .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(1);
-    assert_compact_anchored_menu(&h.ui, &menu, "Copy offered text");
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
 
     // RDP has separate down/up callbacks. Esc dismisses only after its key-up
     // so neither half of the local menu gesture can leak to the destination.

@@ -546,7 +546,13 @@ fn wire_session_actions(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let kind = focused_session_kind(&state.borrow());
+            let (kind, is_session_tab) = {
+                let st = state.borrow();
+                let kind = focused_session_kind(&st);
+                let is_session_tab = st.tabs.get(st.active).is_some_and(|tab| !tab.is_empty)
+                    && !ui.get_launchpad_open();
+                (kind, is_session_tab)
+            };
             ui.set_session_actions_terminal(matches!(kind, FocusedSessionKind::Terminal { .. }));
             ui.set_session_actions_rdp(kind == FocusedSessionKind::Rdp);
             ui.set_session_actions_has_selection(matches!(
@@ -555,7 +561,7 @@ fn wire_session_actions(ctx: &Ctx) {
                     has_selection: true
                 }
             ));
-            ui.set_session_actions_open(kind != FocusedSessionKind::None);
+            ui.set_session_actions_open(is_session_tab);
         }
     });
     ctx.ui.on_session_copy_selection({
