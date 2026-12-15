@@ -96,6 +96,7 @@ impl AdmissionProducer {
     fn fixed_bytes(&self) -> usize {
         self.0.fixed_bytes
     }
+    #[cfg(any(test, feature = "engine-libghostty"))]
     pub(crate) fn try_admit(&self, command: SessionCommand, kind: SessionKind) -> AdmissionResult {
         self.try_admit_with_retention(command, kind, None)
     }
@@ -211,6 +212,7 @@ impl AdmissionConsumer {
         }
     }
 
+    #[cfg(any(test, feature = "engine-libghostty"))]
     pub(crate) fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AdmittedCommand> {
         let state = self.0.state.lock().ok()?;
         if !state.in_flight && (!state.queue.is_empty() || state.overflow.is_some()) {
@@ -225,6 +227,7 @@ impl AdmissionConsumer {
         self.recv_if_ready()
     }
 
+    #[cfg(any(test, feature = "engine-libghostty"))]
     fn recv_if_ready(&self) -> Option<AdmittedCommand> {
         let mut state = self.0.state.lock().ok()?;
         if state.in_flight {

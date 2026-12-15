@@ -113,6 +113,14 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "
 # packages before committing.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[[test]]
+name = "ssh_loopback"
+required-features = ["engine-libghostty"]
+
+[[test]]
+name = "telnet_loopback"
+required-features = ["engine-libghostty"]
+
 [[example]]
 name = "rdp-redirect-peer"
 required-features = ["rdp-redirect-test-peer"]
