@@ -4064,6 +4064,7 @@ fn render_grid_frame(
             selection,
             matches,
             current_match,
+            true,
         )
     })
 }

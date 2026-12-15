@@ -392,21 +392,125 @@ fn pane_kind_tag(kind: &str, is_remote: bool) -> &str {
     }
 }
 
+fn render_pane_terminal_image(
+    tab: &mut Tab,
+    pane_id: usize,
+    primary_target: Option<(u32, u32)>,
+    focused: bool,
+) -> Option<Image> {
+    if pane_id == 0 {
+        if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+            return None;
+        }
+        let snap = tab.last.clone()?;
+        return Some(sessions::render_frame(tab, &snap, primary_target, focused));
+    }
+    let ep_idx = pane_id - 1;
+    let search_highlights = tab
+        .search
+        .applies_to(pane_id)
+        .then(|| {
+            tab.extra_panes
+                .get(ep_idx)
+                .and_then(|pane| pane.last.as_deref())
+                .map(|snap| sessions::visible_search_highlights(&tab.search, snap))
+        })
+        .flatten()
+        .unwrap_or_default();
+    let ep = tab.extra_panes.get_mut(ep_idx)?;
+    if !matches!(ep.session.surface(), Surface::TerminalGrid(_)) {
+        return None;
+    }
+    let ep_target = if ep.surface_w > 0.0 && ep.surface_h > 0.0 {
+        Some((
+            (ep.surface_w * ep.scale).round().max(1.0) as u32,
+            (ep.surface_h * ep.scale).round().max(1.0) as u32,
+        ))
+    } else {
+        None
+    };
+    let snap = ep.last.clone()?;
+    Some(sessions::render_frame_ep(
+        ep,
+        &snap,
+        ep_target,
+        &search_highlights.0,
+        search_highlights.1,
+        focused,
+    ))
+}
+
+/// Re-render both the outgoing and incoming focused terminal panes in place
+/// (via `set_row_data`, never `set_vec`) so the outgoing pane's block cursor
+/// flips to a hollow outline (`▯`) and the incoming pane's flips to solid (`█`)
+/// without tearing down live `PaneSlot` focus.
+pub(super) fn refresh_pane_frames_for_focus_change(
+    state: &Rc<RefCell<State>>,
+    old_focused: usize,
+    new_focused: usize,
+) {
+    let update = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let primary_target = st.target_px();
+        let pane_model = st.pane_model.clone();
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.pane_group.count() <= 1 {
+            return;
+        }
+        let mut frames = Vec::with_capacity(2);
+        if old_focused != new_focused
+            && let Some(img) = render_pane_terminal_image(tab, old_focused, primary_target, false)
+        {
+            frames.push((old_focused as i32, img));
+        }
+        if let Some(img) = render_pane_terminal_image(tab, new_focused, primary_target, true) {
+            frames.push((new_focused as i32, img));
+        }
+        st.scroll_rev = st.scroll_rev.wrapping_add(1);
+        (pane_model, frames, st.scroll_rev as i32)
+    };
+
+    let (pane_model, frames, scroll_rev) = update;
+    let new_pane_i32 = new_focused as i32;
+    for row in 0..pane_model.row_count() {
+        let Some(mut cell) = pane_model.row_data(row) else {
+            continue;
+        };
+        let mut changed = false;
+        if let Some((_, frame)) = frames.iter().find(|(id, _)| *id == cell.pane) {
+            cell.frame = frame.clone();
+            changed = true;
+        }
+        if cell.pane == new_pane_i32 {
+            cell.scroll_rev = scroll_rev;
+            changed = true;
+        }
+        if changed {
+            pane_model.set_row_data(row, cell);
+        }
+    }
+}
+
 fn build_pane_cells(
     tab: &mut Tab,
     primary_target: Option<(u32, u32)>,
     scroll_rev: u64,
 ) -> Vec<crate::PaneCell> {
     let rects = tab.pane_group.rects();
+    let focused_pane = tab.pane_group.focused();
     let mut out = Vec::with_capacity(rects.len());
     for rect in rects {
+        let pane_focused = rect.pane == focused_pane;
         let (frame, is_rdp) = if rect.pane == 0 {
             match tab.session.surface() {
                 Surface::TerminalGrid(_) => {
                     let img = match &tab.last {
                         Some(snap) => {
                             let snap = snap.clone();
-                            sessions::render_frame(tab, &snap, primary_target)
+                            sessions::render_frame(tab, &snap, primary_target, pane_focused)
                         }
                         None => Image::default(),
                     };
@@ -454,6 +558,7 @@ fn build_pane_cells(
                                         ep_target,
                                         &search_highlights.0,
                                         search_highlights.1,
+                                        pane_focused,
                                     )
                                 }
                                 None => Image::default(),
@@ -646,7 +751,7 @@ fn wire_pane_focused(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |pane_idx| {
             let Some(ui) = weak.upgrade() else { return };
-            let scroll_update = {
+            let focus_transition = {
                 let mut st = state.borrow_mut();
                 let active = st.active;
                 let old_endpoint = st.tabs.get(active).and_then(|tab| {
@@ -666,6 +771,7 @@ fn wire_pane_focused(ctx: &Ctx) {
                 if let Some(endpoint) = old_endpoint {
                     sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
                 }
+                let mut transition = None;
                 if let Some(tab) = st.tabs.get_mut(active) {
                     let focused_before = tab.pane_group.focused();
                     tab.pane_group.set_focused(pane_idx as usize);
@@ -681,45 +787,20 @@ fn wire_pane_focused(ctx: &Ctx) {
                         }
                         tab.last_focused_pane = focused_now;
                     }
+                    if tab.pane_group.count() > 1 {
+                        transition = Some((focused_before, focused_now));
+                    }
                 }
-                if st
-                    .tabs
-                    .get(active)
-                    .is_some_and(|tab| tab.pane_group.count() > 1)
-                {
-                    st.scroll_rev = st.scroll_rev.wrapping_add(1);
-                    Some((st.scroll_rev as i32, st.pane_model.clone()))
-                } else {
-                    None
-                }
+                transition
             };
             // This property update can synchronously trigger focus/resize
             // callbacks, so all RefCell state borrows must be released first.
             ui.set_active_pane(pane_idx);
-            // Flash the newly focused pane's overlay scrollbar when it
-            // sits scrolled back by bumping ONLY that pane's `scroll-rev`
-            // cell field in place. Never rebuild the pane model here:
-            // `render_active` -> `rebuild_pane_cells_for_state` ->
-            // `set_vec` destroys and recreates every `PaneSlot`, including
-            // the surface that just took keyboard focus from this very
-            // click, so the fresh instance has no focus and the next key
-            // press (e.g. Return to the close-confirm dialog) goes nowhere
-            // (caught by suite_session_actions). `set_row_data` is a
-            // data-only update that preserves element instances. Single-
-            // pane tabs have an empty model and use the AppWindow
-            // `term-scroll-rev` prop, bumped by `select_tab`.
-            if let Some((rev, pane_model)) = scroll_update {
-                let row = (0..pane_model.row_count()).find(|&i| {
-                    pane_model
-                        .row_data(i)
-                        .is_some_and(|cell| cell.pane == pane_idx)
-                });
-                if let Some(i) = row
-                    && let Some(mut cell) = pane_model.row_data(i)
-                {
-                    cell.scroll_rev = rev;
-                    pane_model.set_row_data(i, cell);
-                }
+            // Update the outgoing/incoming pane frames (hollow vs solid cursor)
+            // and flash the newly focused pane's overlay scrollbar in place via
+            // `set_row_data` — never `set_vec`, which destroys live PaneSlots.
+            if let Some((old_focused, new_focused)) = focus_transition {
+                refresh_pane_frames_for_focus_change(&state, old_focused, new_focused);
             }
         }
     });

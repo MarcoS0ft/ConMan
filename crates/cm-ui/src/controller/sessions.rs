@@ -254,6 +254,7 @@ fn dispatch_focus_dir(state: &Rc<RefCell<State>>, ui: &AppWindow, dir: FocusDir)
     };
     ui.set_active_pane(new_focus as i32);
     if new_focus != old_focus {
+        panes::refresh_pane_frames_for_focus_change(state, old_focus, new_focus);
         tabs::defer_focus_active_session(ui);
     }
 }
@@ -2964,6 +2965,7 @@ pub(super) fn render_frame(
     tab: &mut Tab,
     snap: &GridSnapshot,
     target: Option<(u32, u32)>,
+    focused: bool,
 ) -> Image {
     let sel = tab.sel.selection().copied();
     let (matches, current) = if tab.search.applies_to(0) {
@@ -2974,7 +2976,7 @@ pub(super) fn render_frame(
     let (w, h) = target.unwrap_or_else(|| tab.renderer.pixel_size(snap.size));
     let buf = tab
         .renderer
-        .render_to_full(snap, w, h, sel.as_ref(), &matches, current);
+        .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
     Image::from_rgba8(buf)
 }
 
@@ -4258,7 +4260,9 @@ fn tick_tab(
         search::refresh_search_ui_from(ui, st);
         if st.tabs[i].search.target_pane() == 0 {
             if let Some(snap) = st.tabs[i].last.clone() {
-                let img = render_frame(&mut st.tabs[i], &snap, target);
+                let focused =
+                    st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
+                let img = render_frame(&mut st.tabs[i], &snap, target, focused);
                 ui.set_frame(img);
             }
         } else {
@@ -4282,7 +4286,9 @@ fn tick_tab(
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
                 st.tabs[i].sel.invalidate_if_stale(&snap);
                 if i == active {
-                    let img = render_frame(&mut st.tabs[i], &snap, target);
+                    let focused =
+                        st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
+                    let img = render_frame(&mut st.tabs[i], &snap, target, focused);
                     ui.set_frame(img);
                     // Publish the same snapshot we just rendered. `last` is
                     // still the previous frame until the assignment below.
@@ -5337,7 +5343,10 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
                 // a blank `Image` (same convention `panes.rs` already uses
                 // via `unwrap_or_default` for a pane with no frame yet).
                 let img = match tab.last.clone() {
-                    Some(snap) => render_frame(tab, &snap, target),
+                    Some(snap) => {
+                        let focused = tab.pane_group.count() <= 1 || tab.pane_group.focused() == 0;
+                        render_frame(tab, &snap, target, focused)
+                    }
                     None => Image::default(),
                 };
                 ui.set_frame(img);
@@ -5374,16 +5383,18 @@ pub(super) fn render_frame_ep(
     target: Option<(u32, u32)>,
     matches: &[crate::terminal_renderer::SearchMatch],
     current: Option<usize>,
+    focused: bool,
 ) -> Image {
     let sel = ep.sel.selection().copied();
     let buf = match target {
-        Some((w, h)) => ep
-            .renderer
-            .render_to_full(snap, w, h, sel.as_ref(), matches, current),
+        Some((w, h)) => {
+            ep.renderer
+                .render_to_full(snap, w, h, sel.as_ref(), matches, current, focused)
+        }
         None => {
             let (w, h) = ep.renderer.pixel_size(snap.size);
             ep.renderer
-                .render_to_full(snap, w, h, sel.as_ref(), matches, current)
+                .render_to_full(snap, w, h, sel.as_ref(), matches, current, focused)
         }
     };
     Image::from_rgba8(buf)

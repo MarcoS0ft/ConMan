@@ -659,7 +659,7 @@ impl TerminalRenderer {
         target_h: u32,
         selection: Option<&Selection>,
     ) -> SharedPixelBuffer<Rgba8Pixel> {
-        self.render_to_full(snap, target_w, target_h, selection, &[], None)
+        self.render_to_full(snap, target_w, target_h, selection, &[], None, true)
     }
 
     /// [`render_to_selected`](Self::render_to_selected) with search
@@ -687,6 +687,7 @@ impl TerminalRenderer {
         selection: Option<&Selection>,
         matches: &[SearchMatch],
         current_match: Option<usize>,
+        focused: bool,
     ) -> SharedPixelBuffer<Rgba8Pixel> {
         self.last_size = snap.size;
         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(target_w.max(1), target_h.max(1));
@@ -788,7 +789,7 @@ impl TerminalRenderer {
             }
         }
 
-        self.draw_cursor(bytes, stride, w, h, snap, cw, ch_h);
+        self.draw_cursor(bytes, stride, w, h, snap, cw, ch_h, focused);
         buf
     }
 
@@ -835,6 +836,7 @@ impl TerminalRenderer {
         snap: &GridSnapshot,
         cw: usize,
         ch_h: usize,
+        focused: bool,
     ) {
         let cur = snap.cursor;
         if !cur.visible {
@@ -848,7 +850,7 @@ impl TerminalRenderer {
         let oy = row * ch_h;
         let cursor_color = self.theme.cursor;
         match cur.shape {
-            CursorShape::Block => {
+            CursorShape::Block if focused => {
                 // Reverse-video: fill with cursor color, redraw glyph in the cell bg.
                 fill_rect(bytes, stride, ox, oy, cw, ch_h, cursor_color);
                 if let Some(cell) = snap.cells.get(row * usize::from(snap.size.cols) + col) {
@@ -872,6 +874,30 @@ impl TerminalRenderer {
                         );
                     }
                 }
+            }
+            CursorShape::Block => {
+                // Unfocused block cursor: preserve already-blitted cell bg/glyph
+                // and draw a 1px hollow outline (`▯`) in `theme.cursor`.
+                fill_rect(bytes, stride, ox, oy, cw, 1, cursor_color);
+                fill_rect(
+                    bytes,
+                    stride,
+                    ox,
+                    oy + ch_h.saturating_sub(1),
+                    cw,
+                    1,
+                    cursor_color,
+                );
+                fill_rect(bytes, stride, ox, oy, 1, ch_h, cursor_color);
+                fill_rect(
+                    bytes,
+                    stride,
+                    ox + cw.saturating_sub(1),
+                    oy,
+                    1,
+                    ch_h,
+                    cursor_color,
+                );
             }
             CursorShape::Underline => {
                 let bar = (ch_h / 10).max(2).min(ch_h);
@@ -1656,7 +1682,7 @@ mod tests {
         };
         let s = snap(1, 2, cells, blank_cursor());
         let (w, h) = r.pixel_size(s.size);
-        let buf = r.render_to_full(&s, w, h, None, &[m], None);
+        let buf = r.render_to_full(&s, w, h, None, &[m], None, true);
         let (c0x, c0y) = cell_center(&r, 0, 0);
         let (c1x, c1y) = cell_center(&r, 0, 1);
         assert_eq!(px_at(&buf, c0x, c0y), TerminalTheme::dark().search_bg);
@@ -1689,7 +1715,7 @@ mod tests {
         ];
         let s = snap(1, 2, cells, blank_cursor());
         let (w, h) = r.pixel_size(s.size);
-        let buf = r.render_to_full(&s, w, h, None, &matches, Some(1));
+        let buf = r.render_to_full(&s, w, h, None, &matches, Some(1), true);
         let (c0x, c0y) = cell_center(&r, 0, 0);
         let (c1x, c1y) = cell_center(&r, 0, 1);
         assert_eq!(px_at(&buf, c0x, c0y), TerminalTheme::dark().search_bg);
@@ -1716,7 +1742,7 @@ mod tests {
         };
         let s = snap(1, 1, vec![cell], blank_cursor());
         let (w, h) = r.pixel_size(s.size);
-        let buf = r.render_to_full(&s, w, h, Some(&sel), &[m], Some(0));
+        let buf = r.render_to_full(&s, w, h, Some(&sel), &[m], Some(0), true);
         let (cx, cy) = cell_center(&r, 0, 0);
         assert_eq!(px_at(&buf, cx, cy), TerminalTheme::dark().selection_bg);
     }
