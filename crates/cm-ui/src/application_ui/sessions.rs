@@ -41,19 +41,51 @@ const MAX_SEARCH_MATCHES: usize = 5_000;
 const SEARCH_DEADLINE: LocalDuration = LocalDuration::from_secs(2);
 const MAX_TERMINAL_COPY_BYTES: usize = 1024 * 1024;
 const MAX_RDP_INPUT_BATCH: usize = 128;
+/// Matches `cm_web_protocol::MAX_RDP_INPUT_EVENTS` (512). Headroom above
+/// `MAX_RDP_INPUT_BATCH` is reserved exclusively for balancing release events
+/// so a full input burst during an admission stall cannot drop `KeyUp` or
+/// `MouseUp` and leave remote keys or buttons stuck.
+const MAX_RDP_INPUT_BATCH_WITH_RELEASES: usize = 512;
 
 #[derive(Default)]
 struct RdpInputBatch {
     queued: Vec<RdpInputEvent>,
     in_flight: Option<RequestId>,
+    submitting: bool,
     overflow_reported: bool,
+}
+
+fn is_release_only_batch(events: &[RdpInputEvent]) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < events.len() {
+        match events[index] {
+            RdpInputEvent::KeyUp { .. } | RdpInputEvent::MouseUp { .. } => {
+                index += 1;
+            }
+            RdpInputEvent::MouseMove { .. }
+                if matches!(events.get(index + 1), Some(RdpInputEvent::MouseUp { .. })) =>
+            {
+                index += 2;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl RdpInputBatch {
     fn enqueue(&mut self, events: &[RdpInputEvent]) -> bool {
         let replace_move = matches!(self.queued.last(), Some(RdpInputEvent::MouseMove { .. }))
             && matches!(events.first(), Some(RdpInputEvent::MouseMove { .. }));
-        if self.queued.len() + events.len() - usize::from(replace_move) > MAX_RDP_INPUT_BATCH {
+        let limit = if is_release_only_batch(events) {
+            MAX_RDP_INPUT_BATCH_WITH_RELEASES
+        } else {
+            MAX_RDP_INPUT_BATCH
+        };
+        if self.queued.len() + events.len() - usize::from(replace_move) > limit {
             return false;
         }
         if replace_move {
@@ -341,7 +373,6 @@ struct TerminalSearchUiState {
     retry_enabled: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct SessionUiState {
     /// The active view stays in `current` so the input/render paths have one
     /// explicit authority. Inactive views are retained by exact generation.
@@ -356,12 +387,36 @@ pub(crate) struct SessionUiState {
     next_tab_row_id: i32,
     pending: HashMap<RequestId, SessionAction>,
     quick_connect_pending: Option<RequestId>,
+    pub(super) batch_rdp_inputs: bool,
     rdp_pointer_capture: Option<RdpPointerCapture>,
     rdp_input_batches: HashMap<SessionKey, RdpInputBatch>,
     /// Exact accepted RDP key-down transitions, retained per session so
     /// changing active tabs can balance all keys without cross-target input.
     pressed_rdp_keys: HashMap<SessionKey, HashSet<(u8, bool)>>,
     terminal_search: TerminalSearchUiState,
+}
+
+impl SessionUiState {
+    pub(super) fn new() -> Self {
+        Self {
+            current: None,
+            background: HashMap::new(),
+            tab_order: Vec::new(),
+            pane_groups: HashMap::new(),
+            next_group_id: 0,
+            challenge: None,
+            pending_challenges: HashMap::new(),
+            early_status: HashMap::new(),
+            next_tab_row_id: 0,
+            pending: HashMap::new(),
+            quick_connect_pending: None,
+            batch_rdp_inputs: cfg!(target_arch = "wasm32"),
+            rdp_pointer_capture: None,
+            rdp_input_batches: HashMap::new(),
+            pressed_rdp_keys: HashMap::new(),
+            terminal_search: TerminalSearchUiState::default(),
+        }
+    }
 }
 
 pub(super) fn connected_rdp_clipboard_key(
@@ -1262,14 +1317,16 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     // owns the input surface.
     if let Some(old_key) = old_key
         && kind == Some(ConnectionKind::Rdp)
-        && !release_session_inputs(ui, shared, old_key)
     {
-        super::push_toast(
-            ui,
-            shared,
-            "Release held remote input before switching sessions.",
-        );
-        return;
+        if !release_session_inputs(ui, shared, old_key) {
+            super::push_toast(
+                ui,
+                shared,
+                "Release held remote input before switching sessions.",
+            );
+            return;
+        }
+        let _ = flush_rdp_input_batch(ui, shared, old_key);
     }
     if let Some(old_key) = old_key.filter(|old_key| *old_key != key) {
         cancel_terminal_pointer_capture(ui, shared, old_key);
@@ -3440,7 +3497,7 @@ fn parse_quick_connect_resolution(value: &str) -> Option<(u16, u16)> {
     let (width, height) = value.trim().split_once('x')?;
     let width = width.parse::<u16>().ok()?;
     let height = height.parse::<u16>().ok()?;
-    (width >= 640 && width <= 1920 && height >= 480 && height <= 1080).then_some((width, height))
+    ((640..=1920).contains(&width) && (480..=1080).contains(&height)).then_some((width, height))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3558,27 +3615,31 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                 }
             };
             if kind == 1
-                && let Some((x, y)) = previous
+                && let Some((prev_x, prev_y)) = previous
             {
-                submit_rdp_events_for_key(
+                if !submit_rdp_events_for_key(
                     &ui,
                     &shared,
                     key,
-                    crate::input::map_rdp_mouse_at(captured_button, 2, x, y),
-                );
+                    crate::input::map_rdp_mouse_at(captured_button, 2, prev_x, prev_y),
+                ) {
+                    return;
+                }
+                shared.borrow_mut().sessions.rdp_pointer_capture = None;
             }
             // A replacement press belongs to its incoming button, after the
             // previous button has been balanced at its captured point.
             let gesture_button = if kind == 1 { button } else { captured_button };
             let (events, next) =
                 crate::input::map_rdp_mouse_captured(gesture_button, kind, x, y, &coords, previous);
-            shared.borrow_mut().sessions.rdp_pointer_capture =
-                next.map(|last_point| RdpPointerCapture {
-                    key,
-                    button: gesture_button,
-                    last_point,
-                });
-            submit_rdp_events_for_key(&ui, &shared, key, events);
+            if submit_rdp_events_for_key(&ui, &shared, key, events) {
+                shared.borrow_mut().sessions.rdp_pointer_capture =
+                    next.map(|last_point| RdpPointerCapture {
+                        key,
+                        button: gesture_button,
+                        last_point,
+                    });
+            }
         }
     });
     ui.on_rdp_key_down({
@@ -3698,7 +3759,8 @@ fn submit_rdp_events_for_key(
     if events.is_empty() {
         return true;
     }
-    let accepted = if cfg!(target_arch = "wasm32") {
+    let batch_rdp_inputs = shared.borrow().sessions.batch_rdp_inputs;
+    let accepted = if batch_rdp_inputs {
         let (accepted, warn) = {
             let mut state = shared.borrow_mut();
             let batch = state.sessions.rdp_input_batches.entry(key).or_default();
@@ -3766,7 +3828,9 @@ pub(super) fn flush_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
             .sessions
             .rdp_input_batches
             .iter()
-            .filter(|(_, batch)| batch.in_flight.is_none() && !batch.queued.is_empty())
+            .filter(|(_, batch)| {
+                !batch.submitting && batch.in_flight.is_none() && !batch.queued.is_empty()
+            })
             .map(|(key, _)| *key)
             .collect::<Vec<_>>()
     };
@@ -3776,41 +3840,66 @@ pub(super) fn flush_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
 }
 
 fn flush_rdp_input_batch(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> bool {
-    let mut state = shared.borrow_mut();
-    let Some(batch) = state.sessions.rdp_input_batches.get(&key) else {
-        return true;
+    let (application, queued) = {
+        let mut state = shared.borrow_mut();
+        let Some(batch) = state.sessions.rdp_input_batches.get(&key) else {
+            return true;
+        };
+        if batch.submitting || batch.in_flight.is_some() {
+            return false;
+        }
+        if batch.queued.is_empty() {
+            return true;
+        }
+        if state.control
+            != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+            || state
+                .sessions
+                .view(key)
+                .is_none_or(|view| view.status != "connected")
+        {
+            state.sessions.rdp_input_batches.remove(&key);
+            return false;
+        }
+        let application = state.application.clone();
+        let Some(batch) = state.sessions.rdp_input_batches.get_mut(&key) else {
+            return true;
+        };
+        batch.submitting = true;
+        (application, std::mem::take(&mut batch.queued))
     };
-    if batch.queued.is_empty() {
-        return true;
-    }
-    if state.control != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
-        || !state
-            .sessions
-            .view(key)
-            .is_some_and(|view| view.status == "connected")
-    {
-        state.sessions.rdp_input_batches.remove(&key);
-        return false;
-    }
-    match state
-        .application
-        .submit(rdp_input_command(key, batch.queued.clone()))
-    {
+    match application.submit(rdp_input_command(key, queued.clone())) {
         Ok(request) => {
-            let batch = state.sessions.rdp_input_batches.get_mut(&key).unwrap();
-            batch.queued.clear();
-            batch.in_flight = Some(request);
-            batch.overflow_reported = false;
+            let mut state = shared.borrow_mut();
+            if let Some(batch) = state.sessions.rdp_input_batches.get_mut(&key) {
+                batch.submitting = false;
+                batch.in_flight = Some(request);
+                batch.overflow_reported = false;
+            }
             state
                 .sessions
                 .pending
                 .insert(request, SessionAction::Input(key));
             true
         }
-        Err(SubmitError::QueueFull) => false,
+        Err(SubmitError::QueueFull) => {
+            let mut state = shared.borrow_mut();
+            if let Some(batch) = state.sessions.rdp_input_batches.get_mut(&key) {
+                batch.submitting = false;
+                let extra = std::mem::take(&mut batch.queued);
+                let mut restored = queued;
+                if matches!(restored.last(), Some(RdpInputEvent::MouseMove { .. }))
+                    && matches!(extra.first(), Some(RdpInputEvent::MouseMove { .. }))
+                {
+                    restored.pop();
+                }
+                restored.extend(extra);
+                batch.queued = restored;
+            }
+            false
+        }
         Err(error) => {
-            state.sessions.rdp_input_batches.remove(&key);
-            drop(state);
+            shared.borrow_mut().sessions.rdp_input_batches.remove(&key);
             super::push_toast(
                 ui,
                 shared,
@@ -4476,6 +4565,15 @@ fn fail_rdp_render_preserving_frame(
             .as_ref()
             .is_some_and(|challenge| challenge.session == key);
         state.sessions.pending_challenges.remove(&key);
+        state.sessions.pressed_rdp_keys.remove(&key);
+        state.sessions.rdp_input_batches.remove(&key);
+        if state
+            .sessions
+            .rdp_pointer_capture
+            .is_some_and(|capture| capture.key == key)
+        {
+            state.sessions.rdp_pointer_capture = None;
+        }
         (matched, active, index)
     };
     if let Some(mut tab) = index.and_then(|index| ui.get_tabs().row_data(index)) {
@@ -4571,11 +4669,21 @@ pub(super) fn handle_completion(
     };
     if let SessionAction::Input(key) = &action {
         let mut state = shared.borrow_mut();
-        if let Some(batch) = state.sessions.rdp_input_batches.get_mut(key)
+        let remove_idle = if let Some(batch) = state.sessions.rdp_input_batches.get_mut(key)
             && batch.in_flight == Some(request)
         {
             batch.in_flight = None;
+            batch.queued.is_empty() && !batch.submitting
+        } else {
+            false
+        };
+        if remove_idle {
+            state.sessions.rdp_input_batches.remove(key);
         }
+    }
+    if let Err(error @ (AppError::NotController | AppError::StaleEpoch)) = result {
+        super::events::revoke_control_for_error(ui, shared, error);
+        refresh_session_actions(ui, shared);
     }
     match (action, result) {
         (
@@ -5162,6 +5270,15 @@ fn fail_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, detail:
             .as_ref()
             .is_some_and(|challenge| challenge.session == key);
         state.sessions.pending_challenges.remove(&key);
+        state.sessions.pressed_rdp_keys.remove(&key);
+        state.sessions.rdp_input_batches.remove(&key);
+        if state
+            .sessions
+            .rdp_pointer_capture
+            .is_some_and(|capture| capture.key == key)
+        {
+            state.sessions.rdp_pointer_capture = None;
+        }
         (matched, active, index)
     };
     if let Some(mut tab) = index.and_then(|index| ui.get_tabs().row_data(index)) {
@@ -5939,58 +6056,88 @@ mod tests {
     fn browser_rdp_input_batches_preserve_transitions_while_admission_is_delayed() {
         let observer = Rc::new(RecordingRdpPresentationObserver::default());
         let (ui, app, shared) = rdp_test_ui(observer);
-        shared.borrow_mut().control =
-            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
-        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(1), 1);
-        let enqueue = |events: &[RdpInputEvent]| {
-            assert!(
-                shared
-                    .borrow_mut()
-                    .sessions
-                    .rdp_input_batches
-                    .entry(key)
-                    .or_default()
-                    .enqueue(events)
-            );
-        };
-        enqueue(&[RdpInputEvent::MouseMove { x: 0, y: 0 }]);
-        flush_rdp_inputs(&ui, &shared);
-        let (request, _) = app.0.borrow_mut().take_command().unwrap();
-        for x in 1..250 {
-            enqueue(&[RdpInputEvent::MouseMove { x, y: 1 }]);
-            flush_rdp_inputs(&ui, &shared);
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
         }
-        enqueue(&[
-            RdpInputEvent::MouseDown {
-                button: cm_core::RdpMouseButton::Left,
-                x: 249,
-                y: 1,
-            },
-            RdpInputEvent::KeyDown {
-                scancode: 30,
-                extended: false,
-            },
-        ]);
-        enqueue(&[RdpInputEvent::MouseMove { x: 255, y: 2 }]);
-        enqueue(&[
-            RdpInputEvent::KeyUp {
-                scancode: 30,
-                extended: false,
-            },
-            RdpInputEvent::MouseUp {
-                button: cm_core::RdpMouseButton::Left,
-                x: 255,
-                y: 2,
-            },
-        ]);
-        assert!(app.0.borrow_mut().take_command().is_none());
-        assert!(handle_completion(
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(1), 1);
+        let weak = ui.as_weak();
+
+        assert!(submit_rdp_events_for_key(
             &ui,
             &shared,
-            request,
-            &Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            key,
+            vec![RdpInputEvent::MouseMove { x: 0, y: 0 }],
         ));
-        flush_rdp_inputs(&ui, &shared);
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (request, _) = app.0.borrow_mut().take_command().unwrap();
+
+        for x in 1..250 {
+            assert!(submit_rdp_events_for_key(
+                &ui,
+                &shared,
+                key,
+                vec![RdpInputEvent::MouseMove { x, y: 1 }],
+            ));
+            super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        }
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![
+                RdpInputEvent::MouseDown {
+                    button: cm_core::RdpMouseButton::Left,
+                    x: 249,
+                    y: 1,
+                },
+                RdpInputEvent::KeyDown {
+                    scancode: 30,
+                    extended: false,
+                },
+            ],
+        ));
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .pressed_rdp_keys
+                .get(&key)
+                .is_some_and(|keys| keys.contains(&(30, false)))
+        );
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseMove { x: 255, y: 2 }],
+        ));
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![
+                RdpInputEvent::KeyUp {
+                    scancode: 30,
+                    extended: false,
+                },
+                RdpInputEvent::MouseUp {
+                    button: cm_core::RdpMouseButton::Left,
+                    x: 255,
+                    y: 2,
+                },
+            ],
+        ));
+        assert!(!shared.borrow().sessions.pressed_rdp_keys.contains_key(&key));
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        app.0
+            .borrow_mut()
+            .enqueue_completion(request, Ok(AppResult::SessionInputAccepted { sequence: 1 }))
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+
         let (_, command) = app.0.borrow_mut().take_command().unwrap();
         let AppCommand::SessionInput {
             session_id,
@@ -6012,6 +6159,840 @@ mod tests {
                 RdpInputEvent::MouseUp { .. },
             ]
         ));
+    }
+
+    #[test]
+    fn browser_rdp_batch_overflow_drops_normal_events_with_dedup_toast_but_accepts_releases() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
+        }
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(2), 1);
+        let weak = ui.as_weak();
+
+        // Put one batch in flight so subsequent events queue up to the normal cap.
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseMove { x: 1, y: 1 }],
+        ));
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (in_flight_req, _) = app.0.borrow_mut().take_command().unwrap();
+
+        // Fill queued batch to MAX_RDP_INPUT_BATCH (128).
+        for scancode in 1..=(MAX_RDP_INPUT_BATCH as u8 - 1) {
+            assert!(submit_rdp_events_for_key(
+                &ui,
+                &shared,
+                key,
+                vec![RdpInputEvent::KeyDown {
+                    scancode,
+                    extended: false,
+                }],
+            ));
+        }
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseDown {
+                button: cm_core::RdpMouseButton::Left,
+                x: 10,
+                y: 20,
+            }],
+        ));
+        assert_eq!(
+            shared.borrow().sessions.rdp_input_batches[&key]
+                .queued
+                .len(),
+            MAX_RDP_INPUT_BATCH
+        );
+
+        // Further normal events are rejected with one deduplicated toast.
+        assert!(!submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x7e,
+                extended: true,
+            }],
+        ));
+        assert!(
+            !shared
+                .borrow()
+                .sessions
+                .pressed_rdp_keys
+                .get(&key)
+                .is_some_and(|keys| keys.contains(&(0x7e, true)))
+        );
+        assert_eq!(shared.borrow().toast_model.row_count(), 1);
+        assert!(!submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x7f,
+                extended: true,
+            }],
+        ));
+        assert_eq!(
+            shared.borrow().toast_model.row_count(),
+            1,
+            "overflow toast must be deduplicated until flush"
+        );
+        assert!(!submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseMove { x: 99, y: 99 }],
+        ));
+
+        // Balancing KeyUp and [MouseMove, MouseUp] release events still fit in
+        // release headroom above MAX_RDP_INPUT_BATCH and clear held key state.
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::KeyUp {
+                scancode: 1,
+                extended: false,
+            }],
+        ));
+        assert!(
+            !shared
+                .borrow()
+                .sessions
+                .pressed_rdp_keys
+                .get(&key)
+                .is_some_and(|keys| keys.contains(&(1, false)))
+        );
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            crate::input::map_rdp_mouse_at(1, 2, 10, 20),
+        ));
+        assert_eq!(
+            shared.borrow().sessions.rdp_input_batches[&key]
+                .queued
+                .len(),
+            MAX_RDP_INPUT_BATCH + 3
+        );
+
+        // Release headroom remains strictly bounded by MAX_RDP_INPUT_BATCH_WITH_RELEASES.
+        let remaining_headroom = MAX_RDP_INPUT_BATCH_WITH_RELEASES - (MAX_RDP_INPUT_BATCH + 3);
+        let fill_releases = vec![
+            RdpInputEvent::KeyUp {
+                scancode: 2,
+                extended: false,
+            };
+            remaining_headroom
+        ];
+        assert!(submit_rdp_events_for_key(&ui, &shared, key, fill_releases));
+        assert!(!submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::KeyUp {
+                scancode: 3,
+                extended: false,
+            }],
+        ));
+
+        // Once admission completes, the next tick flushes the batch including releases.
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                in_flight_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+
+        let (_, command) = app.0.borrow_mut().take_command().unwrap();
+        let AppCommand::SessionInput {
+            input: cm_core::SessionInput::Rdp(events),
+            ..
+        } = command
+        else {
+            panic!("expected flushed RDP batch");
+        };
+        assert_eq!(events.len(), MAX_RDP_INPUT_BATCH_WITH_RELEASES);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RdpInputEvent::KeyUp {
+                scancode: 1,
+                extended: false,
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RdpInputEvent::MouseUp {
+                button: cm_core::RdpMouseButton::Left,
+                x: 10,
+                y: 20,
+            }
+        )));
+        assert!(!shared.borrow().sessions.rdp_input_batches[&key].overflow_reported);
+    }
+
+    #[test]
+    fn rdp_pointer_release_failure_keeps_pointer_capture_until_accepted() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(3), 1);
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::RdpFrame {
+                session_id: key.id,
+                session_generation: key.generation,
+                frame: rdp_frame(2, 2, vec![0; 16]),
+            },
+        );
+
+        ui.invoke_rdp_pointer(1, 1, 320.0, 240.0, 0, 640.0, 480.0);
+        let (down_req, _) = app.0.borrow_mut().take_command().unwrap();
+        let expected_capture = shared
+            .borrow()
+            .sessions
+            .rdp_pointer_capture
+            .expect("pointer press should establish capture");
+        assert_eq!(expected_capture.key, key);
+        assert_eq!(expected_capture.button, 1);
+
+        // Fill mailbox so the release submission is rejected with QueueFull.
+        let mut fillers = Vec::new();
+        while let Ok(req) = app.submit(AppCommand::Bootstrap) {
+            fillers.push(req);
+        }
+
+        ui.invoke_rdp_pointer(1, 2, 320.0, 240.0, 0, 640.0, 480.0);
+        assert_eq!(
+            shared.borrow().sessions.rdp_pointer_capture,
+            Some(expected_capture),
+            "rejected release must not clear rdp_pointer_capture"
+        );
+
+        // Free one mailbox slot and retry release; capture clears once accepted.
+        let _ = app.0.borrow_mut().take_command();
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                down_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            )
+            .unwrap();
+        let _ = app.try_recv();
+        ui.invoke_rdp_pointer(1, 2, 320.0, 240.0, 0, 640.0, 480.0);
+        assert_eq!(shared.borrow().sessions.rdp_pointer_capture, None);
+    }
+
+    #[test]
+    fn select_session_tab_flushes_rdp_releases_and_respects_in_flight() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.bootstrap = Some(test_bootstrap_limits(8, 2));
+            state.sessions.batch_rdp_inputs = true;
+        }
+        let a = open_test_rdp_session(&ui, &app, &shared, SessionId(41), 1);
+        let b = open_test_rdp_session(&ui, &app, &shared, SessionId(42), 1);
+        let weak = ui.as_weak();
+
+        // Switch back to tab 0 (A) and establish held key + pointer capture.
+        select_session_tab(&ui, &shared, 0);
+        assert_eq!(current_key(&shared), Some(a));
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            a,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x1e,
+                extended: false,
+            }],
+        ));
+        shared.borrow_mut().sessions.rdp_pointer_capture = Some(RdpPointerCapture {
+            key: a,
+            button: 1,
+            last_point: (15, 25),
+        });
+
+        // Switching to tab 1 (B) releases and immediately flushes A's batch.
+        select_session_tab(&ui, &shared, 1);
+        assert_eq!(current_key(&shared), Some(b));
+        assert!(!shared.borrow().sessions.pressed_rdp_keys.contains_key(&a));
+        assert_eq!(shared.borrow().sessions.rdp_pointer_capture, None);
+        let (first_flush_req, command) = app.0.borrow_mut().take_command().unwrap();
+        let AppCommand::SessionInput {
+            session_id,
+            input: cm_core::SessionInput::Rdp(events),
+            ..
+        } = command
+        else {
+            panic!("expected flushed RDP release batch on tab switch");
+        };
+        assert_eq!(session_id, a.id);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RdpInputEvent::KeyUp {
+                scancode: 0x1e,
+                extended: false,
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RdpInputEvent::MouseUp {
+                button: cm_core::RdpMouseButton::Left,
+                x: 15,
+                y: 25,
+            }
+        )));
+
+        // Complete the first flush, switch back to A, put a batch in flight,
+        // hold a key, then switch away: single-in-flight is respected and the
+        // queued KeyUp flushes automatically when admission completes.
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                first_flush_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+
+        select_session_tab(&ui, &shared, 0);
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            a,
+            vec![RdpInputEvent::MouseMove { x: 5, y: 5 }],
+        ));
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (in_flight_req, _) = app.0.borrow_mut().take_command().unwrap();
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            a,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x1f,
+                extended: false,
+            }],
+        ));
+
+        select_session_tab(&ui, &shared, 1);
+        assert_eq!(current_key(&shared), Some(b));
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "tab switch must not send a second concurrent SessionInput while in_flight"
+        );
+
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                in_flight_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 2 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (_, command) = app.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            command,
+            AppCommand::SessionInput {
+                session_id,
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if session_id == a.id
+                && events.iter().any(|event| matches!(
+                    event,
+                    RdpInputEvent::KeyUp {
+                        scancode: 0x1f,
+                        extended: false,
+                    }
+                ))
+        ));
+    }
+
+    #[test]
+    fn request_close_session_while_rdp_batch_in_flight_does_not_send_concurrent_input() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
+        }
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(5), 1);
+        let weak = ui.as_weak();
+
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseMove { x: 1, y: 1 }],
+        ));
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (first_req, _) = app.0.borrow_mut().take_command().unwrap();
+
+        // Queue another event while the first batch is still awaiting admission.
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x1e,
+                extended: false,
+            }],
+        ));
+
+        request_close_session(&ui, &shared, key);
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "request_close_session must not bypass in_flight or close early"
+        );
+        assert_eq!(shared.borrow().toast_model.row_count(), 1);
+
+        // Complete the first batch -> drain flushes the queued KeyDown + KeyUp batch.
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                first_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (second_req, command) = app.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(command, AppCommand::SessionInput { .. }));
+
+        // Complete the second batch -> now close proceeds cleanly.
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                second_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 2 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+
+        request_close_session(&ui, &shared, key);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::CloseSession { session_id, .. })) if session_id == key.id
+        ));
+    }
+
+    #[test]
+    fn rdp_batch_queue_full_retry_preserves_queued_events_for_next_flush() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
+        }
+        let key = open_test_rdp_session(&ui, &app, &shared, SessionId(6), 1);
+        let weak = ui.as_weak();
+
+        let expected = vec![
+            RdpInputEvent::MouseMove { x: 4, y: 5 },
+            RdpInputEvent::KeyDown {
+                scancode: 0x1e,
+                extended: false,
+            },
+            RdpInputEvent::KeyUp {
+                scancode: 0x1e,
+                extended: false,
+            },
+        ];
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            expected.clone()
+        ));
+
+        // Exhaust mailbox capacity so flush hits SubmitError::QueueFull.
+        let mut fillers = Vec::new();
+        while let Ok(req) = app.submit(AppCommand::Bootstrap) {
+            fillers.push(req);
+        }
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        {
+            let state = shared.borrow();
+            let batch = state
+                .sessions
+                .rdp_input_batches
+                .get(&key)
+                .expect("QueueFull must preserve queued batch");
+            assert!(matches!(
+                batch.queued.as_slice(),
+                [
+                    RdpInputEvent::MouseMove { x: 4, y: 5 },
+                    RdpInputEvent::KeyDown {
+                        scancode: 0x1e,
+                        extended: false,
+                    },
+                    RdpInputEvent::KeyUp {
+                        scancode: 0x1e,
+                        extended: false,
+                    },
+                ]
+            ));
+            assert!(batch.in_flight.is_none());
+            assert!(!batch.submitting);
+            assert_eq!(state.toast_model.row_count(), 0);
+        }
+
+        // Complete one filler to free capacity, then drain again.
+        let freed = fillers.pop().unwrap();
+        app.0
+            .borrow_mut()
+            .enqueue_completion(freed, Err(AppError::NotController))
+            .unwrap();
+        let _ = app.try_recv();
+
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (_, command) = app.0.borrow_mut().take_command().unwrap();
+        let AppCommand::SessionInput {
+            input: cm_core::SessionInput::Rdp(events),
+            ..
+        } = command
+        else {
+            panic!("expected retried RDP input batch");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RdpInputEvent::MouseMove { x: 4, y: 5 },
+                RdpInputEvent::KeyDown {
+                    scancode: 0x1e,
+                    extended: false,
+                },
+                RdpInputEvent::KeyUp {
+                    scancode: 0x1e,
+                    extended: false,
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn flush_rdp_input_batch_drops_refcell_borrow_for_reentrant_submit_and_clear() {
+        enum ReentrantHook {
+            EnqueueAndFlush {
+                ui: slint::Weak<AppWindow>,
+                shared: SharedUiState,
+                key: SessionKey,
+            },
+            ClearInput {
+                shared: SharedUiState,
+            },
+        }
+
+        struct ReentrantApplication {
+            inner: TestApplication,
+            hook: RefCell<Option<ReentrantHook>>,
+        }
+
+        impl Application for ReentrantApplication {
+            fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+                let req = self.inner.submit(command)?;
+                if let Some(hook) = self.hook.borrow_mut().take() {
+                    match hook {
+                        ReentrantHook::EnqueueAndFlush { ui, shared, key } => {
+                            let ui = ui.upgrade().expect("AppWindow alive");
+                            assert!(submit_rdp_events_for_key(
+                                &ui,
+                                &shared,
+                                key,
+                                vec![RdpInputEvent::MouseMove { x: 99, y: 88 }],
+                            ));
+                            assert!(
+                                !flush_rdp_input_batch(&ui, &shared, key),
+                                "re-entrant flush must be blocked while submitting"
+                            );
+                        }
+                        ReentrantHook::ClearInput { shared } => {
+                            shared.borrow_mut().sessions.clear_rdp_input();
+                        }
+                    }
+                }
+                Ok(req)
+            }
+
+            fn try_recv(&self) -> Option<AppEvent> {
+                self.inner.try_recv()
+            }
+        }
+
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, _, shared) = rdp_test_ui(observer);
+        let reentrant_app = Rc::new(ReentrantApplication {
+            inner: TestApplication::default(),
+            hook: RefCell::new(None),
+        });
+        {
+            let mut state = shared.borrow_mut();
+            state.application = reentrant_app.clone();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
+        }
+        let key = open_test_rdp_session(&ui, &reentrant_app.inner, &shared, SessionId(7), 1);
+        let weak = ui.as_weak();
+
+        // Scenario A: re-entrant enqueue + flush during submit must not panic
+        // and must preserve the newly enqueued MouseMove for the next flush.
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key,
+            vec![RdpInputEvent::MouseMove { x: 10, y: 20 }],
+        ));
+        *reentrant_app.hook.borrow_mut() = Some(ReentrantHook::EnqueueAndFlush {
+            ui: weak.clone(),
+            shared: shared.clone(),
+            key,
+        });
+        super::super::events::drain_events_with_observer(
+            reentrant_app.as_ref(),
+            &shared,
+            &weak,
+            None,
+        );
+        let (first_req, first_cmd) = reentrant_app.inner.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            first_cmd,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if matches!(events.as_slice(), [RdpInputEvent::MouseMove { x: 10, y: 20 }])
+        ));
+        assert!(reentrant_app.inner.0.borrow_mut().take_command().is_none());
+        assert!(matches!(
+            shared.borrow().sessions.rdp_input_batches[&key]
+                .queued
+                .as_slice(),
+            [RdpInputEvent::MouseMove { x: 99, y: 88 }]
+        ));
+
+        // Scenario B: re-entrant clear_rdp_input during submit must not panic
+        // when the batch entry is absent after submit returns.
+        *reentrant_app.hook.borrow_mut() = Some(ReentrantHook::ClearInput {
+            shared: shared.clone(),
+        });
+        reentrant_app
+            .inner
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                first_req,
+                Ok(AppResult::SessionInputAccepted { sequence: 1 }),
+            )
+            .unwrap();
+        super::super::events::drain_events_with_observer(
+            reentrant_app.as_ref(),
+            &shared,
+            &weak,
+            None,
+        );
+        let (_, second_cmd) = reentrant_app.inner.0.borrow_mut().take_command().unwrap();
+        assert!(matches!(
+            second_cmd,
+            AppCommand::SessionInput {
+                input: cm_core::SessionInput::Rdp(events),
+                ..
+            } if matches!(events.as_slice(), [RdpInputEvent::MouseMove { x: 99, y: 88 }])
+        ));
+        assert!(shared.borrow().sessions.rdp_input_batches.is_empty());
+    }
+
+    #[test]
+    fn authority_loss_and_fail_session_clear_rdp_batches_keys_and_capture() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        {
+            let mut state = shared.borrow_mut();
+            state.bootstrap = Some(test_bootstrap_limits(8, 2));
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.sessions.batch_rdp_inputs = true;
+        }
+        ui.set_workspace_writable(true);
+        let key_a = open_test_rdp_session(&ui, &app, &shared, SessionId(81), 1);
+        let key_b = open_test_rdp_session(&ui, &app, &shared, SessionId(82), 1);
+        let weak = ui.as_weak();
+
+        let seed_rdp_input = |key: SessionKey| {
+            assert!(submit_rdp_events_for_key(
+                &ui,
+                &shared,
+                key,
+                vec![RdpInputEvent::KeyDown {
+                    scancode: 0x1e,
+                    extended: false,
+                }],
+            ));
+            shared.borrow_mut().sessions.rdp_pointer_capture = Some(RdpPointerCapture {
+                key,
+                button: 1,
+                last_point: (12, 34),
+            });
+        };
+
+        // 1. sessions::handle_completion on Err(AppError::NotController)
+        seed_rdp_input(key_a);
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (in_flight_req, _) = app.0.borrow_mut().take_command().unwrap();
+        assert!(submit_rdp_events_for_key(
+            &ui,
+            &shared,
+            key_a,
+            vec![RdpInputEvent::KeyDown {
+                scancode: 0x1f,
+                extended: false,
+            }],
+        ));
+        super::super::events::handle_completion(
+            &ui,
+            &shared,
+            in_flight_req,
+            Err(AppError::NotController),
+            None,
+        );
+        {
+            let state = shared.borrow();
+            assert_eq!(
+                state.control,
+                Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication)
+            );
+            assert!(!ui.get_workspace_writable());
+            assert!(state.sessions.rdp_input_batches.is_empty());
+            assert!(state.sessions.pressed_rdp_keys.is_empty());
+            assert!(state.sessions.rdp_pointer_capture.is_none());
+        }
+
+        // 2. events::handle_action on Err(AppError::NotController)
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            ui.set_workspace_writable(true);
+        }
+        seed_rdp_input(key_a);
+        let action_req = super::super::submit(
+            &ui,
+            &shared,
+            AppCommand::ListWorkspace,
+            super::super::PendingUiAction::RefreshWorkspace,
+        )
+        .unwrap();
+        let _ = app.0.borrow_mut().take_command();
+        super::super::events::handle_completion(
+            &ui,
+            &shared,
+            action_req,
+            Err(AppError::NotController),
+            None,
+        );
+        {
+            let state = shared.borrow();
+            assert_eq!(
+                state.control,
+                Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication)
+            );
+            assert!(state.sessions.rdp_input_batches.is_empty());
+            assert!(state.sessions.pressed_rdp_keys.is_empty());
+            assert!(state.sessions.rdp_pointer_capture.is_none());
+        }
+
+        // 3. fail_session clears only the failed session's RDP input state
+        {
+            let mut state = shared.borrow_mut();
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            ui.set_workspace_writable(true);
+        }
+        seed_rdp_input(key_b);
+        seed_rdp_input(key_a);
+        fail_session(&ui, &shared, key_a, "connection dropped");
+        {
+            let state = shared.borrow();
+            assert!(!state.sessions.rdp_input_batches.contains_key(&key_a));
+            assert!(!state.sessions.pressed_rdp_keys.contains_key(&key_a));
+            assert!(state.sessions.rdp_pointer_capture.is_none());
+            assert!(state.sessions.rdp_input_batches.contains_key(&key_b));
+            assert!(state.sessions.pressed_rdp_keys.contains_key(&key_b));
+        }
+
+        // 4. sessions::handle_completion on Err(AppError::StaleEpoch)
+        super::super::events::drain_events_with_observer(app.as_ref(), &shared, &weak, None);
+        let (stale_req, _) = app.0.borrow_mut().take_command().unwrap();
+        seed_rdp_input(key_b);
+        super::super::events::handle_completion(
+            &ui,
+            &shared,
+            stale_req,
+            Err(AppError::StaleEpoch),
+            None,
+        );
+        {
+            let state = shared.borrow();
+            assert!(state.authority_latched_closed);
+            assert_eq!(state.control, None);
+            assert!(!ui.get_workspace_writable());
+            assert!(state.sessions.rdp_input_batches.is_empty());
+            assert!(state.sessions.pressed_rdp_keys.is_empty());
+            assert!(state.sessions.rdp_pointer_capture.is_none());
+        }
+
+        // 5. events::handle_action on Err(AppError::StaleEpoch)
+        {
+            let mut state = shared.borrow_mut();
+            state.authority_latched_closed = false;
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            ui.set_workspace_writable(true);
+        }
+        seed_rdp_input(key_b);
+        let stale_action_req = super::super::submit(
+            &ui,
+            &shared,
+            AppCommand::ListWorkspace,
+            super::super::PendingUiAction::RefreshWorkspace,
+        )
+        .unwrap();
+        let _ = app.0.borrow_mut().take_command();
+        super::super::events::handle_completion(
+            &ui,
+            &shared,
+            stale_action_req,
+            Err(AppError::StaleEpoch),
+            None,
+        );
+        {
+            let state = shared.borrow();
+            assert!(state.authority_latched_closed);
+            assert_eq!(state.control, None);
+            assert!(state.sessions.rdp_input_batches.is_empty());
+            assert!(state.sessions.pressed_rdp_keys.is_empty());
+            assert!(state.sessions.rdp_pointer_capture.is_none());
+        }
     }
 
     fn open_test_ssh_session(

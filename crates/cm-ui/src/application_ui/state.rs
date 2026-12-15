@@ -196,7 +196,7 @@ impl UiState {
             desired_preferences: None,
             next_order_plan_generation: 0,
             ordering_plan: None,
-            sessions: super::sessions::SessionUiState::default(),
+            sessions: super::sessions::SessionUiState::new(),
         }
     }
 }

@@ -35,7 +35,7 @@ pub(super) fn drain_events_with_observer(
             AppEvent::Notification(notification) => handle_notification(&ui, state, notification),
         }
     }
-    if cfg!(target_arch = "wasm32") {
+    if state.borrow().sessions.batch_rdp_inputs {
         super::sessions::flush_rdp_inputs(&ui, state);
     }
 }
@@ -71,25 +71,8 @@ fn handle_action(
     {
         return;
     }
-    match &result {
-        Err(AppError::NotController) => {
-            let mut state = shared.borrow_mut();
-            state.authority_observed = true;
-            state.control = Some(ApplicationControl::ReadOnlyOtherApplication);
-            ui.set_workspace_writable(false);
-            drop(state);
-            super::sessions::invalidate_rdp_geometry(shared);
-        }
-        Err(AppError::StaleEpoch) => {
-            let mut state = shared.borrow_mut();
-            state.authority_observed = true;
-            state.authority_latched_closed = true;
-            state.control = None;
-            ui.set_workspace_writable(false);
-            drop(state);
-            super::sessions::invalidate_rdp_geometry(shared);
-        }
-        _ => {}
+    if let Err(error) = &result {
+        revoke_control_for_error(ui, shared, error);
     }
     update_control_request_availability(ui, shared);
     match (action, result) {
@@ -864,6 +847,39 @@ pub(super) fn require_refresh(ui: &crate::AppWindow, shared: &super::state::Shar
     shared.borrow_mut().refresh_required = true;
     ui.set_workspace_refresh_required(true);
     update_control_request_availability(ui, shared);
+}
+
+pub(super) fn revoke_control_for_error(
+    ui: &crate::AppWindow,
+    shared: &super::state::SharedUiState,
+    error: &AppError,
+) {
+    match error {
+        AppError::NotController => {
+            let mut state = shared.borrow_mut();
+            state.authority_observed = true;
+            if !state.authority_latched_closed {
+                state.control = Some(ApplicationControl::ReadOnlyOtherApplication);
+            }
+            state.sessions.clear_rdp_input();
+            ui.set_workspace_writable(false);
+            drop(state);
+            super::sessions::invalidate_rdp_geometry(shared);
+            update_control_request_availability(ui, shared);
+        }
+        AppError::StaleEpoch => {
+            let mut state = shared.borrow_mut();
+            state.authority_observed = true;
+            state.authority_latched_closed = true;
+            state.control = None;
+            state.sessions.clear_rdp_input();
+            ui.set_workspace_writable(false);
+            drop(state);
+            super::sessions::invalidate_rdp_geometry(shared);
+            update_control_request_availability(ui, shared);
+        }
+        _ => {}
+    }
 }
 
 fn update_control_request_availability(
