@@ -278,7 +278,7 @@ pub(super) fn dispatch_palette_action(
                 panes::do_close_pane(state, tab_model, ui, pane_id, true);
             }
         }
-        "Toggle broadcast" => ui.set_broadcast_active(!ui.get_broadcast_active()),
+        "Toggle broadcast" => panes::toggle_broadcast(state, ui),
         "Broadcast target\u{2026}" => ui.invoke_open_broadcast_target(),
         // ── FOCUSED SESSION ──────────────────────────────────
         "Copy Selection" => sessions::copy_selection(state),

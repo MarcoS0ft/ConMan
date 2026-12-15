@@ -128,17 +128,21 @@ pub(super) fn refresh_broadcast_label(state: &Rc<RefCell<State>>, ui: &AppWindow
     ui.set_broadcast_target_label(SharedString::from(label));
 }
 
+pub(super) fn toggle_broadcast(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let now_on = !ui.get_broadcast_active();
+    ui.set_broadcast_active(now_on);
+    if now_on {
+        refresh_broadcast_label(state, ui);
+    }
+}
+
 fn wire_toggle_broadcast(ctx: &Ctx) {
     ctx.ui.on_toggle_broadcast({
         let weak = ctx.ui.as_weak();
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let now_on = !ui.get_broadcast_active();
-                ui.set_broadcast_active(now_on);
-                if now_on {
-                    refresh_broadcast_label(&state, &ui);
-                }
+                toggle_broadcast(&state, &ui);
             }
         }
     });

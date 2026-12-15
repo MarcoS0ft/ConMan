@@ -19,7 +19,9 @@ mod support;
 
 use i_slint_backend_testing::ElementRoot;
 use slint::Model;
-use support::{find_by_id, find_descendant_by_label, harness, pump_ticks, pump_until};
+use support::{
+    find_by_id, find_descendant_by_label, find_singleton, harness, pump_ticks, pump_until,
+};
 
 #[test]
 fn panes_suite() {
@@ -29,6 +31,7 @@ fn panes_suite() {
     focus_move_updates_active_pane();
     broadcast_toggle_and_target_menu();
     broadcast_bar_and_badge_split_icon_and_label_elements();
+    all_three_broadcast_toggle_paths_refresh_target_label();
     connect_in_split_is_refused_when_agent_mode_lacks_execute_scope();
     telnet_connect_in_split_dispatches_and_marks_insecure();
     promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch();
@@ -256,6 +259,68 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
             idx = end.max(start + 6);
         }
     }
+}
+
+/// P14.2 Item 3: callback (`invoke_toggle_broadcast`), keyboard shortcut
+/// (`Ctrl+Shift+B`), and command palette ("Toggle broadcast") all route
+/// through one toggle handler and refresh `broadcast-target-label`.
+fn all_three_broadcast_toggle_paths_refresh_target_label() {
+    let (h, _repo, _provider) = harness();
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+
+    // Seed a non-default custom target ("1 of 3 panes").
+    h.ui.invoke_toggle_broadcast();
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 2").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "1 of 3 panes");
+
+    // 1. Direct toggle callback.
+    h.ui.invoke_toggle_broadcast();
+    assert!(!h.ui.get_broadcast_active());
+    h.ui.set_broadcast_target_label("stale-callback".into());
+    h.ui.invoke_toggle_broadcast();
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "1 of 3 panes",
+        "toggle-broadcast callback must refresh broadcast-target-label"
+    );
+
+    // 2. Ctrl+Shift+B through the key-input path (MOD_CTRL=1 | MOD_SHIFT=4).
+    h.ui.invoke_key_input("b".into(), 0, 1 | 4);
+    assert!(!h.ui.get_broadcast_active());
+    h.ui.set_broadcast_target_label("stale-shortcut".into());
+    h.ui.invoke_key_input("B".into(), 0, 1 | 4);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "1 of 3 panes",
+        "Ctrl+Shift+B must refresh broadcast-target-label"
+    );
+
+    // 3. Command palette "Toggle broadcast".
+    h.ui.invoke_toggle_broadcast();
+    assert!(!h.ui.get_broadcast_active());
+    h.ui.set_broadcast_target_label("stale-palette".into());
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("toggle broadcast");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(
+        &palette,
+        "Toggle broadcast — Fan input to the current broadcast target",
+    )
+    .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "1 of 3 panes",
+        "palette Toggle broadcast must refresh broadcast-target-label"
+    );
 }
 
 /// "Connect in split" establishes a live

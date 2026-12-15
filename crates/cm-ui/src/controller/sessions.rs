@@ -117,7 +117,7 @@ fn wire_key_input(ctx: &Ctx) {
                     }
                     // Ctrl+Shift+B → toggle broadcast.
                     (0, "b" | "B") => {
-                        ui.set_broadcast_active(!ui.get_broadcast_active());
+                        panes::toggle_broadcast(&state, &ui);
                         return;
                     }
                     // Ctrl+Shift+Up/Down/Left/Right → move focus using real
