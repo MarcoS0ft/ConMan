@@ -760,11 +760,7 @@ fn filter_palette_entries_for(
             keywords: &[],
         });
     }
-    let tokens: Vec<String> = query
-        .trim()
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect();
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if tokens.is_empty() {
         return all.into_iter().map(|c| (c.action, c.payload)).collect();
     }
