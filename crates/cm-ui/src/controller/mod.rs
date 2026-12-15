@@ -654,6 +654,7 @@ pub(crate) struct Ctx {
     conn_model: Rc<VecModel<ConnRow>>,
     cred_model: Rc<VecModel<CredRow>>,
     palette_model: Rc<VecModel<PaletteAction>>,
+    palette_payloads: Rc<RefCell<Vec<palette::PalettePayload>>>,
     toast_model: Rc<VecModel<ToastEntry>>,
     toast_next_id: Rc<RefCell<i32>>,
     repo: Arc<dyn cm_core::ConnectionRepository>,
@@ -788,8 +789,10 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
     let cred_model: Rc<VecModel<CredRow>> = Rc::new(VecModel::default());
     ui.set_credentials(ModelRc::from(cred_model.clone()));
 
-    let palette_model: Rc<VecModel<PaletteAction>> =
-        Rc::new(VecModel::from(palette::initial_palette_actions()));
+    let (initial_actions, initial_payloads) = palette::initial_palette_entries();
+    let palette_model: Rc<VecModel<PaletteAction>> = Rc::new(VecModel::from(initial_actions));
+    let palette_payloads: Rc<RefCell<Vec<palette::PalettePayload>>> =
+        Rc::new(RefCell::new(initial_payloads));
     ui.set_palette_actions(ModelRc::from(palette_model.clone()));
 
     // the Launchpad's recents list.
@@ -997,6 +1000,7 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         conn_model: conn_model.clone(),
         cred_model: cred_model.clone(),
         palette_model: palette_model.clone(),
+        palette_payloads: palette_payloads.clone(),
         toast_model: toast_model.clone(),
         toast_next_id: toast_next_id.clone(),
         repo: repo.clone(),

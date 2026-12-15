@@ -905,47 +905,85 @@ struct SplitPaneMetadata {
 }
 
 /// Reserve a pane slot in the active tab's `PaneGroup` (any focused
-/// pane, N-way). Shared by [`do_split`] and [`connect_in_split`] ( fix
-/// round 2) — the pane-slot bookkeeping is identical regardless of what kind
-/// of session ends up filling the slot.
+/// pane, N-way). Shared by [`do_split`] and [`connect_in_split`] — the single
+/// funnel for every split entry point (tab-strip buttons, pane-header buttons,
+/// menus, command palette, keyboard shortcuts, and connect-in-split). Emits
+/// one pane-limit toast when the tab is already at `cm_session::MAX_PANES`.
 fn reserve_split_slot(state: &Rc<RefCell<State>>, layout: PaneLayout) -> Option<SplitSlot> {
-    let mut st = state.borrow_mut();
-    let active = st.active;
-    let primary_surface = (st.surface_w, st.surface_h);
-    let (incumbent_pane_idx, incumbent_has_chrome, surface_w, surface_h, new_pane_idx) = {
-        let tab = st.tabs.get_mut(active)?;
-        if tab.is_empty {
-            return None;
-        }
-        let incumbent_pane_idx = tab.pane_group.focused();
-        let incumbent_has_chrome = tab.pane_group.count() > 1;
-        let (surface_w, surface_h) = if incumbent_pane_idx == 0 {
-            primary_surface
-        } else {
-            let incumbent = tab.extra_panes.get(incumbent_pane_idx - 1)?;
-            (incumbent.surface_w, incumbent.surface_h)
+    enum ReserveOutcome {
+        Reserved(SplitSlot),
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Unavailable,
+    }
+    let outcome = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let primary_surface = (st.surface_w, st.surface_h);
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        let split_info = match st.tabs.get_mut(active) {
+            None => Err(false),
+            Some(tab) if tab.is_empty => Err(false),
+            Some(tab) => {
+                let incumbent_pane_idx = tab.pane_group.focused();
+                let incumbent_has_chrome = tab.pane_group.count() > 1;
+                let dims = if incumbent_pane_idx == 0 {
+                    Some(primary_surface)
+                } else {
+                    tab.extra_panes
+                        .get(incumbent_pane_idx - 1)
+                        .map(|incumbent| (incumbent.surface_w, incumbent.surface_h))
+                };
+                match dims {
+                    None => Err(false),
+                    Some((surface_w, surface_h)) => match tab.pane_group.split(layout) {
+                        Some(new_pane_idx) => Ok((
+                            incumbent_pane_idx,
+                            incumbent_has_chrome,
+                            surface_w,
+                            surface_h,
+                            new_pane_idx,
+                        )),
+                        None => Err(true),
+                    },
+                }
+            }
         };
-        let new_pane_idx = tab.pane_group.split(layout)?; // None: already at MAX_PANES
-        (
-            incumbent_pane_idx,
-            incumbent_has_chrome,
-            surface_w,
-            surface_h,
-            new_pane_idx,
-        )
+        match split_info {
+            Ok((incumbent_pane_idx, incumbent_has_chrome, surface_w, surface_h, new_pane_idx)) => {
+                ReserveOutcome::Reserved(SplitSlot {
+                    incumbent_pane_idx,
+                    incumbent_has_chrome,
+                    new_pane_idx,
+                    scale: st.scale,
+                    surface_w,
+                    surface_h,
+                    fonts: st.fonts.clone(),
+                    font_family: st.font_family.clone(),
+                    font_size_px: st.font_size_px,
+                    local_settings: st.local_settings.clone(),
+                })
+            }
+            Err(true) => ReserveOutcome::AtLimit(toast_model, toast_next_id),
+            Err(false) => ReserveOutcome::Unavailable,
+        }
     };
-    Some(SplitSlot {
-        incumbent_pane_idx,
-        incumbent_has_chrome,
-        new_pane_idx,
-        scale: st.scale,
-        surface_w,
-        surface_h,
-        fonts: st.fonts.clone(),
-        font_family: st.font_family.clone(),
-        font_size_px: st.font_size_px,
-        local_settings: st.local_settings.clone(),
-    })
+    match outcome {
+        ReserveOutcome::Reserved(slot) => Some(slot),
+        ReserveOutcome::AtLimit(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                format!(
+                    "This tab already has the maximum of {} panes.",
+                    cm_session::MAX_PANES
+                ),
+                2, // warning
+            );
+            None
+        }
+        ReserveOutcome::Unavailable => None,
+    }
 }
 
 /// Undo a `reserve_split_slot` reservation after the session for it failed to
@@ -1699,6 +1737,15 @@ fn push_toast(
     toast_next_id: &Rc<RefCell<i32>>,
     message: String,
 ) {
+    push_toast_with_kind(toast_model, toast_next_id, message, 3);
+}
+
+fn push_toast_with_kind(
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+    message: String,
+    kind: i32,
+) {
     let id = {
         let mut n = toast_next_id.borrow_mut();
         let id = *n;
@@ -1708,7 +1755,7 @@ fn push_toast(
     toast_model.push(ToastEntry {
         id,
         message: SharedString::from(message),
-        kind: 3, // error (mirrors sessions.rs's Failed-status toast kind)
+        kind,
     });
 }
 
