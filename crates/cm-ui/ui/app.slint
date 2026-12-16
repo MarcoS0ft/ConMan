@@ -4081,11 +4081,11 @@ export component AppWindow inherits Window {
                                     font-family: Theme.font-family;
                                     vertical-alignment: center;
                                 }
-                                Text {
-                                    text: "\u{25BE}"; // plain-Unicode chevron-down (not the icon font)
+                                broadcast-target-chevron := Text {
+                                    text: "\u{EAB4}"; // cod-chevron-down (bundled icon font)
                                     color: bc-target-touch.has-hover ? Theme.color-accent : Theme.color-text-secondary;
-                                    font-size: Theme.font-xs;
-                                    font-family: Theme.font-family;
+                                    font-size: Theme.icon-xs;
+                                    font-family: Theme.font-family-icons;
                                     vertical-alignment: center;
                                 }
                             }
@@ -4174,8 +4174,16 @@ export component AppWindow inherits Window {
                             accessible-action-default => { root.select-broadcast-group(gi); }
                             clicked => { root.select-broadcast-group(gi); }
                             HorizontalLayout {
+                                spacing: Theme.space-1;
                                 Text {
-                                    text: "\u{25B8} " + grp;
+                                    text: "\u{EAB6}"; // cod-chevron-right (bundled icon font)
+                                    color: Theme.color-text-secondary;
+                                    font-size: Theme.icon-xs;
+                                    font-family: Theme.font-family-icons;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: grp;
                                     color: Theme.color-text;
                                     font-size: Theme.font-sm;
                                     font-family: Theme.font-family;

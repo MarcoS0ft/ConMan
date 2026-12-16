@@ -213,10 +213,16 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
 
     let bar_icon = find_by_id(&h.ui, "AppWindow::broadcast-bar-icon");
     let bar_label = find_by_id(&h.ui, "AppWindow::broadcast-bar-label");
+    let target_chevron = find_by_id(&h.ui, "AppWindow::broadcast-target-chevron");
     assert_eq!(bar_icon.accessible_label().as_deref(), Some("\u{EAAD}"));
     assert_eq!(
         bar_label.accessible_label().as_deref(),
         Some("Broadcast on")
+    );
+    assert_eq!(
+        target_chevron.accessible_label().as_deref(),
+        Some("\u{EAB4}"),
+        "broadcast bar target dropdown chevron must use bundled cod-chevron-down glyph"
     );
 
     // P14.2 Item 2: broadcast bar dismiss button is vertically centered and
@@ -246,19 +252,54 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
         Some("BC · all panes")
     );
 
-    // Source-level guard: every Text block carrying a PUA codepoint literal
-    // (`\u{E...}` / `\u{F0...}`) in app.slint, components.slint, or screens
-    // must bind `Theme.font-family-icons`.
+    // Source-level guards across all `.slint` files:
+    // 1. Every `Text` block carrying a PUA codepoint literal (`\u{E...}` /
+    //    `\u{F0...}`) must bind `Theme.font-family-icons`.
+    // 2. No `.slint` source code may contain Windows-missing small geometric
+    //    triangle/chevron glyphs (`U+25B4`, `U+25B6`, `U+25B8`, `U+25BC`,
+    //    `U+25BE`, `U+25C0`, `U+25C2`) that render as tofu on Windows 11
+    //    `Segoe UI` — use bundled `Theme.font-family-icons` chevrons instead.
+    // 3. `broadcast-target-chevron` specifically binds `Theme.font-family-icons`
+    //    and `"\u{EAB4}"`.
+    const FORBIDDEN_GEOMETRIC_TRIANGLES: &[(char, &str)] = &[
+        ('\u{25B4}', "25b4"),
+        ('\u{25B6}', "25b6"),
+        ('\u{25B8}', "25b8"),
+        ('\u{25BC}', "25bc"),
+        ('\u{25BE}', "25be"),
+        ('\u{25C0}', "25c0"),
+        ('\u{25C2}', "25c2"),
+    ];
     let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
-    let mut slint_files = vec![ui_dir.join("app.slint"), ui_dir.join("components.slint")];
+    let mut slint_files = vec![
+        ui_dir.join("app.slint"),
+        ui_dir.join("components.slint"),
+        ui_dir.join("theme.slint"),
+    ];
     for entry in std::fs::read_dir(ui_dir.join("screens")).expect("read ui/screens") {
         let path = entry.expect("screen dir entry").path();
         if path.extension().and_then(|s| s.to_str()) == Some("slint") {
             slint_files.push(path);
         }
     }
+    let mut saw_broadcast_target_chevron = false;
     for path in slint_files {
         let src = std::fs::read_to_string(&path).expect("read slint file");
+        for (line_no, raw_line) in src.lines().enumerate() {
+            let code = raw_line.split("//").next().unwrap_or("");
+            let code_lower = code.to_ascii_lowercase();
+            for &(ch, hex) in FORBIDDEN_GEOMETRIC_TRIANGLES {
+                let escape = format!("\\u{{{hex}}}");
+                assert!(
+                    !code.contains(ch) && !code_lower.contains(&escape),
+                    "{}:{} uses Windows-missing geometric triangle glyph U+{} — replace with Theme.font-family-icons:\n{}",
+                    path.display(),
+                    line_no + 1,
+                    hex.to_ascii_uppercase(),
+                    raw_line.trim()
+                );
+            }
+        }
         let bytes = src.as_bytes();
         let mut idx = 0usize;
         while let Some(rel) = src[idx..].find("Text {") {
@@ -277,6 +318,14 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
                 }
             }
             let block = &src[start..end];
+            let prefix = &src[start.saturating_sub(48)..start];
+            if prefix.contains("broadcast-target-chevron :=") {
+                saw_broadcast_target_chevron = true;
+                assert!(
+                    block.contains("Theme.font-family-icons") && block.contains("\\u{EAB4}"),
+                    "broadcast-target-chevron must use Theme.font-family-icons with \\u{{EAB4}}:\n{block}"
+                );
+            }
             let has_pua = block.contains("\\u{E")
                 || block.contains("\\u{e")
                 || block.contains("\\u{F0")
@@ -291,6 +340,10 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
             idx = end.max(start + 6);
         }
     }
+    assert!(
+        saw_broadcast_target_chevron,
+        "expected to audit broadcast-target-chevron in app.slint"
+    );
 }
 
 /// P14.2 Item 3: callback (`invoke_toggle_broadcast`), keyboard shortcut
