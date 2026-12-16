@@ -1446,14 +1446,13 @@ component ConnectionRow inherits Rectangle {
                         root.drag-started = false;
                         root.drag-cancelled-latch = false;
                         if (was-cancelled) {
-                            root.suppress-click = true;
                             root.drag-cancelled();
                         } else if (was-started) {
-                            root.suppress-click = true;
                             let abs-x = touch.absolute-position.x + touch.mouse-x;
                             let abs-y = touch.absolute-position.y + touch.mouse-y;
                             root.drag-dropped(abs-x, abs-y);
                         }
+                        root.suppress-click = false;
                     } else if (e.kind == PointerEventKind.cancel) {
                         let was-started = root.drag-started;
                         let was-cancelled = root.drag-cancelled-latch;
@@ -1461,9 +1460,9 @@ component ConnectionRow inherits Rectangle {
                         root.drag-started = false;
                         root.drag-cancelled-latch = false;
                         if (was-started || was-cancelled) {
-                            root.suppress-click = true;
                             root.drag-cancelled();
                         }
+                        root.suppress-click = false;
                     }
                 }
                 moved => {
@@ -1484,7 +1483,6 @@ component ConnectionRow inherits Rectangle {
                         if (data.is-group) { root.toggled(); }
                         else { root.selected(); }
                     }
-                    root.suppress-click = false;
                 }
                 double-clicked => {
                     if (!root.suppress-click && !data.is-group) { root.activated(); }
@@ -2741,7 +2739,7 @@ export component AppWindow inherits Window {
     in-out property <bool>   tree-drop-line-visible: false;
     in-out property <length> tree-drop-line-y: 0px;
     in-out property <int>    tree-drop-group-index: -1;
-    property <int>           tree-auto-scroll-dir: 0;
+    out property <int>       tree-auto-scroll-dir: 0;
     property <length>        tree-drag-last-abs-x: 0px;
     property <length>        tree-drag-last-abs-y: 0px;
     // Which pane is currently focused (0-based pane id).
@@ -3200,6 +3198,11 @@ export component AppWindow inherits Window {
     in property <bool> workspace-control-request-pending: false;
     in property <string> workspace-load-error: "";
     in property <bool> workspace-refresh-required: false;
+    changed workspace-refresh-required => {
+        if (self.workspace-refresh-required && root.tree-drag-active) {
+            root.cancel-active-drags();
+        }
+    }
     in property <bool> workspace-refresh-pending: false;
     in property <[RecoveryRow]> recovery-rows: [];
     in property <int> recovery-count: 0;
@@ -3706,6 +3709,7 @@ export component AppWindow inherits Window {
                             }
                             conn-tree-scroll := ScrollView {
                                 width: 100%; height: 100%;
+                                mouse-drag-pan-enabled: false;
                                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                                 viewport-width: self.visible-width;
                                 viewport-height: max(self.visible-height, connections.length * Theme.tree-row-height);

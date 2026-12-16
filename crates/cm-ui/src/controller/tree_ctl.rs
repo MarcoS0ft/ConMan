@@ -1100,7 +1100,10 @@ fn wire_tree_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |source_idx, content_y, row_height| {
             let Some(ui) = weak.upgrade() else { return };
-            if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+            if !ui.get_workspace_writable()
+                || ui.get_workspace_refresh_required()
+                || !ui.get_conn_filter().is_empty()
+            {
                 apply_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
                 return;
             }
@@ -1135,7 +1138,10 @@ fn wire_tree_drag(ctx: &Ctx) {
             let Some(ui) = weak.upgrade() else { return };
             apply_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
             panes::clear_drop_overlay(&state, &ui);
-            if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+            if !ui.get_workspace_writable()
+                || ui.get_workspace_refresh_required()
+                || !ui.get_conn_filter().is_empty()
+            {
                 return;
             }
             let Ok(src) = usize::try_from(source_idx) else {

@@ -36,6 +36,7 @@ fn connections_tree_suite() {
     native_editor_group_change_assigns_next_sort_in_group();
     tree_drag_reorders_and_nests_groups_and_rejects_self_or_descendant();
     tree_drag_guards_filter_readonly_escape_and_autoscroll();
+    tree_drag_after_click_suppresses_double_click_activation();
 }
 
 fn dispatch_left_click(ui: &cm_ui::AppWindow, position: LogicalPosition) {
@@ -1060,5 +1061,191 @@ fn tree_drag_guards_filter_readonly_escape_and_autoscroll() {
         initial_labels,
         "releasing after Escape must leave tree unchanged"
     );
+
+    // 4) workspace_refresh_required mid-drag cancels drag, clears auto-scroll, and ignores drop.
+    //    Use `item-05` (guaranteed inside the scrolled viewport after step 3's downward auto-scroll).
+    let r5 = row_with_label(&h.ui, "item-05");
+    let start_p5 = row_body_point(&r5);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_p5 });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_p5,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: bottom_band,
+    });
+    assert!(h.ui.get_tree_drag_active());
+    assert_eq!(
+        h.ui.get_tree_auto_scroll_dir(),
+        1,
+        "dragging in bottom band must engage downward auto-scroll before refresh-required"
+    );
+
+    h.ui.set_workspace_refresh_required(true);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_tree_drag_active(),
+        "workspace_refresh_required=true mid-drag must cancel tree_drag_active"
+    );
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(h.ui.get_tree_drop_group_index(), -1);
+    assert_eq!(
+        h.ui.get_tree_auto_scroll_dir(),
+        0,
+        "workspace_refresh_required=true mid-drag must clear tree_auto_scroll_dir"
+    );
+    let r10_y_at_refresh = row_with_label(&h.ui, "item-10").absolute_position().y;
+    pump_ticks(4);
+    assert!(
+        (row_with_label(&h.ui, "item-10").absolute_position().y - r10_y_at_refresh).abs() < 0.5,
+        "auto-scroll timer must remain stopped after workspace_refresh_required cancel"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: bottom_band,
+        button: PointerEventButton::Left,
+    });
+    // Direct move/drop callbacks while refresh is required must also be ignored.
+    h.ui.invoke_tree_drag_move(0, 60.0, 26.0);
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(h.ui.get_tree_drop_group_index(), -1);
+    h.ui.invoke_tree_drag_drop(0, 60.0, 26.0);
+    h.ui.set_workspace_refresh_required(false);
+    pump_ticks(2);
+    assert_eq!(
+        tree_labels(&h.ui),
+        initial_labels,
+        "workspace_refresh_required must ignore subsequent drops and leave tree unchanged"
+    );
     assert_eq!(repo.list_connections().expect("list").len(), 25);
+}
+
+/// Regression: in Slint 1.17, MouseEvent::Released fires `clicked` -> `double-clicked` ->
+/// `pointer-event(up)`. Clicking a leaf row and immediately dragging >= 8px (then releasing back
+/// inside `content`, with or without Escape) must suppress BOTH `clicked` and `double-clicked` so
+/// no unintended session launches, while a subsequent normal click + double-click still selects
+/// and connects properly.
+fn tree_drag_after_click_suppresses_double_click_activation() {
+    let (h, _repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window().set_size(LogicalSize::new(1280.0, 760.0));
+    pump_ticks(2);
+
+    save_local_connection(&h.ui, "", "Alpha");
+    save_local_connection(&h.ui, "", "Beta");
+    pump_ticks(2);
+
+    let tabs_before = tab_count(&h.ui);
+    let row_alpha = row_with_label(&h.ui, "Alpha");
+    let p_alpha = row_body_point(&row_alpha);
+    let drag_away = LogicalPosition::new(p_alpha.x + 16.0, p_alpha.y + 16.0);
+
+    // 1) Click leaf -> immediate press-drag >= 8px -> return over source row -> release (no Escape).
+    dispatch_left_click(&h.ui, p_alpha);
+    pump_ticks(1);
+    assert_eq!(tab_count(&h.ui), tabs_before);
+    assert_eq!(
+        row_with_label(&h.ui, "Alpha").accessible_item_selected(),
+        Some(true)
+    );
+
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p_alpha,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_away,
+    });
+    assert!(
+        h.ui.get_tree_drag_active(),
+        "dragging >= 8px must start tree drag"
+    );
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p_alpha });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p_alpha,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_tree_drag_active());
+    assert_eq!(
+        tab_count(&h.ui),
+        tabs_before,
+        "aborted drag released over source row within double-click window must not open a session"
+    );
+
+    // Expire Slint's double-click window before the next scenario.
+    pump_ticks(40);
+
+    // 2) Click leaf -> immediate press-drag >= 8px -> Escape -> return & release inside `content`.
+    dispatch_left_click(&h.ui, p_alpha);
+    pump_ticks(1);
+    assert_eq!(tab_count(&h.ui), tabs_before);
+
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p_alpha,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_away,
+    });
+    assert!(h.ui.get_tree_drag_active());
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tree_drag_active());
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p_alpha });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p_alpha,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(
+        tab_count(&h.ui),
+        tabs_before,
+        "Escape-cancelled drag released inside source row within double-click window must not open a session"
+    );
+
+    // Expire Slint's double-click window before testing normal click + double-click.
+    pump_ticks(40);
+
+    // 3) Subsequent normal single click selects Beta without opening a tab, and normal double-click
+    //    on Alpha (the previously dragged row) selects then opens a session tab.
+    let row_beta = row_with_label(&h.ui, "Beta");
+    let p_beta = row_body_point(&row_beta);
+    dispatch_left_click(&h.ui, p_beta);
+    pump_ticks(1);
+    assert_eq!(
+        row_with_label(&h.ui, "Beta").accessible_item_selected(),
+        Some(true)
+    );
+    assert_eq!(
+        tab_count(&h.ui),
+        tabs_before,
+        "single click on Beta must only select"
+    );
+
+    pump_ticks(40);
+
+    let p_alpha = row_body_point(&row_with_label(&h.ui, "Alpha"));
+    dispatch_left_click(&h.ui, p_alpha);
+    pump_ticks(1);
+    assert_eq!(
+        row_with_label(&h.ui, "Alpha").accessible_item_selected(),
+        Some(true),
+        "normal single click on Alpha after suppressed drags must select it"
+    );
+    assert_eq!(tab_count(&h.ui), tabs_before);
+
+    dispatch_left_click(&h.ui, p_alpha);
+    pump_ticks(2);
+    assert_eq!(
+        tab_count(&h.ui),
+        tabs_before + 1,
+        "normal double-click on Alpha after suppressed drags must open a session tab"
+    );
 }
