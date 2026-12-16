@@ -1153,10 +1153,10 @@ fn overlay_live_status(state: &State, mut row: ConnRow) -> ConnRow {
     };
     let mut best: Option<&'static str> = None;
     for tab in &state.tabs {
-        if tab.origin_connection_id != Some(row_id) {
+        if tab.primary.origin_connection_id != Some(row_id) {
             continue;
         }
-        match tab.session.status() {
+        match tab.primary.session.status() {
             SessionStatus::Connected => {
                 best = Some("connected");
                 break; // Nothing outranks "connected" - stop looking.

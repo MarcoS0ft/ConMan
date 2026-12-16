@@ -58,7 +58,7 @@ fn tab_active_count(tab: &Tab) -> usize {
     if tab.is_empty {
         return 0;
     }
-    usize::from(is_active(tab.session.status()))
+    usize::from(is_active(tab.primary.session.status()))
         + tab
             .extra_panes
             .iter()
@@ -76,8 +76,8 @@ fn total_active_count(state: &State) -> usize {
 }
 
 fn pane_active(tab: &Tab, endpoint_id: cm_core::SessionEndpointId) -> bool {
-    if tab.endpoint_id == endpoint_id {
-        return is_active(tab.session.status());
+    if tab.primary.endpoint_id == endpoint_id {
+        return is_active(tab.primary.session.status());
     }
     tab.extra_panes
         .iter()
@@ -98,7 +98,7 @@ fn plural_shells(count: usize) -> &'static str {
 }
 
 fn tab_all_local(tab: &Tab) -> bool {
-    !tab.is_remote && tab.extra_panes.iter().all(|pane| !pane.is_remote)
+    !tab.primary.is_remote && tab.extra_panes.iter().all(|pane| !pane.is_remote)
 }
 
 fn show_confirmation(
@@ -340,8 +340,8 @@ pub(super) fn request_pane_close(
                 .row_data(st.active)
                 .map(|item| item.title.to_string())
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| tab.identity.clone());
-            Some((tab.endpoint_id, tab.is_remote, title))
+                .unwrap_or_else(|| tab.primary.identity.clone());
+            Some((tab.primary.endpoint_id, tab.primary.is_remote, title))
         } else {
             tab.extra_panes
                 .get(pane_id - 1)
@@ -435,7 +435,7 @@ fn begin_update_shutdown(state: &Rc<RefCell<State>>, ui: &AppWindow) {
         return;
     }
     for tab in &st.tabs {
-        tab.session.shutdown();
+        tab.primary.session.shutdown();
         for pane in &tab.extra_panes {
             pane.session.shutdown();
         }
@@ -638,7 +638,7 @@ pub(super) fn wire_close_confirmation(ctx: &Ctx) {
                             return;
                         };
                         let tab = &st.tabs[tab_idx];
-                        let pane_id = if tab.endpoint_id == endpoint_id {
+                        let pane_id = if tab.primary.endpoint_id == endpoint_id {
                             Some(0)
                         } else {
                             tab.extra_panes

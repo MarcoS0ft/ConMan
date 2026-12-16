@@ -106,12 +106,16 @@ pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         }
         let target = tab.pane_group.focused();
         if target == 0 {
-            if !matches!(tab.session.surface(), cm_session::Surface::TerminalGrid(_)) {
+            if !matches!(
+                tab.primary.session.surface(),
+                cm_session::Surface::TerminalGrid(_)
+            ) {
                 return;
             }
-            if let Some(snapshot) = tab.last.as_deref() {
-                let session: &dyn Session = tab.session.as_ref();
-                tab.search.open(target, tab.endpoint_id, session, snapshot);
+            if let Some(snapshot) = tab.primary.last.as_deref() {
+                let session: &dyn Session = tab.primary.session.as_ref();
+                tab.search
+                    .open(target, tab.primary.endpoint_id, session, snapshot);
             }
         } else {
             let Some(pane) = tab.extra_panes.get(target - 1) else {
@@ -137,7 +141,7 @@ pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     if let Some(tab) = st.tabs.get_mut(active) {
         let target = tab.search.target_pane();
         if target == 0 {
-            tab.search.close(tab.session.as_ref());
+            tab.search.close(tab.primary.session.as_ref());
         } else if let Some(pane) = tab.extra_panes.get(target - 1) {
             tab.search.close(pane.session.as_ref());
         }
@@ -150,10 +154,10 @@ fn retry_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     if let Some(tab) = st.tabs.get_mut(active) {
         let target = tab.search.target_pane();
         if target == 0
-            && tab.search.target_endpoint == Some(tab.endpoint_id)
-            && let Some(snapshot) = tab.last.as_deref()
+            && tab.search.target_endpoint == Some(tab.primary.endpoint_id)
+            && let Some(snapshot) = tab.primary.last.as_deref()
         {
-            tab.search.retry(tab.session.as_ref(), snapshot);
+            tab.search.retry(tab.primary.session.as_ref(), snapshot);
         } else if target > 0
             && let Some(pane) = tab.extra_panes.get(target - 1)
             && tab.search.target_endpoint == Some(pane.endpoint_id)
@@ -174,10 +178,10 @@ fn edit_search_query(ui: &AppWindow, state: &Rc<RefCell<State>>, query: String) 
         if let Some(tab) = st.tabs.get_mut(active) {
             let target = tab.search.target_pane();
             if target == 0
-                && tab.search.target_endpoint == Some(tab.endpoint_id)
-                && let Some(snapshot) = tab.last.as_deref()
+                && tab.search.target_endpoint == Some(tab.primary.endpoint_id)
+                && let Some(snapshot) = tab.primary.last.as_deref()
             {
-                let session: &dyn Session = tab.session.as_ref();
+                let session: &dyn Session = tab.primary.session.as_ref();
                 tab.search.set_query(query, session, snapshot);
             } else if target > 0
                 && let Some(pane) = tab.extra_panes.get(target - 1)
@@ -200,7 +204,8 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
     };
     let target = tab.search.target_pane();
     let snapshot_revision = if target == 0 {
-        tab.last
+        tab.primary
+            .last
             .as_deref()
             .map(|snapshot| snapshot.owner_content_revision)
     } else {
@@ -211,8 +216,9 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
     };
     if snapshot_revision.is_some() && snapshot_revision != tab.search.owner_revision() {
         if target == 0 {
-            if let Some(snapshot) = tab.last.as_deref() {
-                tab.search.surface_changed(tab.session.as_ref(), snapshot);
+            if let Some(snapshot) = tab.primary.last.as_deref() {
+                tab.search
+                    .surface_changed(tab.primary.session.as_ref(), snapshot);
             }
         } else if let Some(pane) = tab.extra_panes.get(target - 1)
             && let Some(snapshot) = pane.last.as_deref()
@@ -227,11 +233,11 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
         return;
     };
     if target == 0 {
-        let Some(last) = tab.last.as_deref() else {
+        let Some(last) = tab.primary.last.as_deref() else {
             return;
         };
         let offset = offset_to_show_line(last.scrollback_len, target_line);
-        admit_session_input(tab.session.as_ref(), SessionInput::Scroll(offset));
+        admit_session_input(tab.primary.session.as_ref(), SessionInput::Scroll(offset));
     } else {
         let Some(pane) = tab.extra_panes.get(target - 1) else {
             return;

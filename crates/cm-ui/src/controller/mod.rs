@@ -190,8 +190,12 @@ enum ConnectInfo {
     Telnet(TelnetSettings),
 }
 
-/// State for an additional (non-primary) pane within a split tab.
-struct ExtraPaneState {
+/// Per-pane session, rendering, geometry, selection, and reconnect state.
+///
+/// Every pane in a tab — pane 0 and every split pane — shares this uniform
+/// structure. `connect_info` moves and drops with its `PaneState`: closing or
+/// detaching a pane drops any `Direct` authentication material with it.
+struct PaneState {
     endpoint_id: cm_core::SessionEndpointId,
     session: Box<dyn Session>,
     renderer: TerminalRenderer,
@@ -199,23 +203,22 @@ struct ExtraPaneState {
     cols: u16,
     rows: u16,
     scale: f32,
-    /// Logical width reported by the last `pane-resized` event for this pane.
+    /// Logical width reported by the last `pane-resized` / split-settle event
+    /// for this pane (or the full session area for an unsplit tab).
     surface_w: f32,
-    /// Logical height reported by the last `pane-resized` event for this pane.
+    /// Logical height reported by the last `pane-resized` / split-settle event
+    /// for this pane (or the full session area for an unsplit tab).
     surface_h: f32,
-    /// mouse-drag text selection + multi-click state for this pane.
+    /// Mouse-drag text selection + multi-click state for this pane.
     sel: PaneSelectionState,
-    /// RDP-capable pane shape (lifts 's deferral — see
-    /// `panes::connect_in_split`'s RDP arm). Populated when this pane's
-    /// `session.surface` is `Surface::Framebuffer` instead of
-    /// `Surface::TerminalGrid`; mirrors the primary pane's
-    /// `Tab::last_frame`/`rdp_w`/`rdp_h` fields. `None`/`0` for terminal panes.
+    /// RDP-capable pane shape. Populated when this pane's `session.surface()`
+    /// is `Surface::Framebuffer`; `None`/`0` for terminal panes.
     last_frame: Option<PresentedRdpFrame>,
     rdp_w: u16,
     rdp_h: u16,
-    /// Reconnect metadata for this pane. Connect-in-split only opens saved
-    /// profiles, so SSH/RDP variants always retain a credential id and never
-    /// resolved authentication material.
+    /// Reconnect metadata for this pane. Present for remote sessions (SSH,
+    /// RDP, Telnet). Moves and drops with its `PaneState`; never cloned for
+    /// `Direct` auth sources.
     connect_info: Option<ConnectInfo>,
     is_remote: bool,
     origin_connection_id: Option<cm_core::ConnectionId>,
@@ -224,6 +227,20 @@ struct ExtraPaneState {
     insecure_transport: bool,
     kind: String,
     connect_started: std::time::Instant,
+}
+
+impl PaneState {
+    #[allow(dead_code)]
+    fn target_px(&self) -> Option<(u32, u32)> {
+        if self.surface_w > 0.0 && self.surface_h > 0.0 {
+            Some((
+                (self.surface_w * self.scale).round().max(1.0) as u32,
+                (self.surface_h * self.scale).round().max(1.0) as u32,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// A session that has been detached from its tab but is still running.
@@ -312,97 +329,86 @@ impl ClipboardSourceLease {
 }
 
 struct Tab {
-    endpoint_id: cm_core::SessionEndpointId,
-    session: Box<dyn Session>,
-    // Terminal tabs:
-    renderer: TerminalRenderer,
-    last: Option<StagedArc<GridSnapshot>>,
-    cols: u16,
-    rows: u16,
-    // RDP tabs (0 / None when terminal):
-    last_frame: Option<PresentedRdpFrame>,
-    rdp_w: u16,
-    rdp_h: u16,
-    // Common:
-    scale: f32,
-    num: u32,
-    /// Present for remote sessions (SSH + RDP + Telnet) — enables the error overlay's
-    /// Reconnect button. The `Ssh`/`Rdp` variant determines
-    /// which reconnect path [`sessions::wire_reconnect`] takes.
-    connect_info: Option<ConnectInfo>,
-    /// True for any remote session (SSH, RDP, or Telnet) — drives the error overlay.
-    is_remote: bool,
-    /// The stored connection profile this tab was launched from (tree-launched
-    /// SSH/RDP/Telnet), if any. `None` for quick-connect and local-shell tabs, which
-    /// have no profile to edit. Drives the ErrorOverlay "Edit…" button:
-    /// with an id, it opens that profile's editor; without one, it
-    /// falls back to quick-connect (the only thing there ever was to edit).
-    origin_connection_id: Option<cm_core::ConnectionId>,
-    // Split-pane support.
+    /// Primary pane (pane id 0).
+    primary: PaneState,
+    /// Extra panes (pane ids `1..`).
+    extra_panes: Vec<PaneState>,
     /// Pane layout and focus tracking.
     pane_group: PaneGroup,
-    /// Extra panes (beyond the primary pane 0 held in `session`).
-    extra_panes: Vec<ExtraPaneState>,
-    /// mouse-drag text selection + multi-click state for the primary pane
-    /// (pane 0). Extra panes carry their own in [`ExtraPaneState::sel`].
-    sel: PaneSelectionState,
-    /// lifecycle: the pane index (`PaneGroup::focused`) observed on the
-    /// last tick, so a focus change (Ctrl+Shift+arrow, clicking another pane)
-    /// can be detected reactively and clear every pane's stale selection —
-    /// see the selection lifecycle handled by [`invalidate_if_stale`].
-    last_focused_pane: usize,
-    /// `true` for the Launchpad-fronted "home" tab - a plain
-    /// local shell underneath, shown instead of a bare terminal until the
-    /// user picks something from the Launchpad. Set on the tab opened for a
-    /// non-first-launch empty workspace and for a tab created by closing the
-    /// last real tab ("explicitly emptied"); `false` for every real session
-    /// tab (never persisted into the restore-last-session snapshot - see
-    /// `startup::persist_session_tabs`).
+    num: u32,
+    /// `true` for the Launchpad-fronted "home" tab — never persisted into the
+    /// restore-last-session snapshot (`startup::persist_session_tabs`).
     is_empty: bool,
-    /// which of this tab's panes receive input while
-    /// broadcast is active. Defaults to `Visible` (every pane) — identical
-    /// to the earlier "always all panes" behavior.
+    /// Last focused pane id observed on the previous tick, used to clear stale
+    /// terminal selections on focus changes.
+    last_focused_pane: usize,
+    /// Which of this tab's panes receive input while broadcast is active.
     broadcast_target: panes::BroadcastTarget,
-    /// custom pane selections the user has named for quick re-use via
-    /// the targeting menu. Session-only (not persisted - cleared with the
-    /// tab): a "named group" here is a saved custom selection, not a new
-    /// persisted entity (see the API contract for the reasoning).
+    /// Session-only named custom broadcast selections.
     broadcast_saved_groups: Vec<(String, BTreeSet<usize>)>,
     /// Bounded owner-paged search state, targeting the pane that was focused
     /// when Find opened.
     search: search::SearchState,
-    /// #3: this tab's own `"user@host:port"` identity (or a local
-    /// shell's title, e.g. `"shell 3"`), cached at connect/reconnect time.
-    /// `AppWindow::session-identity` is a single shared property (feeds
-    /// `ConnectingOverlay`/`ErrorOverlay`/the status bar for whichever tab is
-    /// active) that used to be set ONLY when a tab connects/reconnects, never
-    /// refreshed on a plain tab switch - so switching to a tab that was
-    /// merely `Connecting`/`Failed` (not just-connected) kept showing
-    /// whichever OTHER tab's identity had most recently been set, bleeding
-    /// that tab's content into the one just switched to. `select_tab` now
-    /// re-pushes this cached value on every switch. Empty for a tab that has
-    /// never connected/been named (never shown, since `overlay_connecting`/
-    /// `overlay_error` gate whether it's rendered at all).
-    identity: String,
-    /// Display title for pane 0 (kept in sync with `TabItem::title` and
-    /// preserved across primary-pane promotion so split headers always name
-    /// pane 0 accurately).
-    title: String,
-    /// #3: this tab's protocol label ("SSH"/"RDP"), cached alongside
-    /// `identity` for the same reason - feeds `ConnectingOverlay`'s `kind`
-    /// text. Empty for local-shell tabs (which never show it: `kind == ""`
-    /// falls back to "the connection" with no protocol name).
-    kind: String,
-    /// Explicit security presentation state. True only for plain Telnet;
-    /// never inferred from a title/status/error string.
-    insecure_transport: bool,
-    /// I2: when this tab's current connect attempt started - set at
-    /// push time (`tabs::push_tab`) and reset on every reconnect
-    /// (`reconnect_ssh_tab`/`reconnect_rdp_tab`), mirroring `identity`/`kind`'s
-    /// existing "keep in step with a reconnect" pattern. `tick_tab` diffs
-    /// this against `Instant::now` on the `connecting -> connected`
-    /// transition to log the user-perceived connect duration.
-    connect_started: std::time::Instant,
+}
+
+#[allow(dead_code)]
+impl Tab {
+    fn primary_pane(&self) -> &PaneState {
+        &self.primary
+    }
+
+    fn primary_pane_mut(&mut self) -> &mut PaneState {
+        &mut self.primary
+    }
+
+    fn pane(&self, id: usize) -> Option<&PaneState> {
+        if id == 0 {
+            Some(&self.primary)
+        } else {
+            self.extra_panes.get(id - 1)
+        }
+    }
+
+    fn pane_mut(&mut self, id: usize) -> Option<&mut PaneState> {
+        if id == 0 {
+            Some(&mut self.primary)
+        } else {
+            self.extra_panes.get_mut(id - 1)
+        }
+    }
+
+    fn focused_pane(&self) -> Option<&PaneState> {
+        self.pane(self.pane_group.focused())
+    }
+
+    fn focused_pane_mut(&mut self) -> Option<&mut PaneState> {
+        self.pane_mut(self.pane_group.focused())
+    }
+
+    fn panes_iter(&self) -> impl Iterator<Item = &PaneState> {
+        std::iter::once(&self.primary).chain(self.extra_panes.iter())
+    }
+
+    fn panes_iter_mut(&mut self) -> impl Iterator<Item = &mut PaneState> {
+        std::iter::once(&mut self.primary).chain(self.extra_panes.iter_mut())
+    }
+
+    fn pane_count(&self) -> usize {
+        1 + self.extra_panes.len()
+    }
+
+    fn has_insecure_transport(&self) -> bool {
+        self.panes_iter().any(|pane| pane.insecure_transport)
+    }
+
+    fn search_and_pane_mut(&mut self, id: usize) -> Option<(&mut search::SearchState, &PaneState)> {
+        let pane = if id == 0 {
+            Some(&self.primary)
+        } else {
+            self.extra_panes.get(id - 1)
+        }?;
+        Some((&mut self.search, pane))
+    }
 }
 
 struct State {
@@ -720,7 +726,7 @@ pub(crate) fn terminal_selection_probe(ctx: &Ctx) -> Box<dyn Fn() -> bool> {
         };
         let focused = tab.pane_group.focused();
         if focused == 0 {
-            tab.sel.selection().is_some()
+            tab.primary.sel.selection().is_some()
         } else {
             tab.extra_panes
                 .get(focused - 1)
@@ -1120,7 +1126,7 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
                     let resolved = st.fonts.resolve_family(&configured_family);
                     st.font_family.clone_from(&resolved);
                     for tab in &mut st.tabs {
-                        tab.renderer.set_preferred_family(&resolved);
+                        tab.primary.renderer.set_preferred_family(&resolved);
                         for pane in &mut tab.extra_panes {
                             pane.renderer.set_preferred_family(&resolved);
                         }

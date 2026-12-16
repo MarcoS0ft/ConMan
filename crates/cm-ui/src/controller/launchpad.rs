@@ -177,9 +177,9 @@ fn status_for(st: &State, conn_id: i64) -> &'static str {
     let tab = st
         .tabs
         .iter()
-        .find(|t| t.origin_connection_id == Some(cm_core::ConnectionId::new(conn_id)));
+        .find(|t| t.primary.origin_connection_id == Some(cm_core::ConnectionId::new(conn_id)));
     match tab {
-        Some(tab) => super::session_status_dot(&tab.session.status()),
+        Some(tab) => super::session_status_dot(&tab.primary.session.status()),
         None => "disconnected",
     }
 }

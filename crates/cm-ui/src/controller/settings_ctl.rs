@@ -306,7 +306,11 @@ fn wire_settings_font_family_changed(ctx: &Ctx) {
                 let mut state = state.borrow_mut();
                 let mut effective = state.fonts.resolve_family(&requested);
                 for tab in &mut state.tabs {
-                    effective = tab.renderer.set_preferred_family(&effective).to_owned();
+                    effective = tab
+                        .primary
+                        .renderer
+                        .set_preferred_family(&effective)
+                        .to_owned();
                     for pane in &mut tab.extra_panes {
                         let pane_effective = pane.renderer.set_preferred_family(&effective);
                         debug_assert_eq!(pane_effective, effective);
@@ -343,7 +347,7 @@ fn wire_settings_font_size_changed(ctx: &Ctx) {
                 state.font_size_px = value as f32;
                 let scale = state.scale;
                 for tab in &mut state.tabs {
-                    tab.renderer.set_scale(value as f32, scale);
+                    tab.primary.renderer.set_scale(value as f32, scale);
                     for pane in &mut tab.extra_panes {
                         pane.renderer.set_scale(value as f32, scale);
                     }
@@ -665,8 +669,8 @@ fn apply_settings_to_runtime(state: &Rc<RefCell<State>>, ui: &AppWindow, setting
         let scale = state.scale;
         let size = state.font_size_px;
         for tab in &mut state.tabs {
-            tab.renderer.set_preferred_family(&effective);
-            tab.renderer.set_scale(size, scale);
+            tab.primary.renderer.set_preferred_family(&effective);
+            tab.primary.renderer.set_scale(size, scale);
             for pane in &mut tab.extra_panes {
                 pane.renderer.set_preferred_family(&effective);
                 pane.renderer.set_scale(size, scale);

@@ -166,7 +166,7 @@ fn wire_key_input(ctx: &Ctx) {
                     let st = state.borrow();
                     st.tabs
                         .get(st.active)
-                        .map_or(24, |t| i64::from(t.rows.max(1)))
+                        .map_or(24, |t| i64::from(t.primary.rows.max(1)))
                 };
                 let delta = if special == PAGE_UP {
                     page_rows
@@ -226,7 +226,7 @@ fn wire_key_input(ctx: &Ctx) {
                 let focused = tab.pane_group.focused();
                 if focused == 0 {
                     for ev in evs {
-                        admit_session_input(tab.session.as_ref(), ev);
+                        admit_session_input(tab.primary.session.as_ref(), ev);
                     }
                 } else {
                     let ep_idx = focused - 1;
@@ -453,11 +453,11 @@ fn do_copy(state: &Rc<RefCell<State>>) {
         };
         let focused = tab.pane_group.focused();
         if focused == 0 {
-            tab.last.as_deref().and_then(|snap| {
+            tab.primary.last.as_deref().and_then(|snap| {
                 Some((
-                    tab.endpoint_id,
-                    tab.sel.selection_generation()?,
-                    tab.sel.copy_text(snap)?,
+                    tab.primary.endpoint_id,
+                    tab.primary.sel.selection_generation()?,
+                    tab.primary.sel.copy_text(snap)?,
                 ))
             })
         } else {
@@ -511,11 +511,11 @@ fn do_paste(state: &Rc<RefCell<State>>) {
     }
     let focused = tab.pane_group.focused();
     let target = if focused == 0 {
-        tab.endpoint_id
+        tab.primary.endpoint_id
     } else {
         tab.extra_panes
             .get(focused - 1)
-            .map_or(tab.endpoint_id, |pane| pane.endpoint_id)
+            .map_or(tab.primary.endpoint_id, |pane| pane.endpoint_id)
     };
     let _ = st.sys_clipboard.request_terminal_text(target);
 }
@@ -536,7 +536,10 @@ pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
     }
     let focused = tab.pane_group.focused();
     let (surface, has_selection) = if focused == 0 {
-        (tab.session.surface(), tab.sel.selection().is_some())
+        (
+            tab.primary.session.surface(),
+            tab.primary.sel.selection().is_some(),
+        )
     } else if let Some(pane) = tab.extra_panes.get(focused - 1) {
         (pane.session.surface(), pane.sel.selection().is_some())
     } else {
@@ -650,8 +653,8 @@ pub(super) fn copy_visible_screen(state: &Rc<RefCell<State>>) {
     };
     let focused = tab.pane_group.focused();
     let snapshot = if focused == 0 {
-        matches!(tab.session.surface(), Surface::TerminalGrid(_))
-            .then(|| tab.last.as_deref())
+        matches!(tab.primary.session.surface(), Surface::TerminalGrid(_))
+            .then(|| tab.primary.last.as_deref())
             .flatten()
     } else {
         tab.extra_panes.get(focused - 1).and_then(|pane| {
@@ -688,7 +691,7 @@ pub(super) fn copy_all_scrollback(
     }
     let pane = tab.pane_group.focused();
     let (endpoint, revision, reply) = if pane == 0 {
-        if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+        if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
             super::push_error_toast(
                 toast_model,
                 toast_next_id,
@@ -696,7 +699,7 @@ pub(super) fn copy_all_scrollback(
             );
             return;
         }
-        let Some(snapshot) = tab.last.as_deref() else {
+        let Some(snapshot) = tab.primary.last.as_deref() else {
             super::push_error_toast(
                 toast_model,
                 toast_next_id,
@@ -705,8 +708,8 @@ pub(super) fn copy_all_scrollback(
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        tab.session.request_terminal_buffer_export(tx);
-        (tab.endpoint_id, snapshot.owner_content_revision, rx)
+        tab.primary.session.request_terminal_buffer_export(tx);
+        (tab.primary.endpoint_id, snapshot.owner_content_revision, rx)
     } else {
         let Some(target) = tab.extra_panes.get(pane - 1) else {
             return;
@@ -797,9 +800,10 @@ fn tick_terminal_buffer_copy(
     let active_surface = st.tabs.get(st.active).and_then(|tab| {
         let focused = tab.pane_group.focused();
         if focused == 0 {
-            tab.last
+            tab.primary
+                .last
                 .as_deref()
-                .map(|snapshot| (tab.endpoint_id, snapshot.owner_content_revision))
+                .map(|snapshot| (tab.primary.endpoint_id, snapshot.owner_content_revision))
         } else {
             tab.extra_panes.get(focused - 1).and_then(|pane| {
                 pane.last
@@ -878,7 +882,7 @@ fn pointer_pane_location(
     endpoint: cm_core::SessionEndpointId,
 ) -> Option<(usize, usize)> {
     st.tabs.iter().enumerate().find_map(|(tab_idx, tab)| {
-        if tab.endpoint_id == endpoint {
+        if tab.primary.endpoint_id == endpoint {
             return Some((tab_idx, 0));
         }
         tab.extra_panes
@@ -990,7 +994,7 @@ fn publish_scroll_state(snap: Option<&GridSnapshot>, ui: &AppWindow) {
 fn scrub_focused_by_fraction(tab: &Tab, frac: f32) {
     let focused = tab.pane_group.focused();
     let (surface, snap) = if focused == 0 {
-        (tab.session.surface(), tab.last.as_deref())
+        (tab.primary.session.surface(), tab.primary.last.as_deref())
     } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
         (ep.session.surface(), ep.last.as_deref())
     } else {
@@ -1011,8 +1015,8 @@ fn scrub_focused_by_fraction(tab: &Tab, frac: f32) {
 fn scrub_pane_by_fraction(tab: &Tab, pane: i32, frac: f32) {
     let (surface, snap, target): (&Surface, Option<&GridSnapshot>, SessionTarget) = if pane == 0 {
         (
-            tab.session.surface(),
-            tab.last.as_deref(),
+            tab.primary.session.surface(),
+            tab.primary.last.as_deref(),
             SessionTarget::Primary,
         )
     } else if let Some(ep) = tab.extra_panes.get(pane as usize - 1) {
@@ -1031,7 +1035,7 @@ fn scrub_pane_by_fraction(tab: &Tab, pane: i32, frac: f32) {
     let offset = fraction_to_offset(snap, frac);
     match target {
         SessionTarget::Primary => {
-            admit_session_input(tab.session.as_ref(), SessionInput::Scroll(offset));
+            admit_session_input(tab.primary.session.as_ref(), SessionInput::Scroll(offset));
         }
         SessionTarget::Extra(idx) => {
             if let Some(ep) = tab.extra_panes.get(idx) {
@@ -1089,14 +1093,14 @@ fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
-    if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+    if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(last) = tab.last.as_deref() else {
+    let Some(last) = tab.primary.last.as_deref() else {
         return;
     };
     admit_session_input(
-        tab.session.as_ref(),
+        tab.primary.session.as_ref(),
         SessionInput::Scroll(clamp_scroll(last, delta)),
     );
 }
@@ -1155,7 +1159,7 @@ fn wire_pointer(ctx: &Ctx) {
                 pane.surface_w = surface_w;
                 pane.surface_h = surface_h;
             }
-            let base_scale = st.tabs[active].scale;
+            let base_scale = st.tabs[active].primary.scale;
             let copy_on_select = st.copy_on_select;
             let Some(tab) = st.tabs.get_mut(active) else {
                 return;
@@ -1175,13 +1179,13 @@ fn wire_pointer(ctx: &Ctx) {
             if focused == 0 || tab.extra_panes.get(focused - 1).is_none() {
                 // Primary pane (or an out-of-range focus index — defensive
                 // fallback matching the earlier behavior).
-                match tab.session.surface() {
+                match tab.primary.session.surface() {
                     Surface::TerminalGrid(_) => {
                         let mapped = if surface_w > 0.0 && surface_h > 0.0 {
                             frame_size
                                 .filter(|(width, height)| *width > 0.0 && *height > 0.0)
                                 .and_then(|(width, height)| {
-                                    tab.renderer.cell_at_contained_surface(
+                                    tab.primary.renderer.cell_at_contained_surface(
                                         (x, y),
                                         (surface_w, surface_h),
                                         (width, height),
@@ -1192,16 +1196,18 @@ fn wire_pointer(ctx: &Ctx) {
                                     frame_size
                                         .is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
                                         .then(|| {
-                                            tab.renderer.cell_at_surface(x, y, surface_w, surface_h)
+                                            tab.primary
+                                                .renderer
+                                                .cell_at_surface(x, y, surface_w, surface_h)
                                         })
                                 })
                         } else {
-                            Some(tab.renderer.cell_at(x * base_scale, y * base_scale))
+                            Some(tab.primary.renderer.cell_at(x * base_scale, y * base_scale))
                         };
                         let Some((row, col)) = mapped else { return };
-                        let snap = tab.last.as_deref();
+                        let snap = tab.primary.last.as_deref();
                         let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
-                        match tab.sel.route_pointer(
+                        match tab.primary.sel.route_pointer(
                             mouse_tracking,
                             mods & input::MOD_SHIFT != 0,
                             button,
@@ -1215,13 +1221,13 @@ fn wire_pointer(ctx: &Ctx) {
                                     input::map_mouse(routed_button, routed_kind, row, col, mods)
                                 {
                                     admit_session_input(
-                                        tab.session.as_ref(),
+                                        tab.primary.session.as_ref(),
                                         SessionInput::Mouse(ev),
                                     );
                                 }
                                 if retain_capture {
                                     next_capture = Some(PointerGestureCapture {
-                                        endpoint: tab.endpoint_id,
+                                        endpoint: tab.primary.endpoint_id,
                                         surface: PointerGestureSurface::Terminal {
                                             forwarded_button: Some(routed_button),
                                             row,
@@ -1234,7 +1240,7 @@ fn wire_pointer(ctx: &Ctx) {
                             crate::selection::PointerRoute::Local => {
                                 if retain_capture {
                                     next_capture = Some(PointerGestureCapture {
-                                        endpoint: tab.endpoint_id,
+                                        endpoint: tab.primary.endpoint_id,
                                         surface: PointerGestureSurface::Terminal {
                                             forwarded_button: None,
                                             row,
@@ -1244,19 +1250,25 @@ fn wire_pointer(ctx: &Ctx) {
                                     });
                                 }
                                 if kind == KIND_PRESS && matches!(button, BTN_RIGHT | BTN_MIDDLE) {
-                                    paste_target = Some(tab.endpoint_id);
+                                    paste_target = Some(tab.primary.endpoint_id);
                                 } else {
-                                    selection_changed =
-                                        tab.sel.on_pointer(button, kind, (row, col), snap, now);
+                                    selection_changed = tab.primary.sel.on_pointer(
+                                        button,
+                                        kind,
+                                        (row, col),
+                                        snap,
+                                        now,
+                                    );
                                     if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT
                                     {
-                                        completed_copy = tab.last.as_deref().and_then(|snapshot| {
-                                            Some((
-                                                tab.endpoint_id,
-                                                tab.sel.selection_generation()?,
-                                                tab.sel.copy_text(snapshot)?,
-                                            ))
-                                        });
+                                        completed_copy =
+                                            tab.primary.last.as_deref().and_then(|snapshot| {
+                                                Some((
+                                                    tab.primary.endpoint_id,
+                                                    tab.primary.sel.selection_generation()?,
+                                                    tab.primary.sel.copy_text(snapshot)?,
+                                                ))
+                                            });
                                     }
                                 }
                             }
@@ -1277,7 +1289,7 @@ fn wire_pointer(ctx: &Ctx) {
                                             rdp_h,
                                             last_point,
                                         },
-                                }) if endpoint == tab.endpoint_id => (
+                                }) if endpoint == tab.primary.endpoint_id => (
                                     gesture_button,
                                     surface_w,
                                     surface_h,
@@ -1285,7 +1297,14 @@ fn wire_pointer(ctx: &Ctx) {
                                     rdp_h,
                                     last_point,
                                 ),
-                                _ => (button, surface_w, surface_h, tab.rdp_w, tab.rdp_h, None),
+                                _ => (
+                                    button,
+                                    surface_w,
+                                    surface_h,
+                                    tab.primary.rdp_w,
+                                    tab.primary.rdp_h,
+                                    None,
+                                ),
                             };
                         let coords = input::RdpCoords {
                             surface_w,
@@ -1307,11 +1326,14 @@ fn wire_pointer(ctx: &Ctx) {
                             last_point,
                         );
                         if !events.is_empty() {
-                            admit_session_input(tab.session.as_ref(), SessionInput::Rdp(events));
+                            admit_session_input(
+                                tab.primary.session.as_ref(),
+                                SessionInput::Rdp(events),
+                            );
                         }
                         if retain_capture && last_point.is_some() {
                             next_capture = Some(PointerGestureCapture {
-                                endpoint: tab.endpoint_id,
+                                endpoint: tab.primary.endpoint_id,
                                 surface: PointerGestureSurface::Rdp {
                                     button: gesture_button,
                                     surface_w,
@@ -1556,10 +1578,10 @@ fn wire_scroll(ctx: &Ctx) {
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
-            if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+            if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
                 return;
             }
-            let Some(last) = tab.last.as_deref() else {
+            let Some(last) = tab.primary.last.as_deref() else {
                 return;
             };
             if last.mouse_tracking {
@@ -1567,7 +1589,7 @@ fn wire_scroll(ctx: &Ctx) {
                 // mouse reporting on) — forward it as a wheel-button mouse
                 // event, exactly like earlier behavior.
                 if let Some(ev) = input::map_scroll(dy, 0, 0, 0) {
-                    admit_session_input(tab.session.as_ref(), SessionInput::Mouse(ev));
+                    admit_session_input(tab.primary.session.as_ref(), SessionInput::Mouse(ev));
                 }
                 return;
             }
@@ -1581,7 +1603,7 @@ fn wire_scroll(ctx: &Ctx) {
                 -i64::from(WHEEL_SCROLL_LINES)
             };
             admit_session_input(
-                tab.session.as_ref(),
+                tab.primary.session.as_ref(),
                 SessionInput::Scroll(clamp_scroll(last, delta)),
             );
         }
@@ -1599,12 +1621,12 @@ fn wire_rdp_scroll(ctx: &Ctx) {
             let focused = tab.pane_group.focused();
             let (surf, coords) = if focused == 0 {
                 (
-                    tab.session.surface(),
+                    tab.primary.session.surface(),
                     input::RdpCoords {
                         surface_w,
                         surface_h,
-                        rdp_w: tab.rdp_w,
-                        rdp_h: tab.rdp_h,
+                        rdp_w: tab.primary.rdp_w,
+                        rdp_h: tab.primary.rdp_h,
                     },
                 )
             } else {
@@ -2140,7 +2162,7 @@ impl KbdInteractiveHandler for UiKbdInteractiveHandler {
 fn send_to_focused_pane(tab: &Tab, input: SessionInput) {
     let focused = tab.pane_group.focused();
     if focused == 0 {
-        admit_session_input(tab.session.as_ref(), input);
+        admit_session_input(tab.primary.session.as_ref(), input);
     } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
         admit_session_input(ep.session.as_ref(), input);
     }
@@ -2247,9 +2269,9 @@ fn wire_rdp_release_keys(ctx: &Ctx) {
             // RDP pane instead of guessing which tab used to own focus. These
             // key-ups are idempotent.
             for tab in &st.tabs {
-                if tab.kind == "RDP" {
+                if tab.primary.kind == "RDP" {
                     admit_session_input(
-                        tab.session.as_ref(),
+                        tab.primary.session.as_ref(),
                         SessionInput::Rdp(input::rdp_modifier_key_ups().into()),
                     );
                 }
@@ -2515,9 +2537,9 @@ fn apply_saved_profile_label(
         // went through the generic shell helper, so attach their real origin
         // here as well; this is the existing canonical provenance field used
         // by duplicate/session persistence, not compatibility title state.
-        tab.origin_connection_id = origin_connection_id;
-        tab.identity = label.to_owned();
-        tab.title = label.to_owned();
+        tab.primary.origin_connection_id = origin_connection_id;
+        tab.primary.identity = label.to_owned();
+        tab.primary.title = label.to_owned();
         tab_count_before
     };
 
@@ -2560,8 +2582,8 @@ fn reconnect_display_label(
     let st = state.borrow();
     st.tabs
         .get(tab_idx)
-        .filter(|tab| tab.origin_connection_id.is_some())
-        .map(|tab| tab.identity.clone())
+        .filter(|tab| tab.primary.origin_connection_id.is_some())
+        .map(|tab| tab.primary.identity.clone())
         .unwrap_or(generated)
 }
 
@@ -2718,7 +2740,7 @@ pub(super) fn reconnect_tab(
         let st = state.borrow();
         st.tabs
             .get(tab_idx)
-            .and_then(|t| t.connect_info.as_ref())
+            .and_then(|t| t.primary.connect_info.as_ref())
             .map(|ci| match ci {
                 ConnectInfo::Ssh(ssh_ci) => {
                     let (settings, provenance, auth_result) = resolve_ssh_reconnect_with_handler(
@@ -2754,7 +2776,7 @@ pub(super) fn reconnect_tab(
     {
         let st = state.borrow();
         if let Some(tab) = st.tabs.get(tab_idx) {
-            tab.session.shutdown();
+            tab.primary.session.shutdown();
         }
     }
     match plan {
@@ -2809,7 +2831,7 @@ pub(super) fn disconnect_tab(
         if tab.is_empty {
             return;
         }
-        tab.session.shutdown();
+        tab.primary.session.shutdown();
         for ep in &tab.extra_panes {
             ep.session.shutdown();
         }
@@ -2991,16 +3013,17 @@ pub(super) fn render_frame(
     target: Option<(u32, u32)>,
     focused: bool,
 ) -> Image {
-    let sel = tab.sel.selection().copied();
+    let sel = tab.primary.sel.selection().copied();
     let (matches, current) = if tab.search.applies_to(0) {
         visible_search_highlights(&tab.search, snap)
     } else {
         (Vec::new(), None)
     };
-    let (w, h) = target.unwrap_or_else(|| tab.renderer.pixel_size(snap.size));
-    let buf = tab
-        .renderer
-        .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
+    let (w, h) = target.unwrap_or_else(|| tab.primary.renderer.pixel_size(snap.size));
+    let buf =
+        tab.primary
+            .renderer
+            .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
     Image::from_rgba8(buf)
 }
 
@@ -3543,8 +3566,8 @@ fn fail_reconnect_in_place(
     {
         let mut st = state.borrow_mut();
         if let Some(tab) = st.tabs.get_mut(tab_idx) {
-            tab.session = Box::new(FailedSession::new(reason.clone()));
-            tab.last = None;
+            tab.primary.session = Box::new(FailedSession::new(reason.clone()));
+            tab.primary.last = None;
         }
     }
     if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -3991,21 +4014,21 @@ pub(super) fn reconnect_rdp_tab(
             let retired_frame = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.endpoint_id = endpoint_id;
-                    tab.session = new_session;
-                    tab.connect_info = Some(ConnectInfo::Rdp(ci));
-                    let retired_frame = tab.last_frame.take();
+                    tab.primary.endpoint_id = endpoint_id;
+                    tab.primary.session = new_session;
+                    tab.primary.connect_info = Some(ConnectInfo::Rdp(ci));
+                    let retired_frame = tab.primary.last_frame.take();
                     // #3: keep the cached identity/kind (select_tab
                     // re-pushes these on every switch) in step with a
                     // reconnect, same as the fresh-connect path.
-                    tab.identity = display_label.clone();
-                    tab.kind = "RDP".to_owned();
-                    tab.insecure_transport = false;
+                    tab.primary.identity = display_label.clone();
+                    tab.primary.kind = "RDP".to_owned();
+                    tab.primary.insecure_transport = false;
                     // I2: this reconnect's own connecting -> connected
                     // transition needs its own start time, not the tab's
                     // original one (that would report a stale, way-too-long
                     // "perceived_ms" spanning the whole prior session).
-                    tab.connect_started = std::time::Instant::now();
+                    tab.primary.connect_started = std::time::Instant::now();
                     retired_frame
                 } else {
                     None
@@ -4103,17 +4126,17 @@ pub(super) fn reconnect_ssh_tab(
             {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.session = new_session;
-                    tab.connect_info = Some(ConnectInfo::Ssh(ci));
-                    tab.last = None;
+                    tab.primary.session = new_session;
+                    tab.primary.connect_info = Some(ConnectInfo::Ssh(ci));
+                    tab.primary.last = None;
                     // #3: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
-                    tab.identity = display_label.clone();
-                    tab.kind = "SSH".to_owned();
-                    tab.insecure_transport = false;
+                    tab.primary.identity = display_label.clone();
+                    tab.primary.kind = "SSH".to_owned();
+                    tab.primary.insecure_transport = false;
                     // I2: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
-                    tab.connect_started = std::time::Instant::now();
+                    tab.primary.connect_started = std::time::Instant::now();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4179,13 +4202,13 @@ pub(super) fn reconnect_telnet_tab(
             {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.session = new_session;
-                    tab.connect_info = Some(ConnectInfo::Telnet(settings));
-                    tab.last = None;
-                    tab.identity = display_label.clone();
-                    tab.kind = "TELNET".to_owned();
-                    tab.insecure_transport = true;
-                    tab.connect_started = std::time::Instant::now();
+                    tab.primary.session = new_session;
+                    tab.primary.connect_info = Some(ConnectInfo::Telnet(settings));
+                    tab.primary.last = None;
+                    tab.primary.identity = display_label.clone();
+                    tab.primary.kind = "TELNET".to_owned();
+                    tab.primary.insecure_transport = true;
+                    tab.primary.connect_started = std::time::Instant::now();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4242,7 +4265,7 @@ fn tick_tab(
     // focus-changing call sites.
     let focused_now = st.tabs[i].pane_group.focused();
     if st.tabs[i].last_focused_pane != focused_now {
-        st.tabs[i].sel.clear();
+        st.tabs[i].primary.sel.clear();
         for ep in &mut st.tabs[i].extra_panes {
             ep.sel.clear();
         }
@@ -4262,12 +4285,12 @@ fn tick_tab(
     let search_changed = if i == active && st.tabs[i].search.is_open() {
         let tab = &mut st.tabs[i];
         let target_pane = tab.search.target_pane();
-        if target_pane == 0 && tab.search.targets_endpoint(tab.endpoint_id) {
-            let invalidated = tab
-                .last
-                .as_deref()
-                .is_some_and(|snapshot| tab.search.surface_changed(tab.session.as_ref(), snapshot));
-            let completed = tab.search.poll(tab.session.as_ref());
+        if target_pane == 0 && tab.search.targets_endpoint(tab.primary.endpoint_id) {
+            let invalidated = tab.primary.last.as_deref().is_some_and(|snapshot| {
+                tab.search
+                    .surface_changed(tab.primary.session.as_ref(), snapshot)
+            });
+            let completed = tab.search.poll(tab.primary.session.as_ref());
             invalidated || completed
         } else if target_pane > 0
             && let Some(pane) = tab.extra_panes.get(target_pane - 1)
@@ -4287,7 +4310,7 @@ fn tick_tab(
     if search_changed {
         search::refresh_search_ui_from(ui, st);
         if st.tabs[i].search.target_pane() == 0 {
-            if let Some(snap) = st.tabs[i].last.clone() {
+            if let Some(snap) = st.tabs[i].primary.last.clone() {
                 let focused =
                     st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
                 let img = render_frame(&mut st.tabs[i], &snap, target, focused);
@@ -4298,7 +4321,7 @@ fn tick_tab(
         }
     }
 
-    if let Some(cursor) = st.tabs[i].session.take_rdp_cursor_update()
+    if let Some(cursor) = st.tabs[i].primary.session.take_rdp_cursor_update()
         && i == active
     {
         ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
@@ -4307,12 +4330,12 @@ fn tick_tab(
 
     let mut retired_pane_frames = Vec::new();
     // Drain the latest update for this tab's primary surface.
-    match st.tabs[i].session.surface() {
+    match st.tabs[i].primary.session.surface() {
         Surface::TerminalGrid(rx) => {
             if let Some(snap) = drain_latest(rx) {
                 // "Clears on new output that scrolls the region" (or a
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
-                st.tabs[i].sel.invalidate_if_stale(&snap);
+                st.tabs[i].primary.sel.invalidate_if_stale(&snap);
                 if i == active {
                     let focused =
                         st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
@@ -4323,7 +4346,7 @@ fn tick_tab(
                     publish_scroll_state(Some(&snap), ui);
                     panes_updated = true;
                 }
-                st.tabs[i].last = Some(snap);
+                st.tabs[i].primary.last = Some(snap);
             }
         }
         Surface::Framebuffer(rx) => {
@@ -4334,7 +4357,7 @@ fn tick_tab(
                     ui.set_rdp_frame(img.clone());
                     panes_updated = true;
                 }
-                let retired = st.tabs[i].last_frame.replace(PresentedRdpFrame {
+                let retired = st.tabs[i].primary.last_frame.replace(PresentedRdpFrame {
                     image: img,
                     _source: frame,
                 });
@@ -4343,8 +4366,8 @@ fn tick_tab(
                 {
                     retired_pane_frames.push(retired);
                 }
-                st.tabs[i].rdp_w = width;
-                st.tabs[i].rdp_h = height;
+                st.tabs[i].primary.rdp_w = width;
+                st.tabs[i].primary.rdp_h = height;
             }
         }
     }
@@ -4478,7 +4501,7 @@ fn tick_tab(
             ui.set_pane_layout(panes::layout_to_int(new_layout));
             ui.set_active_pane(new_focused as i32);
             ui.set_session_insecure(
-                st.tabs[i].insecure_transport
+                st.tabs[i].primary.insecure_transport
                     || st.tabs[i]
                         .extra_panes
                         .iter()
@@ -4490,7 +4513,7 @@ fn tick_tab(
     // references its copied Slint image.
     drop(retired_pane_frames);
 
-    let status = st.tabs[i].session.status();
+    let status = st.tabs[i].primary.session.status();
     let dot = super::session_status_dot(&status);
     if let Some(mut item) = tab_model.row_data(i)
         && item.status.as_str() != dot
@@ -4503,14 +4526,14 @@ fn tick_tab(
         if item.status.as_str() == "connecting" && dot == "connected" {
             tracing::info!(
                 title = %item.title,
-                kind = %st.tabs[i].kind,
-                perceived_ms = st.tabs[i].connect_started.elapsed().as_millis(),
+                kind = %st.tabs[i].primary.kind,
+                perceived_ms = st.tabs[i].primary.connect_started.elapsed().as_millis(),
                 "connection established (user-perceived)"
             );
         }
         // emit a toast when a background tab disconnects/fails.
         if i != active
-            && st.tabs[i].is_remote
+            && st.tabs[i].primary.is_remote
             && matches!(
                 status,
                 SessionStatus::Disconnected
@@ -4557,7 +4580,7 @@ fn tick_tab(
         // shell, or a quick-connect with nothing stored to point back to)
         // has no tree row to update, so skip the (otherwise harmless but
         // pointless) whole-tree walk for those.
-        if st.tabs[i].origin_connection_id.is_some() {
+        if st.tabs[i].primary.origin_connection_id.is_some() {
             tree_ctl::refresh_conn_model(st, conn_model);
         }
     }
@@ -4566,14 +4589,15 @@ fn tick_tab(
         overlays::update_overlays_from_status(ui, &st.tabs[i], &status);
     }
 
-    !st.tabs[i].is_remote && matches!(status, SessionStatus::Exited(_))
+    !st.tabs[i].primary.is_remote && matches!(status, SessionStatus::Exited(_))
 }
 
 fn focused_rdp_owner(st: &State) -> Option<cm_core::SessionEndpointId> {
     let tab = st.tabs.get(st.active)?;
     let focused = tab.pane_group.focused();
     if focused == 0 {
-        matches!(tab.session.surface(), Surface::Framebuffer(_)).then_some(tab.endpoint_id)
+        matches!(tab.primary.session.surface(), Surface::Framebuffer(_))
+            .then_some(tab.primary.endpoint_id)
     } else {
         let pane = tab.extra_panes.get(focused - 1)?;
         matches!(pane.session.surface(), Surface::Framebuffer(_)).then_some(pane.endpoint_id)
@@ -4589,7 +4613,7 @@ fn focused_pane_is_terminal(st: &State) -> bool {
     }
     let focused = tab.pane_group.focused();
     if focused == 0 {
-        matches!(tab.session.surface(), Surface::TerminalGrid(_))
+        matches!(tab.primary.session.surface(), Surface::TerminalGrid(_))
     } else {
         tab.extra_panes
             .get(focused - 1)
@@ -4603,7 +4627,7 @@ fn focused_pane_has_selection(st: &State) -> bool {
     };
     let focused = tab.pane_group.focused();
     if focused == 0 {
-        tab.sel.selection().is_some()
+        tab.primary.sel.selection().is_some()
     } else {
         tab.extra_panes
             .get(focused - 1)
@@ -4620,8 +4644,8 @@ fn clear_terminal_selection_if_generation(
     selection_generation: u64,
 ) -> bool {
     for tab in &mut st.tabs {
-        if tab.endpoint_id == target {
-            return tab.sel.clear_if_generation(selection_generation);
+        if tab.primary.endpoint_id == target {
+            return tab.primary.sel.clear_if_generation(selection_generation);
         }
         if let Some(pane) = tab
             .extra_panes
@@ -4636,8 +4660,8 @@ fn clear_terminal_selection_if_generation(
 
 fn send_to_endpoint(st: &State, endpoint: cm_core::SessionEndpointId, input: SessionInput) -> bool {
     for tab in &st.tabs {
-        if tab.endpoint_id == endpoint {
-            admit_session_input(tab.session.as_ref(), input);
+        if tab.primary.endpoint_id == endpoint {
+            admit_session_input(tab.primary.session.as_ref(), input);
             return true;
         }
         for pane in &tab.extra_panes {
@@ -4662,10 +4686,11 @@ fn collect_rdp_clipboard_events(
     let mut events = Vec::new();
     for tab in &st.tabs {
         events.extend(
-            tab.session
+            tab.primary
+                .session
                 .drain_rdp_clipboard_events()
                 .into_iter()
-                .map(|event| (tab.endpoint_id, event)),
+                .map(|event| (tab.primary.endpoint_id, event)),
         );
         for pane in &tab.extra_panes {
             events.extend(
@@ -4970,7 +4995,7 @@ fn tick_clipboard(st: &mut State) -> bool {
         .tabs
         .iter()
         .flat_map(|tab| {
-            std::iter::once(tab.endpoint_id)
+            std::iter::once(tab.primary.endpoint_id)
                 .chain(tab.extra_panes.iter().map(|pane| pane.endpoint_id))
         })
         .chain(st.detached.iter().map(|entry| entry.endpoint_id))
@@ -5232,13 +5257,13 @@ pub(super) fn tick(
     if st.last_active_tab != active {
         let old = st.last_active_tab;
         if let Some(tab) = st.tabs.get_mut(old) {
-            tab.sel.clear();
+            tab.primary.sel.clear();
             for ep in &mut tab.extra_panes {
                 ep.sel.clear();
             }
         }
         if let Some(tab) = st.tabs.get_mut(active) {
-            tab.sel.clear();
+            tab.primary.sel.clear();
             for ep in &mut tab.extra_panes {
                 ep.sel.clear();
             }
@@ -5253,7 +5278,7 @@ pub(super) fn tick(
             if let Some(tab) = st.tabs.get_mut(old) {
                 let target = tab.search.target_pane();
                 if target == 0 {
-                    tab.search.close(tab.session.as_ref());
+                    tab.search.close(tab.primary.session.as_ref());
                 } else if let Some(pane) = tab.extra_panes.get(target - 1) {
                     tab.search.close(pane.session.as_ref());
                 }
@@ -5309,7 +5334,7 @@ pub(super) fn tick(
 
     for &i in to_close.iter().rev() {
         let tab = st.tabs.remove(i);
-        tab.session.shutdown();
+        tab.primary.session.shutdown();
         for ep in tab.extra_panes {
             ep.session.shutdown();
         }
@@ -5329,7 +5354,7 @@ pub(super) fn tick(
         }
         let active = st.active;
         ui.set_active_tab(active as i32);
-        let status = st.tabs[active].session.status();
+        let status = st.tabs[active].primary.session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
         render_active(&mut st, ui);
     }
@@ -5346,7 +5371,7 @@ pub(super) fn apply_terminal_theme_to_all(state: &Rc<RefCell<State>>, ui: &AppWi
     let theme = util::terminal_theme_for(ui);
     let mut st = state.borrow_mut();
     for tab in &mut st.tabs {
-        tab.renderer.set_theme(theme.clone());
+        tab.primary.renderer.set_theme(theme.clone());
         for ep in &mut tab.extra_panes {
             ep.renderer.set_theme(theme.clone());
         }
@@ -5358,7 +5383,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
     let active = st.active;
     let target = st.target_px();
     if let Some(tab) = st.tabs.get_mut(active) {
-        match &tab.session.surface() {
+        match &tab.primary.session.surface() {
             Surface::TerminalGrid(_) => {
                 //.99 GPU verify Bug B: `root.frame`/`root.rdp-frame` are
                 // single AppWindow-level properties shared by whatever tab
@@ -5373,7 +5398,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
                 // half of the bug report. Always write it, falling back to
                 // a blank `Image` (same convention `panes.rs` already uses
                 // via `unwrap_or_default` for a pane with no frame yet).
-                let img = match tab.last.clone() {
+                let img = match tab.primary.last.clone() {
                     Some(snap) => {
                         let focused = tab.pane_group.count() <= 1 || tab.pane_group.focused() == 0;
                         render_frame(tab, &snap, target, focused)
@@ -5383,16 +5408,17 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
                 ui.set_frame(img);
                 ui.set_rdp_active(false);
                 ui.set_rdp_frame(Image::default());
-                publish_scroll_state(tab.last.as_deref(), ui);
+                publish_scroll_state(tab.primary.last.as_deref(), ui);
             }
             Surface::Framebuffer(_) => {
                 ui.set_rdp_frame(
-                    tab.last_frame
+                    tab.primary
+                        .last_frame
                         .as_ref()
                         .map(|frame| frame.image.clone())
                         .unwrap_or_default(),
                 );
-                ui.set_rdp_cursor(cursor_to_ui(tab.session.rdp_cursor()));
+                ui.set_rdp_cursor(cursor_to_ui(tab.primary.session.rdp_cursor()));
                 ui.set_rdp_active(true);
                 // RDP has no scrollback viewport — hide the terminal overlay.
                 ui.set_term_scrollback_len(0);
@@ -5409,7 +5435,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
 }
 
 pub(super) fn render_frame_ep(
-    ep: &mut ExtraPaneState,
+    ep: &mut PaneState,
     snap: &GridSnapshot,
     target: Option<(u32, u32)>,
     matches: &[crate::terminal_renderer::SearchMatch],

@@ -110,7 +110,7 @@ pub(super) fn broadcast_fan_out(tab: &Tab, evs: &[SessionInput]) {
     for id in targets {
         if id == 0 {
             for ev in evs {
-                admit_session_input(tab.session.as_ref(), ev.clone());
+                admit_session_input(tab.primary.session.as_ref(), ev.clone());
             }
         } else if let Some(ep) = tab.extra_panes.get(id - 1) {
             for ev in evs {
@@ -402,10 +402,10 @@ fn render_pane_terminal_image(
     focused: bool,
 ) -> Option<Image> {
     if pane_id == 0 {
-        if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
+        if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
             return None;
         }
-        let snap = tab.last.clone()?;
+        let snap = tab.primary.last.clone()?;
         return Some(sessions::render_frame(tab, &snap, primary_target, focused));
     }
     let ep_idx = pane_id - 1;
@@ -508,9 +508,9 @@ fn build_pane_cells(
     for rect in rects {
         let pane_focused = rect.pane == focused_pane;
         let (frame, is_rdp) = if rect.pane == 0 {
-            match tab.session.surface() {
+            match tab.primary.session.surface() {
                 Surface::TerminalGrid(_) => {
-                    let img = match &tab.last {
+                    let img = match &tab.primary.last {
                         Some(snap) => {
                             let snap = snap.clone();
                             sessions::render_frame(tab, &snap, primary_target, pane_focused)
@@ -520,7 +520,8 @@ fn build_pane_cells(
                     (img, false)
                 }
                 Surface::Framebuffer(_) => (
-                    tab.last_frame
+                    tab.primary
+                        .last_frame
                         .as_ref()
                         .map(|frame| frame.image.clone())
                         .unwrap_or_default(),
@@ -583,7 +584,7 @@ fn build_pane_cells(
         // Latest scrollback viewport for this pane's overlay scrollbar
         // (`None` before the first snapshot / for RDP panes → zeros hide it).
         let (scrollback_len, scroll_offset, view_rows) = if rect.pane == 0 {
-            tab.last.as_deref().map_or((0, 0, 0), |snap| {
+            tab.primary.last.as_deref().map_or((0, 0, 0), |snap| {
                 (
                     snap.scrollback_len as i32,
                     snap.scroll_offset as i32,
@@ -603,7 +604,7 @@ fn build_pane_cells(
                 })
         };
         let cursor = if rect.pane == 0 {
-            sessions::cursor_to_ui(tab.session.rdp_cursor())
+            sessions::cursor_to_ui(tab.primary.session.rdp_cursor())
         } else {
             sessions::cursor_to_ui(
                 tab.extra_panes
@@ -612,14 +613,17 @@ fn build_pane_cells(
             )
         };
         let (title, kind) = if rect.pane == 0 {
-            let title = if !tab.title.is_empty() {
-                tab.title.as_str()
-            } else if !tab.identity.is_empty() {
-                tab.identity.as_str()
+            let title = if !tab.primary.title.is_empty() {
+                tab.primary.title.as_str()
+            } else if !tab.primary.identity.is_empty() {
+                tab.primary.identity.as_str()
             } else {
                 "Local shell"
             };
-            (title, pane_kind_tag(&tab.kind, tab.is_remote))
+            (
+                title,
+                pane_kind_tag(&tab.primary.kind, tab.primary.is_remote),
+            )
         } else if let Some(ep) = tab.extra_panes.get(rect.pane - 1) {
             let title = if !ep.title.is_empty() {
                 ep.title.as_str()
@@ -645,7 +649,7 @@ fn build_pane_cells(
             frame,
             is_rdp,
             status: if rect.pane == 0 {
-                super::session_status_dot(&tab.session.status()).into()
+                super::session_status_dot(&tab.primary.session.status()).into()
             } else {
                 tab.extra_panes
                     .get(rect.pane - 1)
@@ -798,7 +802,7 @@ fn wire_pane_focused(ctx: &Ctx) {
                         return None;
                     }
                     if old_focused == 0 {
-                        Some(tab.endpoint_id)
+                        Some(tab.primary.endpoint_id)
                     } else {
                         tab.extra_panes
                             .get(old_focused - 1)
@@ -818,7 +822,7 @@ fn wire_pane_focused(ctx: &Ctx) {
                         // pointer press. Clear synchronously and acknowledge the
                         // new focus now, so the following press/drag can create a
                         // selection that tick_tab's defensive fallback preserves.
-                        tab.sel.clear();
+                        tab.primary.sel.clear();
                         for ep in &mut tab.extra_panes {
                             ep.sel.clear();
                         }
@@ -1117,19 +1121,19 @@ fn settle_split_incumbent(
 ) {
     if incumbent_pane_idx == 0 {
         *primary_surface = (pane_w, pane_h);
-        match tab.session.surface() {
+        match tab.primary.session.surface() {
             Surface::TerminalGrid(_) => {
-                let size = util::grid_for(&tab.renderer, pane_w, pane_h, scale);
-                if size.cols != tab.cols || size.rows != tab.rows {
-                    admit_session_resize_cells(tab.session.as_ref(), size.cols, size.rows);
-                    tab.cols = size.cols;
-                    tab.rows = size.rows;
+                let size = util::grid_for(&tab.primary.renderer, pane_w, pane_h, scale);
+                if size.cols != tab.primary.cols || size.rows != tab.primary.rows {
+                    admit_session_resize_cells(tab.primary.session.as_ref(), size.cols, size.rows);
+                    tab.primary.cols = size.cols;
+                    tab.primary.rows = size.rows;
                 }
             }
             Surface::Framebuffer(_) => {
                 let pw = (pane_w * scale).round().max(1.0) as u32;
                 let ph = (pane_h * scale).round().max(1.0) as u32;
-                admit_session_resize_pixels(tab.session.as_ref(), pw, ph);
+                admit_session_resize_pixels(tab.primary.session.as_ref(), pw, ph);
             }
         }
         return;
@@ -1195,7 +1199,7 @@ fn commit_split_pane(
                 pane_h,
                 scale,
             );
-            let ep = ExtraPaneState {
+            let ep = PaneState {
                 endpoint_id: metadata.endpoint_id,
                 session,
                 renderer,
@@ -1247,7 +1251,7 @@ fn commit_split_pane(
     let insecure = {
         let st = state.borrow();
         st.tabs.get(st.active).is_some_and(|tab| {
-            tab.insecure_transport || tab.extra_panes.iter().any(|ep| ep.insecure_transport)
+            tab.primary.insecure_transport || tab.extra_panes.iter().any(|ep| ep.insecure_transport)
         })
     };
     ui.set_session_insecure(insecure);
@@ -1330,10 +1334,14 @@ fn focused_pane_facts(st: &State) -> Option<FocusedPaneFacts> {
     }
     let focused = tab.pane_group.focused();
     let (origin_connection_id, is_remote, is_rdp) = if focused == 0 {
-        let is_rdp = matches!(tab.session.surface(), Surface::Framebuffer(_))
-            || tab.kind.eq_ignore_ascii_case("RDP")
-            || matches!(tab.connect_info, Some(ConnectInfo::Rdp(_)));
-        (tab.origin_connection_id, tab.is_remote, is_rdp)
+        let is_rdp = matches!(tab.primary.session.surface(), Surface::Framebuffer(_))
+            || tab.primary.kind.eq_ignore_ascii_case("RDP")
+            || matches!(tab.primary.connect_info, Some(ConnectInfo::Rdp(_)));
+        (
+            tab.primary.origin_connection_id,
+            tab.primary.is_remote,
+            is_rdp,
+        )
     } else {
         let ep = tab.extra_panes.get(focused - 1)?;
         let is_rdp = matches!(ep.session.surface(), Surface::Framebuffer(_))
@@ -1994,30 +2002,36 @@ fn push_toast_with_kind(
 /// long-lived pane metadata.
 fn promote_extra_to_primary(tab: &mut Tab, ep_idx: usize, primary_title: &mut String) {
     let ep = &mut tab.extra_panes[ep_idx];
-    std::mem::swap(&mut tab.endpoint_id, &mut ep.endpoint_id);
-    std::mem::swap(&mut tab.session, &mut ep.session);
-    std::mem::swap(&mut tab.renderer, &mut ep.renderer);
-    std::mem::swap(&mut tab.last, &mut ep.last);
-    std::mem::swap(&mut tab.cols, &mut ep.cols);
-    std::mem::swap(&mut tab.rows, &mut ep.rows);
-    std::mem::swap(&mut tab.scale, &mut ep.scale);
-    std::mem::swap(&mut tab.sel, &mut ep.sel);
-    std::mem::swap(&mut tab.last_frame, &mut ep.last_frame);
-    std::mem::swap(&mut tab.rdp_w, &mut ep.rdp_w);
-    std::mem::swap(&mut tab.rdp_h, &mut ep.rdp_h);
+    std::mem::swap(&mut tab.primary.endpoint_id, &mut ep.endpoint_id);
+    std::mem::swap(&mut tab.primary.session, &mut ep.session);
+    std::mem::swap(&mut tab.primary.renderer, &mut ep.renderer);
+    std::mem::swap(&mut tab.primary.last, &mut ep.last);
+    std::mem::swap(&mut tab.primary.cols, &mut ep.cols);
+    std::mem::swap(&mut tab.primary.rows, &mut ep.rows);
+    std::mem::swap(&mut tab.primary.scale, &mut ep.scale);
+    std::mem::swap(&mut tab.primary.sel, &mut ep.sel);
+    std::mem::swap(&mut tab.primary.last_frame, &mut ep.last_frame);
+    std::mem::swap(&mut tab.primary.rdp_w, &mut ep.rdp_w);
+    std::mem::swap(&mut tab.primary.rdp_h, &mut ep.rdp_h);
     // The old primary is being closed immediately, so drop its reconnect
     // payload instead of parking a possible quick-connect secret in the
-    // outgoing ExtraPaneState. The promoted split pane only ever contains a
+    // outgoing PaneState. The promoted split pane only ever contains a
     // saved-profile id for SSH/RDP authentication re-resolution.
-    tab.connect_info = ep.connect_info.take();
-    std::mem::swap(&mut tab.is_remote, &mut ep.is_remote);
-    std::mem::swap(&mut tab.origin_connection_id, &mut ep.origin_connection_id);
-    std::mem::swap(&mut tab.identity, &mut ep.identity);
+    tab.primary.connect_info = ep.connect_info.take();
+    std::mem::swap(&mut tab.primary.is_remote, &mut ep.is_remote);
+    std::mem::swap(
+        &mut tab.primary.origin_connection_id,
+        &mut ep.origin_connection_id,
+    );
+    std::mem::swap(&mut tab.primary.identity, &mut ep.identity);
     std::mem::swap(primary_title, &mut ep.title);
-    tab.title = primary_title.clone();
-    std::mem::swap(&mut tab.insecure_transport, &mut ep.insecure_transport);
-    std::mem::swap(&mut tab.kind, &mut ep.kind);
-    std::mem::swap(&mut tab.connect_started, &mut ep.connect_started);
+    tab.primary.title = primary_title.clone();
+    std::mem::swap(
+        &mut tab.primary.insecure_transport,
+        &mut ep.insecure_transport,
+    );
+    std::mem::swap(&mut tab.primary.kind, &mut ep.kind);
+    std::mem::swap(&mut tab.primary.connect_started, &mut ep.connect_started);
     tab.is_empty = false;
 }
 
@@ -2049,7 +2063,7 @@ pub(super) fn do_close_pane(
         let active = st.active;
         let closing_endpoint = st.tabs.get(active).and_then(|tab| {
             if pane_id == 0 {
-                Some(tab.endpoint_id)
+                Some(tab.primary.endpoint_id)
             } else {
                 tab.extra_panes
                     .get(pane_id - 1)
@@ -2143,7 +2157,8 @@ pub(super) fn do_close_pane(
                 .unwrap_or(1);
             item.title = SharedString::from(tab_label.as_str());
             if let Some(tab) = st.tabs.get(active) {
-                item.can_duplicate = tab.origin_connection_id.is_some() || !tab.is_remote;
+                item.can_duplicate =
+                    tab.primary.origin_connection_id.is_some() || !tab.primary.is_remote;
                 item.is_home = tab.is_empty;
             }
             tab_model.set_row_data(active, item);
@@ -2155,10 +2170,11 @@ pub(super) fn do_close_pane(
     {
         let st = state.borrow();
         if let Some(tab) = st.tabs.get(st.active) {
-            ui.set_session_identity(SharedString::from(tab.identity.as_str()));
-            ui.set_connecting_kind(SharedString::from(tab.kind.as_str()));
+            ui.set_session_identity(SharedString::from(tab.primary.identity.as_str()));
+            ui.set_connecting_kind(SharedString::from(tab.primary.kind.as_str()));
             ui.set_session_insecure(
-                tab.insecure_transport || tab.extra_panes.iter().any(|ep| ep.insecure_transport),
+                tab.primary.insecure_transport
+                    || tab.extra_panes.iter().any(|ep| ep.insecure_transport),
             );
         }
     }
@@ -2216,45 +2232,50 @@ pub(super) fn reattach_session(
         let mut st = state.borrow_mut();
         let used: Vec<u32> = st.tabs.iter().map(|t| t.num).collect();
         let num = tabs::lowest_free_number(&used);
+        let (surface_w, surface_h) = (st.surface_w, st.surface_h);
         st.tabs.push(Tab {
-            endpoint_id,
-            session,
-            renderer,
-            last: None,
-            last_frame: None,
-            rdp_w: 0,
-            rdp_h: 0,
-            cols: INITIAL_SIZE.cols,
-            rows: INITIAL_SIZE.rows,
-            scale,
-            num,
-            connect_info: None,
-            is_remote,
-            // `DetachedEntry` doesn't carry the originating profile id, so a
-            // reattached tab's ErrorOverlay "Edit…" falls back to quick-connect
-            // (same degradation reattachment already has for `connect_info`/reconnect).
-            origin_connection_id: None,
-            pane_group: PaneGroup::single(),
+            primary: PaneState {
+                endpoint_id,
+                session,
+                renderer,
+                last: None,
+                cols: INITIAL_SIZE.cols,
+                rows: INITIAL_SIZE.rows,
+                scale,
+                surface_w,
+                surface_h,
+                sel: PaneSelectionState::default(),
+                last_frame: None,
+                rdp_w: 0,
+                rdp_h: 0,
+                connect_info: None,
+                is_remote,
+                // `DetachedEntry` doesn't carry the originating profile id, so a
+                // reattached tab's ErrorOverlay "Edit…" falls back to quick-connect
+                // (same degradation reattachment already has for `connect_info`/reconnect).
+                origin_connection_id: None,
+                // #3: reattach has no live "connecting" moment of its own
+                // (a detached session is only ever Connected/Disconnected, never
+                // Connecting - see `disposition`), so `kind` never actually
+                // renders; `identity` mirrors what's pushed to
+                // `set_session_identity` just below.
+                identity: label.clone(),
+                title: format!("[r] {label}"),
+                insecure_transport,
+                kind: kind.clone(),
+                // I2: same reasoning as `kind` above - reattach never sees
+                // a `connecting -> connected` transition, so this is never
+                // actually read; `Instant::now` is just a harmless default.
+                connect_started: std::time::Instant::now(),
+            },
             extra_panes: Vec::new(),
-            sel: PaneSelectionState::default(),
-            last_focused_pane: 0,
+            pane_group: PaneGroup::single(),
+            num,
             is_empty: false,
+            last_focused_pane: 0,
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
-            // #3: reattach has no live "connecting" moment of its own
-            // (a detached session is only ever Connected/Disconnected, never
-            // Connecting - see `disposition`), so `kind` never actually
-            // renders; `identity` mirrors what's pushed to
-            // `set_session_identity` just below.
-            identity: label.clone(),
-            title: format!("[r] {label}"),
-            kind: kind.clone(),
-            insecure_transport,
-            // I2: same reasoning as `kind` above - reattach never sees
-            // a `connecting -> connected` transition, so this is never
-            // actually read; `Instant::now` is just a harmless default.
-            connect_started: std::time::Instant::now(),
         });
         st.active = st.tabs.len() - 1;
         let active = st.active;
@@ -2429,7 +2450,7 @@ mod tests {
                 .expect("test pane count must stay under MAX_PANES");
             let (ep_session, ep_sink) = RecordingSession::new();
             sinks.push(ep_sink);
-            extra_panes.push(ExtraPaneState {
+            extra_panes.push(PaneState {
                 endpoint_id: cm_core::SessionEndpointId(sinks.len() as u64 + 1),
                 session: Box::new(ep_session),
                 renderer: mk_renderer(),
@@ -2455,33 +2476,37 @@ mod tests {
         }
 
         let tab = Tab {
-            endpoint_id: cm_core::SessionEndpointId(1),
-            session: Box::new(primary),
-            renderer: mk_renderer(),
-            last: None,
-            last_frame: None,
-            rdp_w: 0,
-            rdp_h: 0,
-            cols: 80,
-            rows: 24,
-            scale: 1.0,
-            num: 1,
-            connect_info: None,
-            is_remote: false,
-            origin_connection_id: None,
-            pane_group,
+            primary: PaneState {
+                endpoint_id: cm_core::SessionEndpointId(1),
+                session: Box::new(primary),
+                renderer: mk_renderer(),
+                last: None,
+                cols: 80,
+                rows: 24,
+                scale: 1.0,
+                surface_w: 400.0,
+                surface_h: 300.0,
+                sel: PaneSelectionState::default(),
+                last_frame: None,
+                rdp_w: 0,
+                rdp_h: 0,
+                connect_info: None,
+                is_remote: false,
+                origin_connection_id: None,
+                identity: String::new(),
+                title: "Local shell".to_owned(),
+                insecure_transport: false,
+                kind: String::new(),
+                connect_started: std::time::Instant::now(),
+            },
             extra_panes,
-            sel: PaneSelectionState::default(),
-            last_focused_pane: 0,
+            pane_group,
+            num: 1,
             is_empty: false,
+            last_focused_pane: 0,
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
-            identity: String::new(),
-            title: "Local shell".to_owned(),
-            kind: String::new(),
-            insecure_transport: false,
-            connect_started: std::time::Instant::now(),
         };
         (tab, sinks)
     }
@@ -2573,7 +2598,7 @@ mod tests {
     fn first_horizontal_split_settles_content_target_below_chrome() {
         let (mut tab, _sinks) = test_tab(1);
         let (primary, _sent, resized) = RecordingSession::new_with_resize_sink();
-        tab.session = Box::new(primary);
+        tab.primary.session = Box::new(primary);
 
         let scale: f32 = 1.5;
         let mut primary_surface: (f32, f32) = (1200.0, 800.0);
@@ -2607,8 +2632,8 @@ mod tests {
         assert_eq!(
             resize_calls.as_slice(),
             &[TerminalSize {
-                cols: tab.cols,
-                rows: tab.rows,
+                cols: tab.primary.cols,
+                rows: tab.primary.rows,
             }]
         );
     }
@@ -2645,14 +2670,14 @@ mod tests {
     #[test]
     fn saved_split_name_survives_promotion_to_primary() {
         let (mut tab, _sinks) = test_tab(2);
-        tab.identity = "Original tab".to_owned();
+        tab.primary.identity = "Original tab".to_owned();
         tab.extra_panes[0].identity = "Saved lab console".to_owned();
         tab.extra_panes[0].title = "Saved lab console".to_owned();
         let mut tab_title = "Original tab".to_owned();
 
         promote_extra_to_primary(&mut tab, 0, &mut tab_title);
 
-        assert_eq!(tab.identity, "Saved lab console");
+        assert_eq!(tab.primary.identity, "Saved lab console");
         assert_eq!(tab_title, "Saved lab console");
     }
 

@@ -30,12 +30,12 @@ pub(super) fn persist_session_tabs(state: &Rc<RefCell<State>>) {
         .collect();
     let tabs: Vec<SessionTabEntry> = real
         .iter()
-        .map(|(_, t)| match t.origin_connection_id {
+        .map(|(_, t)| match t.primary.origin_connection_id {
             // Only a tree-launched remote tab has a real, safely-replayable
             // connection id (reopened via the credentialed connect path).
             // Everything else (local shells, quick-connect, reattached
             // sessions) restores as a fresh local shell.
-            Some(id) if t.is_remote => SessionTabEntry::Connection(id),
+            Some(id) if t.primary.is_remote => SessionTabEntry::Connection(id),
             _ => SessionTabEntry::Local,
         })
         .collect();

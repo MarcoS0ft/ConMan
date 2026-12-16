@@ -372,7 +372,7 @@ fn wire_autodrive(ctx: &Ctx, hooks: &mut Vec<Timer>) {
                 if let Some(tab) = st.tabs.get(st.active) {
                     for ch in cmd.chars() {
                         admit_session_input(
-                            tab.session.as_ref(),
+                            tab.primary.session.as_ref(),
                             SessionInput::Key(KeyEvent {
                                 key: Key::Char(ch),
                                 mods: KeyModifiers::default(),
@@ -380,7 +380,7 @@ fn wire_autodrive(ctx: &Ctx, hooks: &mut Vec<Timer>) {
                         );
                     }
                     admit_session_input(
-                        tab.session.as_ref(),
+                        tab.primary.session.as_ref(),
                         SessionInput::Key(KeyEvent {
                             key: Key::Enter,
                             mods: KeyModifiers::default(),
