@@ -56,11 +56,17 @@ use cm_core::RendererBackend;
 pub(crate) const PROBE_ENV_VAR: &str = "CONMAN_RENDER_PROBE_CHILD";
 
 /// How long the probe child's window stays up (driven by a one-shot timer)
-/// before it quits on its own. `ProbeWindow::run()` initializes the native
-/// window, GL/D3D surface, and femtovg context synchronously before the
-/// event-loop timer fires, so any GL/driver init panic or hard crash triggers
-/// before this timer expires.
+/// when the backend does not support rendering notifiers (`!notifier_installed`)
+/// before it quits on its own.
 const PROBE_WINDOW_LIFETIME: Duration = Duration::from_millis(20);
+
+/// How long the probe child waits for `RenderingState::RenderingSetup` when a
+/// rendering notifier is installed. On Linux (`xdg_desktop_settings`),
+/// `ProbeWindow::new()` can hold window creation behind an async D-Bus portal
+/// query (`APPEARANCE_QUERY_TIMEOUT = 500 ms`), so this must exceed 500 ms
+/// while staying well below [`PROBE_TIMEOUT`] (5 s). Normal runs exit
+/// immediately inside `RenderingSetup` without waiting for this timer.
+const PROBE_SETUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Parent `try_wait()` poll granularity while waiting for the probe child.
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -664,6 +670,25 @@ slint::slint! {
     }
 }
 
+/// Pure decision helper for [`run_probe_child`]'s exit status.
+///
+/// Returns [`ExitCode::SUCCESS`] only when the event loop exited cleanly, no
+/// software GL rasterizer was detected, and — whenever a rendering notifier was
+/// installed — `RenderingState::RenderingSetup` was actually observed before
+/// the fallback timer expired.
+fn probe_child_exit_code(
+    run_ok: bool,
+    notifier_installed: bool,
+    setup_observed: bool,
+    rejected: bool,
+) -> ExitCode {
+    if run_ok && (!notifier_installed || setup_observed) && !rejected {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// Entry point for the disposable probe child. `main` dispatches here, before
 /// anything else, when [`PROBE_ENV_VAR`] is set - no logging subscriber, no
 /// single-instance guard, no storage, no keyring: this process exists only to
@@ -676,15 +701,18 @@ pub(crate) fn run_probe_child() -> ExitCode {
 
     let rejected = Rc::new(Cell::new(false));
     let rejected_for_notifier = Rc::clone(&rejected);
+    let setup_observed = Rc::new(Cell::new(false));
+    let setup_observed_for_notifier = Rc::clone(&setup_observed);
     // Attach before `window.run()`. If a non-OpenGL backend does not support
-    // rendering notifiers, ignore `Unsupported` and let the fallback timer
-    // quit cleanly.
-    let _ = window
+    // rendering notifiers, `set_rendering_notifier` returns `Err(Unsupported)`
+    // and we fall back to `PROBE_WINDOW_LIFETIME`.
+    let notifier_installed = window
         .window()
         .set_rendering_notifier(move |state, graphics_api| {
             if !matches!(state, slint::RenderingState::RenderingSetup) {
                 return;
             }
+            setup_observed_for_notifier.set(true);
             if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = graphics_api
                 && let Some(renderer) = query_gl_renderer(get_proc_address)
                 && is_software_gl_renderer(&renderer)
@@ -696,18 +724,27 @@ pub(crate) fn run_probe_child() -> ExitCode {
             // has already been exercised. Quit immediately instead of waiting
             // out the fallback timer.
             let _ = slint::quit_event_loop();
-        });
+        })
+        .is_ok();
 
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::SingleShot, PROBE_WINDOW_LIFETIME, || {
+    let timeout = if notifier_installed {
+        PROBE_SETUP_TIMEOUT
+    } else {
+        PROBE_WINDOW_LIFETIME
+    };
+    timer.start(slint::TimerMode::SingleShot, timeout, || {
         // Fallback safety net if a future/non-OpenGL backend never fires
-        // `RenderingSetup`.
+        // `RenderingSetup`, or if GL setup stalls past `PROBE_SETUP_TIMEOUT`.
         let _ = slint::quit_event_loop();
     });
-    match window.run() {
-        Ok(()) if !rejected.get() => ExitCode::SUCCESS,
-        Ok(()) | Err(_) => ExitCode::FAILURE,
-    }
+    let run_ok = window.run().is_ok();
+    probe_child_exit_code(
+        run_ok,
+        notifier_installed,
+        setup_observed.get(),
+        rejected.get(),
+    )
 }
 
 /// Outcome of [`probe`].
@@ -1582,5 +1619,50 @@ mod tests {
                 "expected hardware/inconclusive GL renderer to be accepted: {renderer:?}"
             );
         }
+    }
+
+    #[test]
+    fn probe_child_exit_code_requires_rendering_setup_when_notifier_is_installed() {
+        let success_dbg = format!("{:?}", ExitCode::SUCCESS);
+        let failure_dbg = format!("{:?}", ExitCode::FAILURE);
+        assert_ne!(success_dbg, failure_dbg);
+
+        for run_ok in [false, true] {
+            for notifier_installed in [false, true] {
+                for setup_observed in [false, true] {
+                    for rejected in [false, true] {
+                        let actual = probe_child_exit_code(
+                            run_ok,
+                            notifier_installed,
+                            setup_observed,
+                            rejected,
+                        );
+                        let expected_success =
+                            run_ok && (!notifier_installed || setup_observed) && !rejected;
+                        let expected_dbg = if expected_success {
+                            &success_dbg
+                        } else {
+                            &failure_dbg
+                        };
+                        assert_eq!(
+                            format!("{actual:?}"),
+                            *expected_dbg,
+                            "mismatch for run_ok={run_ok}, notifier_installed={notifier_installed}, \
+                             setup_observed={setup_observed}, rejected={rejected}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Explicitly verify the Linux portal-delay race case:
+        // notifier installed, timer expired before RenderingSetup ran, not rejected -> FAILURE.
+        assert_eq!(
+            format!("{:?}", probe_child_exit_code(true, true, false, false)),
+            failure_dbg
+        );
+        // Verify timeout bounds relative to xdg_desktop_settings 500 ms portal hold and 5 s PROBE_TIMEOUT.
+        assert!(PROBE_SETUP_TIMEOUT > Duration::from_millis(500));
+        assert!(PROBE_SETUP_TIMEOUT < PROBE_TIMEOUT);
     }
 }

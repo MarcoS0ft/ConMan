@@ -318,8 +318,10 @@ fn broadcast_bar_and_badge_split_icon_and_label_elements() {
                 }
             }
             let block = &src[start..end];
-            let prefix = &src[start.saturating_sub(48)..start];
-            if prefix.contains("broadcast-target-chevron :=") {
+            if src[..start]
+                .trim_end()
+                .ends_with("broadcast-target-chevron :=")
+            {
                 saw_broadcast_target_chevron = true;
                 assert!(
                     block.contains("Theme.font-family-icons") && block.contains("\\u{EAB4}"),
