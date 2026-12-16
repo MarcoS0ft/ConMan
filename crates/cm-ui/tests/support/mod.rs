@@ -159,10 +159,79 @@ pub(crate) fn harness_with_update_on_home(
     harness_with_services(false, None, Some(update))
 }
 
+pub(crate) fn harness_with_memory_secrets() -> (
+    TestHarness,
+    Arc<dyn ConnectionRepository>,
+    Arc<MockSessionProvider>,
+) {
+    harness_with_services_and_secrets(true, None, None, Arc::new(MemoryCredentialStore::default()))
+}
+
+#[derive(Default)]
+struct MemoryCredentialStore(
+    std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+);
+
+impl cm_core::CredentialStore for MemoryCredentialStore {
+    fn store(
+        &self,
+        key: &cm_core::CredentialRef,
+        secret: &cm_core::Secret,
+    ) -> Result<(), cm_core::CredentialError> {
+        self.0
+            .lock()
+            .expect("memory credential store poisoned")
+            .insert(
+                (key.service().to_owned(), key.account().to_owned()),
+                secret.expose().to_vec(),
+            );
+        Ok(())
+    }
+
+    fn get(
+        &self,
+        key: &cm_core::CredentialRef,
+    ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+        Ok(self
+            .0
+            .lock()
+            .expect("memory credential store poisoned")
+            .get(&(key.service().to_owned(), key.account().to_owned()))
+            .cloned()
+            .map(cm_core::Secret::new))
+    }
+
+    fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+        self.0
+            .lock()
+            .expect("memory credential store poisoned")
+            .remove(&(key.service().to_owned(), key.account().to_owned()));
+        Ok(())
+    }
+}
+
 fn harness_with_services(
     first_launch: bool,
     agent_mode: Option<cm_ui::AgentModeConfig>,
     update: Option<cm_update::UpdateHandle>,
+) -> (
+    TestHarness,
+    Arc<dyn ConnectionRepository>,
+    Arc<MockSessionProvider>,
+) {
+    harness_with_services_and_secrets(
+        first_launch,
+        agent_mode,
+        update,
+        Arc::new(NullCredentialStore),
+    )
+}
+
+fn harness_with_services_and_secrets(
+    first_launch: bool,
+    agent_mode: Option<cm_ui::AgentModeConfig>,
+    update: Option<cm_update::UpdateHandle>,
+    secrets: Arc<dyn cm_core::CredentialStore>,
 ) -> (
     TestHarness,
     Arc<dyn ConnectionRepository>,
@@ -185,7 +254,7 @@ fn harness_with_services(
             version: "0.1.0-dev.test".to_owned(),
             details: "Connection Manager 0.1.0-dev.test\nTarget: test".to_owned(),
         },
-        secrets: Arc::new(NullCredentialStore),
+        secrets,
         session_provider: provider.clone(),
         secure_clipboard_root: None,
         activation_rx: None,

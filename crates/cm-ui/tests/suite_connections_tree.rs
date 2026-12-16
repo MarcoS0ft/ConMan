@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use cm_core::SessionStatus;
 use i_slint_backend_testing::ElementHandle;
-use slint::platform::{PointerEventButton, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 
-use support::{find_by_id, harness, nth_by_id, pump_ticks};
+use support::{find_by_id, find_by_id_opt, harness, nth_by_id, pump_ticks};
 
 #[test]
 fn connections_tree_suite() {
@@ -32,6 +32,10 @@ fn connections_tree_suite() {
     connection_row_still_carries_its_context_menu_area();
     delete_confirmation_preserves_on_cancel_and_recursively_deletes_on_accept();
     connection_delete_also_requires_confirmation();
+    tree_drag_reorders_connections_and_moves_into_expanded_and_collapsed_groups();
+    native_editor_group_change_assigns_next_sort_in_group();
+    tree_drag_reorders_and_nests_groups_and_rejects_self_or_descendant();
+    tree_drag_guards_filter_readonly_escape_and_autoscroll();
 }
 
 fn dispatch_left_click(ui: &cm_ui::AppWindow, position: LogicalPosition) {
@@ -475,4 +479,586 @@ fn connection_row_still_carries_its_context_menu_area() {
          declaration order (after the row's HorizontalLayout) keeps it \
          present -- not dropped or accidentally duplicated"
     );
+}
+
+fn save_local_connection(ui: &cm_ui::AppWindow, group_id: &str, name: &str) {
+    ui.invoke_new_connection(group_id.into());
+    {
+        let mut form = ui.get_profile_form();
+        form.name = name.into();
+        form.kind = 3; // Local
+        ui.set_profile_form(form);
+    }
+    find_by_id(ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    assert!(
+        !ui.get_profile_editor_open(),
+        "profile save must close editor"
+    );
+}
+
+fn tree_labels(ui: &cm_ui::AppWindow) -> Vec<String> {
+    let model = ui.get_connections();
+    (0..model.row_count())
+        .map(|i| model.row_data(i).unwrap().label.to_string())
+        .collect()
+}
+
+/// P14.14 Slice (b):
+/// - Real pointer drag (< 8px jitter does not start drag and still selects; >= 8px starts drag)
+/// - Reorder sibling connections via drag -> horizontal insertion line + repo sort + UI diff
+/// - Move connection into expanded group & collapsed group -> group highlight + `next_sort_in_group`
+/// - Move connection back out to Root via `IntoRootEnd` (below last row)
+fn tree_drag_reorders_connections_and_moves_into_expanded_and_collapsed_groups() {
+    let (h, repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window().set_size(LogicalSize::new(1280.0, 760.0));
+    pump_ticks(2);
+
+    save_group(&h.ui, "", "ExpandedGrp");
+    save_group(&h.ui, "", "CollapsedGrp");
+    let groups = repo.list_groups().expect("groups");
+    let exp_gid = groups.iter().find(|g| g.name == "ExpandedGrp").unwrap().id;
+    let col_gid = groups.iter().find(|g| g.name == "CollapsedGrp").unwrap().id;
+
+    // Seed existing connections with non-zero sort in both groups to prove `next_sort_in_group`.
+    save_local_connection(&h.ui, &exp_gid.get().to_string(), "exp-0");
+    save_local_connection(&h.ui, &exp_gid.get().to_string(), "exp-1");
+    save_local_connection(&h.ui, &col_gid.get().to_string(), "col-0");
+    save_local_connection(&h.ui, "", "root-A");
+    save_local_connection(&h.ui, "", "root-B");
+    save_local_connection(&h.ui, "", "root-C");
+    pump_ticks(2);
+
+    // Newly created groups start collapsed on reload; expand ExpandedGrp and keep CollapsedGrp collapsed.
+    let exp_idx = tree_labels(&h.ui)
+        .iter()
+        .position(|l| l == "ExpandedGrp")
+        .expect("ExpandedGrp row");
+    h.ui.invoke_toggle_conn_row(exp_idx as i32);
+    pump_ticks(2);
+    assert_eq!(
+        tree_labels(&h.ui),
+        vec![
+            "ExpandedGrp",
+            "exp-0",
+            "exp-1",
+            "CollapsedGrp",
+            "root-A",
+            "root-B",
+            "root-C",
+        ]
+    );
+
+    // 1) Sub-8px pointer move must NOT start drag and must still select the row.
+    let row_a = row_with_label(&h.ui, "root-A");
+    let start_a = row_body_point(&row_a);
+    let jitter_a = LogicalPosition::new(start_a.x + 5.0, start_a.y + 5.0);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: jitter_a });
+    assert!(
+        !h.ui.get_tree_drag_active(),
+        "sub-8px movement must not start a tree drag"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: jitter_a,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(1);
+    assert_eq!(
+        row_with_label(&h.ui, "root-A").accessible_item_selected(),
+        Some(true),
+        "sub-8px click must still select the connection row"
+    );
+
+    // 2) Drag root-A below root-B (bottom half of root-B) -> reorder [root-B, root-A, root-C].
+    let row_a = row_with_label(&h.ui, "root-A");
+    let row_b = row_with_label(&h.ui, "root-B");
+    let start_a = row_body_point(&row_a);
+    let below_b = LogicalPosition::new(
+        row_b.absolute_position().x + 40.0,
+        row_b.absolute_position().y + row_b.size().height * 0.80,
+    );
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: below_b });
+    assert!(h.ui.get_tree_drag_active());
+    assert!(
+        h.ui.get_tree_drop_line_visible(),
+        "dragging between sibling connections must show horizontal insertion line"
+    );
+    assert_eq!(h.ui.get_tree_drop_group_index(), -1);
+    assert!(find_by_id_opt(&h.ui, "AppWindow::tree-drop-line").is_some());
+
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: below_b,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_tree_drag_active());
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(
+        tree_labels(&h.ui),
+        vec![
+            "ExpandedGrp",
+            "exp-0",
+            "exp-1",
+            "CollapsedGrp",
+            "root-B",
+            "root-A",
+            "root-C",
+        ]
+    );
+    let mut root_conns: Vec<_> = repo
+        .list_connections()
+        .expect("list")
+        .into_iter()
+        .filter(|c| c.group_id.is_none())
+        .collect();
+    root_conns.sort_by_key(|c| (c.sort, c.id.get()));
+    let root_names: Vec<_> = root_conns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(root_names, vec!["root-B", "root-A", "root-C"]);
+
+    // 3) Drag root-C onto ExpandedGrp -> moves into ExpandedGrp with next_sort_in_group (sort == 2).
+    let row_c = row_with_label(&h.ui, "root-C");
+    let row_exp = row_with_label(&h.ui, "ExpandedGrp");
+    let start_c = row_body_point(&row_c);
+    let over_exp = row_body_point(&row_exp);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_c });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_c,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: over_exp });
+    assert!(h.ui.get_tree_drag_active());
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(h.ui.get_tree_drop_group_index(), 0);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: over_exp,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    let saved_c = repo
+        .list_connections()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.name == "root-C")
+        .expect("root-C");
+    assert_eq!(saved_c.group_id, Some(exp_gid));
+    assert_eq!(
+        saved_c.sort, 2,
+        "moving into ExpandedGrp must assign next_sort_in_group (after exp-0=0, exp-1=1)"
+    );
+    assert_eq!(
+        tree_labels(&h.ui),
+        vec![
+            "ExpandedGrp",
+            "exp-0",
+            "exp-1",
+            "root-C",
+            "CollapsedGrp",
+            "root-B",
+            "root-A",
+        ]
+    );
+
+    // 4) Drag root-A onto CollapsedGrp -> moves into CollapsedGrp with next_sort_in_group (sort == 1).
+    let row_a = row_with_label(&h.ui, "root-A");
+    let row_col = row_with_label(&h.ui, "CollapsedGrp");
+    let start_a = row_body_point(&row_a);
+    let over_col = row_body_point(&row_col);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: over_col });
+    assert_eq!(h.ui.get_tree_drop_group_index(), 4);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: over_col,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    let saved_a = repo
+        .list_connections()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.name == "root-A")
+        .expect("root-A");
+    assert_eq!(saved_a.group_id, Some(col_gid));
+    assert_eq!(
+        saved_a.sort, 1,
+        "moving into CollapsedGrp must assign next_sort_in_group (after col-0=0)"
+    );
+
+    // 5) Drag exp-0 below the last row (empty space inside scroll viewport) -> moves to Root end.
+    let row_exp0 = row_with_label(&h.ui, "exp-0");
+    let row_last = row_with_label(&h.ui, "root-B");
+    let start_exp0 = row_body_point(&row_exp0);
+    let below_last = LogicalPosition::new(
+        row_last.absolute_position().x + 40.0,
+        row_last.absolute_position().y + row_last.size().height + 40.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: start_exp0,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_exp0,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: below_last,
+    });
+    assert!(h.ui.get_tree_drop_line_visible());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: below_last,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    let saved_exp0 = repo
+        .list_connections()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.name == "exp-0")
+        .expect("exp-0");
+    assert_eq!(saved_exp0.group_id, None);
+    assert_eq!(tree_labels(&h.ui).last().map(String::as_str), Some("exp-0"));
+}
+
+/// Spec line 25 parity: editing an existing connection in the native profile
+/// editor and changing its group assigns `next_sort_in_group(new_group_id)`
+/// rather than keeping its old `sort`; saving without changing its group
+/// preserves its existing `sort`.
+fn native_editor_group_change_assigns_next_sort_in_group() {
+    let (h, repo, _provider) = harness();
+
+    save_group(&h.ui, "", "SrcGroup");
+    save_group(&h.ui, "", "DstGroup");
+    let groups = repo.list_groups().expect("groups");
+    let src_gid = groups.iter().find(|g| g.name == "SrcGroup").unwrap().id;
+    let dst_gid = groups.iter().find(|g| g.name == "DstGroup").unwrap().id;
+
+    save_local_connection(&h.ui, &src_gid.get().to_string(), "mover");
+    save_local_connection(&h.ui, &dst_gid.get().to_string(), "dst-0");
+    save_local_connection(&h.ui, &dst_gid.get().to_string(), "dst-1");
+    save_local_connection(&h.ui, &dst_gid.get().to_string(), "dst-2");
+
+    let mover = repo
+        .list_connections()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.name == "mover")
+        .unwrap();
+    assert_eq!(mover.sort, 0);
+
+    // Edit mover and move it to DstGroup via profile editor.
+    h.ui.invoke_edit_conn(mover.id.get().to_string().into());
+    assert!(h.ui.get_profile_editor_open());
+    let group_names = h.ui.get_group_name_list();
+    let dst_picker_idx = (0..group_names.row_count())
+        .find(|&i| group_names.row_data(i).unwrap().as_str() == "DstGroup")
+        .expect("DstGroup in picker") as i32;
+    {
+        let mut form = h.ui.get_profile_form();
+        form.selected_group_idx = dst_picker_idx;
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    assert!(!h.ui.get_profile_editor_open());
+
+    let moved = repo
+        .get_connection(mover.id)
+        .expect("get")
+        .expect("mover exists");
+    assert_eq!(moved.group_id, Some(dst_gid));
+    assert_eq!(
+        moved.sort, 3,
+        "native profile save on group change must assign next_sort_in_group (after dst-0..2)"
+    );
+
+    // Rename without changing group -> keeps existing sort == 3.
+    h.ui.invoke_edit_conn(mover.id.get().to_string().into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "mover-renamed".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    let renamed = repo
+        .get_connection(mover.id)
+        .expect("get")
+        .expect("mover exists");
+    assert_eq!(renamed.group_id, Some(dst_gid));
+    assert_eq!(renamed.sort, 3, "unchanged group must preserve sort");
+}
+
+/// P14.14 Slice (b): group drag reorders among siblings, nests into another
+/// group, and rejects dropping onto self or any descendant with zero mutation.
+fn tree_drag_reorders_and_nests_groups_and_rejects_self_or_descendant() {
+    let (h, repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window().set_size(LogicalSize::new(1280.0, 760.0));
+    pump_ticks(2);
+
+    save_group(&h.ui, "", "GrpA");
+    let grp_a_id = repo.list_groups().expect("list")[0].id;
+    save_group(&h.ui, &grp_a_id.get().to_string(), "GrpA1");
+    save_group(&h.ui, "", "GrpB");
+    let grp_b_id = repo
+        .list_groups()
+        .expect("list")
+        .into_iter()
+        .find(|g| g.name == "GrpB")
+        .unwrap()
+        .id;
+    pump_ticks(2);
+    // Expand GrpA so its child GrpA1 is visible in the flat list.
+    h.ui.invoke_toggle_conn_row(0);
+    pump_ticks(2);
+    assert_eq!(tree_labels(&h.ui), vec!["GrpA", "GrpA1", "GrpB"]);
+
+    // 1) Dropping GrpA onto its descendant GrpA1 must show no indicator and mutate nothing.
+    let row_a = row_with_label(&h.ui, "GrpA");
+    let row_a1 = row_with_label(&h.ui, "GrpA1");
+    let start_a = row_body_point(&row_a);
+    let over_a1 = row_body_point(&row_a1);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: over_a1 });
+    assert!(h.ui.get_tree_drag_active());
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(h.ui.get_tree_drop_group_index(), -1);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: over_a1,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(tree_labels(&h.ui), vec!["GrpA", "GrpA1", "GrpB"]);
+    assert_eq!(
+        repo.list_groups()
+            .expect("list")
+            .into_iter()
+            .find(|g| g.id == grp_a_id)
+            .unwrap()
+            .parent_id,
+        None
+    );
+
+    // 2) Reorder GrpA after GrpB (bottom 25% of GrpB).
+    let row_a = row_with_label(&h.ui, "GrpA");
+    let row_b = row_with_label(&h.ui, "GrpB");
+    let start_a = row_body_point(&row_a);
+    let bottom_b = LogicalPosition::new(
+        row_b.absolute_position().x + 40.0,
+        row_b.absolute_position().y + row_b.size().height * 0.90,
+    );
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: bottom_b });
+    assert!(h.ui.get_tree_drop_line_visible());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: bottom_b,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(tree_labels(&h.ui), vec!["GrpB", "GrpA", "GrpA1"]);
+
+    // 3) Nest GrpA into GrpB (middle 50% of GrpB).
+    let row_a = row_with_label(&h.ui, "GrpA");
+    let row_b = row_with_label(&h.ui, "GrpB");
+    let start_a = row_body_point(&row_a);
+    let mid_b = row_body_point(&row_b);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_a });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_a,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: mid_b });
+    assert_eq!(h.ui.get_tree_drop_group_index(), 0);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: mid_b,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(
+        repo.list_groups()
+            .expect("list")
+            .into_iter()
+            .find(|g| g.id == grp_a_id)
+            .unwrap()
+            .parent_id,
+        Some(grp_b_id)
+    );
+}
+
+/// P14.14 Slice (b) guards:
+/// - Active filter suppresses drag (pointer + direct callback)
+/// - Read-only workspace suppresses drag (pointer + direct callback)
+/// - Escape mid-drag cancels, swallows Escape (no leak to terminal), leaves repo unchanged
+/// - Auto-scroll moves viewport when dragging near bottom edge and stops on cancel
+fn tree_drag_guards_filter_readonly_escape_and_autoscroll() {
+    let (h, repo, provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window().set_size(LogicalSize::new(1280.0, 500.0));
+    pump_ticks(2);
+
+    // Seed enough rows to exceed the tree ScrollView height so auto-scroll is exercisable.
+    for i in 0..25 {
+        save_local_connection(&h.ui, "", &format!("item-{i:02}"));
+    }
+    pump_ticks(2);
+    let initial_labels = tree_labels(&h.ui);
+
+    // 1) Active filter suppresses tree drag.
+    h.ui.set_conn_filter("item".into());
+    h.ui.invoke_conn_filter_changed("item".into());
+    pump_ticks(2);
+    let r0 = row_with_label(&h.ui, "item-00");
+    let r2 = row_with_label(&h.ui, "item-02");
+    let p0 = row_body_point(&r0);
+    let p2 = row_body_point(&r2);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p0 });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p0,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p2 });
+    assert!(
+        !h.ui.get_tree_drag_active(),
+        "active filter must suppress tree drag"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p2,
+        button: PointerEventButton::Left,
+    });
+    // Direct callback while filtered must also be a no-op.
+    h.ui.invoke_tree_drag_drop(0, 60.0, 26.0);
+    h.ui.set_conn_filter("".into());
+    h.ui.invoke_conn_filter_changed("".into());
+    pump_ticks(2);
+    assert_eq!(tree_labels(&h.ui), initial_labels);
+
+    // 2) Read-only workspace suppresses tree drag.
+    h.ui.set_workspace_writable(false);
+    pump_ticks(1);
+    let r0 = row_with_label(&h.ui, "item-00");
+    let r2 = row_with_label(&h.ui, "item-02");
+    let p0 = row_body_point(&r0);
+    let p2 = row_body_point(&r2);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p0 });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p0,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p2 });
+    assert!(
+        !h.ui.get_tree_drag_active(),
+        "read-only workspace must suppress tree drag"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p2,
+        button: PointerEventButton::Left,
+    });
+    h.ui.invoke_tree_drag_drop(0, 60.0, 26.0);
+    h.ui.set_workspace_writable(true);
+    pump_ticks(2);
+    assert_eq!(tree_labels(&h.ui), initial_labels);
+
+    // 3) Auto-scroll near bottom edge + Escape cancel swallows Escape and leaves tree unchanged.
+    find_by_id(&h.ui, "TerminalSurface::ta").mock_single_click(PointerEventButton::Left);
+    pump_ticks(1);
+    let keys_before = provider.terminal_key_events_for(0).len();
+
+    let scroll = find_by_id(&h.ui, "AppWindow::conn-tree-scroll");
+    let scroll_pos = scroll.absolute_position();
+    let scroll_size = scroll.size();
+    let r0 = row_with_label(&h.ui, "item-00");
+    let r10_y_before = row_with_label(&h.ui, "item-10").absolute_position().y;
+    let start_p0 = row_body_point(&r0);
+    let bottom_band =
+        LogicalPosition::new(scroll_pos.x + 40.0, scroll_pos.y + scroll_size.height - 8.0);
+
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start_p0 });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start_p0,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: bottom_band,
+    });
+    assert!(h.ui.get_tree_drag_active());
+    // Pump ticks so the 16ms auto-scroll timer fires and scrolls the list upward (viewport-y negative).
+    pump_ticks(6);
+    let r10_y_after = row_with_label(&h.ui, "item-10").absolute_position().y;
+    assert!(
+        r10_y_after < r10_y_before,
+        "dragging in bottom 24px edge band must auto-scroll the tree (before={r10_y_before}, after={r10_y_after})"
+    );
+
+    // Press Escape mid-drag -> cancels cleanly, swallows Escape, stops auto-scroll.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tree_drag_active());
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_eq!(h.ui.get_tree_drop_group_index(), -1);
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        keys_before,
+        "Escape during tree drag must be swallowed, never leaked to terminal"
+    );
+    let r10_y_at_cancel = row_with_label(&h.ui, "item-10").absolute_position().y;
+    pump_ticks(4);
+    assert!(
+        (row_with_label(&h.ui, "item-10").absolute_position().y - r10_y_at_cancel).abs() < 0.5,
+        "auto-scroll timer must stop immediately once drag is cancelled"
+    );
+
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: bottom_band,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(
+        tree_labels(&h.ui),
+        initial_labels,
+        "releasing after Escape must leave tree unchanged"
+    );
+    assert_eq!(repo.list_connections().expect("list").len(), 25);
 }

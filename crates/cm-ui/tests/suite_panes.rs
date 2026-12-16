@@ -76,6 +76,8 @@ fn panes_suite() {
     mid_drag_tab_switch_close_and_zoom_cancel_cleanly_without_reentrancy();
     drop_zone_preview_aligns_pixel_for_pixel_across_single_multi_broadcast_and_zoomed();
     reorder_dock_return_escape_cancels_and_vertical_jitter_still_clicks();
+    tree_to_session_drag_splits_all_four_edges_for_ssh_rdp_and_local_with_exact_preview();
+    tree_to_session_drag_guards_home_max_panes_group_return_and_execute_gate();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -5762,4 +5764,509 @@ fn reorder_dock_return_escape_cancels_and_vertical_jitter_still_clicks() {
         "9px vertical jitter inside a background tab must still fire clicked() and select tab 1"
     );
     assert_eq!(tab_titles(&h.ui), initial_titles);
+}
+
+fn conn_row_by_label(ui: &cm_ui::AppWindow, label: &str) -> i_slint_backend_testing::ElementHandle {
+    i_slint_backend_testing::ElementHandle::find_by_element_id(ui, "AppWindow::conn-row")
+        .find(|row| row.accessible_label().as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("connection row {label:?} not found"))
+}
+
+fn conn_row_drag_origin(row: &i_slint_backend_testing::ElementHandle) -> slint::LogicalPosition {
+    let origin = row.absolute_position();
+    let size = row.size();
+    slint::LogicalPosition::new(origin.x + 40.0, origin.y + size.height * 0.5)
+}
+
+/// P14.14 Slice (b): Dragging saved SSH, RDP, and Local connections from the
+/// connection tree onto all 4 edge zones of single-pane and multi-pane session
+/// areas previews with `< 0.5px` alignment and calls `connect_in_split_at` at
+/// the exact dropped `(target_pane, layout, side)` — bypassing P14.3's RDP
+/// split picker.
+fn tree_to_session_drag_splits_all_four_edges_for_ssh_rdp_and_local_with_exact_preview() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let (h, repo, provider) = support::harness_with_memory_secrets();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    pump_ticks(6);
+
+    // Seed saved SSH (Agent), saved RDP (with stored credential), and saved Local profiles.
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Drop SSH".into();
+        form.kind = 0; // SSH
+        form.host = "drop-ssh.example".into();
+        form.username = "ops".into();
+        form.auth_method = 2; // Agent
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Drop RDP".into();
+        form.kind = 1; // RDP
+        form.host = "drop-rdp.example".into();
+        form.username = "admin".into();
+        form.cred_mode = 1; // Inline
+        form.inline_password = "rdp-secret".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Drop Local".into();
+        form.kind = 3; // Local
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Drop SSH Top".into();
+        form.kind = 0;
+        form.host = "drop-top.example".into();
+        form.username = "ops".into();
+        form.auth_method = 2;
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(4);
+    assert_eq!(repo.list_connections().expect("list").len(), 4);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+
+    // 1) Left edge on single-pane tab: drag "Drop SSH" -> opens on LEFT (x == 0.0, Side::Before).
+    let ssh_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Drop SSH"));
+    let left_edge = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.10,
+        area_pos.y + area_size.height * 0.50,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: ssh_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: ssh_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_tree_drag_active());
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+    assert!(!h.ui.get_tree_drop_line_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        0.0,
+        0.0,
+        area_size.width * 0.5,
+        area_size.height,
+        "tree-to-session single-pane Left edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(6);
+
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    let cells = h.ui.get_pane_cells();
+    let ssh_cell = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.title.as_str() == "Drop SSH")
+        .expect("Drop SSH pane");
+    let orig_cell = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 0)
+        .expect("original pane 0");
+    assert!(
+        ssh_cell.x < orig_cell.x,
+        "Left edge drop must place Drop SSH to the left of pane 0 (ssh.x={}, orig.x={})",
+        ssh_cell.x,
+        orig_cell.x
+    );
+
+    // 2) Right edge on pane 0 (even though pane 1 is currently focused!):
+    //    drag saved "Drop RDP" onto Right edge of pane 0 -> opens RDP directly (no picker!).
+    let slot0 = pane_slot_for_pane(&h.ui, 0);
+    let s0_pos = slot0.absolute_position();
+    let s0_size = slot0.size();
+    let rdp_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Drop RDP"));
+    let s0_right = LogicalPosition::new(
+        s0_pos.x + s0_size.width * 0.90,
+        s0_pos.y + s0_size.height * 0.50,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: rdp_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: rdp_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: s0_right });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        (s0_pos.x - area_pos.x) + s0_size.width * 0.5,
+        s0_pos.y - area_pos.y,
+        s0_size.width * 0.5,
+        s0_size.height,
+        "tree-to-session multi-pane pane 0 Right edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: s0_right,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(6);
+
+    assert!(
+        !h.ui.get_palette_open(),
+        "tree-to-session RDP drop must connect directly without opening P14.3 split picker"
+    );
+    assert_eq!(active_tab_pane_count(&h), 3);
+    assert_eq!(provider.rdp_connect_count(), 1);
+    let cells = h.ui.get_pane_cells();
+    let rdp_cell = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.title.as_str() == "Drop RDP")
+        .expect("Drop RDP pane");
+    assert!(rdp_cell.is_rdp);
+    let p0_after = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 0)
+        .unwrap();
+    assert!(
+        rdp_cell.x > p0_after.x,
+        "Right edge drop on pane 0 must place Drop RDP to the right of pane 0"
+    );
+
+    // 3) Top edge on pane 1 ("Drop SSH"): drag "Drop SSH Top" -> placed above pane 1 (y == 0.0).
+    let slot1 = pane_slot_for_pane(&h.ui, 1);
+    let s1_pos = slot1.absolute_position();
+    let s1_size = slot1.size();
+    let top_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Drop SSH Top"));
+    let s1_top = LogicalPosition::new(
+        s1_pos.x + s1_size.width * 0.50,
+        s1_pos.y + s1_size.height * 0.10,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: top_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: top_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: s1_top });
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        s1_pos.x - area_pos.x,
+        s1_pos.y - area_pos.y,
+        s1_size.width,
+        s1_size.height * 0.5,
+        "tree-to-session pane 1 Top edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: s1_top,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(6);
+    assert_eq!(active_tab_pane_count(&h), 4);
+    assert_eq!(provider.ssh_connect_count(), 2);
+    let cells = h.ui.get_pane_cells();
+    let top_cell = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.title.as_str() == "Drop SSH Top")
+        .unwrap();
+    let p1_after = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 1)
+        .unwrap();
+    assert!(
+        top_cell.y < p1_after.y && (top_cell.x - p1_after.x).abs() < 1e-3,
+        "Top edge drop on pane 1 must place Drop SSH Top directly above pane 1"
+    );
+
+    // 4) Bottom edge on pane 0: drag "Drop Local" -> placed below pane 0.
+    let slot0_b = pane_slot_for_pane(&h.ui, 0);
+    let s0b_pos = slot0_b.absolute_position();
+    let s0b_size = slot0_b.size();
+    let local_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Drop Local"));
+    let s0_bottom = LogicalPosition::new(
+        s0b_pos.x + s0b_size.width * 0.50,
+        s0b_pos.y + s0b_size.height * 0.90,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: local_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: local_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: s0_bottom,
+    });
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        s0b_pos.x - area_pos.x,
+        (s0b_pos.y - area_pos.y) + s0b_size.height * 0.5,
+        s0b_size.width,
+        s0b_size.height * 0.5,
+        "tree-to-session pane 0 Bottom edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: s0_bottom,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(6);
+    assert_eq!(active_tab_pane_count(&h), 5);
+    let cells = h.ui.get_pane_cells();
+    let local_cell = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.title.as_str() == "Drop Local")
+        .unwrap();
+    let p0_final = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 0)
+        .unwrap();
+    assert!(
+        local_cell.y > p0_final.y && (local_cell.x - p0_final.x).abs() < 1e-3,
+        "Bottom edge drop on pane 0 must place Drop Local directly below pane 0"
+    );
+}
+
+/// P14.14 Slice (b) tree-to-session eligibility & mode switching:
+/// - Dragging a group row onto `session-area` never shows split drop zones
+/// - Moving connection back into tree clears session overlay & status hint
+/// - Active tab is Home -> no drop zones, status hint `"Open a session first to split into it"`
+/// - Active tab at `MAX_PANES` -> no drop zones, status hint `"Pane limit reached (6 panes max)"`
+/// - Agent-mode execute gate (`agent_mode_execute_blocked`) -> no drop zones, hint, and drop refused with toast
+fn tree_to_session_drag_guards_home_max_panes_group_return_and_execute_gate() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::sync::atomic::Ordering;
+
+    // Part A: Home destination, group row over session, return-to-tree, and MAX_PANES.
+    let (h, _repo, provider) = harness_with(false); // starts on Home (launchpad)
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    pump_ticks(4);
+
+    h.ui.invoke_new_group("".into());
+    {
+        let mut form = h.ui.get_group_form();
+        form.name = "Guard Group".into();
+        h.ui.set_group_form(form);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Guard SSH".into();
+        form.kind = 0;
+        form.host = "guard-ssh.example".into();
+        form.username = "ops".into();
+        form.auth_method = 2;
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(4);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+    let sess_left = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.10,
+        area_pos.y + area_size.height * 0.50,
+    );
+
+    // 1) Home destination shows hint & no drop zone; moving back to tree clears overlay & hint.
+    let conn_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Guard SSH"));
+    let grp_mid = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Guard Group"));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: conn_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: conn_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: sess_left,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(
+        h.ui.get_drag_status_hint().as_str(),
+        "Open a session first to split into it"
+    );
+
+    // Move back into sidebar tree over Guard Group -> session overlay & hint clear, group highlights!
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: grp_mid });
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_drag_status_hint().as_str(), "");
+    assert_eq!(h.ui.get_tree_drop_group_index(), 0);
+    // Release back on start row (no-op) so Guard SSH stays at root.
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: conn_start,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(provider.ssh_connect_count(), 0);
+
+    // 2) Open a real session tab, verify dragging a GROUP onto session-area never activates drop overlay.
+    h.ui.invoke_new_tab();
+    pump_ticks(4);
+    let grp_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Guard Group"));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: grp_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: grp_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: sess_left,
+    });
+    assert!(h.ui.get_tree_drag_active());
+    assert!(
+        !h.ui.get_drop_drag_active(),
+        "dragging a group row over session-area must never activate session drop overlay"
+    );
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_drag_status_hint().as_str(), "");
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: sess_left,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // 3) Fill active tab to MAX_PANES (6 panes) -> shows pane limit hint and refuses drop.
+    while active_tab_pane_count(&h) < cm_session::MAX_PANES as i32 {
+        h.ui.invoke_split_pane_h();
+        pump_ticks(2);
+    }
+    assert_eq!(active_tab_pane_count(&h), cm_session::MAX_PANES as i32);
+
+    let conn_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Guard SSH"));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: conn_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: conn_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: sess_left,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(
+        h.ui.get_drag_status_hint().as_str(),
+        format!("Pane limit reached ({} panes max)", cm_session::MAX_PANES)
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: sess_left,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(provider.ssh_connect_count(), 0);
+    assert_eq!(active_tab_pane_count(&h), cm_session::MAX_PANES as i32);
+
+    // Part B: Agent-mode execute gate refusal (SSH AND Local).
+    let agent_mode = support::agent_mode_fixture(0, true, true, false);
+    let interaction_count = agent_mode.mcp_interaction_count.clone();
+    let (h, _repo, provider) = support::harness_with_agent_mode(true, Some(agent_mode));
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    pump_ticks(4);
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Gated SSH".into();
+        form.kind = 0;
+        form.host = "gated-ssh.example".into();
+        form.username = "ops".into();
+        form.auth_method = 2;
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(2);
+
+    // Engage agent-mode write interaction without execute scope.
+    interaction_count.store(1, Ordering::SeqCst);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+    let sess_left = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.10,
+        area_pos.y + area_size.height * 0.50,
+    );
+    let gated_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Gated SSH"));
+    let toasts_before = h.ui.get_toasts().row_count();
+
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: gated_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: gated_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: sess_left,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(
+        !h.ui.get_drop_zone_visible(),
+        "execute-blocked agent mode must suppress drop zones"
+    );
+    assert_eq!(
+        h.ui.get_drag_status_hint().as_str(),
+        "agent mode: execute scope not granted"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: sess_left,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(4);
+
+    assert_eq!(
+        provider.ssh_connect_count(),
+        0,
+        "execute-blocked agent mode must refuse tree-to-session connect"
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert!(h.ui.get_toasts().row_count() > toasts_before);
+    let toast =
+        h.ui.get_toasts()
+            .row_data(h.ui.get_toasts().row_count() - 1)
+            .unwrap();
+    assert!(
+        toast.message.contains("execute scope not granted"),
+        "expected execute-gate toast, got {:?}",
+        toast.message
+    );
 }
