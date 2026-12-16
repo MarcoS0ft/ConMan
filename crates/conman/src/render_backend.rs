@@ -38,8 +38,8 @@
 //! carried across that call as a [`RendererDecision`] and only logged
 //! afterward, by [`log_decision`].
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,11 +119,19 @@ pub(crate) fn load_local_cache(expected: &ProbeFingerprint<'_>) -> Option<Render
 }
 
 fn load_local_cache_at(path: &Path, expected: &ProbeFingerprint<'_>) -> Option<RendererBackend> {
-    let metadata = fs::metadata(path).ok()?;
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_PROBE_CACHE_BYTES {
         return None;
     }
-    let content = fs::read_to_string(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROBE_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PROBE_CACHE_BYTES {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
     parse_local_cache(&content, expected)
 }
 
@@ -982,9 +990,28 @@ mod tests {
         fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf8");
         assert_eq!(load_local_cache_at(&path, &fp), None);
 
-        // Oversized file must fail soft.
-        fs::write(&path, vec![b'a'; (MAX_PROBE_CACHE_BYTES + 1) as usize])
-            .expect("write oversized file");
+        // Directory path (non-regular file) must fail soft.
+        assert_eq!(load_local_cache_at(dir.path(), &fp), None);
+
+        // Exact max-size valid payload succeeds, while max + 1 bytes fails soft.
+        let mut exact_max = format!(
+            "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = accelerated\n",
+            fp.version, fp.git_sha, fp.target,
+        );
+        exact_max.extend(std::iter::repeat_n(
+            '\n',
+            (MAX_PROBE_CACHE_BYTES as usize).saturating_sub(exact_max.len()),
+        ));
+        assert_eq!(exact_max.len() as u64, MAX_PROBE_CACHE_BYTES);
+        fs::write(&path, &exact_max).expect("write exact max-size file");
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            Some(RendererBackend::Accelerated)
+        );
+
+        exact_max.push('\n');
+        assert_eq!(exact_max.len() as u64, MAX_PROBE_CACHE_BYTES + 1);
+        fs::write(&path, &exact_max).expect("write oversized file");
         assert_eq!(load_local_cache_at(&path, &fp), None);
     }
 

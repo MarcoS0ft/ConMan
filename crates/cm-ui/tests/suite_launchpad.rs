@@ -28,6 +28,7 @@ fn launchpad_suite() {
     launchpad_scrolls_at_compact_height();
     new_tab_button_opens_a_live_shell_not_launchpad();
     empty_tab_is_titled_home_not_shell_n();
+    home_hides_terminal_session_actions_and_blocks_search();
 }
 
 fn home_shows_the_branded_wordmark() {
@@ -256,5 +257,52 @@ fn empty_tab_is_titled_home_not_shell_n() {
     assert!(
         real_shell_title.starts_with("shell "),
         "a real local-shell tab opened afterwards must keep its 'shell N' label, got {real_shell_title:?}"
+    );
+}
+
+/// Sessionless Home must never pose as a live Terminal pane:
+/// (a) opening Ctrl+K exposes zero `SESSION` actions (`Copy Visible Screen`,
+///     `Copy All Scrollback`, `Paste`, `Find`);
+/// (b) invoking `session_find` on Home leaves `terminal_search_open == false`.
+fn home_hides_terminal_session_actions_and_blocks_search() {
+    let (h, _repo, _provider) = harness_with(false);
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open(), "starts on the Launchpad tab");
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    let actions = h.ui.get_palette_actions();
+    let session_labels: Vec<String> = (0..actions.row_count())
+        .filter_map(|idx| actions.row_data(idx))
+        .filter(|action| action.category.as_str() == "SESSION")
+        .map(|action| action.label.to_string())
+        .collect();
+    assert!(
+        session_labels.is_empty(),
+        "Home palette must expose zero SESSION actions, got {session_labels:?}"
+    );
+    for forbidden in [
+        "Copy Visible Screen",
+        "Copy All Scrollback",
+        "Paste",
+        "Find",
+    ] {
+        let present = (0..actions.row_count()).any(|idx| {
+            actions
+                .row_data(idx)
+                .is_some_and(|action| action.label.as_str() == forbidden)
+        });
+        assert!(
+            !present,
+            "Home palette must not expose terminal action {forbidden:?}"
+        );
+    }
+    h.ui.set_palette_open(false);
+
+    h.ui.invoke_session_find();
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_terminal_search_open(),
+        "invoking session_find on sessionless Home must leave terminal_search_open == false"
     );
 }

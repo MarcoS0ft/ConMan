@@ -95,28 +95,38 @@ fn wire_search_close(ctx: &Ctx) {
 
 /// Open the search overlay for the pane that was focused at invocation.
 pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
-    ui.set_terminal_search_open(true);
     {
         let mut st = state.borrow_mut();
         let active = st.active;
-        if let Some(tab) = st.tabs.get_mut(active) {
-            let target = tab.pane_group.focused();
-            if target == 0 {
-                if matches!(tab.session.surface(), cm_session::Surface::TerminalGrid(_))
-                    && let Some(snapshot) = tab.last.as_deref()
-                {
-                    let session: &dyn Session = tab.session.as_ref();
-                    tab.search.open(target, tab.endpoint_id, session, snapshot);
-                }
-            } else if let Some(pane) = tab.extra_panes.get(target - 1)
-                && matches!(pane.session.surface(), cm_session::Surface::TerminalGrid(_))
-                && let Some(snapshot) = pane.last.as_deref()
-            {
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.is_empty {
+            return;
+        }
+        let target = tab.pane_group.focused();
+        if target == 0 {
+            if !matches!(tab.session.surface(), cm_session::Surface::TerminalGrid(_)) {
+                return;
+            }
+            if let Some(snapshot) = tab.last.as_deref() {
+                let session: &dyn Session = tab.session.as_ref();
+                tab.search.open(target, tab.endpoint_id, session, snapshot);
+            }
+        } else {
+            let Some(pane) = tab.extra_panes.get(target - 1) else {
+                return;
+            };
+            if !matches!(pane.session.surface(), cm_session::Surface::TerminalGrid(_)) {
+                return;
+            }
+            if let Some(snapshot) = pane.last.as_deref() {
                 let session: &dyn Session = pane.session.as_ref();
                 tab.search.open(target, pane.endpoint_id, session, snapshot);
             }
         }
     }
+    ui.set_terminal_search_open(true);
     refresh_search_ui(ui, state);
 }
 

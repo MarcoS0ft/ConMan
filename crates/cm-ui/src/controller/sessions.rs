@@ -506,6 +506,9 @@ fn do_paste(state: &Rc<RefCell<State>>) {
     let Some(tab) = st.tabs.get(active) else {
         return;
     };
+    if tab.is_empty {
+        return;
+    }
     let focused = tab.pane_group.focused();
     let target = if focused == 0 {
         tab.endpoint_id
@@ -528,6 +531,9 @@ pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
     let Some(tab) = st.tabs.get(st.active) else {
         return FocusedSessionKind::None;
     };
+    if tab.is_empty {
+        return FocusedSessionKind::None;
+    }
     let focused = tab.pane_group.focused();
     let (surface, has_selection) = if focused == 0 {
         (tab.session.surface(), tab.sel.selection().is_some())
@@ -677,6 +683,9 @@ pub(super) fn copy_all_scrollback(
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
+    if tab.is_empty {
+        return;
+    }
     let pane = tab.pane_group.focused();
     let (endpoint, revision, reply) = if pane == 0 {
         if !matches!(tab.session.surface(), Surface::TerminalGrid(_)) {
@@ -2172,7 +2181,9 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             }
             let mut st = state.borrow_mut();
             let active = st.active;
-            if let Some(tab) = st.tabs.get(active) {
+            if let Some(tab) = st.tabs.get(active)
+                && !tab.is_empty
+            {
                 let events = input::map_rdp_key_down(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
