@@ -838,6 +838,8 @@ struct State {
     /// callbacks (`launchpad.rs`) can refresh it without widening every
     /// intermediate function signature.
     launchpad_recents_model: Rc<VecModel<crate::RecentItem>>,
+    /// Top-5 recent saved connections backing the "+" button's right-click menu.
+    new_tab_recents_model: Rc<VecModel<crate::RecentItem>>,
     /// the Slint list-model backing `pane-cells` (the N-way pane
     /// repeater in `app.slint`). Lives on `State` (like `io`/
     /// `launchpad_recents_model` above) rather than being threaded through
@@ -1219,10 +1221,12 @@ fn assemble(
         Rc::new(RefCell::new(initial_payloads));
     ui.set_palette_actions(ModelRc::from(palette_model.clone()));
 
-    // the Launchpad's recents list.
+    // the Launchpad's recents list + "+" context menu top-5 recents.
     let launchpad_recents_model: Rc<VecModel<crate::RecentItem>> = Rc::new(VecModel::default());
     ui.set_launchpad_recents(ModelRc::from(launchpad_recents_model.clone()));
     ui.set_launchpad_greeting(SharedString::from(launchpad::current_greeting()));
+    let new_tab_recents_model: Rc<VecModel<crate::RecentItem>> = Rc::new(VecModel::default());
+    ui.set_new_tab_recents(ModelRc::from(new_tab_recents_model.clone()));
 
     // toast model.
     let toast_model: Rc<VecModel<ToastEntry>> = Rc::new(VecModel::default());
@@ -1367,6 +1371,7 @@ fn assemble(
         secure_clipboard_root,
         // see the field doc comment.
         launchpad_recents_model: launchpad_recents_model.clone(),
+        new_tab_recents_model: new_tab_recents_model.clone(),
         // see the field doc comment.
         pane_model: pane_model.clone(),
         pane_divider_model: pane_divider_model.clone(),
@@ -1399,6 +1404,7 @@ fn assemble(
         keys_ctl::refresh_cred_model(&st, &cred_model);
         keys_ctl::refresh_cred_name_list(&st, &ui);
         tree_ctl::refresh_group_name_list(&st, &ui);
+        launchpad::refresh_new_tab_recents(&st);
     }
 
     // Initial tab(s) (empty/launchpad home + restore) -

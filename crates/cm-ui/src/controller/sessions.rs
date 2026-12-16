@@ -2140,10 +2140,11 @@ pub(super) fn launch_saved_connection(
     // `CONMAN_TREE_AUTOLAUNCH`, the Launchpad's own "open recent", and
     // session restore), so recording it here covers all of them once.
     {
-        let repo = state.borrow().io.repo.clone();
-        if let Err(e) = repo.record_recent(conn_id, crate::tree::now_secs()) {
+        let st = state.borrow();
+        if let Err(e) = st.io.repo.record_recent(conn_id, crate::tree::now_secs()) {
             tracing::warn!("record_recent: {e}");
         }
+        launchpad::refresh_new_tab_recents(&st);
     }
     // remember which stored profile this tab came from so the
     // ErrorOverlay "Edit…" button can reopen it on failure.

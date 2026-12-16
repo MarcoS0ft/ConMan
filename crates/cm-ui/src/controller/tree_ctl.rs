@@ -594,6 +594,7 @@ fn wire_delete_conn_row(ctx: &Ctx) {
             }
             refresh_conn_model(&st, &conn_model);
             refresh_group_name_list(&st, &ui);
+            super::launchpad::refresh_new_tab_recents(&st);
             // #6: deleting a connection may drop a credential's "used by
             // N connections" count.
             keys_ctl::refresh_cred_model(&st, &cred_model);
@@ -848,6 +849,7 @@ fn wire_profile_save(ctx: &Ctx) {
             }
             refresh_conn_model(&st, &conn_model);
             refresh_group_name_list(&st, &ui);
+            super::launchpad::refresh_new_tab_recents(&st);
             // #6: a save here may change which credential a connection
             // directly references - keep the Keys panel's "used by N
             // connections" badges in sync.

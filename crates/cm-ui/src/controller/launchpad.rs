@@ -20,10 +20,12 @@ use super::*;
 /// How many recents to show by default (query empty) and how many search
 /// results to show while typing.
 const MAX_RESULTS: usize = 10;
+const NEW_TAB_MAX_RECENTS: usize = 5;
 
 pub(super) fn wire_launchpad(ctx: &Ctx) {
     wire_launchpad_edited(ctx);
     wire_open_recent(ctx);
+    wire_open_new_tab_recent(ctx);
 }
 
 /// Recomputes a real greeting + the true "recents" list (empty query) and
@@ -34,6 +36,14 @@ pub(super) fn refresh_recents(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let st = state.borrow();
     let items = recent_items(&st, MAX_RESULTS);
     st.launchpad_recents_model.set_vec(items);
+    refresh_new_tab_recents(&st);
+}
+
+/// Refreshes the top-5 recent saved connections exposed in the "+" button's
+/// right-click menu, resolved against the live connection tree.
+pub(super) fn refresh_new_tab_recents(st: &State) {
+    let items = recent_items(st, NEW_TAB_MAX_RECENTS);
+    st.new_tab_recents_model.set_vec(items);
 }
 
 fn wire_launchpad_edited(ctx: &Ctx) {
@@ -70,6 +80,40 @@ fn wire_open_recent(ctx: &Ctx) {
                 recent_id_at(&items, idx)
             };
             let Some(conn_id) = conn_id else { return };
+            let conn = {
+                let st = state.borrow();
+                st.conn_tree.conn_by_id(conn_id.get()).cloned()
+            };
+            let Some(conn) = conn else { return };
+            sessions::launch_saved_connection(
+                &state,
+                &tab_model,
+                &ui,
+                &weak,
+                &hk_pending,
+                &kbd_pending,
+                &cert_pending,
+                &secrets,
+                &conn,
+            );
+        }
+    });
+}
+
+fn wire_open_new_tab_recent(ctx: &Ctx) {
+    ctx.ui.on_open_new_tab_recent({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
+        let cert_pending = ctx.cert_pending.clone();
+        let secrets = ctx.secrets.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(conn_id) = parse_connection_id(id.as_str()) else {
+                return;
+            };
             let conn = {
                 let st = state.borrow();
                 st.conn_tree.conn_by_id(conn_id.get()).cloned()

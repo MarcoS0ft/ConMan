@@ -2881,6 +2881,8 @@ export component AppWindow inherits Window {
     // ── Session / tabs ──────────────────────
     in property <[TabItem]> tabs;
     in property <int>       active-tab;
+    in property <bool>      new-tab-available: false;
+    in property <[RecentItem]> new-tab-recents;
     in-out property <length> tab-scroll: 0px;
     in-out property <int>    tab-scroll-reveal-rev: 0;
     in-out property <bool>   tab-list-open: false;
@@ -3597,6 +3599,9 @@ export component AppWindow inherits Window {
     callback tab-disconnect(int);
     callback tab-duplicate(int);
     callback new-tab();
+    callback open-saved-connection-palette();
+    callback open-home-tab();
+    callback open-new-tab-recent(string);
     callback select-panel(int);
     callback toggle-sidebar();
     callback open-palette();
@@ -5369,8 +5374,11 @@ export component AppWindow inherits Window {
                 // `has-overflow`). `has-overflow` and `root.tab-width` both
                 // derive exclusively from `no-overflow-viewport-width` so
                 // toggling overflow controls can never oscillate layout.
+                property <int> right-slot-after-new-tab: root.new-tab-available ? 1 : 0;
                 property <int> base-right-cluster-count:
-                    2 + (root.pane-split-available ? 2 : 0);
+                    1
+                    + self.right-slot-after-new-tab
+                    + (root.pane-split-available ? 2 : 0);
                 property <length> base-right-cluster-width:
                     Theme.space-1
                     + self.base-right-cluster-count * self.strip-btn-size
@@ -5572,7 +5580,9 @@ export component AppWindow inherits Window {
                 }
 
                 if root.pane-split-available : split-right-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 4 - tab-strip.strip-btn-gap * 3;
+                    x: parent.width - Theme.space-1
+                        - (tab-strip.right-slot-after-new-tab + 3) * tab-strip.strip-btn-size
+                        - (tab-strip.right-slot-after-new-tab + 2) * tab-strip.strip-btn-gap;
                     y: (parent.height - self.height) / 2;
                     size: tab-strip.strip-btn-size;
                     glyph: "\u{EB56}"; // cod-split-horizontal
@@ -5583,7 +5593,9 @@ export component AppWindow inherits Window {
                 }
 
                 if root.pane-split-available : split-down-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 3 - tab-strip.strip-btn-gap * 2;
+                    x: parent.width - Theme.space-1
+                        - (tab-strip.right-slot-after-new-tab + 2) * tab-strip.strip-btn-size
+                        - (tab-strip.right-slot-after-new-tab + 1) * tab-strip.strip-btn-gap;
                     y: (parent.height - self.height) / 2;
                     size: tab-strip.strip-btn-size;
                     glyph: "\u{EB57}"; // cod-split-vertical
@@ -5594,7 +5606,9 @@ export component AppWindow inherits Window {
                 }
 
                 session-actions-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 2 - tab-strip.strip-btn-gap;
+                    x: parent.width - Theme.space-1
+                        - (tab-strip.right-slot-after-new-tab + 1) * tab-strip.strip-btn-size
+                        - tab-strip.right-slot-after-new-tab * tab-strip.strip-btn-gap;
                     y: (parent.height - self.height) / 2;
                     size: tab-strip.strip-btn-size;
                     glyph: "\u{F01D8}"; // md-dots-horizontal
@@ -5608,15 +5622,51 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                new-tab-btn := IconButton {
-                    x: parent.width - Theme.space-1 - self.width;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EA60}";
-                    tooltip: "New tab";
-                    tooltip-below: true;
-                    tooltip-align-right: true;
-                    clicked => { root.new-tab(); }
+                if root.new-tab-available : new-tab-slot := Rectangle {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size;
+                    y: (parent.height - tab-strip.strip-btn-size) / 2;
+                    width: tab-strip.strip-btn-size;
+                    height: tab-strip.strip-btn-size;
+
+                    new-tab-btn := IconButton {
+                        x: 0px;
+                        y: 0px;
+                        size: tab-strip.strip-btn-size;
+                        glyph: "\u{EA60}";
+                        tooltip: "New tab (right-click for more)";
+                        tooltip-below: true;
+                        tooltip-align-right: true;
+                        clicked => { root.new-tab(); }
+                    }
+
+                    // Declared LAST (FrontToBack sibling order) so right-click
+                    // reaches ContextMenuArea before `new-tab-btn`'s TouchArea
+                    // grabs the pointer, while left-click and hover pass through.
+                    ContextMenuArea {
+                        Menu {
+                            if root.local-terminal-available : MenuItem {
+                                title: "New local shell";
+                                activated => { root.new-tab(); }
+                            }
+                            MenuItem {
+                                title: "Quick connect…";
+                                activated => { root.quick-connect(); }
+                            }
+                            MenuItem {
+                                title: "Open saved connection…";
+                                activated => { root.open-saved-connection-palette(); }
+                            }
+                            MenuItem {
+                                title: "Home";
+                                activated => { root.open-home-tab(); }
+                            }
+                            if root.new-tab-recents.length > 0 : MenuSeparator {}
+                            for recent in root.new-tab-recents : MenuItem {
+                                title: recent.name;
+                                activated => { root.open-new-tab-recent(recent.id); }
+                            }
+                        }
+                    }
                 }
             }
         }

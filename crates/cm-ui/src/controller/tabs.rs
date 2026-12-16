@@ -19,7 +19,9 @@ use crate::{AppWindow, TabItem};
 use super::*;
 
 pub(super) fn wire_tabs(ctx: &Ctx) {
+    ctx.ui.set_new_tab_available(true);
     wire_new_tab(ctx);
+    wire_open_home_tab(ctx);
     wire_select_tab(ctx);
     wire_request_tab_select(ctx);
     wire_defer_tab_select(ctx);
@@ -105,6 +107,19 @@ fn wire_new_tab(ctx: &Ctx) {
         move || {
             if let Some(ui) = weak.upgrade() {
                 open_local_tab(&state, &tab_model, &ui);
+            }
+        }
+    });
+}
+
+fn wire_open_home_tab(ctx: &Ctx) {
+    ctx.ui.on_open_home_tab({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                open_or_focus_home_tab(&state, &tab_model, &ui);
             }
         }
     });
@@ -692,6 +707,129 @@ pub(super) fn open_empty_tab(
     ui.set_session_insecure(false);
     ui.set_launchpad_open(true);
     launchpad::refresh_recents(state, ui);
+}
+
+/// Focuses the existing Home tab when present, or inserts a pinned Home tab at
+/// index 0 so `home-pinned` and `Ctrl+0` invariants always hold.
+pub(super) fn open_or_focus_home_tab(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+) {
+    let existing = {
+        let st = state.borrow();
+        st.tabs.iter().position(|tab| tab.is_empty)
+    };
+    if let Some(idx) = existing {
+        select_tab(state, ui, idx as i32);
+        launchpad::refresh_recents(state, ui);
+        return;
+    }
+
+    let session: Box<dyn Session> = Box::new(HomePlaceholderSession::new());
+    let num = {
+        let mut st = state.borrow_mut();
+        let scale = st.scale;
+        let renderer = TerminalRenderer::with_font_system(
+            st.fonts.clone(),
+            &st.font_family,
+            st.font_size_px,
+            scale,
+            util::terminal_theme_for(ui),
+        );
+        let size = if st.surface_w > 0.0 && st.surface_h > 0.0 {
+            util::grid_for(&renderer, st.surface_w, st.surface_h, scale)
+        } else {
+            INITIAL_SIZE
+        };
+        let used: Vec<u32> = st.tabs.iter().map(|t| t.num).collect();
+        let num = lowest_free_number(&used);
+        let Some(endpoint_id) = st.allocate_endpoint_id() else {
+            tracing::error!("session endpoint ID space exhausted");
+            session.shutdown();
+            return;
+        };
+        let (surface_w, surface_h) = (st.surface_w, st.surface_h);
+        st.tabs.insert(
+            0,
+            Tab {
+                panes: vec![PaneState {
+                    endpoint_id,
+                    session,
+                    renderer,
+                    last: None,
+                    snapshot_gen: 0,
+                    cached_terminal_image: None,
+                    cached_terminal_key: None,
+                    cols: size.cols,
+                    rows: size.rows,
+                    scale,
+                    surface_w,
+                    surface_h,
+                    sel: PaneSelectionState::default(),
+                    last_frame: None,
+                    rdp_w: 0,
+                    rdp_h: 0,
+                    last_rdp_resize_px: None,
+                    connect_info: None,
+                    is_remote: false,
+                    origin_connection_id: None,
+                    identity: "Home".to_owned(),
+                    title: "Home".to_owned(),
+                    insecure_transport: false,
+                    kind: String::new(),
+                    connect_started: std::time::Instant::now(),
+                }],
+                pane_group: PaneGroup::single(),
+                num,
+                is_empty: true,
+                custom_title: None,
+                last_focused_pane: 0,
+                broadcast_target: panes::BroadcastTarget::default(),
+                broadcast_saved_groups: Vec::new(),
+                search: super::search::SearchState::default(),
+                needs_resize: false,
+                zoomed_pane: None,
+            },
+        );
+        st.active = 0;
+        st.last_active_tab = 0;
+        st.drop_overlay = panes::DropOverlayCache::default();
+        num
+    };
+
+    tab_model.insert(
+        0,
+        TabItem {
+            title: SharedString::from("Home"),
+            id: num as i32,
+            status: SharedString::from(""),
+            image: slint::Image::default(),
+            pane_count: 1,
+            is_home: true,
+            can_duplicate: false,
+            move_targets: Default::default(),
+        },
+    );
+    ui.set_active_tab(0);
+    ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
+    ui.set_pane_layout(0);
+    ui.set_active_pane(0);
+    panes::rebuild_pane_cells(state);
+    ui.set_pane_zoomed(false);
+    ui.set_session_status(SharedString::from(""));
+    ui.set_session_identity(SharedString::from("Home"));
+    ui.set_connecting_kind(SharedString::from(""));
+    ui.set_overlay_connecting(false);
+    ui.set_overlay_error(false);
+    ui.set_rdp_active(false);
+    ui.set_rdp_frame(slint::Image::default());
+    ui.set_session_insecure(false);
+    ui.set_launchpad_open(true);
+    panes::refresh_pane_move_targets(state, tab_model, ui);
+    panes::refresh_broadcast_label(state, ui);
+    launchpad::refresh_recents(state, ui);
+    startup::persist_session_tabs(state);
 }
 
 /// opens a local-shell tab for the quick-connect dialog's

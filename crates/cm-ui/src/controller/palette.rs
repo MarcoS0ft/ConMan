@@ -15,16 +15,18 @@ use crate::generated_ui::ConnProfile;
 use super::*;
 
 pub(super) const DEFAULT_PALETTE_PLACEHOLDER: &str = "Type a host, action, or setting\u{2026}";
+pub(super) const SAVED_CONNECTIONS_PALETTE_PLACEHOLDER: &str = "Open saved connection\u{2026}";
 pub(super) const SPLIT_PALETTE_PLACEHOLDER: &str = "Open in split\u{2026}";
 pub(super) const MOVE_PANE_PALETTE_PLACEHOLDER: &str = "Move pane to tab\u{2026}";
 const MAX_GROUP_PATH_DEPTH: usize = 64;
 
-/// Active command-palette mode: normal command launcher, split-pane target
-/// picker, or move-pane destination tab picker.
+/// Active command-palette mode: normal command launcher, saved-connections
+/// picker, split-pane target picker, or move-pane destination tab picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum PaletteMode {
     #[default]
     Normal,
+    SavedConnections,
     SplitPicker {
         layout: PaneLayout,
     },
@@ -177,6 +179,7 @@ struct PaletteCandidate {
 
 pub(super) fn wire_palette(ctx: &Ctx) {
     wire_open_palette(ctx);
+    wire_open_saved_connection_palette(ctx);
     wire_palette_closed(ctx);
     wire_palette_edited(ctx);
     wire_palette_activated(ctx);
@@ -258,6 +261,37 @@ fn wire_open_palette(ctx: &Ctx) {
                 ui.set_palette_open(true);
                 ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
             }
+        }
+    });
+}
+
+fn wire_open_saved_connection_palette(ctx: &Ctx) {
+    ctx.ui.on_open_saved_connection_palette({
+        let weak = ctx.ui.as_weak();
+        let pal_model = ctx.palette_model.clone();
+        let pal_payloads = ctx.palette_payloads.clone();
+        let state = ctx.state.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let saved = {
+                let mut st = state.borrow_mut();
+                st.palette_mode = PaletteMode::SavedConnections;
+                ordered_palette_connections(st.conn_tree.groups(), st.conn_tree.connections())
+            };
+            let q = SharedString::default();
+            apply_palette_entries(
+                &pal_model,
+                &pal_payloads,
+                filter_saved_connections_entries(q.as_str(), &saved),
+            );
+            ui.set_session_actions_open(false);
+            ui.set_tab_list_open(false);
+            ui.set_palette_placeholder(SharedString::from(SAVED_CONNECTIONS_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::default());
+            ui.set_palette_query(q);
+            ui.set_palette_selected(0);
+            ui.set_palette_open(true);
+            ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
         }
     });
 }
@@ -430,6 +464,20 @@ fn wire_palette_edited(ctx: &Ctx) {
                         &saved,
                         focused,
                         active_ctx,
+                    );
+                }
+                PaletteMode::SavedConnections => {
+                    let saved = {
+                        let st = state.borrow();
+                        ordered_palette_connections(
+                            st.conn_tree.groups(),
+                            st.conn_tree.connections(),
+                        )
+                    };
+                    apply_palette_entries(
+                        &pal_model,
+                        &pal_payloads,
+                        filter_saved_connections_entries(query.as_str(), &saved),
                     );
                 }
                 PaletteMode::SplitPicker { layout } => {
@@ -794,6 +842,7 @@ pub(super) fn dispatch_palette_action(
         }
         // ── CONNECTIONS (dynamic, by exact connection id) ─────────────────────
         PalettePayload::ConnectSaved(conn_id) => {
+            state.borrow_mut().palette_mode = PaletteMode::Normal;
             let launch = {
                 let st = state.borrow();
                 st.conn_tree.conn_by_id(conn_id.get()).cloned().map(|conn| {
@@ -1416,6 +1465,38 @@ fn finalize_palette_candidates(
             (c.action, c.payload)
         })
         .collect()
+}
+
+pub(super) fn filter_saved_connections_entries(
+    query: &str,
+    saved_connections: &[SavedConnectionEntry],
+) -> Vec<(PaletteAction, PalettePayload)> {
+    let mut all = Vec::with_capacity(saved_connections.len());
+    for (i, conn) in saved_connections.iter().enumerate() {
+        let detail = match (conn.group_path.is_empty(), conn.host.is_empty()) {
+            (false, false) => format!("{} \u{00B7} {}", conn.group_path, conn.host),
+            (false, true) => conn.group_path.clone(),
+            (true, false) => conn.host.clone(),
+            (true, true) => String::new(),
+        };
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("CONNECTIONS"),
+                first_in_group: i == 0,
+                label: SharedString::from(format!("Connect: {}", conn.name).as_str()),
+                detail: SharedString::from(detail.as_str()),
+                kind: SharedString::from(conn.kind),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from(conn.glyph),
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::ConnectSaved(conn.id),
+            keywords: &[],
+            extra_search: vec![conn.group_path.clone(), conn.host.clone()],
+        });
+    }
+    finalize_palette_candidates(all, query)
 }
 
 pub(super) fn filter_split_picker_entries(

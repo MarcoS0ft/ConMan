@@ -294,6 +294,7 @@ fn refresh_after_import(io: &ImportExportHandles, state: &Rc<RefCell<State>>, ui
     let st = state.borrow();
     tree_ctl::refresh_conn_model(&st, &io.conn_model);
     tree_ctl::refresh_group_name_list(&st, ui);
+    super::launchpad::refresh_new_tab_recents(&st);
     keys_ctl::refresh_cred_model(&st, &io.cred_model);
     keys_ctl::refresh_cred_name_list(&st, ui);
 }
