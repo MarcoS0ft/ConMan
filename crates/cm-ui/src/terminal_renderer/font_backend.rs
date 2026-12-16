@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -117,71 +118,185 @@ pub(super) trait FontBackend: Send {
     fn rasterize(&mut self, request: FontRequest<'_>) -> Result<RasterizedCluster, String>;
 }
 
-/// Process-wide terminal font owner. System enumeration and embedded-face parsing happen once;
-/// each renderer keeps only its own bounded grapheme atlas.
-pub struct TerminalFontSystem {
-    backend: Mutex<Box<dyn FontBackend>>,
+struct FontSystemInner {
+    backend: Box<dyn FontBackend>,
     families: Vec<String>,
+}
+
+/// Process-wide terminal font owner. Starts instantly from bundled faces via
+/// [`Self::shared_fast_startup`] and can atomically upgrade in place once a
+/// background OS font scan finishes; each renderer keeps only its own bounded
+/// grapheme atlas.
+pub struct TerminalFontSystem {
+    inner: Mutex<FontSystemInner>,
+    #[cfg(not(target_arch = "wasm32"))]
+    os_scan_started: AtomicBool,
+    os_fonts_loaded: AtomicBool,
+    sync_scan_guard: Mutex<()>,
 }
 
 impl std::fmt::Debug for TerminalFontSystem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let families = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .families
+            .clone();
         f.debug_struct("TerminalFontSystem")
-            .field("families", &self.families)
+            .field("families", &families)
             .finish_non_exhaustive()
     }
 }
 
 impl TerminalFontSystem {
-    /// Construct the shared production font system. Cheap after the first call.
+    /// Construct (or fetch) the shared process font system initialized
+    /// immediately from the 5 bundled faces only (`< 1 ms`, zero OS font
+    /// directory scans).
     #[must_use]
-    pub fn shared() -> Arc<Self> {
+    pub fn shared_fast_startup() -> Arc<Self> {
         static SHARED: OnceLock<Arc<TerminalFontSystem>> = OnceLock::new();
         SHARED
             .get_or_init(|| {
                 let started = Instant::now();
-                let mut backend = CosmicTextBackend::new();
-                let families = backend.available_monospace_families();
+                let backend = CosmicTextBackend::new_bundled_only();
+                let families = vec![DEFAULT_TERMINAL_FONT_FAMILY.to_owned()];
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis(),
                     family_count = families.len(),
-                    "constructed terminal font system"
+                    "constructed bundled-only terminal font system"
                 );
                 Arc::new(Self {
-                    backend: Mutex::new(Box::new(backend)),
-                    families,
+                    inner: Mutex::new(FontSystemInner {
+                        backend: Box::new(backend),
+                        families,
+                    }),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    os_scan_started: AtomicBool::new(false),
+                    os_fonts_loaded: AtomicBool::new(false),
+                    sync_scan_guard: Mutex::new(()),
                 })
             })
             .clone()
     }
 
+    /// Construct the shared production font system with full synchronous OS
+    /// font discovery. Cheap after the first call.
+    #[must_use]
+    pub fn shared() -> Arc<Self> {
+        let fonts = Self::shared_fast_startup();
+        fonts.ensure_os_fonts_loaded_sync();
+        fonts
+    }
+
+    fn ensure_os_fonts_loaded_sync(&self) {
+        if self.os_fonts_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self
+            .sync_scan_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.os_fonts_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.os_scan_started.store(true, Ordering::Release);
+        let started = Instant::now();
+        let mut backend = CosmicTextBackend::new();
+        let families = backend.available_monospace_families();
+        let family_count = families.len();
+        self.install_backend(Box::new(backend), families);
+        self.os_fonts_loaded.store(true, Ordering::Release);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis(),
+            family_count,
+            "constructed terminal font system"
+        );
+    }
+
+    /// Spawn a single named background thread (`"terminal-font-scan"`) to
+    /// enumerate OS fonts, atomically upgrade `fonts`, and invoke `on_ready`.
+    ///
+    /// Guarded by an `AtomicBool` so at most one background scan runs per
+    /// `TerminalFontSystem` instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn_os_font_scan(fonts: Arc<Self>, on_ready: impl FnOnce() + Send + 'static) {
+        if fonts.os_fonts_loaded.load(Ordering::Acquire)
+            || fonts.os_scan_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let spawn_fonts = Arc::clone(&fonts);
+        let spawn_result = std::thread::Builder::new()
+            .name("terminal-font-scan".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut backend = CosmicTextBackend::new();
+                let families = backend.available_monospace_families();
+                let family_count = families.len();
+                spawn_fonts.install_backend(Box::new(backend), families);
+                spawn_fonts.os_fonts_loaded.store(true, Ordering::Release);
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    family_count,
+                    "completed background OS terminal font scan"
+                );
+                on_ready();
+            });
+        if let Err(error) = spawn_result {
+            fonts.os_scan_started.store(false, Ordering::Release);
+            tracing::warn!(%error, "failed to spawn background terminal font scan thread");
+        }
+    }
+
+    fn install_backend(&self, backend: Box<dyn FontBackend>, families: Vec<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.backend = backend;
+        inner.families = families;
+    }
+
     /// Usable monospace families: bundled default first, all remaining names sorted and
     /// deduplicated case-insensitively.
     #[must_use]
-    pub fn available_monospace_families(&self) -> &[String] {
-        &self.families
+    pub fn available_monospace_families(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .families
+            .clone()
     }
 
     pub(crate) fn resolve_family(&self, requested: &str) -> String {
-        self.families
+        let trimmed = requested.trim();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .families
             .iter()
-            .find(|family| family.eq_ignore_ascii_case(requested.trim()))
+            .find(|family| family.eq_ignore_ascii_case(trimmed))
             .cloned()
             .unwrap_or_else(|| DEFAULT_TERMINAL_FONT_FAMILY.to_owned())
     }
 
     pub(super) fn primary_metrics(&self, family: &str, px: f32) -> CellMetrics {
-        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-        backend
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .backend
             .primary_metrics(family, px)
-            .or_else(|_| backend.primary_metrics(DEFAULT_TERMINAL_FONT_FAMILY, px))
+            .or_else(|_| {
+                inner
+                    .backend
+                    .primary_metrics(DEFAULT_TERMINAL_FONT_FAMILY, px)
+            })
             .expect("bundled default font must provide terminal metrics")
     }
 
     pub(super) fn rasterize(&self, request: FontRequest<'_>) -> RasterizedCluster {
-        self.backend
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .backend
             .rasterize(request)
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "terminal grapheme rasterization failed");
@@ -195,8 +310,14 @@ impl TerminalFontSystem {
         families: Vec<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            backend: Mutex::new(Box::new(backend)),
-            families,
+            inner: Mutex::new(FontSystemInner {
+                backend: Box::new(backend),
+                families,
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            os_scan_started: AtomicBool::new(false),
+            os_fonts_loaded: AtomicBool::new(false),
+            sync_scan_guard: Mutex::new(()),
         })
     }
 }
@@ -248,8 +369,8 @@ struct CosmicTextBackend {
 }
 
 impl CosmicTextBackend {
-    fn new() -> Self {
-        let sources = [
+    fn bundled_font_sources() -> impl Iterator<Item = fontdb::Source> {
+        [
             FONT_REGULAR,
             FONT_BOLD,
             FONT_ITALIC,
@@ -257,10 +378,26 @@ impl CosmicTextBackend {
             FONT_SYMBOLS,
         ]
         .into_iter()
-        .map(|bytes| fontdb::Source::Binary(Arc::new(bytes.to_vec())));
-        let initial = FontSystem::new_with_fonts(sources);
-        let (locale, mut db) = initial.into_locale_and_db();
+        .map(|bytes| fontdb::Source::Binary(Arc::new(bytes.to_vec())))
+    }
 
+    /// Construct a backend containing strictly the 5 embedded binary faces
+    /// with zero OS font directory scans (`< 1 ms`).
+    fn new_bundled_only() -> Self {
+        let mut db = fontdb::Database::new();
+        for source in Self::bundled_font_sources() {
+            db.load_font_source(source);
+        }
+        Self::from_locale_and_db("en-US".to_owned(), db)
+    }
+
+    fn new() -> Self {
+        let initial = FontSystem::new_with_fonts(Self::bundled_font_sources());
+        let (locale, db) = initial.into_locale_and_db();
+        Self::from_locale_and_db(locale, db)
+    }
+
+    fn from_locale_and_db(locale: String, mut db: fontdb::Database) -> Self {
         let mut bundled_base = HashSet::new();
         let mut bundled_symbols = HashSet::new();
         for face in db.faces() {
@@ -763,5 +900,95 @@ mod tests {
         if let Some(elapsed) = backend.first_retry_construction {
             eprintln!("first retry FontSystem construction: {elapsed:?}");
         }
+    }
+
+    #[test]
+    fn bundled_only_provides_metrics_rasterizes_ascii_and_symbols_and_upgrades_cleanly() {
+        let mut backend = CosmicTextBackend::new_bundled_only();
+        let families = backend.available_monospace_families();
+        assert_eq!(
+            families.first().map(String::as_str),
+            Some(DEFAULT_TERMINAL_FONT_FAMILY),
+            "bundled default family must be at index 0"
+        );
+        assert!(
+            !families
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case(SYMBOLS_FAMILY)),
+            "symbols fallback must not be offered as a primary family"
+        );
+
+        let metrics = backend
+            .primary_metrics(DEFAULT_TERMINAL_FONT_FAMILY, 16.0)
+            .expect("bundled-only metrics must succeed");
+        assert!(metrics.cell_w > 0 && metrics.cell_h > 0);
+        assert!(metrics.descent <= 0.0);
+
+        for grapheme in ["A", "~"] {
+            let cluster = backend
+                .rasterize(FontRequest {
+                    grapheme,
+                    style: FontStyle::Regular,
+                    physical_px: 16.0,
+                    preferred_family: DEFAULT_TERMINAL_FONT_FAMILY,
+                })
+                .expect("bundled-only ASCII rasterization must succeed");
+            assert!(cluster.has_ink(), "{grapheme} must rasterize with ink");
+            assert_eq!(cluster.source, GlyphSource::BundledBase);
+        }
+
+        for grapheme in ["\u{e0a2}", "\u{e0b0}", "\u{ea60}"] {
+            let cluster = backend
+                .rasterize(FontRequest {
+                    grapheme,
+                    style: FontStyle::Regular,
+                    physical_px: 16.0,
+                    preferred_family: DEFAULT_TERMINAL_FONT_FAMILY,
+                })
+                .expect("bundled-only Nerd Font rasterization must succeed");
+            assert!(cluster.has_ink(), "{grapheme} must rasterize with ink");
+            assert!(
+                matches!(
+                    cluster.source,
+                    GlyphSource::BundledBase | GlyphSource::BundledSymbols
+                ),
+                "{grapheme} must come from bundled fonts, got {:?}",
+                cluster.source
+            );
+        }
+
+        // Verify atomic upgrade on TerminalFontSystem (re-resolving a custom family).
+        let fonts = TerminalFontSystem::with_test_backend(
+            backend,
+            vec![DEFAULT_TERMINAL_FONT_FAMILY.to_owned()],
+        );
+        assert_eq!(
+            fonts.available_monospace_families(),
+            vec![DEFAULT_TERMINAL_FONT_FAMILY.to_owned()]
+        );
+        assert_eq!(
+            fonts.resolve_family("Cascadia Mono"),
+            DEFAULT_TERMINAL_FONT_FAMILY
+        );
+
+        let upgraded_backend = CosmicTextBackend::new_bundled_only();
+        fonts.install_backend(
+            Box::new(upgraded_backend),
+            vec![
+                DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+                "Cascadia Mono".to_owned(),
+                "Fira Code".to_owned(),
+            ],
+        );
+        assert_eq!(
+            fonts.available_monospace_families(),
+            vec![
+                DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+                "Cascadia Mono".to_owned(),
+                "Fira Code".to_owned(),
+            ]
+        );
+        assert_eq!(fonts.resolve_family("cascadia mono"), "Cascadia Mono");
+        assert_eq!(fonts.resolve_family("Fira Code"), "Fira Code");
     }
 }

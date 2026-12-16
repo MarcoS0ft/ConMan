@@ -866,7 +866,7 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         }
     };
 
-    let fonts = TerminalFontSystem::shared();
+    let fonts = TerminalFontSystem::shared_fast_startup();
     let font_family = fonts.resolve_family(&stored_settings.font_family);
     let state = Rc::new(RefCell::new(State {
         tabs: Vec::new(),
@@ -1066,6 +1066,63 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
     let activation_rx = config.activation_rx.take();
 
     let (_ui, ctx, _redraw) = assemble(config)?;
+
+    // Enumerate OS monospace and fallback fonts off the startup critical path
+    // strictly in production `run` (never in `build_for_test`), keeping all
+    // headless element-test binaries hermetic and thread-free while desktop
+    // launches paint immediately using the 5 bundled faces.
+    //
+    // `Rc<RefCell<State>>` is `!Send` and stays strictly on the UI thread; the
+    // background thread notifies the event loop via `invoke_from_event_loop`,
+    // which claims and executes this one-shot UI-thread hook.
+    thread_local! {
+        static FONT_SCAN_READY_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+    struct FontScanHookGuard;
+    impl Drop for FontScanHookGuard {
+        fn drop(&mut self) {
+            FONT_SCAN_READY_HOOK.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+        }
+    }
+    let _font_scan_hook_guard = FontScanHookGuard;
+    {
+        let fonts = ctx.state.borrow().fonts.clone();
+        let state = ctx.state.clone();
+        let config_store = ctx.config_store.clone();
+        let weak = ctx.ui.as_weak();
+        FONT_SCAN_READY_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let configured_family = cm_core::SettingsService::new(config_store.as_ref())
+                    .load()
+                    .map(|settings| settings.font_family)
+                    .unwrap_or_else(|_| cm_core::DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
+                {
+                    let mut st = state.borrow_mut();
+                    let resolved = st.fonts.resolve_family(&configured_family);
+                    st.font_family.clone_from(&resolved);
+                    for tab in &mut st.tabs {
+                        tab.renderer.set_preferred_family(&resolved);
+                        for pane in &mut tab.extra_panes {
+                            pane.renderer.set_preferred_family(&resolved);
+                        }
+                    }
+                    settings_ctl::apply_terminal_font_settings_to_ui(&st, &ui);
+                }
+                tabs::apply_settled_resize(&state, &ui);
+            }));
+        });
+        TerminalFontSystem::spawn_os_font_scan(fonts, || {
+            let _ = slint::invoke_from_event_loop(|| {
+                let hook = FONT_SCAN_READY_HOOK.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
+        });
+    }
 
     // Optional headless test hooks - ---------------------------------------
     let mut hooks: Vec<Timer> = Vec::new();

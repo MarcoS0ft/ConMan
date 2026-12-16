@@ -679,15 +679,12 @@ fn apply_settings_to_runtime(state: &Rc<RefCell<State>>, ui: &AppWindow, setting
 }
 
 pub(super) fn apply_terminal_font_settings_to_ui(state: &State, ui: &AppWindow) {
-    let families = state
-        .fonts
-        .available_monospace_families()
+    let available = state.fonts.available_monospace_families();
+    let families = available
         .iter()
         .map(|family| SharedString::from(family.as_str()))
         .collect::<Vec<_>>();
-    let selected_index = state
-        .fonts
-        .available_monospace_families()
+    let selected_index = available
         .iter()
         .position(|family| family == &state.font_family)
         .unwrap_or(0) as i32;
