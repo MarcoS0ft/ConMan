@@ -896,6 +896,26 @@ fn resize_pane_settled(pane: &mut PaneState, w: f32, h: f32, scale: f32, font_si
     }
 }
 
+/// Restore a tab's sole surviving pane to the full unsplit session area
+/// (`State::{surface_w, surface_h}`) after collapsing from a split back to a
+/// single pane (2→1 transition).
+pub(super) fn restore_single_pane_surface_size(st: &mut State, tab_idx: usize) {
+    let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(tab) = st.tabs.get_mut(tab_idx) else {
+        return;
+    };
+    if tab.is_empty || tab.pane_group.count() != 1 {
+        return;
+    }
+    let primary = tab.primary_pane_mut();
+    primary.surface_w = w;
+    primary.surface_h = h;
+    resize_pane_settled(primary, w, h, scale, font_size_px);
+}
+
 pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let mut st = state.borrow_mut();
     let scale = st.scale;

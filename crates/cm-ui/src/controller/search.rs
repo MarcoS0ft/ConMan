@@ -174,6 +174,12 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
         return;
     };
     let target = tab.search.target_pane();
+    if !tab
+        .pane(target)
+        .is_some_and(|pane| tab.search.targets_endpoint(pane.endpoint_id))
+    {
+        return;
+    }
     let snapshot_revision = tab
         .pane(target)
         .and_then(|pane| pane.last.as_deref())
@@ -338,6 +344,33 @@ impl SearchState {
         self.open = false;
         self.cancel(session);
         self.pending = None;
+    }
+
+    /// Synchronize search state when a pane at dense index `closed_id` is
+    /// removed from its tab.
+    ///
+    /// - If `closed_id == self.target_pane`, closes/cancels any active search
+    ///   against `closed_session`, clears `target_endpoint`, and returns `true`
+    ///   so callers can close/refresh the active tab's UI search overlay.
+    /// - If `closed_id < self.target_pane`, shifts `target_pane` down by one to
+    ///   follow `PaneGroup`'s dense renumbering and returns `false`.
+    /// - If `closed_id > self.target_pane`, leaves search untouched and returns
+    ///   `false`.
+    pub(crate) fn on_pane_removed(
+        &mut self,
+        closed_id: usize,
+        closed_session: &dyn Session,
+    ) -> bool {
+        if closed_id == self.target_pane {
+            self.close(closed_session);
+            self.target_endpoint = None;
+            true
+        } else if closed_id < self.target_pane {
+            self.target_pane -= 1;
+            false
+        } else {
+            false
+        }
     }
 
     pub(crate) fn set_query(
@@ -909,5 +942,62 @@ mod tests {
         assert!(search.matches().is_empty());
         assert!(search.retry_enabled());
         assert!(search.status().contains("no longer matches"));
+    }
+
+    #[test]
+    fn on_pane_removed_shifts_target_down_when_earlier_pane_closes() {
+        let snapshot = snapshot();
+        let closed_session = NoopSession::new();
+        let target_session = NoopSession::new();
+        let target_endpoint = cm_core::SessionEndpointId(42);
+        let mut search = SearchState::default();
+        search.open(2, target_endpoint, &target_session, &snapshot);
+        search.set_query("line".into(), &target_session, &snapshot);
+        assert!(search.poll(&target_session));
+        assert_eq!(search.matches().len(), 2);
+
+        // Removing pane 0 (< target 2) shifts target_pane down to 1 without closing.
+        assert!(!search.on_pane_removed(0, &closed_session));
+        assert!(search.is_open());
+        assert_eq!(search.target_pane(), 1);
+        assert!(search.targets_endpoint(target_endpoint));
+        assert!(search.applies_to(1));
+        assert!(!search.applies_to(2));
+        assert!(
+            closed_session.search_operations.lock().unwrap().is_empty(),
+            "closing an unrelated pane must not cancel search"
+        );
+        assert_eq!(search.advance(true), Some(1));
+
+        // Removing pane 2 (> target 1) leaves target_pane at 1.
+        assert!(!search.on_pane_removed(2, &closed_session));
+        assert!(search.is_open());
+        assert_eq!(search.target_pane(), 1);
+        assert!(search.targets_endpoint(target_endpoint));
+    }
+
+    #[test]
+    fn on_pane_removed_closes_and_cancels_when_target_pane_closes() {
+        let snapshot = snapshot();
+        let target_session = NoopSession::new();
+        let target_endpoint = cm_core::SessionEndpointId(7);
+        let mut search = SearchState::default();
+        search.open(1, target_endpoint, &target_session, &snapshot);
+        search.set_query("needle".into(), &target_session, &snapshot);
+        assert!(search.is_open());
+
+        assert!(search.on_pane_removed(1, &target_session));
+        assert!(!search.is_open());
+        assert!(!search.targets_endpoint(target_endpoint));
+        assert!(!search.applies_to(1));
+        assert!(
+            target_session
+                .search_operations
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|op| matches!(op, cm_core::TerminalSearchOperation::Cancel { .. })),
+            "closing the searched pane must cancel its in-flight search"
+        );
     }
 }

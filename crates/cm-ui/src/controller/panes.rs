@@ -98,6 +98,25 @@ impl BroadcastTarget {
     }
 }
 
+/// Remap a dense pane-id set after removing `removed_id`: drops `removed_id`
+/// and shifts every surviving pane id `p > removed_id` down to `p - 1` in
+/// lockstep with `PaneGroup`'s dense renumbering.
+pub(super) fn remap_pane_set_after_removal(panes: &mut BTreeSet<usize>, removed_id: usize) {
+    *panes = panes
+        .iter()
+        .copied()
+        .filter_map(|p| {
+            if p == removed_id {
+                None
+            } else if p > removed_id {
+                Some(p - 1)
+            } else {
+                Some(p)
+            }
+        })
+        .collect();
+}
+
 /// Fan `evs` out to exactly the panes selected by `tab.broadcast_target`
 /// (— targeted, not always "all panes"). Extracted from
 /// `wire_key_input`'s broadcast branch (`sessions.rs`) so the targeting
@@ -120,12 +139,34 @@ pub(super) fn broadcast_fan_out(tab: &Tab, evs: &[SessionInput]) {
 /// on, or the target itself being changed via the targeting menu.
 pub(super) fn refresh_broadcast_label(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let st = state.borrow();
+    refresh_broadcast_label_from(&st, ui);
+}
+
+pub(super) fn refresh_broadcast_label_from(st: &State, ui: &AppWindow) {
     let label = st
         .tabs
         .get(st.active)
         .map(|t| t.broadcast_target.label(t.pane_group.count()))
         .unwrap_or_else(|| "all panes".to_string());
     ui.set_broadcast_target_label(SharedString::from(label));
+}
+
+pub(super) fn refresh_broadcast_menu_models_for_state(st: &State) {
+    let Some(tab) = st.tabs.get(st.active) else {
+        st.bc_check_model.set_vec(Vec::new());
+        st.bc_group_model.set_vec(Vec::new());
+        return;
+    };
+    let checks: Vec<bool> = (0..tab.pane_group.count())
+        .map(|id| st.bc_draft.contains(&id))
+        .collect();
+    st.bc_check_model.set_vec(checks);
+    let names: Vec<SharedString> = tab
+        .broadcast_saved_groups
+        .iter()
+        .map(|(name, _)| SharedString::from(name.as_str()))
+        .collect();
+    st.bc_group_model.set_vec(names);
 }
 
 pub(super) fn toggle_broadcast(state: &Rc<RefCell<State>>, ui: &AppWindow) {
@@ -153,13 +194,18 @@ fn wire_broadcast_target(ctx: &Ctx) {
         let ctx = BroadcastCtx::from(ctx);
         move || {
             {
-                let st = ctx.state.borrow();
-                let mut draft = ctx.bc_draft.borrow_mut();
-                draft.clear();
-                if let Some(tab) = st.tabs.get(st.active)
-                    && let BroadcastTarget::Custom { panes, .. } = &tab.broadcast_target
-                {
-                    draft.extend(panes.iter().copied());
+                let mut st = ctx.state.borrow_mut();
+                let active = st.active;
+                let selected = st
+                    .tabs
+                    .get(active)
+                    .and_then(|tab| match &tab.broadcast_target {
+                        BroadcastTarget::Custom { panes, .. } => Some(panes.clone()),
+                        BroadcastTarget::Visible => None,
+                    });
+                st.bc_draft.clear();
+                if let Some(panes) = selected {
+                    st.bc_draft.extend(panes);
                 }
             }
             ctx.refresh_menu_models();
@@ -201,10 +247,10 @@ fn wire_broadcast_target(ctx: &Ctx) {
         let ctx = BroadcastCtx::from(ctx);
         move |pane_id| {
             {
-                let mut draft = ctx.bc_draft.borrow_mut();
+                let mut st = ctx.state.borrow_mut();
                 let id = pane_id as usize;
-                if !draft.remove(&id) {
-                    draft.insert(id);
+                if !st.bc_draft.remove(&id) {
+                    st.bc_draft.insert(id);
                 }
             }
             ctx.refresh_menu_models();
@@ -214,9 +260,9 @@ fn wire_broadcast_target(ctx: &Ctx) {
     ctx.ui.on_apply_broadcast_custom({
         let ctx = BroadcastCtx::from(ctx);
         move || {
-            let panes = ctx.bc_draft.borrow().clone();
             {
                 let mut st = ctx.state.borrow_mut();
+                let panes = st.bc_draft.clone();
                 let active = st.active;
                 if let Some(tab) = st.tabs.get_mut(active) {
                     tab.broadcast_target = BroadcastTarget::Custom { name: None, panes };
@@ -237,9 +283,9 @@ fn wire_broadcast_target(ctx: &Ctx) {
             if name.is_empty() {
                 return;
             }
-            let panes = ctx.bc_draft.borrow().clone();
             {
                 let mut st = ctx.state.borrow_mut();
+                let panes = st.bc_draft.clone();
                 let active = st.active;
                 if let Some(tab) = st.tabs.get_mut(active) {
                     tab.broadcast_saved_groups
@@ -283,14 +329,10 @@ fn wire_broadcast_target(ctx: &Ctx) {
 /// Just the handles the broadcast-targeting-menu callbacks need, cloned out
 /// of `Ctx` once per `wire_broadcast_target` closure (mirrors how the other
 /// `wire_*` functions in this module pull individual `Rc`/`Arc` clones out of
-/// `ctx` before moving into a callback) — kept as a small bundle here only
-/// because six callbacks share the exact same four handles.
+/// `ctx` before moving into a callback).
 struct BroadcastCtx {
     state: Rc<RefCell<State>>,
     weak: slint::Weak<AppWindow>,
-    bc_check_model: Rc<VecModel<bool>>,
-    bc_group_model: Rc<VecModel<SharedString>>,
-    bc_draft: Rc<RefCell<BTreeSet<usize>>>,
 }
 
 impl From<&Ctx> for BroadcastCtx {
@@ -298,9 +340,6 @@ impl From<&Ctx> for BroadcastCtx {
         Self {
             state: ctx.state.clone(),
             weak: ctx.ui.as_weak(),
-            bc_check_model: ctx.bc_check_model.clone(),
-            bc_group_model: ctx.bc_group_model.clone(),
-            bc_draft: ctx.bc_draft.clone(),
         }
     }
 }
@@ -308,22 +347,7 @@ impl From<&Ctx> for BroadcastCtx {
 impl BroadcastCtx {
     fn refresh_menu_models(&self) {
         let st = self.state.borrow();
-        let draft = self.bc_draft.borrow();
-        let Some(tab) = st.tabs.get(st.active) else {
-            self.bc_check_model.set_vec(Vec::new());
-            self.bc_group_model.set_vec(Vec::new());
-            return;
-        };
-        let checks: Vec<bool> = (0..tab.pane_group.count())
-            .map(|id| draft.contains(&id))
-            .collect();
-        self.bc_check_model.set_vec(checks);
-        let names: Vec<SharedString> = tab
-            .broadcast_saved_groups
-            .iter()
-            .map(|(name, _)| SharedString::from(name.as_str()))
-            .collect();
-        self.bc_group_model.set_vec(names);
+        refresh_broadcast_menu_models_for_state(&st);
     }
 }
 
@@ -1830,25 +1854,27 @@ pub(super) fn do_close_pane(
     pane_id: usize,
     detach: bool,
 ) {
-    let (closed_session, closed_label, new_layout, new_focused, tab_label) = {
+    let (closed_session, search_closed, closed_label, new_layout, new_focused, tab_label) = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let closing_endpoint = st
-            .tabs
-            .get(active)
-            .and_then(|tab| tab.pane(pane_id))
-            .map(|pane| pane.endpoint_id);
+        let Some(tab) = st.tabs.get(active) else {
+            return;
+        };
+        if tab.pane_group.count() <= 1 || pane_id >= tab.pane_group.count() {
+            return; // nothing to close (caller should use close_tab, or out-of-range id)
+        }
+        debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
+        let closing_endpoint = tab.pane(pane_id).map(|pane| pane.endpoint_id);
         if let Some(endpoint) = closing_endpoint {
             sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
         }
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
-        if tab.pane_group.count() <= 1 {
-            return; // nothing to close (caller should use close_tab instead)
-        }
+        let was_focused = tab.pane_group.focused();
         tab.pane_group.set_focused(pane_id);
-        let focused_id = tab.pane_group.focused();
+        let closed_id = tab.pane_group.focused();
+        debug_assert_eq!(closed_id, pane_id);
         let fallback_label = tab_model
             .row_data(active)
             .map(|t| t.title.to_string())
@@ -1856,12 +1882,29 @@ pub(super) fn do_close_pane(
 
         // Closing any pane (including pane 0) removes it directly from
         // `Tab::panes` in lockstep with `PaneGroup::close_focused`, which
-        // renumbers surviving leaf ids above `focused_id` down by one.
-        let closed_session = tab.remove_pane(focused_id);
+        // renumbers surviving leaf ids above `closed_id` down by one.
+        let Some(removed) = tab.remove_pane(closed_id) else {
+            tab.pane_group.set_focused(was_focused);
+            return;
+        };
         tab.is_empty = false;
 
         let closed = tab.pane_group.close_focused();
-        debug_assert_eq!(closed, Some(focused_id));
+        debug_assert_eq!(closed, Some(closed_id));
+        if closed_id != was_focused {
+            let next_focus = if was_focused > closed_id {
+                was_focused - 1
+            } else {
+                was_focused
+            };
+            tab.pane_group.set_focused(next_focus);
+            tab.last_focused_pane = next_focus;
+        } else {
+            for pane in tab.panes_iter_mut() {
+                pane.sel.clear();
+            }
+            tab.last_focused_pane = tab.pane_group.focused();
+        }
         let new_layout = tab.pane_group.layout();
         let new_focused = tab.pane_group.focused();
         let tab_label = if !tab.primary_pane().title.is_empty() {
@@ -1869,12 +1912,16 @@ pub(super) fn do_close_pane(
         } else {
             fallback_label.clone()
         };
-        let closed_label = closed_session
-            .as_ref()
-            .map(|pane| format!("{} [pane {}]", pane.title, focused_id + 1))
-            .unwrap_or_else(|| format!("{fallback_label} [pane {}]", focused_id + 1));
+        let closed_label = if !removed.pane.title.is_empty() {
+            format!("{} [pane {}]", removed.pane.title, closed_id + 1)
+        } else {
+            format!("{fallback_label} [pane {}]", closed_id + 1)
+        };
+        remap_pane_set_after_removal(&mut st.bc_draft, closed_id);
+        tabs::restore_single_pane_surface_size(&mut st, active);
         (
-            closed_session,
+            Some(removed.pane),
+            removed.search_closed,
             closed_label,
             new_layout,
             new_focused,
@@ -1938,8 +1985,15 @@ pub(super) fn do_close_pane(
             ui.set_session_insecure(tab.has_insecure_transport());
         }
     }
+    if search_closed && ui.get_terminal_search_open() {
+        ui.set_terminal_search_open(false);
+        search::refresh_search_ui_from(ui, &state.borrow());
+    }
     rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
+    if ui.get_broadcast_target_open() {
+        refresh_broadcast_menu_models_for_state(&state.borrow());
+    }
     // Re-render the newly focused pane.
     let mut st = state.borrow_mut();
     sessions::render_active(&mut st, ui);
@@ -2089,7 +2143,10 @@ mod tests {
         cancellation: cm_core::SessionCancelHandle,
         sent: Arc<Mutex<Vec<SessionInput>>>,
         resized: Arc<Mutex<Vec<TerminalSize>>>,
+        resized_pixels: Arc<Mutex<Vec<(u32, u32)>>>,
     }
+
+    type PixelResizeSink = Arc<Mutex<Vec<(u32, u32)>>>;
 
     type RecordingSessionParts = (
         RecordingSession,
@@ -2113,6 +2170,7 @@ mod tests {
                     cancellation: cm_core::SessionCancelHandle::new(|| {}),
                     sent: sent.clone(),
                     resized: resized.clone(),
+                    resized_pixels: Arc::new(Mutex::new(Vec::new())),
                 },
                 sent,
                 resized,
@@ -2124,14 +2182,23 @@ mod tests {
         /// `is_rdp` cell without needing a reachable RDP host (see the
         /// RDP-in-pane behavior without a reachable host.
         fn new_rdp() -> Self {
+            Self::new_rdp_with_pixel_sink().0
+        }
+
+        fn new_rdp_with_pixel_sink() -> (Self, PixelResizeSink) {
             let (_tx, rx) =
                 cm_core::latest::latest_channel::<cm_core::StagedArc<cm_session::FrameUpdate>>();
-            Self {
-                surface: Surface::Framebuffer(rx),
-                cancellation: cm_core::SessionCancelHandle::new(|| {}),
-                sent: Arc::new(Mutex::new(Vec::new())),
-                resized: Arc::new(Mutex::new(Vec::new())),
-            }
+            let resized_pixels = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    surface: Surface::Framebuffer(rx),
+                    cancellation: cm_core::SessionCancelHandle::new(|| {}),
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                    resized: Arc::new(Mutex::new(Vec::new())),
+                    resized_pixels: resized_pixels.clone(),
+                },
+                resized_pixels,
+            )
         }
     }
 
@@ -2160,7 +2227,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(TerminalSize { cols, rows }),
-                cm_core::SessionCommand::ResizePixels { .. } => {}
+                cm_core::SessionCommand::ResizePixels { width, height } => {
+                    self.resized_pixels.lock().unwrap().push((width, height));
+                }
                 // Surface refresh is a transport-side lifecycle command;
                 // this recording UI fake has no surface producer to refresh.
                 cm_core::SessionCommand::RefreshSurface => {}
@@ -2410,7 +2479,7 @@ mod tests {
         tab.pane_mut(1).unwrap().title = "Saved lab console".to_owned();
 
         let closed = tab.remove_pane(0).expect("remove pane 0");
-        assert_eq!(closed.identity, "Original tab");
+        assert_eq!(closed.pane.identity, "Original tab");
 
         assert_eq!(tab.primary_pane().identity, "Saved lab console");
         assert_eq!(tab.primary_pane().title, "Saved lab console");
@@ -2588,6 +2657,278 @@ mod tests {
                 is_rdp: false,
             }),
             SplitDecision::Picker(SplitPickerReason::DeletedConnection)
+        );
+    }
+
+    #[test]
+    fn broadcast_custom_and_saved_groups_remap_on_pane_removal() {
+        // Case 1: [0, 1, 2] with Custom {0, 1} (pane 2 excluded).
+        // Closing pane 1 must remap target & saved group to {0} and NEVER
+        // route keystrokes to shifted pane 2 (now dense index 1).
+        let (mut tab, sinks) = test_tab(3);
+        tab.broadcast_target = BroadcastTarget::Custom {
+            name: None,
+            panes: BTreeSet::from([0, 1]),
+        };
+        tab.broadcast_saved_groups
+            .push(("pair".into(), BTreeSet::from([0, 1])));
+
+        assert!(tab.remove_pane(1).is_some());
+        tab.pane_group.set_focused(1);
+        assert_eq!(tab.pane_group.close_focused(), Some(1));
+
+        assert_eq!(
+            tab.broadcast_target,
+            BroadcastTarget::Custom {
+                name: None,
+                panes: BTreeSet::from([0]),
+            }
+        );
+        assert_eq!(tab.broadcast_saved_groups[0].1, BTreeSet::from([0]));
+
+        broadcast_fan_out(&tab, &[SessionInput::Paste(b"hello".to_vec())]);
+        assert_eq!(sinks[0].lock().unwrap().len(), 1, "pane 0 must receive");
+        assert_eq!(
+            sinks[1].lock().unwrap().len(),
+            0,
+            "removed pane 1 must not receive"
+        );
+        assert_eq!(
+            sinks[2].lock().unwrap().len(),
+            0,
+            "excluded pane 2 shifted to index 1 must NEVER receive broadcast"
+        );
+
+        // Case 2: [0, 1, 2] with Custom {1, 2}.
+        // Closing pane 0 must remap target & saved group to {0, 1}.
+        let (mut tab2, sinks2) = test_tab(3);
+        tab2.broadcast_target = BroadcastTarget::Custom {
+            name: Some("right".into()),
+            panes: BTreeSet::from([1, 2]),
+        };
+        tab2.broadcast_saved_groups
+            .push(("right".into(), BTreeSet::from([1, 2])));
+
+        assert!(tab2.remove_pane(0).is_some());
+        tab2.pane_group.set_focused(0);
+        assert_eq!(tab2.pane_group.close_focused(), Some(0));
+
+        assert_eq!(
+            tab2.broadcast_target,
+            BroadcastTarget::Custom {
+                name: Some("right".into()),
+                panes: BTreeSet::from([0, 1]),
+            }
+        );
+        assert_eq!(tab2.broadcast_saved_groups[0].1, BTreeSet::from([0, 1]));
+
+        broadcast_fan_out(&tab2, &[SessionInput::Paste(b"world".to_vec())]);
+        assert_eq!(sinks2[0].lock().unwrap().len(), 0);
+        assert_eq!(
+            sinks2[1].lock().unwrap().len(),
+            1,
+            "original pane 1 (now index 0) must receive"
+        );
+        assert_eq!(
+            sinks2[2].lock().unwrap().len(),
+            1,
+            "original pane 2 (now index 1) must receive"
+        );
+    }
+
+    struct StubConfigStore;
+    impl cm_core::AppConfigStore for StubConfigStore {
+        fn get_value(&self, _key: &str) -> Result<Option<String>, cm_core::AppConfigError> {
+            Ok(None)
+        }
+        fn set_value(&self, _key: &str, _value: &str) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+        fn set_values(&self, _values: &[(&str, &str)]) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+        fn document_text(&self) -> Result<String, cm_core::AppConfigError> {
+            Ok(String::new())
+        }
+        fn replace_document(&self, _document: &str) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+    }
+
+    struct StubSecrets;
+    impl cm_core::CredentialStore for StubSecrets {
+        fn store(
+            &self,
+            _id: &cm_core::CredentialRef,
+            _secret: &cm_core::Secret,
+        ) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+        fn get(
+            &self,
+            _id: &cm_core::CredentialRef,
+        ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            Ok(None)
+        }
+        fn delete(&self, _id: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+    }
+
+    struct StubProvider;
+    impl cm_core::SessionProvider for StubProvider {
+        fn spawn_local(
+            &self,
+            _settings: &cm_core::LocalSettings,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Ok(Box::new(RecordingSession::new().0))
+        }
+        fn connect_ssh(
+            &self,
+            _settings: &cm_core::SshSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::ssh::SshAuthInput,
+            _verifier: Arc<dyn cm_core::ssh::HostKeyVerifier>,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Ok(Box::new(RecordingSession::new().0))
+        }
+        fn connect_rdp(
+            &self,
+            _settings: &cm_core::RdpSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::rdp::RdpAuthInput,
+            _verifier: Arc<dyn cm_core::rdp::CertVerifier>,
+            _endpoint_id: cm_core::SessionEndpointId,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Ok(Box::new(RecordingSession::new_rdp()))
+        }
+        fn connect_telnet(
+            &self,
+            _settings: &cm_core::TelnetSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Ok(Box::new(RecordingSession::new().0))
+        }
+    }
+
+    fn unit_controller_ctx() -> (AppWindow, Ctx, slint::Timer) {
+        i_slint_backend_testing::init_no_event_loop();
+        let db = Arc::new(cm_storage::SqliteRepository::open_in_memory().expect("in-memory db"));
+        super::super::build_for_test(crate::AppConfig {
+            repo: db.clone(),
+            import_repo: db.clone(),
+            config_store: Arc::new(StubConfigStore),
+            config_path: std::path::PathBuf::from("test-conman.ini"),
+            app_state: db,
+            build_identity: crate::BuildIdentity::default(),
+            secrets: Arc::new(StubSecrets),
+            session_provider: Arc::new(StubProvider),
+            secure_clipboard_root: None,
+            activation_rx: None,
+            first_launch: true,
+            agent_mode: None,
+            update: None,
+        })
+    }
+
+    #[test]
+    fn do_close_pane_out_of_range_is_safe_noop() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        ui.invoke_split_pane_h();
+        {
+            let st = ctx.state.borrow();
+            let tab = &st.tabs[st.active];
+            assert_eq!(tab.pane_group.count(), 2);
+            assert_eq!(tab.pane_group.focused(), 1);
+            assert_eq!(st.detached.len(), 0);
+        }
+
+        // Calling do_close_pane directly with out-of-range ids (both close and
+        // detach modes) must be a no-op and leave focused pane 1 intact.
+        do_close_pane(&ctx.state, &ctx.tab_model, &ui, 2, false);
+        do_close_pane(&ctx.state, &ctx.tab_model, &ui, 99, true);
+
+        let st = ctx.state.borrow();
+        let tab = &st.tabs[st.active];
+        assert_eq!(tab.pane_group.count(), 2);
+        assert_eq!(tab.panes.len(), 2);
+        assert_eq!(tab.pane_group.focused(), 1);
+        assert_eq!(st.detached.len(), 0);
+    }
+
+    #[test]
+    fn do_close_pane_two_to_one_restores_primary_surface_and_resizes_session() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.surface_w = 1200.0;
+            st.surface_h = 800.0;
+            st.scale = 1.5;
+        }
+        ui.invoke_split_pane_h();
+
+        // Replace pane 1 with a recording terminal session shrunk to half-split dims,
+        // and verify closing pane 0 promotes pane 1 and restores its surface_w/h + grid.
+        let (term_session, _sent, term_resizes) = RecordingSession::new_with_resize_sink();
+        {
+            let mut st = ctx.state.borrow_mut();
+            let active = st.active;
+            let pane1 = st.tabs[active].pane_mut(1).expect("pane 1");
+            pane1.session = Box::new(term_session);
+            pane1.surface_w = 560.0;
+            pane1.surface_h = 740.0;
+            pane1.cols = 60;
+            pane1.rows = 30;
+        }
+
+        do_close_pane(&ctx.state, &ctx.tab_model, &ui, 0, false);
+
+        {
+            let st = ctx.state.borrow();
+            let tab = &st.tabs[st.active];
+            assert_eq!(tab.pane_group.count(), 1);
+            let primary = tab.primary_pane();
+            assert_eq!((primary.surface_w, primary.surface_h), (1200.0, 800.0));
+            let expected_grid = util::grid_for(&primary.renderer, 1200.0, 800.0, 1.5);
+            assert_eq!(
+                (primary.cols, primary.rows),
+                (expected_grid.cols, expected_grid.rows)
+            );
+            assert_eq!(
+                term_resizes.lock().unwrap().last().copied(),
+                Some(expected_grid)
+            );
+        }
+
+        // Now split again with an RDP framebuffer session in pane 0, shrink it,
+        // close pane 1, and verify RDP pixel dimensions restore to (1800, 1200).
+        ui.invoke_split_pane_h();
+        let (rdp_session, pixel_resizes) = RecordingSession::new_rdp_with_pixel_sink();
+        {
+            let mut st = ctx.state.borrow_mut();
+            let active = st.active;
+            let pane0 = st.tabs[active].pane_mut(0).expect("pane 0");
+            pane0.session = Box::new(rdp_session);
+            pane0.surface_w = 560.0;
+            pane0.surface_h = 740.0;
+        }
+
+        do_close_pane(&ctx.state, &ctx.tab_model, &ui, 1, false);
+
+        let st = ctx.state.borrow();
+        let tab = &st.tabs[st.active];
+        assert_eq!(tab.pane_group.count(), 1);
+        let primary = tab.primary_pane();
+        assert_eq!((primary.surface_w, primary.surface_h), (1200.0, 800.0));
+        assert_eq!(
+            pixel_resizes.lock().unwrap().last().copied(),
+            Some((1800, 1200))
         );
     }
 }

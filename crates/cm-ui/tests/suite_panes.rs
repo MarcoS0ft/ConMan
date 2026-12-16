@@ -47,6 +47,11 @@ fn panes_suite() {
     execute_gate_refuses_default_remote_split_and_picker_selection();
     quick_connect_pane_reconnect_info_is_gone_after_detach();
     pane_resized_updates_only_subpane_and_preserves_global_session_area();
+    closing_pane_zero_while_pane_two_focused_preserves_focus_and_selection();
+    collapsing_two_pane_tab_restores_surviving_pane_to_full_surface();
+    closing_pane_remaps_broadcast_custom_target_and_picker_without_leaking_input();
+    closing_pane_shifts_or_closes_terminal_search_cleanly();
+    out_of_range_pane_disconnect_is_safe_noop();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -580,6 +585,10 @@ fn promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch() {
         "promoted pane 0 must keep its selection state immediately across Vec::remove(0)"
     );
     pump_ticks(1);
+    assert!(
+        h.has_active_terminal_selection(),
+        "promoted pane 0 must keep its selection state after subsequent ticks"
+    );
 
     assert_eq!(active_tab_pane_count(&h), 2);
     let cells = h.ui.get_pane_cells();
@@ -1517,4 +1526,484 @@ fn pane_resized_updates_only_subpane_and_preserves_global_session_area() {
         Some(full_grid),
         "new single-pane tab must inherit global session-area grid, not pane 0's split rect"
     );
+}
+
+fn fixture_grid(rows: u16, cols: u16, scrollback_len: u32) -> cm_core::GridSnapshot {
+    cm_core::GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        size: cm_core::TerminalSize { rows, cols },
+        cells: (0..usize::from(rows) * usize::from(cols))
+            .map(|_| cm_core::Cell {
+                grapheme: "a".to_owned(),
+                fg: cm_core::Color::Default,
+                bg: cm_core::Color::Default,
+                attrs: cm_core::CellAttrs::empty(),
+                width: 1,
+            })
+            .collect(),
+        cursor: cm_core::CursorState {
+            row: 0,
+            col: 0,
+            visible: false,
+            shape: cm_core::CursorShape::Block,
+        },
+        scrollback_len,
+        scroll_offset: 0,
+        mouse_tracking: false,
+    }
+}
+
+/// Finding #1 regression: closing pane 0 while pane 2 is focused must remap
+/// focus and `last_focused_pane` so pane 2 stays focused at dense index 1 and
+/// keeps its active selection across ticks — for both manual close and
+/// `tick_tab` auto-collapse.
+fn closing_pane_zero_while_pane_two_focused_preserves_focus_and_selection() {
+    let (h, repo, provider) = harness();
+
+    // Build a 3-pane tab: pane 0 = local (session 0), pane 1 = local (session 1),
+    // pane 2 = local (session 2).
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    let grid = fixture_grid(24, 80, 0);
+    provider.publish_terminal_grid(0, grid.clone());
+    provider.publish_terminal_grid(1, grid.clone());
+    provider.publish_terminal_grid(2, grid.clone());
+    pump_ticks(1);
+
+    // Focus pane 2 and drag-select text inside it.
+    h.ui.invoke_pane_focused(2);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 2);
+    let pane2_frame =
+        h.ui.get_pane_cells()
+            .row_data(2)
+            .expect("pane 2 cell")
+            .frame
+            .size();
+    let (p2_w, p2_h) = (pane2_frame.width as f32, pane2_frame.height as f32);
+    h.ui.invoke_pointer(1, 1, p2_w * 0.15, p2_h * 0.15, 0, p2_w, p2_h);
+    h.ui.invoke_pointer(1, 3, p2_w * 0.75, p2_h * 0.15, 0, p2_w, p2_h);
+    h.ui.invoke_pointer(1, 2, p2_w * 0.75, p2_h * 0.15, 0, p2_w, p2_h);
+    assert!(h.has_active_terminal_selection());
+
+    // Close pane 0 while pane 2 is focused: pane 2 shifts to dense index 1,
+    // retaining focus and selection immediately and after subsequent ticks.
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "pane 2 must retain focus at dense index 1 after closing pane 0"
+    );
+    assert!(h.has_active_terminal_selection());
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert!(
+        h.has_active_terminal_selection(),
+        "pane 2 selection must survive subsequent ticks after closing pane 0"
+    );
+
+    // Also verify `tick_tab` auto-collapse: create a 3-pane tab where pane 1 is
+    // a scripted failing Telnet session and pane 2 is focused with a selection.
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "AutoCollapse Telnet".into();
+    form.kind = 2;
+    form.host = "autocollapse-telnet.example".into();
+    form.port = "23".into();
+    h.ui.set_profile_form(form);
+    h.ui.invoke_profile_save();
+    let telnet_id = repo
+        .list_connections()
+        .expect("list connections")
+        .into_iter()
+        .find(|c| c.name == "AutoCollapse Telnet")
+        .expect("AutoCollapse Telnet")
+        .id
+        .get();
+
+    h.ui.invoke_new_tab(); // session 3 (pane 0)
+    pump_ticks(1);
+    let failing_status =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_remote(failing_status.clone());
+    h.ui.invoke_connect_in_split_row(telnet_id.to_string().into()); // session 4 (pane 1)
+    h.ui.invoke_split_pane_v_with();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell -> session 5 (pane 2)
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    provider.publish_terminal_grid(5, grid);
+    pump_ticks(1);
+    h.ui.invoke_pane_focused(2);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 2);
+    let cell2_frame =
+        h.ui.get_pane_cells()
+            .row_data(2)
+            .expect("pane 2 cell")
+            .frame
+            .size();
+    let (c2_w, c2_h) = (cell2_frame.width as f32, cell2_frame.height as f32);
+    h.ui.invoke_pointer(1, 1, c2_w * 0.15, c2_h * 0.15, 0, c2_w, c2_h);
+    h.ui.invoke_pointer(1, 3, c2_w * 0.75, c2_h * 0.15, 0, c2_w, c2_h);
+    h.ui.invoke_pointer(1, 2, c2_w * 0.75, c2_h * 0.15, 0, c2_w, c2_h);
+    assert!(h.has_active_terminal_selection());
+
+    *failing_status.lock().expect("status lock") =
+        cm_core::SessionStatus::Exited(cm_core::ExitStatus {
+            code: 0,
+            success: true,
+        });
+    assert!(pump_until(50, || active_tab_pane_count(&h) == 2));
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "pane 2 must retain focus at dense index 1 after pane 1 auto-collapses"
+    );
+    pump_ticks(2);
+    assert!(
+        h.has_active_terminal_selection(),
+        "pane 2 selection must survive ticks after pane 1 auto-collapses"
+    );
+}
+
+/// Finding #2 regression: collapsing a 2-pane tab back to 1 pane (via either
+/// `do_close_pane` or `tick_tab` auto-collapse) must immediately restore the
+/// surviving pane's `surface_w/h` and session grid/pixel dimensions to full
+/// `State::{surface_w, surface_h}`.
+fn collapsing_two_pane_tab_restores_surviving_pane_to_full_surface() {
+    let (h, repo, provider) = harness();
+
+    // Let the harness window's real unsplit session area settle on Tab 0 (session 0).
+    pump_ticks(10);
+    let full_grid = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("Tab 0 must settle to full grid");
+    assert!(full_grid.cols >= 100);
+
+    // 1) Manual 2->1 collapse via `do_close_pane` (closing pane 0, promoting pane 1).
+    h.ui.invoke_split_pane_h(); // session 1 (pane 1)
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let spawn_split_grid = *provider
+        .local_spawn_sizes()
+        .last()
+        .expect("pane 1 must spawn with split grid");
+    assert!(
+        spawn_split_grid.cols < full_grid.cols,
+        "pane 1 split grid ({spawn_split_grid:?}) must be narrower than full grid ({full_grid:?})"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).last().copied(),
+        Some(spawn_split_grid),
+        "pane 0 must also settle to the half-split grid"
+    );
+
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    // Restoration must happen synchronously inside `do_close_pane` (even before
+    // any subsequent window/surface resize callback fires).
+    assert_eq!(
+        provider.resize_cells_for(1).last().copied(),
+        Some(full_grid),
+        "surviving terminal pane must immediately restore to full session-area grid on 2->1 close"
+    );
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    // 2) Auto-collapse 2->1 via `tick_tab` (scripted remote pane exits).
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "Resize Telnet".into();
+    form.kind = 2;
+    form.host = "resize-telnet.example".into();
+    form.port = "23".into();
+    h.ui.set_profile_form(form);
+    h.ui.invoke_profile_save();
+    let telnet_id = repo
+        .list_connections()
+        .expect("list connections")
+        .into_iter()
+        .find(|c| c.name == "Resize Telnet")
+        .expect("Resize Telnet")
+        .id
+        .get();
+
+    let exiting_status =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_remote(exiting_status.clone());
+    h.ui.invoke_connect_in_split_row(telnet_id.to_string().into()); // session 2 (pane 1)
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let shrunk_again = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("pane 0 (session 1) must shrink during split");
+    assert!(shrunk_again.cols < full_grid.cols);
+
+    *exiting_status.lock().expect("status lock") =
+        cm_core::SessionStatus::Exited(cm_core::ExitStatus {
+            code: 0,
+            success: true,
+        });
+    assert!(pump_until(50, || active_tab_pane_count(&h) == 1));
+    assert_eq!(
+        provider.resize_cells_for(1).last().copied(),
+        Some(full_grid),
+        "surviving terminal pane must restore to full session-area grid on 2->1 auto-collapse"
+    );
+
+    // 3) Framebuffer (RDP) 2->1 collapse restores full pixel dimensions.
+    provider.script_next_remote(std::sync::Arc::new(std::sync::Mutex::new(
+        cm_core::SessionStatus::Connected,
+    )));
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("resize-rdp.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect(); // session 3 (RDP pane 0)
+    pump_ticks(10);
+    assert_eq!(provider.rdp_connect_count(), 1);
+    let full_rdp_px = *provider
+        .resize_pixels_for(3)
+        .last()
+        .expect("RDP tab must settle to full session-area pixels");
+
+    h.ui.invoke_split_pane_h_with();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell -> session 4 (pane 1)
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let split_rdp_px = *provider
+        .resize_pixels_for(3)
+        .last()
+        .expect("RDP pane 0 must shrink during split");
+    assert!(
+        split_rdp_px.0 < full_rdp_px.0,
+        "RDP split width ({split_rdp_px:?}) must be narrower than full width ({full_rdp_px:?})"
+    );
+
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    assert_eq!(
+        provider.resize_pixels_for(3).last().copied(),
+        Some(full_rdp_px),
+        "surviving RDP pane must immediately restore full pixel dimensions on 2->1 collapse"
+    );
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+}
+
+/// Finding #3 regression: removing a pane must remap `BroadcastTarget::Custom`,
+/// `broadcast_saved_groups`, and `bc_draft`/picker checkboxes so excluded panes
+/// shifted into a lower index NEVER receive broadcast keystrokes.
+fn closing_pane_remaps_broadcast_custom_target_and_picker_without_leaking_input() {
+    let (h, _repo, provider) = harness();
+
+    // Case A: 3-pane tab [0, 1, 2] (sessions 0, 1, 2) with Custom {0, 1}
+    // (pane 2 excluded). Closing pane 1 remaps target & picker draft to {0}
+    // and NEVER sends keystrokes to shifted pane 2 (now index 1).
+    h.ui.invoke_split_pane_h(); // session 1
+    h.ui.invoke_split_pane_v(); // session 2
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 2").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "2 of 3 panes");
+
+    // Re-open the broadcast target picker so `bc_draft == {0, 1}` is live when
+    // pane 1 closes.
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "1 of 2 panes",
+        "Custom {{0, 1}} after closing pane 1 must remap to {{0}} (1 of 2 panes)"
+    );
+    let checks = h.ui.get_broadcast_pane_checks();
+    assert_eq!(checks.row_count(), 2);
+    assert_eq!(checks.row_data(0), Some(true));
+    assert_eq!(checks.row_data(1), Some(false));
+    h.ui.invoke_close_broadcast_target();
+    pump_ticks(1);
+
+    let s0_before = provider.terminal_key_events_for(0).len();
+    let s2_before = provider.terminal_key_events_for(2).len();
+    h.ui.invoke_key_input("x".into(), 0, 0);
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        s0_before + 1,
+        "pane 0 must receive broadcast keystroke"
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        s2_before,
+        "excluded pane 2 shifted to dense index 1 must NEVER receive broadcast keystrokes"
+    );
+
+    // Case B: 3-pane tab [0, 1, 2] (sessions 3, 4, 5) with Custom {1, 2}.
+    // Closing pane 0 must remap to {0, 1} and deliver to both surviving panes.
+    h.ui.invoke_new_tab(); // session 3
+    h.ui.invoke_split_pane_h(); // session 4
+    h.ui.invoke_split_pane_v(); // session 5
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 2").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "2 of 3 panes");
+
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "2 of 2 panes");
+
+    let s4_before = provider.terminal_key_events_for(4).len();
+    let s5_before = provider.terminal_key_events_for(5).len();
+    h.ui.invoke_key_input("y".into(), 0, 0);
+    assert_eq!(provider.terminal_key_events_for(4).len(), s4_before + 1);
+    assert_eq!(provider.terminal_key_events_for(5).len(), s5_before + 1);
+}
+
+/// Finding #4 regression: closing a pane earlier than `search.target_pane`
+/// shifts the search target down and keeps search working against the same
+/// pane; closing the searched pane itself closes the overlay and cancels search.
+fn closing_pane_shifts_or_closes_terminal_search_cleanly() {
+    let (h, _repo, provider) = harness();
+    provider.script_terminal_search_matches(Some(vec![
+        cm_core::TerminalSearchMatch {
+            absolute_line: 10,
+            start_column: 0,
+            end_column: 3,
+        },
+        cm_core::TerminalSearchMatch {
+            absolute_line: 25,
+            start_column: 0,
+            end_column: 3,
+        },
+    ]));
+
+    // 3-pane tab: sessions 0, 1, 2.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    let grid = fixture_grid(24, 80, 50);
+    provider.publish_terminal_grid(0, grid.clone());
+    provider.publish_terminal_grid(1, grid.clone());
+    provider.publish_terminal_grid(2, grid);
+    pump_ticks(1);
+
+    // Focus pane 2 (session 2), open Find, and run a query.
+    h.ui.invoke_pane_focused(2);
+    pump_ticks(1);
+    h.ui.invoke_session_find();
+    h.ui.invoke_search_edited("hit".into());
+    pump_ticks(2);
+    assert!(h.ui.get_terminal_search_open());
+    assert_eq!(h.ui.get_terminal_search_match_count(), 2);
+
+    // Close pane 0 (`closed_id < target_pane`): search must shift target 2 -> 1,
+    // stay open, and continue targeting session 2 for advance & query edits.
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert!(
+        h.ui.get_terminal_search_open(),
+        "closing pane 0 must keep search open on shifted pane 2"
+    );
+
+    let s1_scrolls_before = provider.terminal_scroll_offsets_for(1).len();
+    let s2_scrolls_before = provider.terminal_scroll_offsets_for(2).len();
+    h.ui.invoke_search_next();
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(1).len(),
+        s1_scrolls_before,
+        "advance_search must not scroll unrelated pane"
+    );
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(2).len(),
+        s2_scrolls_before + 1,
+        "advance_search must continue scrolling the shifted target pane (session 2)"
+    );
+
+    let s2_ops_before = provider.terminal_search_operations_for(2).len();
+    h.ui.invoke_search_edited("hits".into());
+    pump_ticks(2);
+    assert!(
+        provider.terminal_search_operations_for(2).len() > s2_ops_before,
+        "editing search query after pane shift must still query session 2"
+    );
+
+    // Now close pane 1 (which is session 2, `closed_id == target_pane`):
+    // search overlay must close cleanly and cancel on session 2.
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert!(
+        !h.ui.get_terminal_search_open(),
+        "closing the searched pane must close the terminal search overlay"
+    );
+    assert!(
+        provider
+            .terminal_search_operations_for(2)
+            .iter()
+            .any(|op| matches!(op, cm_core::TerminalSearchOperation::Cancel { .. })),
+        "closing the searched pane must cancel search on the closed session"
+    );
+}
+
+/// Finding #5 regression: an out-of-range `pane_id` must be a safe no-op and
+/// never close or detach the focused pane.
+fn out_of_range_pane_disconnect_is_safe_noop() {
+    let (h, _repo, _provider) = harness();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_pane(), 1);
+
+    h.ui.invoke_pane_disconnect(2);
+    h.ui.invoke_pane_disconnect(99);
+    h.ui.invoke_pane_disconnect(-1);
+    pump_ticks(1);
+
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert_eq!(h.ui.get_detached_count(), 0);
 }

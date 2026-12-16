@@ -348,6 +348,11 @@ struct Tab {
     search: search::SearchState,
 }
 
+struct RemovedPane {
+    pane: PaneState,
+    search_closed: bool,
+}
+
 impl Tab {
     fn primary_pane(&self) -> &PaneState {
         &self.panes[0]
@@ -385,11 +390,24 @@ impl Tab {
         self.panes.into_iter()
     }
 
-    /// Remove pane `id` while preserving the non-empty `Tab::panes` invariant.
+    /// Remove pane `id` while preserving the non-empty `Tab::panes` invariant,
+    /// remapping broadcast targets/saved groups and search target state in
+    /// lockstep with `PaneGroup`'s dense renumbering.
     /// Returns `None` if `id` is out of range or it is the tab's sole pane.
-    fn remove_pane(&mut self, id: usize) -> Option<PaneState> {
+    fn remove_pane(&mut self, id: usize) -> Option<RemovedPane> {
         if self.panes.len() > 1 && id < self.panes.len() {
-            Some(self.panes.remove(id))
+            let pane = self.panes.remove(id);
+            if let panes::BroadcastTarget::Custom { panes, .. } = &mut self.broadcast_target {
+                panes::remap_pane_set_after_removal(panes, id);
+            }
+            for (_, panes) in &mut self.broadcast_saved_groups {
+                panes::remap_pane_set_after_removal(panes, id);
+            }
+            let search_closed = self.search.on_pane_removed(id, pane.session.as_ref());
+            Some(RemovedPane {
+                pane,
+                search_closed,
+            })
         } else {
             None
         }
@@ -542,6 +560,14 @@ struct State {
     pane_model: Rc<VecModel<crate::PaneCell>>,
     /// Slint overlays for the draggable boundaries in `pane_model`.
     pane_divider_model: Rc<VecModel<crate::PaneDivider>>,
+    /// Broadcast-targeting-menu UI state (see `panes::wire_broadcast_target`).
+    /// `bc_check_model`/`bc_group_model` back the popup's per-pane checkbox
+    /// list and saved-group list; `bc_draft` is the in-progress custom
+    /// selection while the popup is open (applied into the active tab's
+    /// `Tab::broadcast_target` on "Apply"/"Save as group").
+    bc_check_model: Rc<VecModel<bool>>,
+    bc_group_model: Rc<VecModel<SharedString>>,
+    bc_draft: BTreeSet<usize>,
     /// Shared dialog reply queues and command-palette handles so `panes::do_split`
     /// and `palette::dispatch_palette_action` can open saved connections or
     /// reopen the command palette in split-picker mode without widening every
@@ -680,14 +706,6 @@ pub(crate) struct Ctx {
     cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>>,
     kbd_pending: KbdQueue,
     resize_debounce: Rc<Timer>,
-    /// broadcast-targeting-menu UI state (see `panes::wire_broadcast_target`).
-    /// `bc_check_model`/`bc_group_model` back the popup's per-pane checkbox
-    /// list and saved-group list; `bc_draft` is the in-progress custom
-    /// selection while the popup is open (applied into the active tab's
-    /// `Tab::broadcast_target` on "Apply"/"Save as group").
-    bc_check_model: Rc<VecModel<bool>>,
-    bc_group_model: Rc<VecModel<SharedString>>,
-    bc_draft: Rc<RefCell<BTreeSet<usize>>>,
 }
 
 /// Surface an operation failure without exposing secret material. Credential
@@ -823,7 +841,6 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
     ui.set_broadcast_pane_checks(ModelRc::from(bc_check_model.clone()));
     let bc_group_model: Rc<VecModel<SharedString>> = Rc::new(VecModel::default());
     ui.set_broadcast_saved_groups(ModelRc::from(bc_group_model.clone()));
-    let bc_draft: Rc<RefCell<BTreeSet<usize>>> = Rc::new(RefCell::new(BTreeSet::new()));
 
     // Load persisted settings - ------------------------------------
     let stored_settings = {
@@ -954,6 +971,9 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         // see the field doc comment.
         pane_model: pane_model.clone(),
         pane_divider_model: pane_divider_model.clone(),
+        bc_check_model: bc_check_model.clone(),
+        bc_group_model: bc_group_model.clone(),
+        bc_draft: BTreeSet::new(),
         hk_pending: hk_pending.clone(),
         cert_pending: cert_pending.clone(),
         kbd_pending: kbd_pending.clone(),
@@ -1026,9 +1046,6 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         cert_pending: cert_pending.clone(),
         kbd_pending: kbd_pending.clone(),
         resize_debounce: resize_debounce.clone(),
-        bc_check_model: bc_check_model.clone(),
-        bc_group_model: bc_group_model.clone(),
-        bc_draft: bc_draft.clone(),
     };
 
     close::wire_close_confirmation(&ctx);

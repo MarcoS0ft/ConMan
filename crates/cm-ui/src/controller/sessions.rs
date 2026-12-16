@@ -2709,11 +2709,13 @@ pub(super) fn render_pane_frame(
     target: Option<(u32, u32)>,
     focused: bool,
 ) -> Option<Image> {
-    let (matches, current) = if tab.search.applies_to(pane_id) {
-        visible_search_highlights(&tab.search, snap)
-    } else {
-        (Vec::new(), None)
-    };
+    let endpoint_id = tab.pane(pane_id)?.endpoint_id;
+    let (matches, current) =
+        if tab.search.applies_to(pane_id) && tab.search.targets_endpoint(endpoint_id) {
+            visible_search_highlights(&tab.search, snap)
+        } else {
+            (Vec::new(), None)
+        };
     let pane = tab.pane_mut(pane_id)?;
     let sel = pane.sel.selection().copied();
     let (w, h) = target.unwrap_or_else(|| pane.renderer.pixel_size(snap.size));
@@ -4009,6 +4011,9 @@ fn tick_tab(
                     ui.set_frame(img);
                 }
             }
+            if st.tabs[i].pane_group.count() > 1 {
+                panes_updated = true;
+            }
         } else {
             panes_updated = true;
         }
@@ -4136,17 +4141,42 @@ fn tick_tab(
         }
     }
     // Collapse exited non-primary panes (process in reverse order to keep indices valid).
+    let mut search_closed = false;
     for &pane_id in panes_to_close.iter().rev() {
-        if let Some(pane) = st.tabs[i].remove_pane(pane_id) {
+        let was_focused = st.tabs[i].pane_group.focused();
+        if let Some(removed) = st.tabs[i].remove_pane(pane_id) {
+            search_closed |= removed.search_closed;
+            let pane = removed.pane;
             if let Some(frame) = pane.last_frame.clone() {
                 retired_pane_frames.push(frame);
             }
             pane.session.shutdown();
             // PaneGroup::close_focused requires us to focus the pane first.
             st.tabs[i].pane_group.set_focused(pane_id);
-            st.tabs[i].pane_group.close_focused();
+            let closed = st.tabs[i].pane_group.close_focused();
+            debug_assert_eq!(closed, Some(pane_id));
+            if pane_id != was_focused {
+                let next_focus = if was_focused > pane_id {
+                    was_focused - 1
+                } else {
+                    was_focused
+                };
+                st.tabs[i].pane_group.set_focused(next_focus);
+                st.tabs[i].last_focused_pane = next_focus;
+            } else {
+                for surviving in st.tabs[i].panes_iter_mut() {
+                    surviving.sel.clear();
+                }
+                st.tabs[i].last_focused_pane = st.tabs[i].pane_group.focused();
+            }
+            if i == active {
+                panes::remap_pane_set_after_removal(&mut st.bc_draft, pane_id);
+            }
             panes_updated = true;
         }
+    }
+    if !panes_to_close.is_empty() && st.tabs[i].pane_group.count() == 1 {
+        tabs::restore_single_pane_surface_size(st, i);
     }
     if i == active
         && panes_updated
@@ -4170,6 +4200,14 @@ fn tick_tab(
             ui.set_pane_layout(panes::layout_to_int(new_layout));
             ui.set_active_pane(new_focused as i32);
             ui.set_session_insecure(st.tabs[i].has_insecure_transport());
+            panes::refresh_broadcast_label_from(st, ui);
+            if ui.get_broadcast_target_open() {
+                panes::refresh_broadcast_menu_models_for_state(st);
+            }
+            if search_closed && ui.get_terminal_search_open() {
+                ui.set_terminal_search_open(false);
+                search::refresh_search_ui_from(ui, st);
+            }
         }
     }
     // Keep each removed source credit until the pane model no longer

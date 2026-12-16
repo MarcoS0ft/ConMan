@@ -43,7 +43,10 @@ struct ScriptedSessionShared {
     inputs: Arc<Mutex<Vec<SessionInput>>>,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
     tagged_resize_cells: Arc<Mutex<Vec<(usize, TerminalSize)>>>,
+    tagged_resize_pixels: Arc<Mutex<Vec<(usize, u32, u32)>>>,
     terminal_search_operations: Arc<AtomicUsize>,
+    tagged_search_operations: Arc<Mutex<Vec<(usize, cm_core::TerminalSearchOperation)>>>,
+    terminal_search_matches: Arc<Mutex<Option<Vec<cm_core::TerminalSearchMatch>>>>,
     terminal_buffer_export_requests: Arc<AtomicUsize>,
     terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
     next_terminal_buffer_export_reply: Arc<Mutex<Option<cm_core::TerminalBufferExportReply>>>,
@@ -157,6 +160,13 @@ impl Session for ScriptedSession {
                     .expect("ScriptedSession tagged resize cells mutex poisoned")
                     .push((self.session_id, TerminalSize { cols, rows }));
             }
+            SessionCommand::ResizePixels { width, height } => {
+                self.shared
+                    .tagged_resize_pixels
+                    .lock()
+                    .expect("ScriptedSession tagged resize pixels mutex poisoned")
+                    .push((self.session_id, width, height));
+            }
             _ => {}
         }
         AdmissionResult::Accepted { sequence: 1 }
@@ -170,12 +180,45 @@ impl Session for ScriptedSession {
         self.shared
             .terminal_search_operations
             .fetch_add(1, Ordering::SeqCst);
-        let outcome = cm_core::TerminalSearchOutcome::NotTerminal;
-        let result = match operation {
-            cm_core::TerminalSearchOperation::Cancel { search_id } => {
-                cm_core::TerminalSearchReply::Rejected { search_id, outcome }
+        self.shared
+            .tagged_search_operations
+            .lock()
+            .expect("ScriptedSession tagged search operations mutex poisoned")
+            .push((self.session_id, operation.clone()));
+        let scripted_matches = self
+            .shared
+            .terminal_search_matches
+            .lock()
+            .expect("ScriptedSession scripted search matches mutex poisoned")
+            .clone();
+        let result = match (operation, scripted_matches) {
+            (
+                cm_core::TerminalSearchOperation::Start {
+                    search_id, from, ..
+                }
+                | cm_core::TerminalSearchOperation::Continue { search_id, from },
+                Some(matches),
+            ) => cm_core::TerminalSearchReply::Result {
+                search_id,
+                owner_content_revision: from.owner_content_revision,
+                outcome: cm_core::TerminalSearchOutcome::Page {
+                    matches,
+                    next_cursor: None,
+                    truncated: false,
+                },
+            },
+            (cm_core::TerminalSearchOperation::Cancel { search_id }, Some(_)) => {
+                cm_core::TerminalSearchReply::Cancelled { search_id }
             }
-            operation => operation.rejection_reply(outcome),
+            (cm_core::TerminalSearchOperation::Cancel { search_id }, None) => {
+                cm_core::TerminalSearchReply::Rejected {
+                    search_id,
+                    outcome: cm_core::TerminalSearchOutcome::NotTerminal,
+                }
+            }
+            (operation, None) => {
+                operation.rejection_reply(cm_core::TerminalSearchOutcome::NotTerminal)
+            }
         };
         let _ = reply.send(result);
     }
@@ -243,8 +286,11 @@ pub(crate) struct MockSessionProvider {
     next_session_id: AtomicUsize,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
     tagged_resize_cells: Arc<Mutex<Vec<(usize, TerminalSize)>>>,
+    tagged_resize_pixels: Arc<Mutex<Vec<(usize, u32, u32)>>>,
     local_spawn_sizes: Mutex<Vec<TerminalSize>>,
     terminal_search_operations: Arc<AtomicUsize>,
+    tagged_search_operations: Arc<Mutex<Vec<(usize, cm_core::TerminalSearchOperation)>>>,
+    terminal_search_matches: Arc<Mutex<Option<Vec<cm_core::TerminalSearchMatch>>>>,
     terminal_buffer_export_requests: Arc<AtomicUsize>,
     terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
     next_terminal_buffer_export_reply: Arc<Mutex<Option<cm_core::TerminalBufferExportReply>>>,
@@ -261,7 +307,10 @@ impl MockSessionProvider {
             inputs: self.inputs.clone(),
             tagged_inputs: self.tagged_inputs.clone(),
             tagged_resize_cells: self.tagged_resize_cells.clone(),
+            tagged_resize_pixels: self.tagged_resize_pixels.clone(),
             terminal_search_operations: self.terminal_search_operations.clone(),
+            tagged_search_operations: self.tagged_search_operations.clone(),
+            terminal_search_matches: self.terminal_search_matches.clone(),
             terminal_buffer_export_requests: self.terminal_buffer_export_requests.clone(),
             terminal_buffer_export_sessions: self.terminal_buffer_export_sessions.clone(),
             next_terminal_buffer_export_reply: self.next_terminal_buffer_export_reply.clone(),
@@ -291,8 +340,11 @@ impl MockSessionProvider {
             next_session_id: AtomicUsize::new(0),
             tagged_inputs: Arc::new(Mutex::new(Vec::new())),
             tagged_resize_cells: Arc::new(Mutex::new(Vec::new())),
+            tagged_resize_pixels: Arc::new(Mutex::new(Vec::new())),
             local_spawn_sizes: Mutex::new(Vec::new()),
             terminal_search_operations: Arc::new(AtomicUsize::new(0)),
+            tagged_search_operations: Arc::new(Mutex::new(Vec::new())),
+            terminal_search_matches: Arc::new(Mutex::new(None)),
             terminal_buffer_export_requests: Arc::new(AtomicUsize::new(0)),
             terminal_buffer_export_sessions: Arc::new(Mutex::new(Vec::new())),
             next_terminal_buffer_export_reply: Arc::new(Mutex::new(None)),
@@ -466,6 +518,39 @@ impl MockSessionProvider {
             .iter()
             .filter(|(id, _)| *id == session_id)
             .map(|(_, size)| *size)
+            .collect()
+    }
+
+    pub(crate) fn resize_pixels_for(&self, session_id: usize) -> Vec<(u32, u32)> {
+        self.tagged_resize_pixels
+            .lock()
+            .expect("MockSessionProvider tagged resize pixels mutex poisoned")
+            .iter()
+            .filter(|(id, _, _)| *id == session_id)
+            .map(|(_, w, h)| (*w, *h))
+            .collect()
+    }
+
+    pub(crate) fn script_terminal_search_matches(
+        &self,
+        matches: Option<Vec<cm_core::TerminalSearchMatch>>,
+    ) {
+        *self
+            .terminal_search_matches
+            .lock()
+            .expect("MockSessionProvider scripted search matches mutex poisoned") = matches;
+    }
+
+    pub(crate) fn terminal_search_operations_for(
+        &self,
+        session_id: usize,
+    ) -> Vec<cm_core::TerminalSearchOperation> {
+        self.tagged_search_operations
+            .lock()
+            .expect("MockSessionProvider tagged search operations mutex poisoned")
+            .iter()
+            .filter(|(id, _)| *id == session_id)
+            .map(|(_, op)| op.clone())
             .collect()
     }
 
