@@ -30,6 +30,7 @@ use super::*;
 pub(super) fn wire_panes(ctx: &Ctx) {
     ctx.ui.set_pane_split_available(true);
     ctx.ui.set_pane_detach_available(true);
+    ctx.ui.set_pane_broadcast_available(true);
     ctx.ui.set_max_panes(cm_session::MAX_PANES as i32);
     wire_toggle_broadcast(ctx);
     wire_split_pane_h(ctx);

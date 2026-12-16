@@ -360,7 +360,8 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
 
     // Capability gating: disabling pane-split-available / pane-detach-available
-    // removes Split right / Split down / Detach session from the menu.
+    // removes Split right / Split down / Detach session from the menu, while
+    // Broadcast input stays present until pane-broadcast-available is disabled.
     h.ui.set_pane_split_available(false);
     h.ui.set_pane_detach_available(false);
     pump_ticks(1);
@@ -370,10 +371,20 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
 
-    // Re-enable split/detach and verify menu still opens and stays compact
+    // WASM/browser gating: disabling pane-broadcast-available hides Broadcast
+    // input / Stop broadcast and updates the menu's compact height calculation.
+    h.ui.set_pane_broadcast_available(false);
+    pump_ticks(1);
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Stop broadcast").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+    assert_compact_anchored_menu(&h.ui, &menu, "Close pane");
+
+    // Re-enable split/detach/broadcast and verify menu still opens and stays compact
     // when neither terminal nor RDP actions are active on a session tab.
     h.ui.set_pane_split_available(true);
     h.ui.set_pane_detach_available(true);
+    h.ui.set_pane_broadcast_available(true);
     h.ui.set_session_actions_terminal(false);
     h.ui.set_session_actions_rdp(false);
     h.ui.set_session_actions_open(true);

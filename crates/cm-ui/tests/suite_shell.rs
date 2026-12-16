@@ -613,6 +613,38 @@ fn first_tab_inset_and_divider_present() {
         first_tab_x_collapsed > activity_bar_right,
         "first tab must still start after the activity bar with the sidebar collapsed"
     );
+
+    // Tab strip, session area, and status bar must tile cleanly without drift,
+    // and `tab-strip` must come AFTER `session-area` in paint order so downward
+    // `tooltip-below: true` pills paint over `session-area`.
+    let tab_strip = find_by_id(&h.ui, "AppWindow::tab-strip");
+    let session_area = find_by_id(&h.ui, "AppWindow::session-area");
+    let window_h = h.ui.root_element().size().height;
+    let status_h = h.ui.global::<cm_ui::Theme>().get_status_bar_height();
+    assert!((tab_strip.absolute_position().y - 0.0).abs() < 0.5);
+    assert!((tab_strip.size().height - 40.0).abs() < 0.5);
+    assert!((session_area.absolute_position().y - 40.0).abs() < 0.5);
+    assert!(
+        (session_area.size().height - (window_h - 40.0 - status_h)).abs() < 0.5,
+        "session-area height ({}) must match window ({window_h}) - 40 - status ({status_h})",
+        session_area.size().height
+    );
+    let mut seen_session_area = false;
+    let mut tab_strip_after_session_area = false;
+    for elem in h.ui.root_element().query_descendants().find_all() {
+        match elem.id().as_deref() {
+            Some("AppWindow::session-area") => seen_session_area = true,
+            Some("AppWindow::tab-strip") => {
+                tab_strip_after_session_area = seen_session_area;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        tab_strip_after_session_area,
+        "tab-strip must be declared after session-area so downward tooltips paint on top"
+    );
 }
 
 /// The tab viewport may overflow, but the selected tab is
@@ -1354,6 +1386,7 @@ fn tab_strip_split_buttons_gating_and_max_panes_toast() {
     let raw_ui = cm_ui::AppWindow::new().expect("AppWindow::new");
     assert!(!raw_ui.get_pane_split_available());
     assert!(!raw_ui.get_pane_detach_available());
+    assert!(!raw_ui.get_pane_broadcast_available());
     assert!(find_by_id_opt(&raw_ui, "AppWindow::split-right-btn").is_none());
     assert!(find_by_id_opt(&raw_ui, "AppWindow::split-down-btn").is_none());
 

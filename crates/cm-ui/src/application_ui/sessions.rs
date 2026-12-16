@@ -746,6 +746,16 @@ impl SessionUiState {
             .find_map(|(id, group)| group.panes.contains(&key).then_some(*id))
     }
 
+    fn is_pane_focused(&self, key: SessionKey) -> bool {
+        let Some(group_id) = self.group_for_key(key) else {
+            return true;
+        };
+        let Some(group) = self.pane_groups.get(&group_id) else {
+            return true;
+        };
+        group.panes.len() <= 1 || group.panes.get(group.focused) == Some(&key)
+    }
+
     fn tab_index_for_key(&self, key: SessionKey) -> Option<usize> {
         let group = self.group_for_key(key)?;
         self.tab_order
@@ -1241,6 +1251,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
             set_rdp_surface_key(ui, next_key);
         }
         drop(state);
+        repaint_terminal_frame(ui, shared, next_key);
         rebuild_browser_pane_cells(ui, shared);
         super::browser_clipboard::refresh(ui, shared);
         activate_pending_challenge(ui, shared, next_key);
@@ -1564,7 +1575,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         move |pane| {
             let Some(ui) = weak.upgrade() else { return };
             let index = usize::try_from(ui.get_active_tab()).ok();
-            let key = {
+            let (previous_key, key) = {
                 let mut state = shared.borrow_mut();
                 let Some(group_id) = index
                     .and_then(|index| state.sessions.tab_order.get(index))
@@ -1581,26 +1592,35 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 if pane >= group.panes.len() {
                     return;
                 }
+                let previous_key = group.panes.get(group.focused).copied();
                 group.focused = pane;
-                group.panes[pane]
+                (previous_key, group.panes[pane])
             };
             if let Some(tab_index) = index {
                 select_session_tab(&ui, &shared, tab_index as i32);
             }
-            if current_key(&shared) != Some(key) {
-                let current = current_key(&shared);
+            let final_key = current_key(&shared);
+            if final_key != Some(key) {
                 let mut state = shared.borrow_mut();
                 if let Some(group_id) = index
                     .and_then(|index| state.sessions.tab_order.get(index))
                     .copied()
                     && let Some(group) = state.sessions.pane_groups.get_mut(&group_id)
-                    && let Some(current) = current
+                    && let Some(current) = final_key
                     && let Some(pane) = group
                         .panes
                         .iter()
                         .position(|candidate| *candidate == current)
                 {
                     group.focused = pane;
+                }
+            }
+            if previous_key != final_key {
+                if let Some(outgoing) = previous_key {
+                    repaint_terminal_frame(&ui, &shared, outgoing);
+                }
+                if let Some(incoming) = final_key {
+                    repaint_terminal_frame(&ui, &shared, incoming);
                 }
             }
             rebuild_browser_pane_cells(&ui, &shared);
@@ -2178,6 +2198,7 @@ fn repaint_terminal_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKe
         let mut state = shared.borrow_mut();
         let budget = state.stream_staging_budget.clone();
         let search = state.sessions.terminal_search.clone();
+        let focused = state.sessions.is_pane_focused(key);
         let Some(view) = state
             .sessions
             .view_mut(key)
@@ -2197,6 +2218,7 @@ fn repaint_terminal_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKe
             &matches,
             current,
             view.selection.selection(),
+            focused,
         ) {
             Ok(frame) => frame,
             Err(_) => return,
@@ -2790,6 +2812,7 @@ fn repaint_search_target(ui: &AppWindow, shared: &SharedUiState, key: SessionKey
         let mut state = shared.borrow_mut();
         let budget = state.stream_staging_budget.clone();
         let search = state.sessions.terminal_search.clone();
+        let focused = state.sessions.is_pane_focused(key);
         let Some(view) = state.sessions.view_mut(key) else {
             return;
         };
@@ -2805,6 +2828,7 @@ fn repaint_search_target(ui: &AppWindow, shared: &SharedUiState, key: SessionKey
             &matches,
             current,
             view.selection.selection(),
+            focused,
         ) {
             Ok(frame) => frame,
             Err(_) => return,
@@ -4035,6 +4059,7 @@ fn submit_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_grid_frame(
     renderer: &mut TerminalRenderer,
     surface: &GridSnapshot,
@@ -4043,6 +4068,7 @@ fn render_grid_frame(
     matches: &[crate::terminal_renderer::SearchMatch],
     current_match: Option<usize>,
     selection: Option<&crate::terminal_renderer::Selection>,
+    focused: bool,
 ) -> Result<PresentedFrame, FrameRenderError> {
     if surface.size.cols == 0
         || surface.size.rows == 0
@@ -4064,7 +4090,7 @@ fn render_grid_frame(
             selection,
             matches,
             current_match,
-            true,
+            focused,
         )
     })
 }
@@ -4210,6 +4236,7 @@ fn present_terminal_surface(
         let mut state = shared.borrow_mut();
         let budget = state.stream_staging_budget.clone();
         let search = state.sessions.terminal_search.clone();
+        let focused = state.sessions.is_pane_focused(key);
         let Some(view) = state
             .sessions
             .view_mut(key)
@@ -4242,6 +4269,7 @@ fn present_terminal_surface(
             &matches,
             current_match,
             view.selection.selection(),
+            focused,
         ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -4438,6 +4466,7 @@ fn resize_view_from_surface(
     let mut state = shared.borrow_mut();
     let budget = state.stream_staging_budget.clone();
     let search = state.sessions.terminal_search.clone();
+    let focused = state.sessions.is_pane_focused(key);
     let Some(view) = state
         .sessions
         .view_mut(key)
@@ -4493,6 +4522,7 @@ fn resize_view_from_surface(
             &matches,
             current_match,
             view.selection.selection(),
+            focused,
         ) {
             Ok(frame) => Some(frame),
             Err(error) => {
@@ -4758,7 +4788,7 @@ pub(super) fn handle_completion(
                             if let Some(current) = state.sessions.current.replace(view) {
                                 state.sessions.background.insert(current.key, current);
                             }
-                            Some((index, row_id, true, 1))
+                            Some((index, row_id, true, 1, None))
                         } else {
                             None
                         }
@@ -4798,22 +4828,25 @@ pub(super) fn handle_completion(
                             group_state.split_axis = Some(axis);
                             group_state.split_ratio = 0.5;
                             let count = group_state.panes.len() as i32;
-                            if focus_new {
+                            let unfocused_anchor = if focus_new {
                                 group_state.focused = 1;
                                 if let Some(current) = state.sessions.current.replace(view) {
                                     state.sessions.background.insert(current.key, current);
                                 }
+                                Some(anchor)
                             } else {
                                 state.sessions.background.insert(key, view);
-                            }
-                            Some((index, tab_row_id, focus_new, count))
+                                None
+                            };
+                            Some((index, tab_row_id, focus_new, count, unfocused_anchor))
                         } else {
                             None
                         }
                     }
                 }
             };
-            let Some((tab_index, tab_id, focused, pane_count)) = attachment else {
+            let Some((tab_index, tab_id, focused, pane_count, unfocused_anchor)) = attachment
+            else {
                 let _ = submit_session(
                     ui,
                     shared,
@@ -4863,6 +4896,10 @@ pub(super) fn handle_completion(
                 ui.set_rdp_frame(Image::default());
                 set_rdp_surface_key(ui, key);
                 ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
+                if let Some(outgoing) = unfocused_anchor {
+                    repaint_terminal_frame(ui, shared, outgoing);
+                }
+                repaint_terminal_frame(ui, shared, key);
                 rebuild_browser_pane_cells(ui, shared);
                 ui.invoke_focus_active_session();
             }
@@ -7241,6 +7278,139 @@ mod tests {
         assert_eq!(ui.get_pane_cells().row_count(), 0);
         assert_eq!(current_key(&shared), Some(second));
         assert!(shared.borrow().sessions.view(first).is_none());
+    }
+
+    #[test]
+    fn browser_split_terminal_cursor_renders_solid_when_focused_and_hollow_when_unfocused() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let first = open_test_ssh_session(&ui, &app, &shared, SessionId(831), 1);
+
+        // Publish a 2x1 snapshot whose block cursor sits on col 1, row 0.
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: first.id,
+                session_generation: first.generation,
+                surface: snapshot("a"),
+            },
+        );
+        assert!(shared.borrow().sessions.is_pane_focused(first));
+
+        let cursor_is_solid = |key: SessionKey| -> (bool, bool) {
+            let state = shared.borrow();
+            let view = state.sessions.view(key).expect("session view");
+            let metrics = view.renderer.cell_metrics();
+            let cw = metrics.cell_w;
+            let ch = metrics.cell_h;
+            let theme_cursor = crate::terminal_renderer::TerminalTheme::dark().cursor;
+            let img = view.frame.as_ref().expect("rendered frame").image.clone();
+            let buf = img.to_rgba8().expect("rgba8 buffer");
+            let px = |x: u32, y: u32| -> (u8, u8, u8) {
+                let p = buf.as_slice()[(y * buf.width() + x) as usize];
+                (p.r, p.g, p.b)
+            };
+            // Cursor sits on col 1, row 0.
+            let x0 = cw;
+            let border = px(x0, 0) == theme_cursor && px(x0 + cw - 1, ch - 1) == theme_cursor;
+            let interior = px(x0 + cw / 2, ch / 2) == theme_cursor;
+            (border, interior)
+        };
+
+        assert_eq!(
+            cursor_is_solid(first),
+            (true, true),
+            "single-pane terminal cursor must be solid"
+        );
+
+        // Open a second terminal pane via Connect in split; focus transfers to pane 1
+        // and pane 0 must repaint immediately with a hollow outline cursor.
+        ui.invoke_connect_in_split_row("421".into());
+        let (open_request, _) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("split open request");
+        let second = SessionKey {
+            id: SessionId(832),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_request,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: second.id,
+                generation: second.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        assert!(!shared.borrow().sessions.is_pane_focused(first));
+        assert!(shared.borrow().sessions.is_pane_focused(second));
+        assert_eq!(
+            cursor_is_solid(first),
+            (true, false),
+            "outgoing pane must repaint with a hollow outline cursor on split focus transfer"
+        );
+
+        // Publish a snapshot for the focused second pane: its cursor renders solid.
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: second.id,
+                session_generation: second.generation,
+                surface: snapshot("b"),
+            },
+        );
+        assert_eq!(
+            cursor_is_solid(second),
+            (true, true),
+            "focused split pane must render a solid cursor"
+        );
+        assert_eq!(
+            cursor_is_solid(first),
+            (true, false),
+            "unfocused split pane must keep a hollow outline cursor"
+        );
+
+        // Focus pane 0 via on_pane_focused: outgoing pane 1 turns hollow and
+        // incoming pane 0 turns solid.
+        ui.invoke_pane_focused(0);
+        assert!(shared.borrow().sessions.is_pane_focused(first));
+        assert!(!shared.borrow().sessions.is_pane_focused(second));
+        assert_eq!(
+            cursor_is_solid(first),
+            (true, true),
+            "incoming pane must repaint to a solid cursor on pane focus change"
+        );
+        assert_eq!(
+            cursor_is_solid(second),
+            (true, false),
+            "outgoing pane must repaint to a hollow outline cursor on pane focus change"
+        );
+
+        // Closing pane 0 promotes pane 1 back to single-pane and repaints it solid.
+        ui.invoke_pane_disconnect(0);
+        let (close_request, _) = app.0.borrow_mut().take_command().expect("close request");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_request,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert!(shared.borrow().sessions.is_pane_focused(second));
+        assert_eq!(
+            cursor_is_solid(second),
+            (true, true),
+            "remaining pane must repaint to a solid cursor when split collapses"
+        );
     }
 
     #[test]

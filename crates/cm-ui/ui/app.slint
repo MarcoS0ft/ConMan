@@ -964,6 +964,7 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> can-split: false;
     in property <bool> has-multiple-panes: false;
     in property <bool> pane-detach-available: false;
+    in property <bool> pane-broadcast-available: false;
     in property <bool> broadcast-active: false;
     callback copy-selection();
     callback copy-visible();
@@ -992,7 +993,7 @@ component SessionActionsMenu inherits Rectangle {
     property <int> pane-action-count: (root.pane-split-available ? 2 : 0)
         + (root.has-multiple-panes ? 1 : 0)
         + (root.pane-detach-available ? 1 : 0)
-        + 1;
+        + (root.pane-broadcast-available ? 1 : 0);
     property <bool> has-pane-separator: root.session-action-count > 0 && root.pane-action-count > 0;
     property <int> visible-action-count: root.session-action-count + root.pane-action-count;
     property <int> layout-child-count: root.visible-action-count + (root.has-pane-separator ? 1 : 0);
@@ -1103,7 +1104,7 @@ component SessionActionsMenu inherits Rectangle {
             shortcut: "Ctrl+Shift+D";
             activated => { root.detach-session(); }
         }
-        SessionActionItem {
+        if root.pane-broadcast-available : SessionActionItem {
             label: root.broadcast-active ? "Stop broadcast" : "Broadcast input";
             shortcut: "Ctrl+Shift+B";
             activated => { root.toggle-broadcast(); }
@@ -1711,6 +1712,7 @@ component PaneSlot inherits Rectangle {
     // no affordance to show there at all.
     in property <bool>   show-disconnect: false;
     callback pane-focused(int);   // tell the parent which pane was clicked
+    callback chrome-pressed(int); // header press: focus pane and reclaim session FocusScope
     callback split-right();
     callback split-down();
     callback open-actions();
@@ -1896,7 +1898,7 @@ component PaneSlot inherits Rectangle {
                     changed has-hover => { root.chrome-body-hover = self.has-hover; }
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                            root.pane-focused(root.pane-index);
+                            root.chrome-pressed(root.pane-index);
                         }
                     }
                 }
@@ -2417,8 +2419,9 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-args: "";
     in-out property <string> qc-local-cwd: "";
     in property <bool> local-terminal-available: true;
-    in property <bool> pane-split-available: false;   // split-pane-h/v are wired
-    in property <bool> pane-detach-available: false;  // detach-session is wired
+    in property <bool> pane-split-available: false;      // split-pane-h/v are wired
+    in property <bool> pane-detach-available: false;     // detach-session is wired
+    in property <bool> pane-broadcast-available: false;  // toggle-broadcast is wired
     // Authoritative split-pane limit seeded from `cm_session::MAX_PANES` by the
     // native controller (never hardcoded in Slint).
     in property <int>  max-panes: 1;
@@ -3560,174 +3563,12 @@ export component AppWindow inherits Window {
         }
 
         // ── Right: tab strip + session + status bar column ──────────────
-        VerticalLayout {
+        // Plain Rectangle (not VerticalLayout) so `session-area` and the
+        // status bar are declared BEFORE `tab-strip`; this guarantees
+        // `tooltip-below: true` pills on tab-strip buttons paint cleanly on
+        // top of `session-area` instead of being occluded by it.
+        Rectangle {
             horizontal-stretch: 1;
-            spacing: 0px;
-
-            // Tab strip (spans only this column — NOT over the nav column).
-            tab-strip := Rectangle {
-                height: 40px;
-                background: Theme.color-strip;
-                // Compact 26px strip buttons when split controls are shown so
-                // the tab viewport still fits a full 180px tab alongside the
-                // 4-button right cluster + overflow arrows at the 900px /
-                // 480px-sidebar boundary; when hidden (browser), keep
-                // `Theme.control-height` so the layout equals the original.
-                property <length> strip-btn-size:
-                    root.pane-split-available ? 26px : Theme.control-height;
-                property <length> strip-btn-gap:
-                    root.pane-split-available ? 2px : Theme.space-1;
-                // Single source of truth for the right-hand cluster width (buttons
-                // + inter-button gaps + right margin).
-                property <int> right-cluster-count: 2 + (root.pane-split-available ? 2 : 0);
-                property <length> right-cluster-width:
-                    Theme.space-1
-                    + self.right-cluster-count * self.strip-btn-size
-                    + (self.right-cluster-count - 1) * self.strip-btn-gap;
-                // Compare against the stable no-navigation viewport. Every
-                // child below is absolutely positioned, so showing the
-                // controls cannot feed back into this Rectangle's layout
-                // width (the loop produced by a conditional HorizontalLayout).
-                property <bool> has-overflow: root.tab-strip-content-width
-                    > self.width - self.right-cluster-width - Theme.space-1 * 2;
-
-                if tab-strip.has-overflow : tab-scroll-left-btn := IconButton {
-                    x: Theme.space-1;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EAB5}";
-                    tooltip: "Previous tab";
-                    tooltip-below: true;
-                    clicked => {
-                        root.request-tab-select(max(0, root.active-tab - 1));
-                    }
-                }
-
-                tabs-viewport := Rectangle {
-                    x: tab-strip.has-overflow
-                        ? Theme.space-1 * 2 + tab-strip.strip-btn-size
-                        : Theme.space-1;
-                    y: Theme.space-1;
-                    width: max(
-                        0px,
-                        parent.width - self.x - tab-strip.right-cluster-width - Theme.space-1
-                            - (tab-strip.has-overflow
-                                ? tab-strip.strip-btn-size + Theme.space-1
-                                : 0px));
-                    height: parent.height - Theme.space-1 * 2;
-                    clip: true;
-
-                    tabs-row := Rectangle {
-                        x: root.tab-strip-offset;
-                        y: (parent.height - Theme.tab-height) / 2;
-                        width: root.tab-strip-content-width;
-                        height: Theme.tab-height;
-
-                        HorizontalLayout {
-                            width: 100%;
-                            height: 100%;
-                            spacing: Theme.space-1;
-                            for tab[idx] in tabs: tab-item := Tab {
-                                width: 180px;
-                                title: tab.title;
-                                status: tab.status;
-                                pane-count: tab.pane-count;
-                                active: idx == active-tab;
-                                is-home: tab.is-home;
-                                can-duplicate: tab.can-duplicate;
-                                pane-split-available: root.pane-split-available;
-                                can-split: !tab.is-home && tab.pane-count < root.max-panes;
-                                item-index: idx;
-                                item-count: tabs.length;
-                                item-stride: 180px + Theme.space-1;
-                                home-pinned: tabs.length > 0 && tabs[0].is-home;
-                                drag-source-index: root.tab-drag-source;
-                                drag-target-index: root.tab-drag-target;
-                                clicked => { root.request-tab-select(idx); }
-                                reordered(target) => { root.move-tab(idx, target); }
-                                drag-began => {
-                                    root.tab-drag-source = idx;
-                                    root.tab-drag-target = idx;
-                                }
-                                drag-preview(target) => { root.tab-drag-target = target; }
-                                drag-cancelled => {
-                                    root.tab-drag-source = -1;
-                                    root.tab-drag-target = -1;
-                                }
-                                closed => { root.close-tab(idx); }
-                                reconnect-clicked => { root.tab-reconnect(idx); }
-                                disconnect-clicked => { root.tab-disconnect(idx); }
-                                duplicate-clicked => { root.tab-duplicate(idx); }
-                                split-right-clicked => {
-                                    root.request-tab-select(idx);
-                                    root.split-pane-h();
-                                }
-                                split-down-clicked => {
-                                    root.request-tab-select(idx);
-                                    root.split-pane-v();
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if tab-strip.has-overflow : tab-scroll-right-btn := IconButton {
-                    x: parent.width - tab-strip.right-cluster-width - tab-strip.strip-btn-size - Theme.space-1;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EAB6}";
-                    tooltip: "Next tab";
-                    tooltip-below: true;
-                    clicked => {
-                        root.request-tab-select(min(tabs.length - 1, root.active-tab + 1));
-                    }
-                }
-
-                if root.pane-split-available : split-right-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 4 - tab-strip.strip-btn-gap * 3;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EB56}"; // cod-split-horizontal
-                    tooltip: "Split right";
-                    tooltip-below: true;
-                    enabled: root.can-split-active-tab;
-                    clicked => { root.split-pane-h(); }
-                }
-
-                if root.pane-split-available : split-down-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 3 - tab-strip.strip-btn-gap * 2;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EB57}"; // cod-split-vertical
-                    tooltip: "Split down";
-                    tooltip-below: true;
-                    enabled: root.can-split-active-tab;
-                    clicked => { root.split-pane-v(); }
-                }
-
-                session-actions-btn := IconButton {
-                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 2 - tab-strip.strip-btn-gap;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{F01D8}"; // md-dots-horizontal
-                    tooltip: "Session actions";
-                    tooltip-below: true;
-                    tooltip-align-right: true;
-                    accessible-label: "Session actions";
-                    clicked => { root.open-session-actions(); }
-                }
-
-                new-tab-btn := IconButton {
-                    x: parent.width - Theme.space-1 - self.width;
-                    y: (parent.height - self.height) / 2;
-                    size: tab-strip.strip-btn-size;
-                    glyph: "\u{EA60}";
-                    tooltip: "New tab";
-                    tooltip-below: true;
-                    tooltip-align-right: true;
-                    clicked => { root.new-tab(); }
-                }
-            }
 
             // Session area ( / R2: wrapped in a plain Rectangle so the
             // session-state overlays below can be layered ABOVE the surface/broadcast
@@ -3735,7 +3576,10 @@ export component AppWindow inherits Window {
             // strip or status bar, which used to happen when they were mounted as
             // 100%x100% siblings of the whole AppWindow (app.slint:1372-1389 pre-).
             session-area := Rectangle {
-                vertical-stretch: 1;
+                x: 0px;
+                y: 40px;
+                width: 100%;
+                height: max(0px, parent.height - 40px - Theme.status-bar-height);
                 clip: true;
 
             VerticalLayout {
@@ -3838,6 +3682,10 @@ export component AppWindow inherits Window {
                             // time there's another pane to fall back to.
                             show-disconnect: root.pane-cells.length > 1;
                             pane-focused(i) => { root.pane-focused(i); }
+                            chrome-pressed(i) => {
+                                root.pane-focused(i);
+                                root.focus-active-session();
+                            }
                             split-right => {
                                 root.pane-focused(cell.pane);
                                 root.split-pane-h();
@@ -4134,6 +3982,9 @@ export component AppWindow inherits Window {
             // Status bar (scoped to this column only — NOT full window
             // width, so it never draws under/past the nav column).
             Rectangle {
+                x: 0px;
+                y: max(40px, parent.height - Theme.status-bar-height);
+                width: 100%;
                 height: Theme.status-bar-height;
                 background: Theme.color-strip;
                 HorizontalLayout {
@@ -4314,6 +4165,176 @@ export component AppWindow inherits Window {
                             clicked => { root.open-palette(); }
                         }
                     }
+                }
+            }
+
+            // Tab strip (spans only this column — NOT over the nav column).
+            // Declared after `session-area` and the status bar so downward
+            // `tooltip-below: true` pills paint cleanly over `session-area`.
+            tab-strip := Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 40px;
+                background: Theme.color-strip;
+                // Compact 26px strip buttons when split controls are shown so
+                // the tab viewport still fits a full 180px tab alongside the
+                // 4-button right cluster + overflow arrows at the 900px /
+                // 480px-sidebar boundary; when hidden (browser), keep
+                // `Theme.control-height` so the layout equals the original.
+                property <length> strip-btn-size:
+                    root.pane-split-available ? 26px : Theme.control-height;
+                property <length> strip-btn-gap:
+                    root.pane-split-available ? 2px : Theme.space-1;
+                // Single source of truth for the right-hand cluster width (buttons
+                // + inter-button gaps + right margin).
+                property <int> right-cluster-count: 2 + (root.pane-split-available ? 2 : 0);
+                property <length> right-cluster-width:
+                    Theme.space-1
+                    + self.right-cluster-count * self.strip-btn-size
+                    + (self.right-cluster-count - 1) * self.strip-btn-gap;
+                // Compare against the stable no-navigation viewport. Every
+                // child below is absolutely positioned, so showing the
+                // controls cannot feed back into this Rectangle's layout
+                // width (the loop produced by a conditional HorizontalLayout).
+                property <bool> has-overflow: root.tab-strip-content-width
+                    > self.width - self.right-cluster-width - Theme.space-1 * 2;
+
+                if tab-strip.has-overflow : tab-scroll-left-btn := IconButton {
+                    x: Theme.space-1;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EAB5}";
+                    tooltip: "Previous tab";
+                    tooltip-below: true;
+                    clicked => {
+                        root.request-tab-select(max(0, root.active-tab - 1));
+                    }
+                }
+
+                tabs-viewport := Rectangle {
+                    x: tab-strip.has-overflow
+                        ? Theme.space-1 * 2 + tab-strip.strip-btn-size
+                        : Theme.space-1;
+                    y: Theme.space-1;
+                    width: max(
+                        0px,
+                        parent.width - self.x - tab-strip.right-cluster-width - Theme.space-1
+                            - (tab-strip.has-overflow
+                                ? tab-strip.strip-btn-size + Theme.space-1
+                                : 0px));
+                    height: parent.height - Theme.space-1 * 2;
+                    clip: true;
+
+                    tabs-row := Rectangle {
+                        x: root.tab-strip-offset;
+                        y: (parent.height - Theme.tab-height) / 2;
+                        width: root.tab-strip-content-width;
+                        height: Theme.tab-height;
+
+                        HorizontalLayout {
+                            width: 100%;
+                            height: 100%;
+                            spacing: Theme.space-1;
+                            for tab[idx] in tabs: tab-item := Tab {
+                                width: 180px;
+                                title: tab.title;
+                                status: tab.status;
+                                pane-count: tab.pane-count;
+                                active: idx == active-tab;
+                                is-home: tab.is-home;
+                                can-duplicate: tab.can-duplicate;
+                                pane-split-available: root.pane-split-available;
+                                can-split: !tab.is-home && tab.pane-count < root.max-panes;
+                                item-index: idx;
+                                item-count: tabs.length;
+                                item-stride: 180px + Theme.space-1;
+                                home-pinned: tabs.length > 0 && tabs[0].is-home;
+                                drag-source-index: root.tab-drag-source;
+                                drag-target-index: root.tab-drag-target;
+                                clicked => { root.request-tab-select(idx); }
+                                reordered(target) => { root.move-tab(idx, target); }
+                                drag-began => {
+                                    root.tab-drag-source = idx;
+                                    root.tab-drag-target = idx;
+                                }
+                                drag-preview(target) => { root.tab-drag-target = target; }
+                                drag-cancelled => {
+                                    root.tab-drag-source = -1;
+                                    root.tab-drag-target = -1;
+                                }
+                                closed => { root.close-tab(idx); }
+                                reconnect-clicked => { root.tab-reconnect(idx); }
+                                disconnect-clicked => { root.tab-disconnect(idx); }
+                                duplicate-clicked => { root.tab-duplicate(idx); }
+                                split-right-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-h();
+                                }
+                                split-down-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-v();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if tab-strip.has-overflow : tab-scroll-right-btn := IconButton {
+                    x: parent.width - tab-strip.right-cluster-width - tab-strip.strip-btn-size - Theme.space-1;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EAB6}";
+                    tooltip: "Next tab";
+                    tooltip-below: true;
+                    clicked => {
+                        root.request-tab-select(min(tabs.length - 1, root.active-tab + 1));
+                    }
+                }
+
+                if root.pane-split-available : split-right-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 4 - tab-strip.strip-btn-gap * 3;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EB56}"; // cod-split-horizontal
+                    tooltip: "Split right";
+                    tooltip-below: true;
+                    enabled: root.can-split-active-tab;
+                    clicked => { root.split-pane-h(); }
+                }
+
+                if root.pane-split-available : split-down-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 3 - tab-strip.strip-btn-gap * 2;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EB57}"; // cod-split-vertical
+                    tooltip: "Split down";
+                    tooltip-below: true;
+                    enabled: root.can-split-active-tab;
+                    clicked => { root.split-pane-v(); }
+                }
+
+                session-actions-btn := IconButton {
+                    x: parent.width - Theme.space-1 - tab-strip.strip-btn-size * 2 - tab-strip.strip-btn-gap;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{F01D8}"; // md-dots-horizontal
+                    tooltip: "Session actions";
+                    tooltip-below: true;
+                    tooltip-align-right: true;
+                    accessible-label: "Session actions";
+                    clicked => { root.open-session-actions(); }
+                }
+
+                new-tab-btn := IconButton {
+                    x: parent.width - Theme.space-1 - self.width;
+                    y: (parent.height - self.height) / 2;
+                    size: tab-strip.strip-btn-size;
+                    glyph: "\u{EA60}";
+                    tooltip: "New tab";
+                    tooltip-below: true;
+                    tooltip-align-right: true;
+                    clicked => { root.new-tab(); }
                 }
             }
         }
@@ -4578,6 +4599,7 @@ export component AppWindow inherits Window {
             can-split: root.can-split-active-tab;
             has-multiple-panes: root.pane-cells.length > 1;
             pane-detach-available: root.pane-detach-available;
+            pane-broadcast-available: root.pane-broadcast-available;
             broadcast-active: root.broadcast-active;
             copy-selection => { root.session-actions-open = false; root.session-copy-selection(); }
             copy-visible => { root.session-actions-open = false; root.session-copy-visible(); }

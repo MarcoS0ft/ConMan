@@ -39,6 +39,7 @@ fn panes_suite() {
     pane_disconnect_closes_the_targeted_pane_and_collapses_the_split();
     pane_cells_carry_title_and_kind_across_split_and_promotion();
     pane_header_actions_focuses_pane_and_menu_close_pane_removes_it();
+    clicking_chrome_body_on_already_active_pane_reclaims_keyboard_focus();
     inactive_pane_scrim_follows_terminal_dark_independently_of_shell_theme();
 }
 
@@ -708,6 +709,94 @@ fn pane_header_actions_focuses_pane_and_menu_close_pane_removes_it() {
         active_tab_pane_count(&h),
         1,
         "Close pane menu entry must remove the focused pane"
+    );
+}
+
+fn clicking_chrome_body_on_already_active_pane_reclaims_keyboard_focus() {
+    let (h, _repo, provider) = harness();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_pane(), 1, "split focuses pane 1");
+
+    // Move keyboard focus away from the active pane into an editable input.
+    let filter = find_descendant_by_label(&h.ui.root_element(), "Filter connections");
+    let fpos = filter.absolute_position();
+    let fsize = filter.size();
+    let fcenter =
+        slint::LogicalPosition::new(fpos.x + fsize.width / 2.0, fpos.y + fsize.height / 2.0);
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: fcenter });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: fcenter,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: fcenter,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "clicking Filter connections must move focus to an editable input"
+    );
+
+    let before_keys = provider.terminal_key_events_for(1).len();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "a".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "a".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_keys,
+        "typing into Filter connections must not leak into pane 1"
+    );
+
+    // Click chrome-body on the ALREADY-active pane (pane 1): it must reclaim
+    // keyboard focus onto pane 1's TerminalSurface without needing a surface click.
+    let panes: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&h.ui, "PaneSlot")
+            .collect();
+    assert_eq!(panes.len(), 2);
+    let pane1_chrome = panes[1]
+        .query_descendants()
+        .match_id("PaneSlot::chrome-body")
+        .find_first()
+        .expect("pane 1 chrome-body");
+    let cpos = pane1_chrome.absolute_position();
+    let csize = pane1_chrome.size();
+    let ccenter =
+        slint::LogicalPosition::new(cpos.x + csize.width / 2.0, cpos.y + csize.height / 2.0);
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: ccenter });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: ccenter,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: ccenter,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "clicking chrome-body on an already-active pane must leave editable focus"
+    );
+
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "z".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "z".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_keys + 1,
+        "keyboard input must reach pane 1 after clicking its chrome-body"
     );
 }
 
