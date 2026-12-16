@@ -1,14 +1,12 @@
 //! Split-pane management: split/close/broadcast/detach/focus/resize, and
 //! reattaching a previously-detached session.
 //!
-//! generalized from the / 2-pane single-axis model to an
 //! N-way recursive split tree (`cm_session::PaneGroup`, up to `MAX_PANES`).
-//! Pane id `0` is always the tab's primary pane (kept in `Tab`'s own fields,
-//! as before); ids `1..count` live in `Tab::extra_panes`, indexed by
-//! `id - 1`. `PaneGroup` keeps ids dense on every split/close (see
-//! `cm_session::pane`'s module docs), so `Vec::push`/`Vec::remove` on
-//! `extra_panes` always lines up with the tree's id bookkeeping without a
-//! separate remap pass.
+//! All panes in a tab live uniformly in `Tab::panes: Vec<PaneState>`, indexed
+//! directly by `PaneGroup` leaf id (`0..count`, never empty). `PaneGroup` keeps
+//! ids dense on every split/close (see `cm_session::pane`'s module docs), so
+//! `Vec::push`/`Vec::remove` on `Tab::panes` always lines up with the tree's
+//! id bookkeeping without a separate remap pass.
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -1061,9 +1059,9 @@ fn commit_split_pane(
             };
             // New pane ids are always appended (`PaneGroup::split` returns
             // `count - 1` after the split, i.e. the previous `count`),
-            // so `pane_count()` and `new_pane_idx` always agree.
-            if tab.extra_panes.len() <= new_pane_idx {
-                tab.extra_panes.push(pane);
+            // so `tab.panes.len()` and `new_pane_idx` always agree.
+            if tab.panes.len() == new_pane_idx {
+                tab.panes.push(pane);
             }
         }
     }
@@ -1360,9 +1358,9 @@ pub(super) fn do_local_split(
 ///   a real `SshTerminalSession` into the pane slot.
 /// - **RDP** profiles (lifts the deferral) resolve credentials
 ///   via `sessions::resolve_rdp_auth` and spawn a real `RdpSession` into the
-///   pane slot — `ExtraPaneState` now carries the `last_frame`/`rdp_w`/
-///   `rdp_h` fields a `Surface::Framebuffer` session needs (mirroring
-///   `Tab`'s primary-pane fields), so a pane no longer has to be a terminal.
+///   pane slot — `PaneState` carries the `last_frame`/`rdp_w`/
+///   `rdp_h` fields a `Surface::Framebuffer` session needs, so any pane can
+///   host an RDP or terminal session uniformly.
 ///   A resolution or connect failure surfaces as a toast and leaves the tab
 ///   at its previous pane count (no half-open pane).
 #[allow(clippy::too_many_arguments)]
@@ -1670,8 +1668,7 @@ pub(super) fn connect_in_split(
             };
 
             // Dead weight for an RDP pane (no glyph rendering happens), kept
-            // only because `ExtraPaneState`/`commit_split_pane` always carry
-            // one — mirrors `Tab`'s own primary-pane convention.
+            // because `PaneState` carries one uniformly across all panes.
             let renderer = TerminalRenderer::with_font_system(
                 slot.fonts,
                 &slot.font_family,
@@ -1814,68 +1811,18 @@ fn push_toast_with_kind(
     });
 }
 
-/// Swap the primary-pane slot's fields with `extra_panes[ep_idx]`'s —
-/// "promotes" that extra pane into the primary slot (pane id 0). Used by
-/// [`do_close_pane`] when the *focused* (about-to-close) pane is id 0: since
-/// the primary session lives in dedicated `Tab` fields rather than
-/// `extra_panes`, closing it requires moving another pane's state into those
-/// fields first (there is nothing else that visually "is" pane 0 otherwise).
-///
-/// Session origin/presentation/reconnect fields move with the promoted
-/// session. In particular, a saved SSH/RDP pane retains only its credential
-/// id, so promotion never turns resolved authentication material into
-/// long-lived pane metadata.
-fn promote_extra_to_primary(tab: &mut Tab, ep_idx: usize, primary_title: &mut String) {
-    let ep = &mut tab.extra_panes[ep_idx];
-    std::mem::swap(&mut tab.primary.endpoint_id, &mut ep.endpoint_id);
-    std::mem::swap(&mut tab.primary.session, &mut ep.session);
-    std::mem::swap(&mut tab.primary.renderer, &mut ep.renderer);
-    std::mem::swap(&mut tab.primary.last, &mut ep.last);
-    std::mem::swap(&mut tab.primary.cols, &mut ep.cols);
-    std::mem::swap(&mut tab.primary.rows, &mut ep.rows);
-    std::mem::swap(&mut tab.primary.scale, &mut ep.scale);
-    std::mem::swap(&mut tab.primary.sel, &mut ep.sel);
-    std::mem::swap(&mut tab.primary.last_frame, &mut ep.last_frame);
-    std::mem::swap(&mut tab.primary.rdp_w, &mut ep.rdp_w);
-    std::mem::swap(&mut tab.primary.rdp_h, &mut ep.rdp_h);
-    // The old primary is being closed immediately, so drop its reconnect
-    // payload instead of parking a possible quick-connect secret in the
-    // outgoing PaneState. The promoted split pane only ever contains a
-    // saved-profile id for SSH/RDP authentication re-resolution.
-    tab.primary.connect_info = ep.connect_info.take();
-    std::mem::swap(&mut tab.primary.is_remote, &mut ep.is_remote);
-    std::mem::swap(
-        &mut tab.primary.origin_connection_id,
-        &mut ep.origin_connection_id,
-    );
-    std::mem::swap(&mut tab.primary.identity, &mut ep.identity);
-    std::mem::swap(primary_title, &mut ep.title);
-    tab.primary.title = primary_title.clone();
-    std::mem::swap(
-        &mut tab.primary.insecure_transport,
-        &mut ep.insecure_transport,
-    );
-    std::mem::swap(&mut tab.primary.kind, &mut ep.kind);
-    std::mem::swap(&mut tab.primary.connect_started, &mut ep.connect_started);
-    tab.is_empty = false;
-}
-
-/// Close a specific pane (by id) in the active tab (any pane,
-/// including the primary — see [`promote_extra_to_primary`]).
+/// Close a specific pane (by id) in the active tab (any pane, including pane 0).
 ///
 /// If `detach` is `true`, the closed pane's session is moved to the detached
-/// list (kept running). If `false`, the session is shut down immediately.
+/// list (kept running), dropping its `ConnectInfo` with the removed `PaneState`.
+/// If `false`, the session is shut down immediately.
 ///
 /// #2: generalized from "always the focused pane" to an explicit
 /// `pane_id` - a per-pane disconnect affordance (or a future context menu)
 /// can target ANY pane, not necessarily the one the user happens to be
 /// typing into. Retargets `PaneGroup`'s own focus to `pane_id` first (its
 /// only removal primitive is `close_focused` — see `cm_session::pane`),
-/// then everything below is the original, unchanged "close the focused
-/// pane" logic. The two pre-existing keyboard-shortcut callers
-/// (`wire_close_pane`/`wire_detach_session`) now pass the CURRENTLY-focused
-/// id explicitly, which is a no-op retarget and preserves their exact prior
-/// behavior.
+/// then removes the matching `PaneState` at `focused_id`.
 pub(super) fn do_close_pane(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
@@ -1902,43 +1849,37 @@ pub(super) fn do_close_pane(
         }
         tab.pane_group.set_focused(pane_id);
         let focused_id = tab.pane_group.focused();
-        let mut label = tab_model
+        let fallback_label = tab_model
             .row_data(active)
             .map(|t| t.title.to_string())
             .unwrap_or_else(|| format!("tab {}", tab.num));
 
-        // fix: closing the *primary* pane (id 0) while other panes
-        // exist used to leak — the earlier 2-pane code only ever removed
-        // `extra_panes[closed_idx - 1]`, silently doing nothing when
-        // `closed_idx == 0`, orphaning the real second pane's session
-        // forever (still ticked/drained, never shown, never closable). Since
-        // `close_focused` below unconditionally removes whichever leaf id
-        // is focused, we must first promote another pane into the primary
-        // slot when that id is 0, so there is always something coherent left
-        // in `Tab`'s primary fields afterward.
-        let closed_session = if focused_id == 0 {
-            promote_extra_to_primary(tab, 0, &mut label);
-            // The (former) primary session now sits in extra_panes[0] -
-            // that's the one being closed.
-            Some(tab.extra_panes.remove(0))
-        } else {
-            let ep_idx = focused_id - 1;
-            if ep_idx < tab.extra_panes.len() {
-                Some(tab.extra_panes.remove(ep_idx))
-            } else {
-                None
-            }
-        };
+        // Closing any pane (including pane 0) removes it directly from
+        // `Tab::panes` in lockstep with `PaneGroup::close_focused`, which
+        // renumbers surviving leaf ids above `focused_id` down by one.
+        let closed_session = tab.remove_pane(focused_id);
+        tab.is_empty = false;
 
         let closed = tab.pane_group.close_focused();
         debug_assert_eq!(closed, Some(focused_id));
         let new_layout = tab.pane_group.layout();
         let new_focused = tab.pane_group.focused();
+        let tab_label = if !tab.primary_pane().title.is_empty() {
+            tab.primary_pane().title.clone()
+        } else {
+            fallback_label.clone()
+        };
         let closed_label = closed_session
             .as_ref()
-            .map(|ep| format!("{} [pane {}]", ep.title, focused_id + 1))
-            .unwrap_or_else(|| format!("{label} [pane {}]", focused_id + 1));
-        (closed_session, closed_label, new_layout, new_focused, label)
+            .map(|pane| format!("{} [pane {}]", pane.title, focused_id + 1))
+            .unwrap_or_else(|| format!("{fallback_label} [pane {}]", focused_id + 1));
+        (
+            closed_session,
+            closed_label,
+            new_layout,
+            new_focused,
+            tab_label,
+        )
     };
     let retired_frame = closed_session
         .as_ref()
@@ -2053,7 +1994,7 @@ pub(super) fn reattach_session(
         let num = tabs::lowest_free_number(&used);
         let (surface_w, surface_h) = (st.surface_w, st.surface_h);
         st.tabs.push(Tab {
-            primary: PaneState {
+            panes: vec![PaneState {
                 endpoint_id,
                 session,
                 renderer,
@@ -2086,8 +2027,7 @@ pub(super) fn reattach_session(
                 // a `connecting -> connected` transition, so this is never
                 // actually read; `Instant::now` is just a harmless default.
                 connect_started: std::time::Instant::now(),
-            },
-            extra_panes: Vec::new(),
+            }],
             pane_group: PaneGroup::single(),
             num,
             is_empty: false,
@@ -2243,9 +2183,8 @@ mod tests {
         }
     }
 
-    /// Build a `count`-pane tab (pane id 0 = primary, ids 1.. = extras), each
-    /// backed by its own `RecordingSession`. Returns the tab plus each pane's
-    /// sent-input sink in pane-id order (`sinks[0]` is the primary).
+    /// Build a `count`-pane tab, each pane backed by its own `RecordingSession`.
+    /// Returns the tab plus each pane's sent-input sink in pane-id order.
     fn test_tab(count: usize) -> (Tab, Vec<Arc<Mutex<Vec<SessionInput>>>>) {
         assert!(count >= 1);
         let fonts = TerminalFontSystem::shared();
@@ -2259,19 +2198,20 @@ mod tests {
             )
         };
 
-        let (primary, primary_sink) = RecordingSession::new();
         let mut pane_group = PaneGroup::single();
-        let mut extra_panes = Vec::new();
-        let mut sinks = vec![primary_sink];
-        for _ in 1..count {
-            pane_group
-                .split(PaneLayout::HSplit)
-                .expect("test pane count must stay under MAX_PANES");
-            let (ep_session, ep_sink) = RecordingSession::new();
-            sinks.push(ep_sink);
-            extra_panes.push(PaneState {
-                endpoint_id: cm_core::SessionEndpointId(sinks.len() as u64 + 1),
-                session: Box::new(ep_session),
+        let mut panes = Vec::with_capacity(count);
+        let mut sinks = Vec::with_capacity(count);
+        for idx in 0..count {
+            if idx > 0 {
+                pane_group
+                    .split(PaneLayout::HSplit)
+                    .expect("test pane count must stay under MAX_PANES");
+            }
+            let (session, sink) = RecordingSession::new();
+            sinks.push(sink);
+            panes.push(PaneState {
+                endpoint_id: cm_core::SessionEndpointId(idx as u64 + 1),
+                session: Box::new(session),
                 renderer: mk_renderer(),
                 last: None,
                 cols: 80,
@@ -2295,30 +2235,7 @@ mod tests {
         }
 
         let tab = Tab {
-            primary: PaneState {
-                endpoint_id: cm_core::SessionEndpointId(1),
-                session: Box::new(primary),
-                renderer: mk_renderer(),
-                last: None,
-                cols: 80,
-                rows: 24,
-                scale: 1.0,
-                surface_w: 400.0,
-                surface_h: 300.0,
-                sel: PaneSelectionState::default(),
-                last_frame: None,
-                rdp_w: 0,
-                rdp_h: 0,
-                connect_info: None,
-                is_remote: false,
-                origin_connection_id: None,
-                identity: String::new(),
-                title: "Local shell".to_owned(),
-                insecure_transport: false,
-                kind: String::new(),
-                connect_started: std::time::Instant::now(),
-            },
-            extra_panes,
+            panes,
             pane_group,
             num: 1,
             is_empty: false,
@@ -2488,15 +2405,15 @@ mod tests {
     #[test]
     fn saved_split_name_survives_promotion_to_primary() {
         let (mut tab, _sinks) = test_tab(2);
-        tab.primary.identity = "Original tab".to_owned();
-        tab.extra_panes[0].identity = "Saved lab console".to_owned();
-        tab.extra_panes[0].title = "Saved lab console".to_owned();
-        let mut tab_title = "Original tab".to_owned();
+        tab.pane_mut(0).unwrap().identity = "Original tab".to_owned();
+        tab.pane_mut(1).unwrap().identity = "Saved lab console".to_owned();
+        tab.pane_mut(1).unwrap().title = "Saved lab console".to_owned();
 
-        promote_extra_to_primary(&mut tab, 0, &mut tab_title);
+        let closed = tab.remove_pane(0).expect("remove pane 0");
+        assert_eq!(closed.identity, "Original tab");
 
-        assert_eq!(tab.primary.identity, "Saved lab console");
-        assert_eq!(tab_title, "Saved lab console");
+        assert_eq!(tab.primary_pane().identity, "Saved lab console");
+        assert_eq!(tab.primary_pane().title, "Saved lab console");
     }
 
     #[test]

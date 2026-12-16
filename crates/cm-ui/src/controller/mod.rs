@@ -230,7 +230,6 @@ struct PaneState {
 }
 
 impl PaneState {
-    #[allow(dead_code)]
     fn target_px(&self) -> Option<(u32, u32)> {
         if self.surface_w > 0.0 && self.surface_h > 0.0 {
             Some((
@@ -329,10 +328,8 @@ impl ClipboardSourceLease {
 }
 
 struct Tab {
-    /// Primary pane (pane id 0).
-    primary: PaneState,
-    /// Extra panes (pane ids `1..`).
-    extra_panes: Vec<PaneState>,
+    /// Per-pane state indexed by `PaneGroup` leaf id; never empty.
+    panes: Vec<PaneState>,
     /// Pane layout and focus tracking.
     pane_group: PaneGroup,
     num: u32,
@@ -351,30 +348,21 @@ struct Tab {
     search: search::SearchState,
 }
 
-#[allow(dead_code)]
 impl Tab {
     fn primary_pane(&self) -> &PaneState {
-        &self.primary
+        &self.panes[0]
     }
 
     fn primary_pane_mut(&mut self) -> &mut PaneState {
-        &mut self.primary
+        &mut self.panes[0]
     }
 
     fn pane(&self, id: usize) -> Option<&PaneState> {
-        if id == 0 {
-            Some(&self.primary)
-        } else {
-            self.extra_panes.get(id - 1)
-        }
+        self.panes.get(id)
     }
 
     fn pane_mut(&mut self, id: usize) -> Option<&mut PaneState> {
-        if id == 0 {
-            Some(&mut self.primary)
-        } else {
-            self.extra_panes.get_mut(id - 1)
-        }
+        self.panes.get_mut(id)
     }
 
     fn focused_pane(&self) -> Option<&PaneState> {
@@ -386,39 +374,37 @@ impl Tab {
     }
 
     fn panes_iter(&self) -> impl Iterator<Item = &PaneState> {
-        std::iter::once(&self.primary).chain(self.extra_panes.iter())
+        self.panes.iter()
     }
 
     fn panes_iter_mut(&mut self) -> impl Iterator<Item = &mut PaneState> {
-        std::iter::once(&mut self.primary).chain(self.extra_panes.iter_mut())
+        self.panes.iter_mut()
     }
 
     fn into_panes(self) -> impl Iterator<Item = PaneState> {
-        std::iter::once(self.primary).chain(self.extra_panes)
+        self.panes.into_iter()
     }
 
+    /// Remove pane `id` while preserving the non-empty `Tab::panes` invariant.
+    /// Returns `None` if `id` is out of range or it is the tab's sole pane.
     fn remove_pane(&mut self, id: usize) -> Option<PaneState> {
-        if id > 0 && id - 1 < self.extra_panes.len() {
-            Some(self.extra_panes.remove(id - 1))
+        if self.panes.len() > 1 && id < self.panes.len() {
+            Some(self.panes.remove(id))
         } else {
             None
         }
     }
 
     fn pane_count(&self) -> usize {
-        1 + self.extra_panes.len()
+        self.panes.len()
     }
 
     fn has_insecure_transport(&self) -> bool {
-        self.panes_iter().any(|pane| pane.insecure_transport)
+        self.panes.iter().any(|pane| pane.insecure_transport)
     }
 
     fn search_and_pane_mut(&mut self, id: usize) -> Option<(&mut search::SearchState, &PaneState)> {
-        let pane = if id == 0 {
-            Some(&self.primary)
-        } else {
-            self.extra_panes.get(id - 1)
-        }?;
+        let pane = self.panes.get(id)?;
         Some((&mut self.search, pane))
     }
 }

@@ -429,7 +429,7 @@ pub(super) fn push_tab(
     };
     let (surface_w, surface_h) = (st.surface_w, st.surface_h);
     st.tabs.push(Tab {
-        primary: PaneState {
+        panes: vec![PaneState {
             endpoint_id,
             session,
             renderer,
@@ -451,8 +451,7 @@ pub(super) fn push_tab(
             insecure_transport,
             kind: kind.clone(),
             connect_started: std::time::Instant::now(),
-        },
-        extra_panes: Vec::new(),
+        }],
         pane_group: PaneGroup::single(),
         num,
         is_empty,
