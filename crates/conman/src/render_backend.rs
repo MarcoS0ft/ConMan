@@ -38,7 +38,11 @@
 //! carried across that call as a [`RendererDecision`] and only logged
 //! afterward, by [`log_decision`].
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cm_core::RendererBackend;
@@ -49,13 +53,237 @@ use cm_core::RendererBackend;
 pub(crate) const PROBE_ENV_VAR: &str = "CONMAN_RENDER_PROBE_CHILD";
 
 /// How long the probe child's window stays up (driven by a one-shot timer)
-/// before it quits on its own. Generous relative to how long a real GL/shader
-/// init takes; this runs once per launch so it's worth erring generous.
-const PROBE_WINDOW_LIFETIME: Duration = Duration::from_millis(200);
+/// before it quits on its own. `ProbeWindow::run()` initializes the native
+/// window, GL/D3D surface, and femtovg context synchronously before the
+/// event-loop timer fires, so any GL/driver init panic or hard crash triggers
+/// before this timer expires.
+const PROBE_WINDOW_LIFETIME: Duration = Duration::from_millis(20);
+
+/// Parent `try_wait()` poll granularity while waiting for the probe child.
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Upper bound the parent waits for the probe child before giving up on it.
 /// Never let a stuck/hung probe delay startup indefinitely.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Directory name under the OS-local cache root (`<cache_dir>/conman`).
+const PROBE_CACHE_DIR_NAME: &str = "conman";
+
+/// File name for the machine-local renderer probe verdict cache.
+const PROBE_CACHE_FILE_NAME: &str = "renderer-probe-v1.txt";
+
+/// Schema version required in the machine-local renderer probe cache file.
+const PROBE_CACHE_SCHEMA: &str = "1";
+
+/// Maximum cache file size accepted when parsing. Prevents a corrupted or
+/// hostile file from triggering unbounded allocation on startup.
+const MAX_PROBE_CACHE_BYTES: u64 = 4096;
+
+/// Process-local build fingerprint used to invalidate the machine-local
+/// renderer probe cache whenever the application version, git revision, or
+/// target changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeFingerprint<'a> {
+    pub(crate) version: &'a str,
+    pub(crate) git_sha: &'a str,
+    pub(crate) target: &'a str,
+}
+
+impl ProbeFingerprint<'static> {
+    pub(crate) fn current() -> Self {
+        let build = cm_build_info::BuildInfo::current();
+        Self {
+            version: build.version,
+            git_sha: build.git_sha.unwrap_or("unknown"),
+            target: build.target,
+        }
+    }
+}
+
+/// Returns the OS-local path for the machine-local renderer probe cache,
+/// strictly outside the user-selectable portable SQLite connection database.
+pub(crate) fn local_cache_path() -> Option<PathBuf> {
+    dirs::cache_dir()
+        .or_else(dirs::data_local_dir)
+        .map(|dir| dir.join(PROBE_CACHE_DIR_NAME).join(PROBE_CACHE_FILE_NAME))
+}
+
+/// Pure single-threaded read of the machine-local renderer probe cache.
+///
+/// Spawns zero threads and fails soft to `None` on any missing file, I/O error,
+/// unknown schema, mismatched build fingerprint, or malformed content. Safe to
+/// call before `logging::init` and `force_software_backend`'s `set_var`.
+pub(crate) fn load_local_cache(expected: &ProbeFingerprint<'_>) -> Option<RendererBackend> {
+    let path = local_cache_path()?;
+    load_local_cache_at(&path, expected)
+}
+
+fn load_local_cache_at(path: &Path, expected: &ProbeFingerprint<'_>) -> Option<RendererBackend> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PROBE_CACHE_BYTES {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    parse_local_cache(&content, expected)
+}
+
+fn parse_local_cache(content: &str, expected: &ProbeFingerprint<'_>) -> Option<RendererBackend> {
+    let mut schema: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    let mut git_sha: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    let mut backend: Option<RendererBackend> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "schema" if schema.is_none() => schema = Some(value),
+            "version" if version.is_none() => version = Some(value),
+            "git_sha" if git_sha.is_none() => git_sha = Some(value),
+            "target" if target.is_none() => target = Some(value),
+            "backend" if backend.is_none() => {
+                backend = match value {
+                    "accelerated" => Some(RendererBackend::Accelerated),
+                    "software" => Some(RendererBackend::Software),
+                    _ => return None,
+                };
+            }
+            _ => return None,
+        }
+    }
+
+    if schema != Some(PROBE_CACHE_SCHEMA)
+        || version != Some(expected.version)
+        || git_sha != Some(expected.git_sha)
+        || target != Some(expected.target)
+    {
+        return None;
+    }
+
+    backend
+}
+
+/// Atomically writes the machine-local renderer probe verdict via temp-file +
+/// rename in the same directory. Non-fatal on error; callers log after
+/// `logging::init`.
+pub(crate) fn save_local_cache(
+    fingerprint: &ProbeFingerprint<'_>,
+    backend: RendererBackend,
+) -> std::io::Result<()> {
+    let Some(path) = local_cache_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no OS cache or local data directory available",
+        ));
+    };
+    save_local_cache_at(&path, fingerprint, backend)
+}
+
+fn save_local_cache_at(
+    path: &Path,
+    fingerprint: &ProbeFingerprint<'_>,
+    backend: RendererBackend,
+) -> std::io::Result<()> {
+    let backend_str = match backend {
+        RendererBackend::Accelerated => "accelerated",
+        RendererBackend::Software => "software",
+        RendererBackend::Auto => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot persist RendererBackend::Auto to machine-local probe cache",
+            ));
+        }
+    };
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "renderer probe cache path has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{PROBE_CACHE_FILE_NAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let payload = format!(
+        "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = {backend_str}\n",
+        fingerprint.version, fingerprint.git_sha, fingerprint.target
+    );
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+/// Combines the machine-local cache verdict with the legacy SQLite `app_state`
+/// cache. A valid machine-local cache (`Accelerated` or `Software`) always
+/// wins; otherwise the portable SQLite database is honored **only** when it
+/// holds `Some(RendererBackend::Software)` (preserving prior learned software
+/// fallbacks on upgraded installs without ever trusting `Accelerated` from a
+/// portable DB).
+pub(crate) fn effective_cached_renderer(
+    local_cache: Option<RendererBackend>,
+    legacy_db_cache: Option<RendererBackend>,
+) -> Option<RendererBackend> {
+    match local_cache {
+        Some(backend @ (RendererBackend::Accelerated | RendererBackend::Software)) => Some(backend),
+        _ => match legacy_db_cache {
+            Some(RendererBackend::Software) => Some(RendererBackend::Software),
+            _ => None,
+        },
+    }
+}
+
+/// Decides whether the machine-local probe cache file should be updated after
+/// [`resolve`].
+///
+/// - Fresh probe successes (`Accelerated`) and failures (`FallbackForced`)
+///   persist to the OS-local cache file (unless the file already holds that
+///   exact value).
+/// - `ExplicitEnv`, `Configured`, `Cached`, and `Inconclusive` never write.
+pub(crate) fn persist_local_cache_decision(
+    decision: &RendererDecision,
+    local_cached: Option<RendererBackend>,
+) -> Option<RendererBackend> {
+    match decision {
+        RendererDecision::Accelerated if local_cached != Some(RendererBackend::Accelerated) => {
+            Some(RendererBackend::Accelerated)
+        }
+        RendererDecision::FallbackForced(_) if local_cached != Some(RendererBackend::Software) => {
+            Some(RendererBackend::Software)
+        }
+        _ => None,
+    }
+}
 
 slint::slint! {
     // Deliberately minimal: the only thing that matters is that materializing
@@ -124,7 +352,7 @@ fn probe() -> ProbeOutcome {
                     let _ = child.wait();
                     return ProbeOutcome::Failed("probe timed out".to_owned());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(PROBE_POLL_INTERVAL);
             }
             Err(e) => return ProbeOutcome::Inconclusive(format!("failed to wait on probe: {e}")),
         }
@@ -284,12 +512,14 @@ pub(crate) fn persist_decision(
 
 /// Logs the decision [`resolve`] already made and applied, via `tracing`
 /// Call immediately after `logging::init`.
-pub(crate) fn log_decision(decision: &RendererDecision) {
+pub(crate) fn log_decision(decision: &RendererDecision, elapsed: Duration) {
+    let elapsed_ms = elapsed.as_millis();
     match decision {
         RendererDecision::ExplicitEnv(explicit) => {
             tracing::info!(
                 renderer = %explicit,
                 fallback = false,
+                elapsed_ms,
                 "startup renderer: honoring explicit SLINT_BACKEND"
             );
         }
@@ -297,6 +527,7 @@ pub(crate) fn log_decision(decision: &RendererDecision) {
             tracing::info!(
                 renderer = configured.as_str(),
                 configured = true,
+                elapsed_ms,
                 "startup renderer: honoring conman.ini preference"
             );
         }
@@ -304,6 +535,7 @@ pub(crate) fn log_decision(decision: &RendererDecision) {
             tracing::info!(
                 renderer = v.as_str(),
                 cached = true,
+                elapsed_ms,
                 "startup renderer: honored persisted backend, probe skipped"
             );
         }
@@ -311,20 +543,23 @@ pub(crate) fn log_decision(decision: &RendererDecision) {
             tracing::info!(
                 renderer = "accelerated (winit+femtovg)",
                 fallback = false,
+                elapsed_ms,
                 "startup renderer: probe succeeded"
             );
         }
         RendererDecision::Inconclusive(reason) => {
             tracing::warn!(
                 reason = %reason,
+                elapsed_ms,
                 "startup renderer: probe inconclusive, proceeding with the accelerated renderer"
             );
         }
         RendererDecision::FallbackForced(reason) => {
-            tracing::warn!(reason = %reason, "startup renderer: probe failed");
+            tracing::warn!(reason = %reason, elapsed_ms, "startup renderer: probe failed");
             tracing::info!(
                 renderer = "software",
                 fallback = true,
+                elapsed_ms,
                 "startup renderer: using the software renderer fallback"
             );
         }
@@ -488,14 +723,56 @@ mod tests {
         );
         set_env("SLINT_BACKEND", None);
 
-        // With CONMAN_RENDER_REPROBE set the cache is ignored: `resolve` falls
-        // through to the probe, so the outcome is never `Cached`. (The probe
-        // itself is neutralized by the guard at the top of this fn.)
+        // Machine-local cache file round-trip into `resolve` (both backends) +
+        // `CONMAN_RENDER_REPROBE` bypass of the machine-local cache.
+        let temp_cache = tempfile::tempdir().expect("tempdir");
+        let cache_file = temp_cache.path().join(PROBE_CACHE_FILE_NAME);
+        let fp = test_fingerprint();
+        save_local_cache_at(&cache_file, &fp, RendererBackend::Accelerated)
+            .expect("save accelerated local cache");
+        let loaded_accelerated = load_local_cache_at(&cache_file, &fp);
+        assert!(
+            matches!(
+                resolve(
+                    RendererBackend::Auto,
+                    effective_cached_renderer(loaded_accelerated, None)
+                ),
+                RendererDecision::Cached(RendererBackend::Accelerated)
+            ),
+            "machine-local accelerated cache must resolve as Cached(Accelerated)"
+        );
+
+        save_local_cache_at(&cache_file, &fp, RendererBackend::Software)
+            .expect("save software local cache");
+        let loaded_software = load_local_cache_at(&cache_file, &fp);
+        assert!(
+            matches!(
+                resolve(
+                    RendererBackend::Auto,
+                    effective_cached_renderer(loaded_software, None)
+                ),
+                RendererDecision::Cached(RendererBackend::Software)
+            ),
+            "machine-local software cache must resolve as Cached(Software)"
+        );
+        set_env("SLINT_BACKEND", None);
+
+        // With CONMAN_RENDER_REPROBE set the machine-local cache is ignored:
+        // `resolve` falls through to the probe, so the outcome is never `Cached`.
+        // (The probe itself is neutralized by the guard at the top of this fn.)
         set_env("CONMAN_RENDER_REPROBE", Some("1"));
-        let reprobed = resolve(RendererBackend::Auto, Some(RendererBackend::Software));
+        let reprobed = resolve(
+            RendererBackend::Auto,
+            effective_cached_renderer(loaded_accelerated, None),
+        );
         assert!(
             !matches!(reprobed, RendererDecision::Cached(_)),
-            "reprobe must ignore the cache and take the probe path, got a Cached decision"
+            "reprobe must ignore the machine-local cache and take the probe path"
+        );
+        let reprobed_sw = resolve(RendererBackend::Auto, Some(RendererBackend::Software));
+        assert!(
+            !matches!(reprobed_sw, RendererDecision::Cached(_)),
+            "reprobe must ignore the software cache and take the probe path"
         );
 
         // Restore the environment for any other tests / parallel binaries.
@@ -603,6 +880,198 @@ mod tests {
         assert_eq!(
             persist_decision(
                 &RendererDecision::Inconclusive("spawn failed".to_owned()),
+                None
+            ),
+            None
+        );
+    }
+
+    fn test_fingerprint() -> ProbeFingerprint<'static> {
+        ProbeFingerprint {
+            version: "0.3.0-dev",
+            git_sha: "abc1234",
+            target: "x86_64-unknown-linux-gnu",
+        }
+    }
+
+    #[test]
+    fn local_cache_round_trips_accelerated_and_software_in_tempdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("conman").join(PROBE_CACHE_FILE_NAME);
+        let fp = test_fingerprint();
+
+        assert_eq!(load_local_cache_at(&path, &fp), None);
+
+        save_local_cache_at(&path, &fp, RendererBackend::Accelerated)
+            .expect("save accelerated cache");
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            Some(RendererBackend::Accelerated)
+        );
+
+        save_local_cache_at(&path, &fp, RendererBackend::Software)
+            .expect("overwrite with software cache");
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            Some(RendererBackend::Software)
+        );
+
+        // No orphaned temp files remain in the cache directory.
+        let entries = fs::read_dir(path.parent().expect("parent"))
+            .expect("read_dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from(PROBE_CACHE_FILE_NAME)]
+        );
+    }
+
+    #[test]
+    fn local_cache_rejects_mismatched_build_fingerprint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROBE_CACHE_FILE_NAME);
+        let fp = test_fingerprint();
+        save_local_cache_at(&path, &fp, RendererBackend::Accelerated).expect("save cache");
+
+        let wrong_version = ProbeFingerprint {
+            version: "0.3.1-dev",
+            ..fp
+        };
+        let wrong_sha = ProbeFingerprint {
+            git_sha: "def5678",
+            ..fp
+        };
+        let wrong_target = ProbeFingerprint {
+            target: "aarch64-apple-darwin",
+            ..fp
+        };
+
+        assert_eq!(load_local_cache_at(&path, &wrong_version), None);
+        assert_eq!(load_local_cache_at(&path, &wrong_sha), None);
+        assert_eq!(load_local_cache_at(&path, &wrong_target), None);
+    }
+
+    #[test]
+    fn local_cache_fails_soft_on_corrupt_malformed_or_oversized_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROBE_CACHE_FILE_NAME);
+        let fp = test_fingerprint();
+
+        let bad_payloads = [
+            "",
+            "not key value",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = auto\n",
+            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = vulkan\n",
+            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\n",
+            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\nextra = nope\n",
+            "schema = 1\nschema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+        ];
+
+        for payload in bad_payloads {
+            fs::write(&path, payload).expect("write malformed payload");
+            assert_eq!(
+                load_local_cache_at(&path, &fp),
+                None,
+                "malformed payload must fail soft: {payload:?}"
+            );
+        }
+
+        // Non-UTF8 bytes must fail soft.
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf8");
+        assert_eq!(load_local_cache_at(&path, &fp), None);
+
+        // Oversized file must fail soft.
+        fs::write(&path, vec![b'a'; (MAX_PROBE_CACHE_BYTES + 1) as usize])
+            .expect("write oversized file");
+        assert_eq!(load_local_cache_at(&path, &fp), None);
+    }
+
+    #[test]
+    fn effective_cached_renderer_honors_local_cache_and_software_only_legacy_db() {
+        assert_eq!(
+            effective_cached_renderer(
+                Some(RendererBackend::Accelerated),
+                Some(RendererBackend::Software)
+            ),
+            Some(RendererBackend::Accelerated)
+        );
+        assert_eq!(
+            effective_cached_renderer(
+                Some(RendererBackend::Software),
+                Some(RendererBackend::Accelerated)
+            ),
+            Some(RendererBackend::Software)
+        );
+        assert_eq!(
+            effective_cached_renderer(None, Some(RendererBackend::Software)),
+            Some(RendererBackend::Software)
+        );
+        // Never trust Accelerated from the portable SQLite DB.
+        assert_eq!(
+            effective_cached_renderer(None, Some(RendererBackend::Accelerated)),
+            None
+        );
+        assert_eq!(
+            effective_cached_renderer(None, Some(RendererBackend::Auto)),
+            None
+        );
+        assert_eq!(effective_cached_renderer(None, None), None);
+    }
+
+    #[test]
+    fn persist_local_cache_decision_writes_only_fresh_probe_outcomes() {
+        assert_eq!(
+            persist_local_cache_decision(&RendererDecision::Accelerated, None),
+            Some(RendererBackend::Accelerated)
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::Accelerated,
+                Some(RendererBackend::Software)
+            ),
+            Some(RendererBackend::Accelerated)
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::Accelerated,
+                Some(RendererBackend::Accelerated)
+            ),
+            None
+        );
+        assert_eq!(
+            persist_local_cache_decision(&RendererDecision::FallbackForced("boom".into()), None),
+            Some(RendererBackend::Software)
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::FallbackForced("boom".into()),
+                Some(RendererBackend::Software)
+            ),
+            None
+        );
+        assert_eq!(
+            persist_local_cache_decision(&RendererDecision::ExplicitEnv("software".into()), None),
+            None
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::Configured(RendererBackend::Accelerated),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::Cached(RendererBackend::Accelerated),
+                Some(RendererBackend::Accelerated)
+            ),
+            None
+        );
+        assert_eq!(
+            persist_local_cache_decision(
+                &RendererDecision::Inconclusive("spawn failed".into()),
                 None
             ),
             None

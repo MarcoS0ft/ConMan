@@ -234,21 +234,29 @@ fn main() -> ExitCode {
         }
     };
     let repo_result = SqliteRepository::open(&db_path);
-    let cached_renderer = repo_result
+    let db_cached_renderer = repo_result
         .as_ref()
         .ok()
         .and_then(|repo| AppStateService::new(repo).load_renderer_probe_cache().ok())
         .flatten();
 
     // Resolve (and, if needed, apply) the renderer choice *before*
-    // installing the logging subscriber. Forcing the software fallback needs
-    // `std::env::set_var`; the already-running single-instance responder is
-    // audited never to inspect or mutate the environment. See
-    // `render_backend::force_software_backend`'s full invariant. Precedence:
-    // explicit `SLINT_BACKEND` env
-    // > explicit text-config preference > machine-local probe cache > probe.
+    // installing the logging subscriber. Reading the machine-local probe cache
+    // is pure single-threaded file I/O and spawns zero threads. Forcing the
+    // software fallback needs `std::env::set_var`; the already-running
+    // single-instance responder is audited never to inspect or mutate the
+    // environment. See `render_backend::force_software_backend`'s full
+    // invariant. Precedence: explicit `SLINT_BACKEND` env > explicit
+    // text-config preference > machine-local probe cache (falling back to
+    // legacy SQLite software-only cache) > fresh 20ms probe.
+    let probe_fingerprint = render_backend::ProbeFingerprint::current();
+    let renderer_resolve_started = std::time::Instant::now();
+    let local_cached_renderer = render_backend::load_local_cache(&probe_fingerprint);
+    let cached_renderer =
+        render_backend::effective_cached_renderer(local_cached_renderer, db_cached_renderer);
     let renderer_decision =
         render_backend::resolve(loaded_settings.settings.renderer_backend, cached_renderer);
+    let renderer_resolve_elapsed = renderer_resolve_started.elapsed();
 
     // This is the same environment-safe window as the renderer decision above —
     // if agent-mode is enabled, this sets `SLINT_MCP_PORT` via `unsafe
@@ -290,7 +298,7 @@ fn main() -> ExitCode {
     }
 
     // Now that a subscriber exists, report the decision made above.
-    render_backend::log_decision(&renderer_decision);
+    render_backend::log_decision(&renderer_decision, renderer_resolve_elapsed);
 
     // The DB open result is needed from here on; a failure is fatal.
     let repo = match repo_result {
@@ -338,7 +346,14 @@ fn main() -> ExitCode {
     let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = repo.clone();
     let app_state: Arc<dyn AppStateRepository> = repo;
 
-    if let Some(new_value) = render_backend::persist_decision(&renderer_decision, cached_renderer)
+    if let Some(new_local) =
+        render_backend::persist_local_cache_decision(&renderer_decision, local_cached_renderer)
+        && let Err(error) = render_backend::save_local_cache(&probe_fingerprint, new_local)
+    {
+        tracing::warn!("could not persist machine-local renderer probe cache: {error}");
+    }
+    if let Some(new_value) =
+        render_backend::persist_decision(&renderer_decision, db_cached_renderer)
         && let Err(error) =
             AppStateService::new(app_state.as_ref()).save_renderer_probe_cache(new_value)
     {
