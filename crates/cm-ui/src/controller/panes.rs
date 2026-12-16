@@ -1308,6 +1308,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
             gutter,
         );
         let cells = build_pane_cells(tab, scroll_rev);
+        st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells)
     };
@@ -1352,6 +1353,7 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
         );
         let dividers = build_pane_divider_rows(tab);
         let cells = build_pane_cells(tab, scroll_rev);
+        st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells, dividers)
     };
@@ -3039,6 +3041,7 @@ pub(super) fn reattach_session(
             zoomed_pane: None,
         });
         st.active = st.tabs.len() - 1;
+        st.drop_overlay = DropOverlayCache::default();
         let active = st.active;
         st.wake_redraw();
         drop(st);
@@ -4002,9 +4005,22 @@ fn apply_drop_overlay_ui(ui: &AppWindow, next: &DropOverlayCache) {
     }
 }
 
+fn drop_overlay_ui_matches(ui: &AppWindow, next: &DropOverlayCache) -> bool {
+    ui.get_drop_drag_active() == next.active
+        && ui.get_drop_zone_visible() == next.visible
+        && ui.get_drag_status_hint().as_str() == next.hint.as_str()
+        && (!next.visible
+            || ((ui.get_drop_zone_x() - next.x).abs() <= 0.25
+                && (ui.get_drop_zone_y() - next.y).abs() <= 0.25
+                && (ui.get_drop_zone_w() - next.w).abs() <= 0.25
+                && (ui.get_drop_zone_h() - next.h).abs() <= 0.25))
+}
+
 fn clear_drop_overlay(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let cleared = DropOverlayCache::default();
-    state.borrow_mut().drop_overlay = cleared.clone();
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.drop_overlay = cleared.clone();
+    }
     apply_drop_overlay_ui(ui, &cleared);
 }
 
@@ -4015,6 +4031,7 @@ fn evaluate_tab_dock_hit(
     pointer_y: f32,
     area_w: f32,
     area_h: f32,
+    split_gutter: f32,
 ) -> (
     DropOverlayCache,
     Option<(usize, usize, drag_drop::DropZone)>,
@@ -4045,7 +4062,12 @@ fn evaluate_tab_dock_hit(
         ),
         drag_drop::TabDockEligibility::Eligible => {
             let (w, h) = resolve_drop_area_dims(area_w, area_h, st);
-            let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(dst), w, h);
+            let gutter = if dst.pane_group.count() > 1 {
+                split_gutter
+            } else {
+                0.0
+            };
+            let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(dst), w, h, gutter);
             let hit = drag_drop::hit_test_drop_zone(
                 drag_drop::HitMode::EdgeOnly,
                 pointer_x,
@@ -4094,6 +4116,7 @@ fn evaluate_pane_drag_hit(
     pointer_y: f32,
     area_w: f32,
     area_h: f32,
+    split_gutter: f32,
 ) -> (
     DropOverlayCache,
     Option<(usize, usize, drag_drop::DropZone)>,
@@ -4110,7 +4133,7 @@ fn evaluate_pane_drag_hit(
         return (DropOverlayCache::default(), None);
     }
     let (w, h) = resolve_drop_area_dims(area_w, area_h, st);
-    let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(tab), w, h);
+    let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(tab), w, h, split_gutter);
     let hit = drag_drop::hit_test_drop_zone(
         drag_drop::HitMode::CenterAndEdges,
         pointer_x,
@@ -4160,11 +4183,19 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
+            let (_, split_gutter) = split_pane_metrics(&ui);
             let next = {
                 let mut st = state.borrow_mut();
-                let (next, _) =
-                    evaluate_tab_dock_hit(&st, src_tab, pointer_x, pointer_y, area_w, area_h);
-                if st.drop_overlay == next && ui.get_drop_drag_active() == next.active {
+                let (next, _) = evaluate_tab_dock_hit(
+                    &st,
+                    src_tab,
+                    pointer_x,
+                    pointer_y,
+                    area_w,
+                    area_h,
+                    split_gutter,
+                );
+                if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
                     None
                 } else {
                     st.drop_overlay = next.clone();
@@ -4183,12 +4214,20 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            let (_, split_gutter) = split_pane_metrics(&ui);
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
                 usize::try_from(tab_idx).ok().and_then(|src_tab| {
-                    let (_, hit) =
-                        evaluate_tab_dock_hit(&st, src_tab, pointer_x, pointer_y, area_w, area_h);
+                    let (_, hit) = evaluate_tab_dock_hit(
+                        &st,
+                        src_tab,
+                        pointer_x,
+                        pointer_y,
+                        area_w,
+                        area_h,
+                        split_gutter,
+                    );
                     hit.and_then(|(active_tab, target_pane, zone)| {
                         zone.to_split()
                             .map(|(layout, side)| (src_tab, active_tab, target_pane, layout, side))
@@ -4233,11 +4272,19 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
+            let (_, split_gutter) = split_pane_metrics(&ui);
             let next = {
                 let mut st = state.borrow_mut();
-                let (next, _) =
-                    evaluate_pane_drag_hit(&st, source_pane, pointer_x, pointer_y, area_w, area_h);
-                if st.drop_overlay == next && ui.get_drop_drag_active() == next.active {
+                let (next, _) = evaluate_pane_drag_hit(
+                    &st,
+                    source_pane,
+                    pointer_x,
+                    pointer_y,
+                    area_w,
+                    area_h,
+                    split_gutter,
+                );
+                if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
                     None
                 } else {
                     st.drop_overlay = next.clone();
@@ -4256,6 +4303,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |source_pane, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            let (_, split_gutter) = split_pane_metrics(&ui);
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
@@ -4267,6 +4315,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                         pointer_y,
                         area_w,
                         area_h,
+                        split_gutter,
                     );
                     hit.map(|(active_tab, target_pane, zone)| {
                         (active_tab, source_pane, target_pane, zone)

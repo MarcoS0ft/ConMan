@@ -500,6 +500,7 @@ pub(super) fn push_tab(
         zoomed_pane: None,
     });
     st.active = st.tabs.len() - 1;
+    st.drop_overlay = panes::DropOverlayCache::default();
     let active = st.active;
     if !is_empty {
         st.wake_redraw();
@@ -658,6 +659,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     if idx >= st.tabs.len() {
         return;
     }
+    st.drop_overlay = panes::DropOverlayCache::default();
     st.active = idx;
     ui.set_active_tab(idx as i32);
     let pane_layout = st.tabs[idx].pane_group.layout();
@@ -871,6 +873,7 @@ pub(super) fn close_tab(
     if idx >= st.tabs.len() {
         return;
     }
+    st.drop_overlay = panes::DropOverlayCache::default();
     let closing_endpoints: Vec<_> = st.tabs[idx]
         .panes_iter()
         .map(|pane| pane.endpoint_id)
@@ -905,6 +908,7 @@ pub(super) fn close_tab(
         // `open_empty_tab` persists its own snapshot (empty tab list).
         open_empty_tab(state, tab_model, ui);
         panes::rebuild_pane_cells(state);
+        ui.invoke_cancel_active_drags();
         drop(retired_pane_frames);
         return;
     }
@@ -943,6 +947,7 @@ pub(super) fn close_tab(
     st.wake_if_live();
     panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
+    ui.invoke_cancel_active_drags();
     drop(retired_pane_frames);
     panes::refresh_broadcast_label(state, ui);
     startup::persist_session_tabs(state);

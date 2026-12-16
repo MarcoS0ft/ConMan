@@ -464,7 +464,7 @@ impl SearchState {
     /// Remap `target_pane` in lockstep with an intra-tab pane re-split that
     /// removes `source_pane` and appends it at `new_pane_idx` (`count - 1`).
     pub(crate) fn on_pane_moved_intra_tab(&mut self, source_pane: usize, new_pane_idx: usize) {
-        if !self.is_open() {
+        if !self.is_open() && self.target_endpoint.is_none() {
             return;
         }
         let remapped = super::drag_drop::remap_pane_id_after_intra_tab_move(
@@ -1110,5 +1110,33 @@ mod tests {
                 .any(|op| matches!(op, cm_core::TerminalSearchOperation::Cancel { .. })),
             "closing the searched pane must cancel its in-flight search"
         );
+    }
+
+    #[test]
+    fn on_pane_moved_intra_tab_remaps_closed_search_when_target_endpoint_is_retained() {
+        let snapshot = snapshot();
+        let session = NoopSession::new();
+        let target_endpoint = cm_core::SessionEndpointId(99);
+        let mut search = SearchState::default();
+
+        // Pristine closed search (target_endpoint == None) stays untouched.
+        search.on_pane_moved_intra_tab(0, 2);
+        assert_eq!(search.target_pane(), 0);
+
+        // Open on pane 1, then close so target_endpoint is retained for resume.
+        search.open(1, target_endpoint, &session, &snapshot);
+        search.close(&session);
+        assert!(!search.is_open());
+        assert!(search.targets_endpoint(target_endpoint));
+
+        // Moving pane 0 -> end (index 2) shifts closed target_pane 1 -> 0.
+        search.on_pane_moved_intra_tab(0, 2);
+        assert_eq!(search.target_pane(), 0);
+        assert!(search.targets_endpoint(target_endpoint));
+
+        // Moving pane 0 (now the closed target) -> end (index 2) remaps target_pane 0 -> 2.
+        search.on_pane_moved_intra_tab(0, 2);
+        assert_eq!(search.target_pane(), 2);
+        assert!(search.targets_endpoint(target_endpoint));
     }
 }

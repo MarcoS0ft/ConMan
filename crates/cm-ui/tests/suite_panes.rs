@@ -73,6 +73,9 @@ fn panes_suite() {
     tab_dock_drag_splits_single_and_multi_pane_active_tabs_on_all_four_edges();
     tab_dock_eligibility_guards_hints_and_escape_cancel();
     pane_chrome_drag_center_swap_and_directional_resplit_preserves_sessions();
+    mid_drag_tab_switch_close_and_zoom_cancel_cleanly_without_reentrancy();
+    drop_zone_preview_aligns_pixel_for_pixel_across_single_multi_broadcast_and_zoomed();
+    reorder_dock_return_escape_cancels_and_vertical_jitter_still_clicks();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -4188,7 +4191,7 @@ fn element_center(el: &i_slint_backend_testing::ElementHandle) -> slint::Logical
     slint::LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0)
 }
 
-fn pane_chrome_body_for_pane(
+fn pane_slot_for_pane(
     ui: &cm_ui::AppWindow,
     pane_id: i32,
 ) -> i_slint_backend_testing::ElementHandle {
@@ -4198,11 +4201,42 @@ fn pane_chrome_body_for_pane(
         .expect("pane row for pane_id");
     let slots: Vec<_> =
         i_slint_backend_testing::ElementHandle::find_by_element_type_name(ui, "PaneSlot").collect();
-    slots[slot_idx]
+    slots.into_iter().nth(slot_idx).expect("PaneSlot")
+}
+
+fn pane_chrome_body_for_pane(
+    ui: &cm_ui::AppWindow,
+    pane_id: i32,
+) -> i_slint_backend_testing::ElementHandle {
+    pane_slot_for_pane(ui, pane_id)
         .query_descendants()
         .match_id("PaneSlot::chrome-body")
         .find_first()
         .expect("PaneSlot::chrome-body")
+}
+
+fn assert_preview_matches_rect(
+    ui: &cm_ui::AppWindow,
+    area_pos: slint::LogicalPosition,
+    expect_x: f32,
+    expect_y: f32,
+    expect_w: f32,
+    expect_h: f32,
+    label: &str,
+) {
+    let preview = find_by_id(ui, "AppWindow::drop-zone-preview");
+    let rel_x = preview.absolute_position().x - area_pos.x;
+    let rel_y = preview.absolute_position().y - area_pos.y;
+    let size = preview.size();
+    assert!(
+        (rel_x - expect_x).abs() < 0.5
+            && (rel_y - expect_y).abs() < 0.5
+            && (size.width - expect_w).abs() < 0.5
+            && (size.height - expect_h).abs() < 0.5,
+        "{label}: drop-zone-preview mismatch: got ({rel_x}, {rel_y}, {}, {}), expected ({expect_x}, {expect_y}, {expect_w}, {expect_h})",
+        size.width,
+        size.height
+    );
 }
 
 /// P14.14 Slice (a) Part 1:
@@ -4312,14 +4346,14 @@ fn tab_dock_drag_splits_single_and_multi_pane_active_tabs_on_all_four_edges() {
             .dispatch_event(WindowEvent::PointerMoved { position: edge_pos });
         assert!(h.ui.get_drop_drag_active());
         assert!(h.ui.get_drop_zone_visible());
-        let preview = find_by_id(&h.ui, "AppWindow::drop-zone-preview");
-        assert!(
-            (preview.size().width - area_size.width * mw).abs() < 2.0
-                && (preview.size().height - area_size.height * mh).abs() < 2.0,
-            "{edge_name}: preview size mismatch (got {:?}, expected {}x{})",
-            preview.size(),
+        assert_preview_matches_rect(
+            &h.ui,
+            area_pos,
+            area_size.width * mx,
+            area_size.height * my,
             area_size.width * mw,
-            area_size.height * mh
+            area_size.height * mh,
+            edge_name,
         );
 
         // Release -> commits split, closes source tab 1, keeps both live sessions intact.
@@ -4790,17 +4824,20 @@ fn pane_chrome_drag_center_swap_and_directional_resplit_preserves_sessions() {
         "dragging over source pane itself must not highlight a drop zone"
     );
 
-    // Move onto pane 1 center -> full target pane rect previewed.
+    // Move onto pane 1 center -> full target PaneSlot rect previewed pixel-for-pixel.
     h.ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: p1_center,
     });
     assert!(h.ui.get_drop_zone_visible());
-    let preview = find_by_id(&h.ui, "AppWindow::drop-zone-preview");
-    assert!(
-        (preview.size().width - area_size.width * 0.65).abs() < 2.0
-            && (preview.size().height - area_size.height).abs() < 2.0,
-        "center drop preview must cover full target pane rect, got {:?}",
-        preview.size()
+    let p1_slot = pane_slot_for_pane(&h.ui, 1);
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        p1_slot.absolute_position().x - area_pos.x,
+        p1_slot.absolute_position().y - area_pos.y,
+        p1_slot.size().width,
+        p1_slot.size().height,
+        "pane 1 center swap preview",
     );
 
     h.ui.window().dispatch_event(WindowEvent::PointerReleased {
@@ -5060,4 +5097,669 @@ fn pane_chrome_drag_center_swap_and_directional_resplit_preserves_sessions() {
     pump_ticks(2);
     assert!(!h.ui.get_drop_drag_active());
     assert_eq!(active_tab_pane_count(&h), 4);
+}
+
+/// Regression test for Carbon Finding 1:
+/// Mid-drag `select_tab`, `close_tab`, and `toggle_zoom_active_tab` must never
+/// re-enter `RefCell<State>` (`BorrowMutError`), must clear overlay & tab-drag
+/// properties (`tab-drag-source == -1`, `tab-drag-target == -1`,
+/// `!tab-drag-active`), must prevent an in-flight pointer release from
+/// committing, and must leave subsequent drags working cleanly.
+fn mid_drag_tab_switch_close_and_zoom_cancel_cleanly_without_reentrancy() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(6);
+
+    // 3 single-pane tabs: tab 0 active, tab 1 and tab 2 background.
+    h.ui.invoke_new_tab();
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    h.ui.invoke_select_tab(0);
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+    assert_eq!(h.ui.get_active_tab(), 0);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+    let left_edge = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.10,
+        area_pos.y + area_size.height * 0.50,
+    );
+
+    // 1) Mid-drag `select_tab` while dragging background tab 1 over tab 0's left edge.
+    let tab1_start = element_center(&tab_touch_handle(&h.ui, 1));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_start,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), 1);
+    assert!(h.ui.get_tab_drag_active());
+
+    // Switch active tab mid-drag: must not panic (BorrowMutError) and must clear all drag state.
+    h.ui.invoke_select_tab(2);
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_tab(), 2);
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_drag_status_hint().as_str(), "");
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert_eq!(h.ui.get_tab_drag_target(), -1);
+    assert!(!h.ui.get_tab_drag_active());
+
+    // Releasing the cancelled pointer must NOT commit a dock or reorder.
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    // Subsequent fresh drag of tab 1 over tab 2's left edge must update preview cleanly.
+    let tab1_again = element_center(&tab_touch_handle(&h.ui, 1));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_again,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_again,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(
+        h.ui.get_drop_zone_visible(),
+        "subsequent drag after mid-drag select_tab must show drop-zone preview"
+    );
+
+    // 2) Mid-drag `close_tab` (closing active tab 2 so active shifts to 1).
+    h.ui.invoke_close_tab(2);
+    if h.ui.get_close_confirm_open() {
+        h.ui.invoke_close_confirm_accept();
+    }
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert_eq!(h.ui.get_tab_drag_target(), -1);
+    assert!(!h.ui.get_tab_drag_active());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+
+    // Also test closing active tab 0 when active stays 0 -> 0.
+    h.ui.invoke_select_tab(0);
+    pump_ticks(2);
+    let tab1_start_2 = element_center(&tab_touch_handle(&h.ui, 1));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_start_2,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_start_2,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    h.ui.invoke_close_tab(0);
+    if h.ui.get_close_confirm_open() {
+        h.ui.invoke_close_confirm_accept();
+    }
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert!(!h.ui.get_tab_drag_active());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // 3) Mid-drag `toggle_zoom_active_tab`:
+    //    (a) Zooming during an active pane-chrome drag.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(6);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let p0_chrome = element_center(&pane_chrome_body_for_pane(&h.ui, 0));
+    let p1_center = element_center(&pane_slot_for_pane(&h.ui, 1));
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: p0_chrome,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p0_chrome,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: p1_center,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(4);
+    assert!(h.ui.get_pane_zoomed());
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p1_center,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    //    (b) Subsequent tab-dock drag onto zoomed split tab works, then unzooming
+    //        mid-drag cancels cleanly and a final fresh drag still updates preview.
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    h.ui.invoke_select_tab(0); // Back to zoomed 2-pane tab 0
+    pump_ticks(2);
+    assert!(h.ui.get_pane_zoomed());
+
+    let bg_start = element_center(&tab_touch_handle(&h.ui, 1));
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: bg_start });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: bg_start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), 1);
+
+    // Unzoom mid-drag: clears overlay & tab-drag state without BorrowMutError.
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(4);
+    assert!(!h.ui.get_pane_zoomed());
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert!(!h.ui.get_tab_drag_active());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Final fresh drag commits cleanly onto pane 0's left edge.
+    let bg_final = element_center(&tab_touch_handle(&h.ui, 1));
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: bg_final });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: bg_final,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: left_edge,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: left_edge,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(4);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+}
+
+/// Regression test for Carbon Finding 2:
+/// Verifies pixel-for-pixel equality (`< 0.5px`) between `drop-zone-preview`
+/// and the actual rendered target `PaneSlot` (or `session-area` for single-pane)
+/// across single-pane, multi-pane (broadcast bar OFF and ON, plus 4px inter-pane
+/// gutter returning no hit), and zoomed split tabs.
+fn drop_zone_preview_aligns_pixel_for_pixel_across_single_multi_broadcast_and_zoomed() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(6);
+
+    h.ui.invoke_new_tab(); // tab 1 background
+    pump_ticks(2);
+    h.ui.invoke_select_tab(0); // tab 0 single-pane active
+    pump_ticks(2);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+
+    // 1) Single-pane active tab: edge-to-edge (no split gutter).
+    let tab1_pos = element_center(&tab_touch_handle(&h.ui, 1));
+    let single_right = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.90,
+        area_pos.y + area_size.height * 0.50,
+    );
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: tab1_pos });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_pos,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: single_right,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        area_size.width * 0.5,
+        0.0,
+        area_size.width * 0.5,
+        area_size.height,
+        "single-pane Right edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab1_pos,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // 2) Multi-pane active tab (asymmetric 0.35 | 0.65 H-split), broadcast bar OFF.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(6);
+    h.ui.invoke_pane_divider_moved(0, 0.35);
+    pump_ticks(6);
+
+    let slot0 = pane_slot_for_pane(&h.ui, 0);
+    let slot1 = pane_slot_for_pane(&h.ui, 1);
+    let s0_pos = slot0.absolute_position();
+    let s0_size = slot0.size();
+    let s1_pos = slot1.absolute_position();
+    let s1_size = slot1.size();
+
+    // Confirm real 4px gutter between rendered PaneSlot 0 and PaneSlot 1.
+    let gutter_gap = s1_pos.x - (s0_pos.x + s0_size.width);
+    assert!(
+        (gutter_gap - 4.0).abs() < 0.5,
+        "expected 4px inter-pane gutter between PaneSlots, got {gutter_gap}"
+    );
+
+    // Drag background tab 1 over:
+    //  (a) the 4px inter-pane gutter -> must NOT highlight any drop zone!
+    //  (b) pane 1's Right edge -> matches right half of rendered slot1 (< 0.5px).
+    let tab1_pos_2 = element_center(&tab_touch_handle(&h.ui, 1));
+    let gutter_mid = LogicalPosition::new(
+        s0_pos.x + s0_size.width + gutter_gap * 0.5,
+        s0_pos.y + s0_size.height * 0.5,
+    );
+    let slot1_right = LogicalPosition::new(
+        s1_pos.x + s1_size.width * 0.90,
+        s1_pos.y + s1_size.height * 0.50,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_pos_2,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_pos_2,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: gutter_mid,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(
+        !h.ui.get_drop_zone_visible(),
+        "pointer inside 4px inter-pane gutter must not highlight an adjacent pane"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slot1_right,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        (s1_pos.x - area_pos.x) + s1_size.width * 0.5,
+        s1_pos.y - area_pos.y,
+        s1_size.width * 0.5,
+        s1_size.height,
+        "multi-pane (broadcast OFF) pane 1 Right edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: gutter_mid,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // 3) Multi-pane active tab with broadcast bar ON (46px bottom strip):
+    //    both tab-dock Bottom edge and pane-chrome Center swap match rendered PaneSlot < 0.5px.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(4);
+    assert!(h.ui.get_broadcast_active());
+
+    let slot1_bc = pane_slot_for_pane(&h.ui, 1);
+    let s1_bc_pos = slot1_bc.absolute_position();
+    let s1_bc_size = slot1_bc.size();
+    assert!(
+        (s1_bc_size.height - (s1_size.height - 46.0)).abs() < 0.5,
+        "broadcast bar must reduce PaneSlot height by 46px"
+    );
+
+    let p0_chrome_bc = element_center(&pane_chrome_body_for_pane(&h.ui, 0));
+    let s1_bc_center = element_center(&slot1_bc);
+    let s1_bc_bottom = LogicalPosition::new(
+        s1_bc_pos.x + s1_bc_size.width * 0.50,
+        s1_bc_pos.y + s1_bc_size.height * 0.90,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: p0_chrome_bc,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: p0_chrome_bc,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: s1_bc_center,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        s1_bc_pos.x - area_pos.x,
+        s1_bc_pos.y - area_pos.y,
+        s1_bc_size.width,
+        s1_bc_size.height,
+        "multi-pane (broadcast ON) pane 1 Center swap",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: s1_bc_bottom,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        s1_bc_pos.x - area_pos.x,
+        (s1_bc_pos.y - area_pos.y) + s1_bc_size.height * 0.5,
+        s1_bc_size.width,
+        s1_bc_size.height * 0.5,
+        "multi-pane (broadcast ON) pane 1 Bottom edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: p0_chrome_bc,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // 4) Zoomed split tab (`pane_group.count() > 1` with `pane-zoomed == true`):
+    //    `PaneSlot` still renders inside `pane-cards-area` with 4px outer gutter on all sides!
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(4);
+    assert!(h.ui.get_pane_zoomed());
+    let focused_id = h.ui.get_active_pane();
+    let zoomed_slot = pane_slot_for_pane(&h.ui, focused_id);
+    let z_pos = zoomed_slot.absolute_position();
+    let z_size = zoomed_slot.size();
+    assert!(
+        ((z_pos.x - area_pos.x) - 4.0).abs() < 0.5 && ((z_pos.y - area_pos.y) - 4.0).abs() < 0.5,
+        "zoomed split PaneSlot must keep 4px outer gutter, got ({}, {})",
+        z_pos.x - area_pos.x,
+        z_pos.y - area_pos.y
+    );
+
+    let tab1_zoom = element_center(&tab_touch_handle(&h.ui, 1));
+    let zoomed_left = LogicalPosition::new(
+        z_pos.x + z_size.width * 0.10,
+        z_pos.y + z_size.height * 0.50,
+    );
+    let zoomed_bottom = LogicalPosition::new(
+        z_pos.x + z_size.width * 0.50,
+        z_pos.y + z_size.height * 0.90,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_zoom,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_zoom,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: zoomed_left,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        z_pos.x - area_pos.x,
+        z_pos.y - area_pos.y,
+        z_size.width * 0.5,
+        z_size.height,
+        "zoomed split Left edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: zoomed_bottom,
+    });
+    assert!(h.ui.get_drop_zone_visible());
+    assert_preview_matches_rect(
+        &h.ui,
+        area_pos,
+        z_pos.x - area_pos.x,
+        (z_pos.y - area_pos.y) + z_size.height * 0.5,
+        z_size.width,
+        z_size.height * 0.5,
+        "zoomed split Bottom edge",
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab1_zoom,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+}
+
+/// Regression test for Carbon Finding 3:
+/// 1) `reorder -> dock -> return-to-strip -> Escape -> release` (and pure strip
+///    reorder -> Escape -> release) must cancel the tab drag, swallow Escape
+///    without leaking to the active terminal, clear all markers/hints, and never
+///    commit a reorder or dock on pointer release.
+/// 2) A 9px vertical pointer jitter inside a background tab (`|dx| <= 4px`,
+///    `py <= Theme.tab-dock-threshold`) must still fire `clicked()` and select
+///    that tab.
+fn reorder_dock_return_escape_cancels_and_vertical_jitter_still_clicks() {
+    use slint::LogicalPosition;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(6);
+
+    h.ui.invoke_new_tab(); // tab 1 ("shell 2")
+    h.ui.invoke_new_tab(); // tab 2 ("shell 3")
+    pump_ticks(2);
+    h.ui.invoke_select_tab(0); // tab 0 ("shell 1") active
+    pump_ticks(2);
+
+    // Focus tab 0's terminal surface so any leaked Escape would be recorded on session 0.
+    find_by_id(&h.ui, "TerminalSurface::ta").mock_single_click(PointerEventButton::Left);
+    pump_ticks(2);
+
+    let tab_titles = |ui: &cm_ui::AppWindow| -> Vec<String> {
+        let model = ui.get_tabs();
+        (0..model.row_count())
+            .map(|i| model.row_data(i).unwrap().title.to_string())
+            .collect()
+    };
+    let initial_titles = tab_titles(&h.ui);
+    assert_eq!(initial_titles, vec!["shell 1", "shell 2", "shell 3"]);
+
+    let area = find_by_id(&h.ui, "AppWindow::session-area");
+    let area_pos = area.absolute_position();
+    let area_size = area.size();
+    let dock_left_edge = LogicalPosition::new(
+        area_pos.x + area_size.width * 0.10,
+        area_pos.y + area_size.height * 0.50,
+    );
+
+    // 1) Pure strip reorder -> Escape -> release.
+    let tab2_center = element_center(&tab_touch_handle(&h.ui, 2));
+    let tab0_center = element_center(&tab_touch_handle(&h.ui, 0));
+    let keys_before_reorder_esc = provider.terminal_key_events_for(0).len();
+
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab2_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab2_center,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab0_center,
+    });
+    assert!(h.ui.get_tab_drag_active());
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(find_by_id_opt(&h.ui, "Tab::tab-drop-marker").is_some());
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tab_drag_active());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert_eq!(h.ui.get_tab_drag_target(), -1);
+    assert!(find_by_id_opt(&h.ui, "Tab::tab-drop-marker").is_none());
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        keys_before_reorder_esc,
+        "Escape during pure strip reorder must be swallowed, not leaked to terminal"
+    );
+
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab0_center,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(
+        tab_titles(&h.ui),
+        initial_titles,
+        "releasing after Escape during strip reorder must not reorder tabs"
+    );
+
+    // 2) reorder -> dock -> return-to-strip -> Escape -> release.
+    let keys_before_roundtrip_esc = provider.terminal_key_events_for(0).len();
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab2_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab2_center,
+        button: PointerEventButton::Left,
+    });
+    // Strip reorder:
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab0_center,
+    });
+    assert!(h.ui.get_tab_drag_active());
+    assert!(find_by_id_opt(&h.ui, "Tab::tab-drop-marker").is_some());
+    // Down into dock zone:
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: dock_left_edge,
+    });
+    assert!(h.ui.get_drop_drag_active());
+    assert!(h.ui.get_drop_zone_visible());
+    assert!(h.ui.get_tab_drag_active());
+    // Return to strip (dock exits, drop-drag-active becomes false, tab-drag-active stays true):
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab0_center,
+    });
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert!(h.ui.get_tab_drag_active());
+    assert!(find_by_id_opt(&h.ui, "Tab::tab-drop-marker").is_some());
+
+    // Escape after returning to strip must still cancel and swallow Escape!
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tab_drag_active());
+    assert!(!h.ui.get_drop_drag_active());
+    assert!(!h.ui.get_drop_zone_visible());
+    assert_eq!(h.ui.get_drag_status_hint().as_str(), "");
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert_eq!(h.ui.get_tab_drag_target(), -1);
+    assert!(find_by_id_opt(&h.ui, "Tab::tab-drop-marker").is_none());
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        keys_before_roundtrip_esc,
+        "Escape after dock -> return-to-strip must be swallowed, not leaked to terminal"
+    );
+
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab0_center,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(tab_titles(&h.ui), initial_titles, "zero reorder on release");
+    assert_eq!(active_tab_pane_count(&h), 1, "zero dock on release");
+
+    // 3) 9px vertical jitter inside background tab 1 (|dx| <= 4px, py <= Theme.tab-dock-threshold)
+    //    must NOT start a drag and must still fire clicked() to select tab 1!
+    let tab1_touch = tab_touch_handle(&h.ui, 1);
+    let t1_pos = tab1_touch.absolute_position();
+    let t1_size = tab1_touch.size();
+    let press_pos = LogicalPosition::new(t1_pos.x + t1_size.width * 0.5, t1_pos.y + 6.0);
+    let jitter_pos = LogicalPosition::new(press_pos.x + 4.0, press_pos.y + 9.0);
+    assert!(
+        jitter_pos.y - area_pos.y <= 16.0,
+        "vertical jitter must stay above Theme.tab-dock-threshold"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: press_pos,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: press_pos,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: jitter_pos,
+    });
+    assert!(
+        !h.ui.get_tab_drag_active(),
+        "9px vertical jitter inside tab strip must not start a tab drag"
+    );
+    assert!(
+        !h.ui.get_drop_drag_active(),
+        "9px vertical jitter inside tab strip must not enter dock mode"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: jitter_pos,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        1,
+        "9px vertical jitter inside a background tab must still fire clicked() and select tab 1"
+    );
+    assert_eq!(tab_titles(&h.ui), initial_titles);
 }

@@ -792,11 +792,13 @@ component Tab inherits Rectangle {
         background: Theme.color-accent;
     }
 
+    property <bool> drag-pressed: false;
     property <bool> drag-started: false;
     property <bool> dock-active: false;
     property <bool> drag-cancelled-latch: false;
     changed drag-cancel-rev => {
-        if (root.drag-started || root.dock-active) {
+        if (root.drag-pressed || root.drag-started || root.dock-active) {
+            root.drag-pressed = false;
             root.drag-started = false;
             root.dock-active = false;
             root.drag-cancelled-latch = true;
@@ -805,6 +807,7 @@ component Tab inherits Rectangle {
     touch := TouchArea {
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.drag-pressed = true;
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
@@ -815,6 +818,7 @@ component Tab inherits Rectangle {
                 let was-cancelled = root.drag-cancelled-latch;
                 let was-dock = root.dock-active;
                 let was-drag = root.drag-started;
+                root.drag-pressed = false;
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
@@ -838,6 +842,7 @@ component Tab inherits Rectangle {
                 }
             } else if (e.kind == PointerEventKind.cancel) {
                 let was-dock = root.dock-active;
+                root.drag-pressed = false;
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
@@ -851,13 +856,16 @@ component Tab inherits Rectangle {
             if (!root.is-home && !root.drag-cancelled-latch) {
                 let dx = touch.mouse-x - touch.pressed-x;
                 let dy = touch.mouse-y - touch.pressed-y;
+                let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
+                let py = touch.absolute-position.y + touch.mouse-y - root.dock-origin-y;
+                let enter-dock = root.pane-split-available
+                    && (root.drag-started || dy > 8px || dy < -8px)
+                    && py > Theme.tab-dock-threshold;
                 let past-threshold = root.drag-started
                     || dx > 8px || dx < -8px
-                    || (root.pane-split-available && (dy > 8px || dy < -8px));
+                    || enter-dock;
                 if (past-threshold) {
                     root.drag-started = true;
-                    let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
-                    let py = touch.absolute-position.y + touch.mouse-y - root.dock-origin-y;
                     if (root.pane-split-available && py > Theme.tab-dock-threshold) {
                         root.dock-active = true;
                         root.drag-preview(-1);
@@ -2520,14 +2528,7 @@ export component AppWindow inherits Window {
     in property <int>       active-tab;
     changed active-tab => {
         root.divider-drag-active = false;
-        if (root.drop-drag-active) {
-            root.drop-drag-cancel-rev += 1;
-            root.drop-drag-active = false;
-            root.drop-zone-visible = false;
-            root.drag-status-hint = "";
-            root.tab-dock-cancel();
-            root.pane-drag-cancel();
-        }
+        root.cancel-active-drags();
     }
     in property <image>     frame;
     property <length> tab-strip-content-width: tabs.length * 180px
@@ -2622,15 +2623,8 @@ export component AppWindow inherits Window {
     changed pane-zoomed => {
         if (self.pane-zoomed) {
             root.divider-drag-active = false;
-            if (root.drop-drag-active) {
-                root.drop-drag-cancel-rev += 1;
-                root.drop-drag-active = false;
-                root.drop-zone-visible = false;
-                root.drag-status-hint = "";
-                root.tab-dock-cancel();
-                root.pane-drag-cancel();
-            }
         }
+        root.cancel-active-drags();
     }
     // Live 2px accent guide line state while dragging a pane divider.
     property <bool>  divider-drag-active: false;
@@ -2930,8 +2924,21 @@ export component AppWindow inherits Window {
     property <int> session-focus-request: 0;
     out property <bool> editable-focus-active: EditableFocus.active;
     out property <int> editable-focus-revision: EditableFocus.revision;
-    property <int> tab-drag-source: -1;
-    property <int> tab-drag-target: -1;
+    out property <int> tab-drag-source: -1;
+    out property <int> tab-drag-target: -1;
+    out property <bool> tab-drag-active: false;
+    // Pure Slint drag reset (never invokes Rust callbacks) so `changed`
+    // handlers and Rust callers can cancel in-flight tab/pane drags without
+    // re-entering an active `RefCell<State>` borrow.
+    public function cancel-active-drags() {
+        root.drop-drag-cancel-rev += 1;
+        root.drop-drag-active = false;
+        root.drop-zone-visible = false;
+        root.drag-status-hint = "";
+        root.tab-drag-source = -1;
+        root.tab-drag-target = -1;
+        root.tab-drag-active = false;
+    }
     callback tab-navigation-key(KeyEvent) -> EventResult;
     tab-navigation-key(e) => {
         if (EditableFocus.active || !e.modifiers.control
@@ -3276,7 +3283,7 @@ export component AppWindow inherits Window {
             if (!root.divider-drag-active && e.text == Key.Escape) {
                 root.divider-escape-swallowed = false;
             }
-            if (!root.drop-drag-active && e.text == Key.Escape) {
+            if (!(root.drop-drag-active || root.tab-drag-active) && e.text == Key.Escape) {
                 root.drop-escape-swallowed = false;
             }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
@@ -3293,14 +3300,9 @@ export component AppWindow inherits Window {
                 root.divider-drag-cancel-rev += 1;
                 root.divider-escape-swallowed = true;
                 accept
-            } else if (root.drop-drag-active && e.text == Key.Escape) {
-                root.drop-drag-cancel-rev += 1;
+            } else if ((root.drop-drag-active || root.tab-drag-active) && e.text == Key.Escape) {
                 root.drop-escape-swallowed = true;
-                root.drop-drag-active = false;
-                root.drop-zone-visible = false;
-                root.drag-status-hint = "";
-                root.tab-drag-source = -1;
-                root.tab-drag-target = -1;
+                root.cancel-active-drags();
                 root.tab-dock-cancel();
                 root.pane-drag-cancel();
                 accept
@@ -4844,8 +4846,12 @@ export component AppWindow inherits Window {
                                     root.tab-drag-source = idx;
                                     root.tab-drag-target = idx;
                                 }
-                                drag-preview(target) => { root.tab-drag-target = target; }
+                                drag-preview(target) => {
+                                    root.tab-drag-active = true;
+                                    root.tab-drag-target = target;
+                                }
                                 drag-cancelled => {
+                                    root.tab-drag-active = false;
                                     root.tab-drag-source = -1;
                                     root.tab-drag-target = -1;
                                 }

@@ -81,24 +81,53 @@ pub(super) struct PaneRect {
 /// Scale fractional `cm_session::PaneRect` values (`0.0..=1.0`) into logical
 /// pixel [`PaneRect`]s for a session surface of `(area_w, area_h)`.
 ///
+/// When `gutter <= 0.0` (single-pane tab rendered edge-to-edge), rects map
+/// directly to `(r.x * area_w, r.y * area_h, r.w * area_w, r.h * area_h)`.
+/// When `gutter > 0.0` (multi-pane tab, unzoomed or zoomed, rendered inside
+/// `pane-cards-area` with `Theme.pane-split-gutter` outer margins and
+/// inter-pane gutters), each rect matches `app.slint`'s `PaneSlot` geometry:
+/// - `cards_w = (area_w - gutter).max(0.0)`, `cards_h = (area_h - gutter).max(0.0)`
+/// - `x = gutter + r.x * cards_w`, `y = gutter + r.y * cards_h`
+/// - `w = (r.w * cards_w - gutter).max(0.0)`, `h = (r.h * cards_h - gutter).max(0.0)`
+///
 /// Returns an empty vector when `area_w` or `area_h` is non-finite or
-/// non-positive.
+/// non-positive, or `gutter` is non-finite.
 pub(super) fn scaled_pane_rects(
     fractional: &[cm_session::PaneRect],
     area_w: f32,
     area_h: f32,
+    gutter: f32,
 ) -> Vec<PaneRect> {
-    if !area_w.is_finite() || !area_h.is_finite() || area_w <= 0.0 || area_h <= 0.0 {
+    if !area_w.is_finite()
+        || !area_h.is_finite()
+        || !gutter.is_finite()
+        || area_w <= 0.0
+        || area_h <= 0.0
+    {
         return Vec::new();
     }
+    if gutter <= 0.0 {
+        return fractional
+            .iter()
+            .map(|r| PaneRect {
+                id: r.pane,
+                x: r.x * area_w,
+                y: r.y * area_h,
+                w: r.w * area_w,
+                h: r.h * area_h,
+            })
+            .collect();
+    }
+    let cards_w = (area_w - gutter).max(0.0);
+    let cards_h = (area_h - gutter).max(0.0);
     fractional
         .iter()
         .map(|r| PaneRect {
             id: r.pane,
-            x: r.x * area_w,
-            y: r.y * area_h,
-            w: r.w * area_w,
-            h: r.h * area_h,
+            x: gutter + r.x * cards_w,
+            y: gutter + r.y * cards_h,
+            w: (r.w * cards_w - gutter).max(0.0),
+            h: (r.h * cards_h - gutter).max(0.0),
         })
         .collect()
 }
@@ -249,7 +278,9 @@ pub(super) fn remap_pane_id_after_intra_tab_move(
 
 /// Remap a set of dense pane ids in lockstep with an intra-tab re-split that
 /// moves `source_pane` to `new_pane_idx` (`count - 1`), preserving exact
-/// session membership without dropping any pane.
+/// session membership while filtering out any stale out-of-range ids
+/// (`id > new_pane_idx`) so the bijection stays strictly closed on
+/// `0..=new_pane_idx`.
 pub(super) fn remap_pane_set_after_intra_tab_move(
     panes: &mut BTreeSet<usize>,
     source_pane: usize,
@@ -258,6 +289,7 @@ pub(super) fn remap_pane_set_after_intra_tab_move(
     *panes = panes
         .iter()
         .copied()
+        .filter(|&id| id <= new_pane_idx)
         .map(|id| remap_pane_id_after_intra_tab_move(id, source_pane, new_pane_idx))
         .collect();
 }
@@ -517,6 +549,89 @@ mod tests {
         let mut set3 = BTreeSet::from([0, 1, 3]); // A, B, D
         remap_pane_set_after_intra_tab_move(&mut set3, 1, 3);
         assert_eq!(set3, BTreeSet::from([0, 2, 3])); // A=0, D=2, B=3.
+
+        // Stale out-of-range ids (> new_pane_idx) are dropped instead of shifting into valid range.
+        let mut stale = BTreeSet::from([0, 2, 3]); // 2-pane tab (new_pane_idx = 1): 2 and 3 are stale.
+        remap_pane_set_after_intra_tab_move(&mut stale, 0, 1);
+        assert_eq!(stale, BTreeSet::from([1])); // Only valid pane 0 remaps to 1; 2 and 3 are dropped.
+    }
+
+    #[test]
+    fn scaled_pane_rects_accounts_for_split_gutter_and_leaves_gutter_unhit() {
+        let single = [cm_session::PaneRect {
+            pane: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }];
+        // Single-pane tab (gutter = 0): edge-to-edge.
+        assert_eq!(
+            scaled_pane_rects(&single, 1000.0, 600.0, 0.0),
+            vec![unit_pane(0, 0.0, 0.0, 1000.0, 600.0)]
+        );
+        // Zoomed split tab (pane_group.count() > 1, gutter = 4): inset by 4px on every side.
+        assert_eq!(
+            scaled_pane_rects(&single, 1000.0, 600.0, 4.0),
+            vec![unit_pane(0, 4.0, 4.0, 992.0, 592.0)]
+        );
+        // Non-finite gutter or dimensions return empty.
+        assert!(scaled_pane_rects(&single, 1000.0, 600.0, f32::NAN).is_empty());
+        assert!(scaled_pane_rects(&single, 0.0, 600.0, 4.0).is_empty());
+
+        // 2-pane asymmetric H-split (0.35 | 0.65) with 4px gutter inside 1004x604 area
+        // (cards_w = 1000, cards_h = 600).
+        let split = [
+            cm_session::PaneRect {
+                pane: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 0.35,
+                h: 1.0,
+            },
+            cm_session::PaneRect {
+                pane: 1,
+                x: 0.35,
+                y: 0.0,
+                w: 0.65,
+                h: 1.0,
+            },
+        ];
+        let rects = scaled_pane_rects(&split, 1004.0, 604.0, 4.0);
+        assert_eq!(
+            rects,
+            vec![
+                unit_pane(0, 4.0, 4.0, 346.0, 596.0),   // x: 4..=350
+                unit_pane(1, 354.0, 4.0, 646.0, 596.0), // x: 354..=1000
+            ]
+        );
+        // Pointer inside the 4px inter-pane gutter (350 < x < 354) must return None.
+        assert_eq!(
+            hit_test_drop_zone(HitMode::CenterAndEdges, 352.0, 300.0, &rects, None),
+            None
+        );
+        assert_eq!(
+            hit_test_drop_zone(HitMode::EdgeOnly, 351.0, 300.0, &rects, None),
+            None
+        );
+        // Pointer inside the 4px outer margin (x < 4 or x > 1000) must return None.
+        assert_eq!(
+            hit_test_drop_zone(HitMode::EdgeOnly, 2.0, 300.0, &rects, None),
+            None
+        );
+        assert_eq!(
+            hit_test_drop_zone(HitMode::EdgeOnly, 1002.0, 300.0, &rects, None),
+            None
+        );
+        // Just inside pane 0 right edge and pane 1 left edge still hit cleanly.
+        assert_eq!(
+            hit_test_drop_zone(HitMode::EdgeOnly, 349.5, 300.0, &rects, None),
+            Some((0, DropZone::Right))
+        );
+        assert_eq!(
+            hit_test_drop_zone(HitMode::EdgeOnly, 354.5, 300.0, &rects, None),
+            Some((1, DropZone::Left))
+        );
     }
 
     #[test]

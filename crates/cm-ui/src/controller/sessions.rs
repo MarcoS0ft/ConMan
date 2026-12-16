@@ -4349,7 +4349,11 @@ fn tick_tab(
             let new_focused = st.tabs[i].pane_group.focused();
             ui.set_pane_layout(panes::layout_to_int(new_layout));
             ui.set_active_pane(new_focused as i32);
-            ui.set_pane_zoomed(st.tabs[i].zoomed_pane.is_some());
+            let next_zoomed = st.tabs[i].zoomed_pane.is_some();
+            if ui.get_pane_zoomed() != next_zoomed {
+                st.drop_overlay = panes::DropOverlayCache::default();
+            }
+            ui.set_pane_zoomed(next_zoomed);
             ui.set_session_insecure(st.tabs[i].has_insecure_transport());
             panes::refresh_broadcast_label_from(st, ui);
             if ui.get_broadcast_target_open() {
@@ -5363,12 +5367,19 @@ pub(super) fn render_active_structural(st: &mut State, ui: &AppWindow) {
     // or switching onto a zoomed split tab keeps `split-surface-active` true
     // continuously) and clear it AFTER (so switching onto an unzoomed split
     // tab populates all split cells before clearing `pane-zoomed`).
+    let prev_zoomed = ui.get_pane_zoomed();
     if is_zoomed {
+        if !prev_zoomed {
+            st.drop_overlay = panes::DropOverlayCache::default();
+        }
         ui.set_pane_zoomed(true);
     }
     render_active_surface(st, ui);
     panes::rebuild_pane_cells_for_state(st);
     if !is_zoomed {
+        if prev_zoomed {
+            st.drop_overlay = panes::DropOverlayCache::default();
+        }
         ui.set_pane_zoomed(false);
     }
 }
