@@ -2740,4 +2740,48 @@ mod tests {
                 && *p == PalettePayload::Command(PaletteCommand::ToggleZoomPane)
         }));
     }
+
+    #[test]
+    fn filter_saved_connections_entries_scopes_to_connections_only() {
+        let saved = vec![
+            SavedConnectionEntry {
+                id: ConnectionId::new(11),
+                name: "prod-ssh".to_owned(),
+                group_path: "Prod".to_owned(),
+                host: "10.0.0.1".to_owned(),
+                kind: "SSH",
+                glyph: "\u{EA85}",
+            },
+            SavedConnectionEntry {
+                id: ConnectionId::new(22),
+                name: "staging-rdp".to_owned(),
+                group_path: "Staging".to_owned(),
+                host: "10.0.0.2".to_owned(),
+                kind: "RDP",
+                glyph: "\u{EA7A}",
+            },
+        ];
+        let all = filter_saved_connections_entries("", &saved);
+        assert_eq!(all.len(), 2);
+        assert!(
+            all.iter()
+                .all(|(a, _)| a.category.as_str() == "CONNECTIONS")
+        );
+        assert_eq!(
+            all[0].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(11))
+        );
+        assert_eq!(
+            all[1].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(22))
+        );
+
+        let filtered = filter_saved_connections_entries("staging", &saved);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.label.as_str(), "Connect: staging-rdp");
+        assert_eq!(
+            filtered[0].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(22))
+        );
+    }
 }

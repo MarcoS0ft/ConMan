@@ -58,6 +58,10 @@ fn shell_suite() {
     tab_accessible_value_tracks_status_and_pane_count();
     activity_bar_accessible_checked_tracks_active_panel_and_sidebar();
     tab_strip_split_buttons_gating_and_max_panes_toast();
+    tab_strip_shrinks_at_3_8_and_20_tabs_and_keeps_badge_and_close_visible();
+    tab_strip_overflow_scrolls_by_chevrons_and_wheel_without_switching();
+    tab_strip_all_tabs_popup_and_palette_select_duplicate_titles_by_index();
+    tab_strip_new_tab_button_gating_and_context_menu_actions();
 }
 
 fn home_only_does_not_trigger_active_connection_quit_warning() {
@@ -1513,5 +1517,462 @@ fn tab_strip_split_buttons_gating_and_max_panes_toast() {
             .message
             .as_str(),
         expected_msg.as_str()
+    );
+}
+
+fn tab_strip_shrinks_at_3_8_and_20_tabs_and_keeps_badge_and_close_visible() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    // Collapse sidebar so 3 tabs are full 180px, 8 tabs shrink strictly
+    // between 112px and 180px without overflowing, and 20 tabs clamp to 112px
+    // and overflow.
+    h.ui.set_sidebar_collapsed(true);
+    pump_ticks(1);
+
+    // 3 tabs -> full 180px, no overflow.
+    while h.ui.get_tabs().row_count() < 3 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+    let w3 = nth_by_id(&h.ui, "AppWindow::tab-item", 0).size().width;
+    assert!(
+        (w3 - 180.0).abs() < 0.5,
+        "3 tabs at 1280px must render at tab-max-width (180px), got {w3}"
+    );
+    assert!(
+        find_by_id_opt(&h.ui, "AppWindow::tab-scroll-left-btn").is_none()
+            && find_by_id_opt(&h.ui, "AppWindow::tab-list-btn").is_none(),
+        "3 tabs must not overflow"
+    );
+
+    // 8 tabs -> shrunk strictly between 112px and 180px, still no overflow.
+    while h.ui.get_tabs().row_count() < 8 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+    let w8 = nth_by_id(&h.ui, "AppWindow::tab-item", 0).size().width;
+    assert!(
+        w8 > 112.0 && w8 < 180.0,
+        "8 tabs with collapsed sidebar must shrink between 112px and 180px, got {w8}"
+    );
+    assert!(
+        find_by_id_opt(&h.ui, "AppWindow::tab-scroll-left-btn").is_none(),
+        "8 shrunk tabs fitting above 112px must not overflow yet"
+    );
+
+    // Also verify default sidebar (252px) clamps 8 tabs at 112px and overflows
+    // (active tab 7 stays visible while tab 0 scrolls off-screen).
+    h.ui.set_sidebar_collapsed(false);
+    pump_ticks(1);
+    let w8_with_sidebar = nth_by_id(&h.ui, "AppWindow::tab-item", 7).size().width;
+    assert!(
+        (w8_with_sidebar - 112.0).abs() < 0.5,
+        "8 tabs with default 252px sidebar must clamp at 112px, got {w8_with_sidebar}"
+    );
+    assert!(
+        find_by_id_opt(&h.ui, "AppWindow::tab-scroll-left-btn").is_some(),
+        "8 tabs with 252px sidebar must activate overflow"
+    );
+
+    // 20 tabs -> clamped to 112px, overflowing; split active tab so the
+    // pane-count badge and close button are both present and verified inside 112px.
+    while h.ui.get_tabs().row_count() < 20 {
+        h.ui.invoke_new_tab();
+    }
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    let active_idx = h.ui.get_active_tab() as usize;
+    let active_tab = nth_by_id(&h.ui, "AppWindow::tab-item", active_idx);
+    let w20 = active_tab.size().width;
+    assert!(
+        (w20 - 112.0).abs() < 0.5,
+        "20 tabs must clamp to tab-min-width (112px), got {w20}"
+    );
+    assert!(find_by_id_opt(&h.ui, "AppWindow::tab-scroll-left-btn").is_some());
+    assert!(find_by_id_opt(&h.ui, "AppWindow::tab-scroll-right-btn").is_some());
+    assert!(find_by_id_opt(&h.ui, "AppWindow::tab-list-btn").is_some());
+
+    let badge = active_tab
+        .query_descendants()
+        .match_id("Tab::pane-count-badge")
+        .find_first()
+        .expect("pane-count badge must exist at 112px");
+    let close_btn = active_tab
+        .query_descendants()
+        .match_id("Tab::close-tab-btn")
+        .find_first()
+        .expect("close button must exist at 112px");
+    assert!(
+        badge.size().width > 10.0,
+        "pane-count badge must stay visible"
+    );
+    assert!(
+        (close_btn.size().width - 16.0).abs() < 0.5,
+        "close button must keep its 16px width at 112px"
+    );
+    assert_horizontally_contained(&badge, &active_tab, "pane-count badge at 112px");
+    assert_horizontally_contained(&close_btn, &active_tab, "close button at 112px");
+}
+
+fn tab_strip_overflow_scrolls_by_chevrons_and_wheel_without_switching() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    while h.ui.get_tabs().row_count() < 16 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+
+    let active_before = h.ui.get_active_tab();
+    assert_eq!(active_before, 15);
+    let scroll_left = find_by_id(&h.ui, "AppWindow::tab-scroll-left-btn");
+    let scroll_right = find_by_id(&h.ui, "AppWindow::tab-scroll-right-btn");
+    assert_eq!(
+        scroll_left.accessible_label().as_deref(),
+        Some("Scroll tabs left")
+    );
+    assert_eq!(
+        scroll_right.accessible_label().as_deref(),
+        Some("Scroll tabs right")
+    );
+    assert_eq!(scroll_left.accessible_enabled(), Some(true));
+    assert_eq!(scroll_right.accessible_enabled(), Some(false));
+
+    // Scroll all the way left using the left chevron; active-tab never changes.
+    let mut prev_scroll = h.ui.get_tab_scroll();
+    while h.ui.get_tab_scroll() > 0.5 {
+        scroll_left.invoke_accessible_default_action();
+        pump_ticks(1);
+        assert_eq!(h.ui.get_active_tab(), active_before);
+        assert!(h.ui.get_tab_scroll() < prev_scroll);
+        prev_scroll = h.ui.get_tab_scroll();
+    }
+    assert_eq!(scroll_left.accessible_enabled(), Some(false));
+    assert_eq!(scroll_right.accessible_enabled(), Some(true));
+
+    // Wheel-down over an actual visible tab scrolls right without changing active-tab.
+    let visible_tab0 = nth_by_id(&h.ui, "AppWindow::tab-item", 0);
+    let tab0_center = LogicalPosition::new(
+        visible_tab0.absolute_position().x + visible_tab0.size().width / 2.0,
+        visible_tab0.absolute_position().y + visible_tab0.size().height / 2.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab0_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: tab0_center,
+        delta_x: 0.0,
+        delta_y: -120.0,
+    });
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        active_before,
+        "wheel scroll over strip must never change active-tab"
+    );
+    assert!(
+        h.ui.get_tab_scroll() > 0.0,
+        "vertical mouse wheel over tab strip must scroll horizontally"
+    );
+
+    // Selecting an off-screen tab (tab 0 via Ctrl+1, then tab 15 via request_tab_select)
+    // scrolls each fully into view.
+    let viewport = find_by_id(&h.ui, "AppWindow::tabs-viewport");
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert_horizontally_contained(
+        &nth_by_id(&h.ui, "AppWindow::tab-item", 0),
+        &viewport,
+        "tab 0 revealed after selection",
+    );
+
+    // Re-selecting an already-active off-screen tab after scrolling away also reveals it.
+    let after_right_scroll = {
+        scroll_right.invoke_accessible_default_action();
+        scroll_right.invoke_accessible_default_action();
+        pump_ticks(1);
+        h.ui.get_tab_scroll()
+    };
+    assert!(after_right_scroll > 0.0);
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_horizontally_contained(
+        &nth_by_id(&h.ui, "AppWindow::tab-item", 0),
+        &viewport,
+        "already-active off-screen tab 0 revealed on re-select",
+    );
+
+    // Select far-right off-screen tab 15 and confirm it is revealed.
+    h.ui.invoke_request_tab_select(15);
+    pump_ticks(1);
+    assert_horizontally_contained(
+        &nth_by_id(&h.ui, "AppWindow::tab-item", 15),
+        &viewport,
+        "off-screen tab 15 revealed after selection",
+    );
+}
+
+fn tab_strip_all_tabs_popup_and_palette_select_duplicate_titles_by_index() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    while h.ui.get_tabs().row_count() < 10 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+
+    // Rename two distinct tabs (index 1 and index 9) to the exact same title.
+    h.ui.invoke_open_tab_rename(1);
+    h.ui.invoke_commit_tab_rename("dup-cluster".into());
+    h.ui.invoke_open_tab_rename(9);
+    h.ui.invoke_commit_tab_rename("dup-cluster".into());
+    pump_ticks(1);
+
+    let all_tabs_btn = find_by_id(&h.ui, "AppWindow::tab-list-btn");
+    assert_eq!(all_tabs_btn.accessible_label().as_deref(), Some("All tabs"));
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_tab_list_open());
+
+    let rows: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "TabListMenu::tab-list-row").collect();
+    assert_eq!(
+        rows.len(),
+        h.ui.get_tabs().row_count(),
+        "All tabs popup must render one row per tab"
+    );
+
+    // Selecting row 1 picks tab 1 and brings it into view.
+    rows[1].invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_list_open());
+    assert_eq!(h.ui.get_active_tab(), 1);
+    let viewport = find_by_id(&h.ui, "AppWindow::tabs-viewport");
+    assert_horizontally_contained(
+        &nth_by_id(&h.ui, "AppWindow::tab-item", 1),
+        &viewport,
+        "tab 1 selected from All tabs popup",
+    );
+
+    // Reopen All tabs and select row 9 (identical title) -> must pick index 9!
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(1);
+    let rows2: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "TabListMenu::tab-list-row").collect();
+    rows2[9].invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 9);
+    assert_horizontally_contained(
+        &nth_by_id(&h.ui, "AppWindow::tab-item", 9),
+        &viewport,
+        "tab 9 selected from All tabs popup with duplicate title",
+    );
+
+    // Escape closes All tabs popup.
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_tab_list_open());
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_list_open());
+
+    // Ctrl+K PalettePayload::SelectTab(usize) selects distinct duplicate-titled tabs by index.
+    h.ui.invoke_open_palette();
+    h.ui.invoke_palette_edited("dup-cluster".into());
+    pump_ticks(1);
+    let actions = h.ui.get_palette_actions();
+    let switch_indices: Vec<usize> = (0..actions.row_count())
+        .filter(|&i| {
+            actions
+                .row_data(i)
+                .is_some_and(|a| a.label.as_str() == "Switch to: dup-cluster")
+        })
+        .collect();
+    assert_eq!(
+        switch_indices.len(),
+        2,
+        "palette must list both duplicate-titled tabs"
+    );
+    h.ui.invoke_palette_activated(switch_indices[0] as i32);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 1);
+
+    h.ui.invoke_open_palette();
+    h.ui.invoke_palette_edited("dup-cluster".into());
+    pump_ticks(1);
+    let actions2 = h.ui.get_palette_actions();
+    let switch_indices2: Vec<usize> = (0..actions2.row_count())
+        .filter(|&i| {
+            actions2
+                .row_data(i)
+                .is_some_and(|a| a.label.as_str() == "Switch to: dup-cluster")
+        })
+        .collect();
+    h.ui.invoke_palette_activated(switch_indices2[1] as i32);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 9);
+
+    // Grow to 20 tabs and verify the popup caps its height and scrolls to reach the tail.
+    while h.ui.get_tabs().row_count() < 20 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+    find_by_id(&h.ui, "AppWindow::tab-list-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let menu = find_by_id(&h.ui, "AppWindow::tab-list-menu");
+    assert!(
+        menu.size().height <= 360.5,
+        "All tabs popup height must be capped for long lists, got {}",
+        menu.size().height
+    );
+}
+
+fn tab_strip_new_tab_button_gating_and_context_menu_actions() {
+    // 1) Browser / unwired default: new-tab-available starts false and "+" is absent.
+    let raw_ui = cm_ui::AppWindow::new().expect("AppWindow::new");
+    assert!(!raw_ui.get_new_tab_available());
+    assert!(
+        find_by_id_opt(&raw_ui, "AppWindow::new-tab-btn").is_none(),
+        "'+' button must not be instantiated when new-tab-available is false"
+    );
+
+    // 2) Native controller enables new-tab-available, updates tooltip, exposes
+    // top-5 recents in recency order, scopes saved-connection palette, opens/focuses
+    // Home at index 0, and preserves the agent-mode execute-scope gate.
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("open repo"));
+    let repo: Arc<dyn ConnectionRepository> = sqlite.clone();
+    let app_state: Arc<dyn AppStateRepository> = sqlite.clone();
+    let config_store: Arc<dyn AppConfigStore> = Arc::new(support::MemoryConfigStore::default());
+    for i in 1..=6 {
+        let conn = Connection::new(
+            ConnectionId::UNSAVED,
+            None,
+            format!("Recent Telnet {i}"),
+            ConnectionKind::Telnet,
+            ConnectionSettings::Telnet(TelnetSettings {
+                host: format!("host-{i}.example.invalid"),
+                port: 23,
+            }),
+            Some(CredentialSource::Prompt),
+            i,
+            1,
+            1,
+        )
+        .expect("valid Telnet connection");
+        let id = repo.upsert_connection(&conn).expect("save connection");
+        repo.record_recent(id, 1000 + i as i64)
+            .expect("record recent");
+    }
+
+    let agent_mode = support::agent_mode_fixture(0, true, true, false);
+    let interaction_count2 = agent_mode.mcp_interaction_count.clone();
+    let provider2 = support::MockSessionProvider::new(support::test_terminal_staging_budget());
+    let h = cm_ui::build_for_test(cm_ui::AppConfig {
+        repo,
+        import_repo: sqlite,
+        config_store,
+        config_path: std::path::PathBuf::from("conman.ini"),
+        app_state,
+        build_identity: cm_ui::BuildIdentity::default(),
+        secrets: Arc::new(support::NullCredentialStore),
+        session_provider: provider2.clone(),
+        secure_clipboard_root: None,
+        activation_rx: None,
+        first_launch: true,
+        agent_mode: Some(agent_mode),
+        update: None,
+    });
+    pump_ticks(1);
+
+    assert!(h.ui.get_new_tab_available());
+    let new_tab_btn = find_by_id(&h.ui, "AppWindow::new-tab-btn");
+    assert_eq!(
+        new_tab_btn.accessible_label().as_deref(),
+        Some("New tab (right-click for more)")
+    );
+
+    // Top-5 recents only (most recent first: #6..#2).
+    let recents = h.ui.get_new_tab_recents();
+    assert_eq!(recents.row_count(), 5, "+ menu must cap recents at top 5");
+    assert_eq!(
+        recents.row_data(0).unwrap().name.as_str(),
+        "Recent Telnet 6"
+    );
+    assert_eq!(
+        recents.row_data(4).unwrap().name.as_str(),
+        "Recent Telnet 2"
+    );
+
+    // "Open saved connection…" opens Command Palette scoped strictly to CONNECTIONS.
+    h.ui.invoke_open_saved_connection_palette();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    let pal_actions = h.ui.get_palette_actions();
+    assert_eq!(pal_actions.row_count(), 6);
+    for i in 0..pal_actions.row_count() {
+        assert_eq!(
+            pal_actions.row_data(i).unwrap().category.as_str(),
+            "CONNECTIONS",
+            "saved-connection palette mode must show only CONNECTIONS entries"
+        );
+    }
+    h.ui.invoke_palette_edited("host-3".into());
+    pump_ticks(1);
+    assert_eq!(h.ui.get_palette_actions().row_count(), 1);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .label
+            .as_str(),
+        "Connect: Recent Telnet 3"
+    );
+    h.ui.invoke_close_palette();
+    pump_ticks(1);
+
+    // "Home" inserts pinned Home at index 0 when absent, and focuses it without duplicating.
+    assert!(!h.ui.get_tabs().row_data(0).unwrap().is_home);
+    h.ui.invoke_open_home_tab();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert!(h.ui.get_tabs().row_data(0).unwrap().is_home);
+    let count_with_home = h.ui.get_tabs().row_count();
+    h.ui.invoke_request_tab_select(1);
+    h.ui.invoke_open_home_tab();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert_eq!(
+        h.ui.get_tabs().row_count(),
+        count_with_home,
+        "opening Home when it already exists must focus it rather than duplicating"
+    );
+
+    // Launching a top-5 recent works when allowed and respects agent-mode execute gate!
+    let top_recent_id = h.ui.get_new_tab_recents().row_data(0).unwrap().id;
+    let telnet_before = provider2.telnet_connect_count();
+    h.ui.invoke_open_new_tab_recent(top_recent_id.clone());
+    pump_ticks(1);
+    assert_eq!(provider2.telnet_connect_count(), telnet_before + 1);
+
+    // Activate agent-mode MCP interaction without execute scope -> blocked!
+    interaction_count2.store(1, std::sync::atomic::Ordering::SeqCst);
+    let telnet_before_blocked = provider2.telnet_connect_count();
+    h.ui.invoke_open_new_tab_recent(top_recent_id);
+    pump_ticks(1);
+    assert_eq!(
+        provider2.telnet_connect_count(),
+        telnet_before_blocked,
+        "launching recent from + menu must respect agent-mode execute-scope gate"
+    );
+    assert!(
+        h.ui.get_error_reason()
+            .contains("execute scope not granted")
     );
 }

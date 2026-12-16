@@ -31,6 +31,10 @@ fn tab_qol_suite() {
     reattached_tabs_keep_a_stable_nonzero_model_id();
     palette_can_reopen_immediately_after_every_close_path();
     palette_reopens_without_clicking_from_terminal_and_rdp_owners();
+    middle_click_closes_non_home_tab_and_ignores_home();
+    close_other_tabs_and_close_tabs_to_right_single_confirmation_and_home_survival();
+    tab_rename_modal_persists_across_reconnect_and_pane_promotion_and_clears_on_empty();
+    double_click_rename_does_not_drag_or_double_select_and_drag_suppresses_rename();
 }
 
 fn ctrl_zero_targets_home_and_digits_number_connections() {
@@ -565,4 +569,370 @@ fn dispatch_key_pair(ui: &cm_ui::AppWindow, text: impl Into<slint::SharedString>
     });
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+}
+
+fn middle_click_closes_non_home_tab_and_ignores_home() {
+    let (h, _repo, _provider) = harness_with(false);
+    open_local_tabs(&h.ui, 3); // [Home, shell 2, shell 3]
+    pump_ticks(1);
+
+    // Middle-clicking Home must be ignored completely (no close, no confirm modal).
+    let home = tab_touch(&h.ui, 0);
+    let home_pos = center(&home);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: home_pos });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: home_pos,
+        button: PointerEventButton::Middle,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: home_pos,
+        button: PointerEventButton::Middle,
+    });
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+    assert!(!h.ui.get_close_confirm_open());
+
+    // Middle-clicking a non-Home active tab routes through the same confirmation path as `×`.
+    let tab1 = tab_touch(&h.ui, 1);
+    let tab1_pos = center(&tab1);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: tab1_pos });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_pos,
+        button: PointerEventButton::Middle,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab1_pos,
+        button: PointerEventButton::Middle,
+    });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_close_confirm_open(),
+        "middle-click on active non-Home tab must use the close confirmation path"
+    );
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+
+    // With confirmation pref off, middle-click closes immediately without dialog.
+    h.ui.invoke_settings_confirm_close_active_tab_changed(false);
+    let tab1_now = tab_touch(&h.ui, 1);
+    let tab1_now_pos = center(&tab1_now);
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: tab1_now_pos,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab1_now_pos,
+        button: PointerEventButton::Middle,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab1_now_pos,
+        button: PointerEventButton::Middle,
+    });
+    pump_ticks(1);
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert!(h.ui.get_tabs().row_data(0).unwrap().is_home);
+}
+
+fn close_other_tabs_and_close_tabs_to_right_single_confirmation_and_home_survival() {
+    let (h, _repo, _provider) = harness_with(false);
+    // [Home] only: both close-others and close-right are no-ops.
+    h.ui.invoke_tab_close_others(0);
+    h.ui.invoke_tab_close_right(0);
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+
+    // [Home, A]: close-others on A is a no-op because Home is never closed;
+    // close-right on A is also a no-op.
+    open_local_tabs(&h.ui, 2);
+    h.ui.invoke_tab_close_others(1);
+    h.ui.invoke_tab_close_right(1);
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+
+    // [Home, A, B, C]: split B so it has 2 active panes -> closing others of A
+    // closes 2 tabs (B, C) with 3 active connections in ONE confirmation dialog!
+    open_local_tabs(&h.ui, 4);
+    h.ui.invoke_select_tab(2);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    let tab_a_title = h.ui.get_tabs().row_data(1).unwrap().title.to_string();
+
+    h.ui.invoke_tab_close_others(1);
+    pump_ticks(1);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close 2 tabs?");
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "3 active connections will be disconnected."
+    );
+    // Cancel leaves all 4 tabs intact.
+    h.ui.invoke_close_confirm_cancel();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 4);
+
+    // Confirm closes B & C; Home and A survive!
+    h.ui.invoke_tab_close_others(1);
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert!(h.ui.get_tabs().row_data(0).unwrap().is_home);
+    assert_eq!(
+        h.ui.get_tabs().row_data(1).unwrap().title.as_str(),
+        tab_a_title.as_str()
+    );
+
+    // Singular count on "Close tabs to the right": [Home, A, D] -> close right of A
+    // opens ONE dialog: "Close 1 tab?" / "1 active connection will be disconnected."
+    open_local_tabs(&h.ui, 3);
+    h.ui.invoke_tab_close_right(1);
+    pump_ticks(1);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close 1 tab?");
+    assert_eq!(
+        h.ui.get_close_confirm_message().as_str(),
+        "1 active connection will be disconnected."
+    );
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert!(h.ui.get_tabs().row_data(0).unwrap().is_home);
+
+    // No confirmation dialog when confirm-close preference is off.
+    open_local_tabs(&h.ui, 4);
+    h.ui.invoke_settings_confirm_close_active_tab_changed(false);
+    h.ui.invoke_tab_close_right(1);
+    pump_ticks(1);
+    assert!(!h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert!(h.ui.get_tabs().row_data(0).unwrap().is_home);
+
+    // No confirmation dialog when target tabs have 0 active connections (disconnected).
+    h.ui.invoke_settings_confirm_close_active_tab_changed(true);
+    open_local_tabs(&h.ui, 3);
+    h.ui.invoke_tab_disconnect(2);
+    // Confirm disconnecting tab 2 first so it has 0 active sessions.
+    if h.ui.get_close_confirm_open() {
+        h.ui.invoke_close_confirm_accept();
+    }
+    pump_ticks(1);
+    h.ui.invoke_tab_close_right(1);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_close_confirm_open(),
+        "closing tabs with 0 active connections must skip confirmation"
+    );
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+}
+
+fn tab_rename_modal_persists_across_reconnect_and_pane_promotion_and_clears_on_empty() {
+    let (h, _repo, _provider) = harness_with(false);
+    // Home cannot be renamed.
+    h.ui.invoke_open_tab_rename(0);
+    assert!(!h.ui.get_tab_rename_open());
+
+    // Open a Telnet tab via Quick Connect so we can test reconnect persistence.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(2);
+    h.ui.set_qc_host("rename-host.example.invalid".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    let telnet_idx = h.ui.get_active_tab();
+    let auto_title =
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .to_string();
+
+    // Open rename modal -> prefilled with current title; Escape cancels without changing.
+    h.ui.invoke_open_tab_rename(telnet_idx);
+    pump_ticks(1);
+    assert!(h.ui.get_tab_rename_open());
+    assert_eq!(h.ui.get_tab_rename_text().as_str(), auto_title.as_str());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_rename_open());
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .as_str(),
+        auto_title.as_str()
+    );
+
+    // Trims whitespace and caps at 64 chars.
+    h.ui.invoke_open_tab_rename(telnet_idx);
+    let long_input = format!("   {}   ", "A".repeat(80));
+    h.ui.invoke_commit_tab_rename(long_input.into());
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_rename_open());
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .as_str(),
+        "A".repeat(64).as_str()
+    );
+
+    // Rename to a crisp custom title and verify it persists across reconnect.
+    h.ui.invoke_open_tab_rename(telnet_idx);
+    h.ui.invoke_commit_tab_rename("Prod Core".into());
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .as_str(),
+        "Prod Core"
+    );
+    h.ui.invoke_tab_reconnect(telnet_idx);
+    pump_ticks(2);
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .as_str(),
+        "Prod Core",
+        "custom tab title must survive reconnect"
+    );
+
+    // Split the renamed Quick-Connect tab via Split Picker ("Local shell"), then
+    // close pane 0 (promoting pane 1 to primary pane): custom title must STILL
+    // survive pane promotion!
+    h.ui.invoke_settings_confirm_close_active_tab_changed(false);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "quick-connect split opens the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // "Local shell"
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .pane_count,
+        2
+    );
+    h.ui.invoke_pane_disconnect(0);
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .pane_count,
+        1
+    );
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .as_str(),
+        "Prod Core",
+        "custom tab title must survive pane promotion"
+    );
+
+    // Empty / whitespace-only input restores the automatic title (now the promoted pane's title).
+    h.ui.invoke_open_tab_rename(telnet_idx);
+    h.ui.invoke_commit_tab_rename("   ".into());
+    pump_ticks(1);
+    let restored =
+        h.ui.get_tabs()
+            .row_data(telnet_idx as usize)
+            .unwrap()
+            .title
+            .to_string();
+    assert_ne!(restored, "Prod Core");
+    assert!(!restored.is_empty());
+}
+
+fn double_click_rename_does_not_drag_or_double_select_and_drag_suppresses_rename() {
+    let (h, _repo, _provider) = harness_with(false);
+    open_local_tabs(&h.ui, 3); // [Home, shell 2, shell 3]
+    pump_ticks(1);
+
+    // Double-click on Home does NOT open rename modal.
+    let home_pos = center(&tab_touch(&h.ui, 0));
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: home_pos });
+    for _ in 0..2 {
+        h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: home_pos,
+            button: PointerEventButton::Left,
+        });
+        h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: home_pos,
+            button: PointerEventButton::Left,
+        });
+    }
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_rename_open());
+
+    // Double-click on non-Home tab 1 opens rename modal without starting drag!
+    let tab1_pos = center(&tab_touch(&h.ui, 1));
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: tab1_pos });
+    for _ in 0..2 {
+        h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: tab1_pos,
+            button: PointerEventButton::Left,
+        });
+        h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: tab1_pos,
+            button: PointerEventButton::Left,
+        });
+    }
+    pump_ticks(1);
+    assert!(
+        h.ui.get_tab_rename_open(),
+        "double-clicking a non-Home tab must open the rename modal"
+    );
+    assert!(!h.ui.get_tab_drag_active());
+    assert_eq!(h.ui.get_tab_drag_source(), -1);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    h.ui.invoke_cancel_tab_rename();
+    pump_ticks(1);
+    assert!(!h.ui.get_tab_rename_open());
+
+    // A quick click followed immediately by a >= 8px drag + Esc-cancel must NOT open rename!
+    let tab2_pos = center(&tab_touch(&h.ui, 2));
+    let dragged_pos = LogicalPosition::new(tab2_pos.x - 24.0, tab2_pos.y);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: tab2_pos });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab2_pos,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: tab2_pos,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: tab2_pos,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: dragged_pos,
+    });
+    assert!(h.ui.get_tab_drag_active());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: dragged_pos,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_tab_rename_open(),
+        "a >=8px drag or Esc-cancelled drag must suppress double-click rename"
+    );
 }

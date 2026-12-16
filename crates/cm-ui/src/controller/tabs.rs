@@ -1587,4 +1587,17 @@ mod tests {
             Disposition::Shutdown
         ));
     }
+
+    #[test]
+    fn normalize_custom_tab_title_trims_clamps_64_chars_and_clears_empty() {
+        assert_eq!(normalize_custom_tab_title(""), None);
+        assert_eq!(normalize_custom_tab_title("   \t\n  "), None);
+        assert_eq!(
+            normalize_custom_tab_title("  Prod Core  "),
+            Some("Prod Core".to_owned())
+        );
+        let overlong = "é".repeat(80);
+        let clamped = normalize_custom_tab_title(&overlong).expect("non-empty");
+        assert_eq!(clamped.chars().count(), MAX_CUSTOM_TAB_TITLE_LEN);
+    }
 }
