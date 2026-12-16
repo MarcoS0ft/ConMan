@@ -38,10 +38,32 @@ use crate::{AppConfig, AppWindow, ConnRow, CredRow, PaletteAction, TabItem, Toas
 
 #[derive(Clone)]
 struct PresentedRdpFrame {
-    image: Image,
+    /// Lazily materialized Slint image; populated only when this pane is
+    /// actually visible (`ensure_image`), avoiding RGBA allocation/copy/alpha
+    /// sweeps for background or hidden panes.
+    image: Option<Image>,
     // Retain the decoded allocation's staging credit for every cached/UI
-    // alias of this presentation. The Slint image itself owns a pixel copy.
-    _source: StagedArc<FrameUpdate>,
+    // alias of this presentation. Dropping a replaced lazy frame immediately
+    // releases its staging credit.
+    source: StagedArc<FrameUpdate>,
+}
+
+impl PresentedRdpFrame {
+    fn new_lazy(source: StagedArc<FrameUpdate>) -> Self {
+        Self {
+            image: None,
+            source,
+        }
+    }
+
+    fn ensure_image(&mut self) -> Image {
+        if let Some(image) = self.image.as_ref() {
+            return image.clone();
+        }
+        let image = sessions::frame_to_image(&self.source);
+        self.image = Some(image.clone());
+        image
+    }
 }
 
 pub(super) fn session_status_dot(status: &SessionStatus) -> &'static str {
@@ -386,6 +408,9 @@ struct Tab {
     /// Bounded owner-paged search state, targeting the pane that was focused
     /// when Find opened.
     search: search::SearchState,
+    /// `true` when a window/font resize settled while this tab was in the
+    /// background; reconciled on demand when the tab becomes active.
+    needs_resize: bool,
 }
 
 struct RemovedPane {
@@ -814,6 +839,11 @@ pub(crate) fn active_tab_pane_render_counts_probe(ctx: &Ctx) -> Box<dyn Fn() -> 
             .map(|pane| pane.renderer.render_count())
             .collect()
     })
+}
+
+#[cfg(any(test, feature = "ui-introspection"))]
+pub(crate) fn rdp_frame_to_image_count() -> usize {
+    sessions::frame_to_image_call_count()
 }
 
 /// Shared assembly behind [`run`] (production) and [`build_for_test`] ('s

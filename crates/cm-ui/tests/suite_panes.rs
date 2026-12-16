@@ -54,6 +54,7 @@ fn panes_suite() {
     out_of_range_pane_disconnect_is_safe_noop();
     split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_focus();
     hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane();
+    lazy_rdp_conversion_and_lazy_background_tab_resize();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2264,5 +2265,110 @@ fn hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane() {
                 .iter()
                 .any(|e| matches!(e, cm_core::RdpInputEvent::Scroll { .. })),
         "very first wheel event over unfocused RDP pane 0 must forward RDP scroll events: {rdp_events_after:?}"
+    );
+}
+
+/// P14.15b Items 4 & 5:
+/// - Publishing 5 `FrameUpdate`s to a background RDP tab performs 0
+///   `frame_to_image` conversions until `select_tab` activates it (then 1).
+/// - Resizing the window with 3 open tabs sends `ResizeCells`/`ResizePixels`
+///   ONLY to the active tab until switching to the background tabs.
+/// - `surface-resized` does not trigger per-pixel synchronous `render_active`
+///   before `RESIZE_DEBOUNCE` settles.
+fn lazy_rdp_conversion_and_lazy_background_tab_resize() {
+    let (h, _repo, provider) = harness();
+    // Tab 0 (session 0): local terminal. Seed a snapshot so we can also verify
+    // `surface-resized` does not eagerly re-render before debounce settles.
+    provider.publish_terminal_grid(0, fixture_grid(24, 80, 10));
+    pump_ticks(2);
+
+    // Tab 1 (session 1, rdp_index 0): RDP via quick-connect.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("bg-rdp.example".into());
+    h.ui.set_qc_username("alice".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+
+    // Tab 2 (session 2): local terminal (now active).
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    provider.publish_terminal_grid(1, fixture_grid(24, 80, 10));
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_tab(), 2);
+
+    let tab0_resizes_before = provider.resize_cells_for(0).len();
+    let tab1_resizes_before = provider.resize_pixels_for(1).len();
+    let tab2_resizes_before = provider.resize_cells_for(2).len();
+
+    // Verify `surface-resized` does not perform eager per-pixel re-renders
+    // before the 90ms debounce settles.
+    let active_renders_before_drag = h.active_tab_pane_render_counts();
+    h.ui.invoke_surface_resized(1100.0, 750.0);
+    h.ui.invoke_surface_resized(1200.0, 800.0);
+    h.ui.invoke_surface_resized(1400.0, 900.0);
+    assert_eq!(
+        h.active_tab_pane_render_counts(),
+        active_renders_before_drag,
+        "surface-resized must not synchronously re-rasterize on every drag pixel"
+    );
+
+    // Publish 5 FrameUpdates to background RDP Tab 1 across 5 ticks:
+    // MUST perform 0 `frame_to_image` conversions while Tab 1 is in background.
+    let conv_before = h.rdp_frame_to_image_count();
+    for step in 0..5u16 {
+        provider.publish_rdp_frame(0, 640 + step * 16, 480);
+        pump_ticks(1);
+    }
+    assert_eq!(
+        h.rdp_frame_to_image_count(),
+        conv_before,
+        "5 FrameUpdates on background RDP tab must perform 0 frame_to_image conversions"
+    );
+
+    // Let the 90ms resize debounce settle.
+    pump_ticks(10);
+
+    assert!(
+        provider.resize_cells_for(2).len() > tab2_resizes_before,
+        "settled resize must commit ResizeCells to active Tab 2"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        tab0_resizes_before,
+        "settled resize must NOT flood background terminal Tab 0"
+    );
+    assert_eq!(
+        provider.resize_pixels_for(1).len(),
+        tab1_resizes_before,
+        "settled resize must NOT flood background RDP Tab 1"
+    );
+
+    // Switch to Tab 1 (RDP): must materialize the latest frame ONCE and
+    // reconcile Tab 1's deferred ResizePixels immediately.
+    h.ui.invoke_select_tab(1);
+    assert_eq!(
+        h.rdp_frame_to_image_count(),
+        conv_before + 1,
+        "activating background RDP tab must materialize its latest frame exactly once"
+    );
+    assert_eq!(
+        provider.resize_pixels_for(1).len(),
+        tab1_resizes_before + 1,
+        "activating resized background RDP tab must apply deferred ResizePixels once"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        tab0_resizes_before,
+        "Tab 0 is still in background and must remain un-resized"
+    );
+
+    // Switch to Tab 0 (terminal): must apply deferred ResizeCells once.
+    h.ui.invoke_select_tab(0);
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        tab0_resizes_before + 1,
+        "activating resized background terminal tab must apply deferred ResizeCells once"
     );
 }

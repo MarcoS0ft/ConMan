@@ -549,7 +549,7 @@ fn build_pane_cell(
 ) -> crate::PaneCell {
     let pane_focused = rect.pane == focused_pane;
     let render_plan = tab
-        .pane(rect.pane)
+        .pane_mut(rect.pane)
         .map(|pane| match pane.session.surface() {
             Surface::TerminalGrid(_) => {
                 (false, pane.last.clone(), pane.target_px(), Image::default())
@@ -559,8 +559,8 @@ fn build_pane_cell(
                 None,
                 None,
                 pane.last_frame
-                    .as_ref()
-                    .map(|frame| frame.image.clone())
+                    .as_mut()
+                    .map(PresentedRdpFrame::ensure_image)
                     .unwrap_or_default(),
             ),
         });
@@ -2201,6 +2201,7 @@ pub(super) fn reattach_session(
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
+            needs_resize: false,
         });
         st.active = st.tabs.len() - 1;
         let active = st.active;
@@ -2427,6 +2428,7 @@ mod tests {
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
+            needs_resize: false,
         };
         (tab, sinks)
     }
@@ -2492,11 +2494,8 @@ mod tests {
                 .unwrap()
                 .commit(),
         );
-        let rdp_frame = super::super::PresentedRdpFrame {
-            image: sessions::frame_to_image(&source),
-            _source: source,
-        };
-        let expected_frame_size = rdp_frame.image.size();
+        let mut rdp_frame = super::super::PresentedRdpFrame::new_lazy(source);
+        let expected_frame_size = rdp_frame.ensure_image().size();
         let rdp_pane = tab.pane_mut(1).unwrap();
         rdp_pane.session = Box::new(rdp_session);
         rdp_pane.last_frame = Some(rdp_frame);

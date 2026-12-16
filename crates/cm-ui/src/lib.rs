@@ -296,6 +296,12 @@ impl TestHarness {
     pub fn active_tab_pane_render_counts(&self) -> Vec<u64> {
         (self.active_tab_pane_render_counts_probe)()
     }
+
+    /// Cumulative `frame_to_image` RGBA conversion count on the current thread.
+    #[must_use]
+    pub fn rdp_frame_to_image_count(&self) -> usize {
+        controller::rdp_frame_to_image_count()
+    }
 }
 
 /// Builds the real `AppWindow` + controller wiring

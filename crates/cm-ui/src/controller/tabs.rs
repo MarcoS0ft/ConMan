@@ -343,7 +343,6 @@ fn wire_surface_resized(ctx: &Ctx) {
                 st.surface_w = w;
                 st.surface_h = h;
                 tracing::debug!("resize event  {w:.0}x{h:.0} logical (debouncing)");
-                sessions::render_active(&mut st, &ui);
             }
             let state = state.clone();
             let weak = weak.clone();
@@ -462,6 +461,7 @@ pub(super) fn push_tab(
         broadcast_target: panes::BroadcastTarget::default(),
         broadcast_saved_groups: Vec::new(),
         search: super::search::SearchState::default(),
+        needs_resize: false,
     });
     st.active = st.tabs.len() - 1;
     let active = st.active;
@@ -637,6 +637,10 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     // viewport. Bump first so the split cells stamped inside `render_active`
     // carry the new `rev`; the single-pane `rev` prop is set after (values
     // first, then `rev`) so `TerminalScrollbar` evaluates against fresh values.
+    if st.tabs[idx].needs_resize {
+        let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        reconcile_tab_resize(&mut st.tabs[idx], w, h, scale, font_size_px);
+    }
     st.scroll_rev = st.scroll_rev.wrapping_add(1);
     sessions::render_active_structural(&mut st, ui);
     ui.set_term_scroll_rev(st.scroll_rev as i32);
@@ -864,6 +868,10 @@ pub(super) fn close_tab(
     let primary = st.tabs[active].primary_pane();
     ui.set_session_identity(SharedString::from(primary.identity.as_str()));
     ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+    if st.tabs[active].needs_resize {
+        let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        reconcile_tab_resize(&mut st.tabs[active], w, h, scale, font_size_px);
+    }
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
     sessions::render_active_structural(&mut st, ui);
     drop(st);
@@ -919,6 +927,35 @@ pub(super) fn restore_single_pane_surface_size(st: &mut State, tab_idx: usize) {
     resize_pane_settled(primary, w, h, scale, font_size_px);
 }
 
+pub(super) fn reconcile_tab_resize(tab: &mut Tab, w: f32, h: f32, scale: f32, font_size_px: f32) {
+    if tab.is_empty {
+        tab.needs_resize = false;
+        return;
+    }
+    tab.needs_resize = false;
+    if tab.pane_group.count() <= 1 {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let pane = tab.primary_pane_mut();
+        pane.surface_w = w;
+        pane.surface_h = h;
+        resize_pane_settled(pane, w, h, scale, font_size_px);
+    } else {
+        for pane in tab.panes_iter_mut() {
+            if (pane.scale - scale).abs() > f32::EPSILON {
+                pane.renderer.set_scale(font_size_px, scale);
+                pane.scale = scale;
+            }
+            if pane.surface_w <= 0.0 || pane.surface_h <= 0.0 {
+                continue;
+            }
+            let (pw, ph) = (pane.surface_w, pane.surface_h);
+            resize_pane_settled(pane, pw, ph, scale, font_size_px);
+        }
+    }
+}
+
 pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let mut st = state.borrow_mut();
     let scale = st.scale;
@@ -928,27 +965,16 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     if (w <= 0.0 || h <= 0.0) && !has_split_tab {
         return;
     }
-    for tab in &mut st.tabs {
+    let active = st.active;
+    for (idx, tab) in st.tabs.iter_mut().enumerate() {
         if tab.is_empty {
             continue;
         }
-        if tab.pane_group.count() <= 1 {
-            if w <= 0.0 || h <= 0.0 {
-                continue;
-            }
-            let pane = tab.primary_pane_mut();
-            pane.surface_w = w;
-            pane.surface_h = h;
-            resize_pane_settled(pane, w, h, scale, font_size_px);
-        } else {
-            for pane in tab.panes_iter_mut() {
-                if pane.surface_w <= 0.0 || pane.surface_h <= 0.0 {
-                    continue;
-                }
-                let (pw, ph) = (pane.surface_w, pane.surface_h);
-                resize_pane_settled(pane, pw, ph, scale, font_size_px);
-            }
+        if idx != active {
+            tab.needs_resize = true;
+            continue;
         }
+        reconcile_tab_resize(tab, w, h, scale, font_size_px);
     }
     sessions::render_active(&mut st, ui);
 }

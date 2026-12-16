@@ -4116,27 +4116,27 @@ fn tick_tab(
                 }
             }
             Some(EitherSurfaceUpdate::Frame(frame)) => {
-                let img = frame_to_image(&frame);
                 let (width, height) = (frame.width, frame.height);
-                if i == active {
-                    if !is_split && pane_id == 0 {
-                        ui.set_rdp_frame(img.clone());
-                    } else if is_split {
-                        dirty_panes.insert(pane_id);
-                    }
-                }
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
-                    let retired = pane.last_frame.replace(PresentedRdpFrame {
-                        image: img,
-                        _source: frame,
-                    });
-                    if i == active
-                        && let Some(retired) = retired
-                    {
-                        retired_pane_frames.push(retired);
-                    }
+                    let retired = pane.last_frame.replace(PresentedRdpFrame::new_lazy(frame));
                     pane.rdp_w = width;
                     pane.rdp_h = height;
+                    if i == active {
+                        if let Some(retired) = retired {
+                            retired_pane_frames.push(retired);
+                        }
+                        if !is_split && pane_id == 0 {
+                            if let Some(img) = pane
+                                .last_frame
+                                .as_mut()
+                                .map(PresentedRdpFrame::ensure_image)
+                            {
+                                ui.set_rdp_frame(img);
+                            }
+                        } else if is_split {
+                            dirty_panes.insert(pane_id);
+                        }
+                    }
                 }
             }
             None => {}
@@ -5105,6 +5105,11 @@ pub(super) fn tick(
         }
         let active = st.active;
         ui.set_active_tab(active as i32);
+        if st.tabs[active].needs_resize {
+            let (w, h, scale, font_size_px) =
+                (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+            tabs::reconcile_tab_resize(&mut st.tabs[active], w, h, scale, font_size_px);
+        }
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
         render_active_structural(&mut st, ui);
@@ -5167,14 +5172,13 @@ fn render_active_surface(st: &mut State, ui: &AppWindow) {
             ui.set_rdp_frame(Image::default());
             publish_scroll_state(tab.primary_pane().last.as_deref(), ui);
         } else {
-            let primary = tab.primary_pane();
-            ui.set_rdp_frame(
-                primary
-                    .last_frame
-                    .as_ref()
-                    .map(|frame| frame.image.clone())
-                    .unwrap_or_default(),
-            );
+            let primary = tab.primary_pane_mut();
+            let rdp_frame = primary
+                .last_frame
+                .as_mut()
+                .map(PresentedRdpFrame::ensure_image)
+                .unwrap_or_default();
+            ui.set_rdp_frame(rdp_frame);
             ui.set_rdp_cursor(cursor_to_ui(primary.session.rdp_cursor()));
             ui.set_rdp_active(true);
             // RDP has no scrollback viewport — hide the terminal overlay.
@@ -5201,7 +5205,19 @@ pub(super) fn render_active_structural(st: &mut State, ui: &AppWindow) {
     panes::rebuild_pane_cells_for_state(st);
 }
 
+#[cfg(any(test, feature = "ui-introspection"))]
+thread_local! {
+    static FRAME_TO_IMAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "ui-introspection"))]
+pub(crate) fn frame_to_image_call_count() -> usize {
+    FRAME_TO_IMAGE_CALLS.with(std::cell::Cell::get)
+}
+
 pub(super) fn frame_to_image(frame: &FrameUpdate) -> Image {
+    #[cfg(any(test, feature = "ui-introspection"))]
+    FRAME_TO_IMAGE_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
     use slint::Rgba8Pixel;
     let mut buf =
         slint::SharedPixelBuffer::<Rgba8Pixel>::new(frame.width as u32, frame.height as u32);
@@ -6699,6 +6715,68 @@ mod tests {
             focused_clipboard_owner(disabled, Some(later_focus)),
             None,
             "later focus changes cannot restart a failed-closed bridge"
+        );
+    }
+
+    #[test]
+    fn lazy_rdp_frame_replacement_releases_staging_credit_without_converting() {
+        let frame_bytes = 4 * 4 * 4;
+        // Budget holds 2 frames so replacing an old frame with a newly staged
+        // one succeeds iff every replaced frame drops its `StagedArc` credit.
+        let budget = cm_core::StreamStagingBudget::with_limit(frame_bytes * 2);
+        let stage = || {
+            let credit = budget
+                .try_reserve(frame_bytes)
+                .expect("staging budget must have credit after prior replacement dropped")
+                .commit();
+            StagedArc::new(
+                FrameUpdate {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![0xaa; frame_bytes],
+                },
+                credit,
+            )
+        };
+
+        let calls_before = frame_to_image_call_count();
+        let mut slot: Option<PresentedRdpFrame> = None;
+        for _ in 0..5 {
+            let retired = slot.replace(PresentedRdpFrame::new_lazy(stage()));
+            drop(retired);
+        }
+        assert_eq!(
+            frame_to_image_call_count(),
+            calls_before,
+            "replacing 5 lazy RDP frames without materializing must call frame_to_image 0 times"
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            frame_bytes,
+            "replaced lazy PresentedRdpFrames must release their StagedArc credits immediately"
+        );
+
+        let img1 = slot.as_mut().expect("latest frame").ensure_image();
+        assert_eq!(
+            img1.size(),
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(4, 4).size()
+        );
+        assert_eq!(
+            frame_to_image_call_count(),
+            calls_before + 1,
+            "first ensure_image must convert once"
+        );
+        let _img2 = slot.as_mut().expect("latest frame").ensure_image();
+        assert_eq!(
+            frame_to_image_call_count(),
+            calls_before + 1,
+            "subsequent ensure_image must reuse the cached Image"
+        );
+        drop(slot);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "dropping the final lazy PresentedRdpFrame must release all staging credits"
         );
     }
 }
