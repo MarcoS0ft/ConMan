@@ -464,6 +464,7 @@ pub(super) fn push_tab(
         broadcast_saved_groups: Vec::new(),
         search: super::search::SearchState::default(),
         needs_resize: false,
+        zoomed_pane: None,
     });
     st.active = st.tabs.len() - 1;
     let active = st.active;
@@ -486,6 +487,7 @@ pub(super) fn push_tab(
         move_targets: Default::default(),
     });
     ui.set_active_tab(active as i32);
+    ui.set_pane_zoomed(false);
     ui.set_session_status(SharedString::from(initial_status));
     ui.set_connecting_kind(SharedString::from(kind));
     ui.set_session_insecure(insecure_transport);
@@ -648,8 +650,15 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
         let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
         reconcile_tab_resize(&mut st.tabs[idx], w, h, scale, font_size_px);
     }
+    let target_zoomed = st.tabs[idx].zoomed_pane.is_some();
+    if target_zoomed {
+        ui.set_pane_zoomed(true);
+    }
     st.scroll_rev = st.scroll_rev.wrapping_add(1);
     sessions::render_active_structural(&mut st, ui);
+    if !target_zoomed {
+        ui.set_pane_zoomed(false);
+    }
     ui.set_term_scroll_rev(st.scroll_rev as i32);
     st.wake_if_live();
     panes::refresh_has_move_target_tabs(&st, ui);
@@ -883,7 +892,14 @@ pub(super) fn close_tab(
         reconcile_tab_resize(&mut st.tabs[active], w, h, scale, font_size_px);
     }
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
+    let target_zoomed = st.tabs[active].zoomed_pane.is_some();
+    if target_zoomed {
+        ui.set_pane_zoomed(true);
+    }
     sessions::render_active_structural(&mut st, ui);
+    if !target_zoomed {
+        ui.set_pane_zoomed(false);
+    }
     st.wake_if_live();
     panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
@@ -968,7 +984,13 @@ pub(super) fn reconcile_tab_resize(tab: &mut Tab, w: f32, h: f32, scale: f32, fo
         pane.surface_h = h;
         resize_pane_settled(pane, w, h, scale, font_size_px);
     } else {
-        for pane in tab.panes_iter_mut() {
+        let zoomed_pane = tab.zoomed_pane;
+        for (pane_id, pane) in tab.panes.iter_mut().enumerate() {
+            // While a pane is zoomed, hidden sibling panes skip resize until
+            // restore so we never flood hidden sessions on window resize.
+            if zoomed_pane.is_some_and(|z| z != pane_id) {
+                continue;
+            }
             if (pane.scale - scale).abs() > f32::EPSILON {
                 pane.renderer.set_scale(font_size_px, scale);
                 pane.scale = scale;

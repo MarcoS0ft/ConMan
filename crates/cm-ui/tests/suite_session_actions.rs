@@ -348,6 +348,9 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Zoom pane").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Equalize panes").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Swap with next pane").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_some());
@@ -371,6 +374,9 @@ fn pane_section_gating_and_actionless_session_tab() {
     pump_ticks(1);
     let menu = open_menu(&h.ui);
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Zoom pane").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Equalize panes").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Swap with next pane").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
 
@@ -393,6 +399,10 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Zoom pane").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Restore panes").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Equalize panes").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Swap with next pane").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_none());
@@ -425,13 +435,13 @@ fn pane_section_gating_and_actionless_session_tab() {
 }
 
 fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
-    // 1) Split Terminal tab + second target tab (all 14 actions visible):
-    //    - At normal height (900x487), keeps exact natural height with no scrolling.
+    // 1) Split Terminal tab + second target tab (all 17 actions visible):
+    //    - At normal height (900x568), keeps exact natural height with no scrolling.
     //    - At compact 520x400, clamps below the 40px tab strip with y >= 40px,
     //      y + height <= 400px, and all actions still reachable inside the Flickable.
     let (h, _repo, provider) = harness();
     h.ui.window()
-        .set_size(slint::LogicalSize::new(900.0, 487.0));
+        .set_size(slint::LogicalSize::new(900.0, 568.0));
     provider.publish_terminal_grid(0, terminal_snapshot());
     h.ui.invoke_new_tab(); // creates a target tab so "Move pane to tab…" is shown
     h.ui.invoke_request_tab_select(0);
@@ -457,12 +467,12 @@ fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
     assert!(!h.ui.get_session_actions_open());
     assert!(h.ui.get_broadcast_active());
 
-    // 2) Split RDP tab + second target tab (15 actions visible, focused on RDP pane):
-    //    - At 900x487, exact natural height (430px <= 431px available) with no scrolling.
+    // 2) Split RDP tab + second target tab (18 actions visible, focused on RDP pane):
+    //    - At 900x568, exact natural height (511px <= 512px available) with no scrolling.
     //    - At 520x400, clamped cleanly below tab strip (y >= 40px, y + height <= 400px).
     let (h, _repo, provider) = harness();
     h.ui.window()
-        .set_size(slint::LogicalSize::new(900.0, 487.0));
+        .set_size(slint::LogicalSize::new(900.0, 568.0));
     h.ui.invoke_quick_connect();
     h.ui.set_qc_kind(1);
     h.ui.set_qc_host("rdp-compact.example.invalid".into());

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use cm_core::{Connection, ConnectionId, ConnectionSettings, Group, GroupId};
-use cm_session::{PaneLayout, Side};
+use cm_session::{FocusDir, PaneLayout, Side};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 use crate::tree::{conn_host_kind, cred_name_idx};
@@ -54,6 +54,11 @@ pub(super) enum PaletteCommand {
     SplitRightWith,
     SplitDownWith,
     EqualizePanes,
+    ToggleZoomPane,
+    SwapPaneLeft,
+    SwapPaneRight,
+    SwapPaneUp,
+    SwapPaneDown,
     MovePaneToNewTab,
     ClosePane,
     DetachSession,
@@ -110,6 +115,7 @@ pub(super) struct PaletteActiveTabContext {
     pub(super) active_tab: Option<usize>,
     pub(super) active_is_home: bool,
     pub(super) active_pane_count: usize,
+    pub(super) active_is_zoomed: bool,
     pub(super) pane_split_available: bool,
     pub(super) pane_move_available: bool,
 }
@@ -202,6 +208,7 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
             active_tab: Some(st.active),
             active_is_home: tab.is_empty,
             active_pane_count: tab.pane_group.count(),
+            active_is_zoomed: tab.zoomed_pane.is_some(),
             pane_split_available: ui.get_pane_split_available(),
             pane_move_available: ui.get_pane_move_available(),
         },
@@ -713,6 +720,21 @@ pub(super) fn dispatch_palette_action(
         ),
         PalettePayload::Command(PaletteCommand::EqualizePanes) => {
             panes::equalize_panes(state, ui);
+        }
+        PalettePayload::Command(PaletteCommand::ToggleZoomPane) => {
+            panes::toggle_zoom_active_tab(state, ui);
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneLeft) => {
+            panes::swap_focused_pane_dir(state, ui, FocusDir::Left);
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneRight) => {
+            panes::swap_focused_pane_dir(state, ui, FocusDir::Right);
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneUp) => {
+            panes::swap_focused_pane_dir(state, ui, FocusDir::Up);
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneDown) => {
+            panes::swap_focused_pane_dir(state, ui, FocusDir::Down);
         }
         PalettePayload::Command(PaletteCommand::MovePaneToNewTab) => {
             let (active, pane_id) = {
@@ -1506,6 +1528,30 @@ fn filter_palette_entries_for(
     // Build the full list: static actions + contextual PANES + SESSION + CONNECTIONS + TABS + SESSIONS.
     let mut all = initial_palette_candidates();
     if active_ctx.can_manipulate_split_panes() {
+        let (zoom_label, zoom_detail) = if active_ctx.active_is_zoomed {
+            ("Restore panes", "Exit pane zoom and restore split layout")
+        } else {
+            (
+                "Zoom pane",
+                "Temporarily expand the focused pane to fill the session area",
+            )
+        };
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("PANES"),
+                first_in_group: false,
+                label: SharedString::from(zoom_label),
+                detail: SharedString::from(zoom_detail),
+                kind: SharedString::from(""),
+                shortcut: SharedString::from("Ctrl+Shift+Enter"),
+                glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::Command(PaletteCommand::ToggleZoomPane),
+            keywords: &["zoom", "restore", "maximize", "unzoom", "focus"],
+            extra_search: Vec::new(),
+        });
         all.push(PaletteCandidate {
             action: PaletteAction {
                 category: SharedString::from("PANES"),
@@ -1522,6 +1568,45 @@ fn filter_palette_entries_for(
             keywords: &["balance", "reset", "divider", "even", "size"],
             extra_search: Vec::new(),
         });
+        for (label, detail, cmd) in [
+            (
+                "Swap pane left",
+                "Exchange focused pane with left neighbour",
+                PaletteCommand::SwapPaneLeft,
+            ),
+            (
+                "Swap pane right",
+                "Exchange focused pane with right neighbour",
+                PaletteCommand::SwapPaneRight,
+            ),
+            (
+                "Swap pane up",
+                "Exchange focused pane with upper neighbour",
+                PaletteCommand::SwapPaneUp,
+            ),
+            (
+                "Swap pane down",
+                "Exchange focused pane with lower neighbour",
+                PaletteCommand::SwapPaneDown,
+            ),
+        ] {
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("PANES"),
+                    first_in_group: false,
+                    label: SharedString::from(label),
+                    detail: SharedString::from(detail),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::Command(cmd),
+                keywords: &["exchange", "reorder", "swap"],
+                extra_search: Vec::new(),
+            });
+        }
     }
     if active_ctx.can_move_pane_to_new_tab() {
         all.push(PaletteCandidate {
@@ -2304,6 +2389,7 @@ mod tests {
             active_tab: Some(0),
             active_is_home: false,
             active_pane_count: 1,
+            active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
         };
@@ -2369,6 +2455,7 @@ mod tests {
             active_tab: Some(1),
             active_is_home: false,
             active_pane_count: 1,
+            active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
         };
@@ -2419,6 +2506,7 @@ mod tests {
             active_tab: Some(2),
             active_is_home: false,
             active_pane_count: 2,
+            active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
         };

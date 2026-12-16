@@ -996,6 +996,7 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> pane-move-available: false;
     in property <bool> can-split: false;
     in property <bool> has-multiple-panes: false;
+    in property <bool> pane-zoomed: false;
     in property <bool> has-move-target-tabs: false;
     in property <bool> pane-detach-available: false;
     in property <bool> pane-broadcast-available: false;
@@ -1016,6 +1017,8 @@ component SessionActionsMenu inherits Rectangle {
     callback split-right-with();
     callback split-down-with();
     callback equalize-panes();
+    callback toggle-pane-zoom();
+    callback swap-with-next-pane();
     callback move-pane-to-new-tab();
     callback move-pane-to-tab();
     callback close-pane();
@@ -1030,7 +1033,7 @@ component SessionActionsMenu inherits Rectangle {
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
     property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
-        + (root.pane-split-available && root.has-multiple-panes ? 1 : 0)
+        + (root.pane-split-available && root.has-multiple-panes ? 3 : 0)
         + (root.pane-move-available && root.has-multiple-panes ? 1 : 0)
         + (root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs ? 1 : 0)
         + (root.has-multiple-panes ? 1 : 0)
@@ -1169,8 +1172,17 @@ component SessionActionsMenu inherits Rectangle {
                 activated => { root.split-down-with(); }
             }
             if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+                label: root.pane-zoomed ? "Restore panes" : "Zoom pane";
+                shortcut: "Ctrl+Shift+Enter";
+                activated => { root.toggle-pane-zoom(); }
+            }
+            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
                 label: "Equalize panes";
                 activated => { root.equalize-panes(); }
+            }
+            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+                label: "Swap with next pane";
+                activated => { root.swap-with-next-pane(); }
             }
             if root.pane-move-available && root.has-multiple-panes : SessionActionItem {
                 label: "Move pane to new tab";
@@ -1799,8 +1811,10 @@ component PaneSlot inherits Rectangle {
     // nothing to "disconnect FROM" without closing the whole tab, so there is
     // no affordance to show there at all.
     in property <bool>   show-disconnect: false;
+    in property <bool>   is-zoomed: false;
     callback pane-focused(int);   // tell the parent which pane was clicked
     callback chrome-pressed(int); // header press: focus pane and reclaim session FocusScope
+    callback restore-zoom();
     callback split-right();
     callback split-down();
     callback open-actions();
@@ -2025,6 +2039,45 @@ component PaneSlot inherits Rectangle {
                     Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
+                    }
+                }
+            }
+
+            // Persistent clickable "Zoomed" indicator pill (non-overlapping
+            // cell beside `chrome-body` so its TouchArea never competes with
+            // header focus presses). Clicking restores the previous split.
+            if root.is-zoomed : VerticalLayout {
+                alignment: center;
+                pane-zoomed-pill := Rectangle {
+                    height: Theme.tag-height + 4px;
+                    border-radius: Theme.radius-pill;
+                    background: zoomed-pill-ta.has-hover
+                        ? Theme.color-accent-hover
+                        : Theme.color-accent-subtle;
+                    border-width: 1px;
+                    border-color: Theme.color-accent;
+                    accessible-role: button;
+                    accessible-label: "Zoomed";
+                    accessible-description: "Restore all panes";
+                    accessible-action-default => { root.restore-zoom(); }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-2;
+                        padding-right: Theme.space-2;
+                        Text {
+                            text: "Zoomed";
+                            color: zoomed-pill-ta.has-hover
+                                ? Theme.color-accent-text
+                                : Theme.color-accent;
+                            font-size: Theme.font-xxs;
+                            font-family: Theme.font-family;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    zoomed-pill-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.restore-zoom(); }
                     }
                 }
             }
@@ -2436,6 +2489,13 @@ export component AppWindow inherits Window {
     // MAX_SPLIT_RATIO}` by the native controller so Slint never drifts from the model.
     in property <float> min-split-ratio: 0.15;
     in property <float> max-split-ratio: 0.85;
+    // True while the active multi-pane tab is temporarily zoomed to its focused pane.
+    in property <bool> pane-zoomed: false;
+    changed pane-zoomed => {
+        if (self.pane-zoomed) {
+            root.divider-drag-active = false;
+        }
+    }
     // Live 2px accent guide line state while dragging a pane divider.
     property <bool>  divider-drag-active: false;
     property <bool>  divider-drag-vertical: true;
@@ -2454,6 +2514,9 @@ export component AppWindow inherits Window {
     callback split-pane-h-with();
     callback split-pane-v-with();
     callback equalize-panes();
+    callback toggle-pane-zoom();
+    callback restore-pane-zoom();
+    callback swap-with-next-pane();
     callback tab-move-into-split(int, int, int);
     callback pane-move-to-new-tab(int);
     callback open-move-pane-to-tab(int);
@@ -2605,8 +2668,16 @@ export component AppWindow inherits Window {
     in property <int>  max-panes: 1;
     // Active-tab split eligibility shared by the tab strip, pane headers, and
     // session actions menu. A single-pane tab has an empty `pane-cells` model,
-    // so length 0 counts as one pane.
-    property <int> active-pane-count: max(1, root.pane-cells.length);
+    // so length 0 counts as one pane; while zoomed, `pane-cells` holds the one
+    // zoomed cell while `tabs[active-tab].pane-count` keeps the real count.
+    property <bool> split-surface-active:
+        root.pane-cells.length > 1 || (root.pane-zoomed && root.pane-cells.length == 1);
+    property <int> active-pane-count: max(
+        max(1, root.pane-cells.length),
+        (root.active-tab >= 0 && root.active-tab < root.tabs.length)
+            ? root.tabs[root.active-tab].pane-count
+            : 1
+    );
     property <bool> active-tab-is-session:
         root.active-tab >= 0
         && root.active-tab < root.tabs.length
@@ -3778,7 +3849,7 @@ export component AppWindow inherits Window {
                 // ── Single-pane terminal ──────
                 // Wrapped so the overlay scrollbar can float over the
                 // surface's right edge (declared after it, capturing first).
-                if !rdp-active && pane-cells.length <= 1 : Rectangle {
+                if !rdp-active && !root.split-surface-active : Rectangle {
                     vertical-stretch: 1;
                     clip: true;
                     TerminalSurface {
@@ -3805,7 +3876,7 @@ export component AppWindow inherits Window {
                 // ── RDP surface (only shown when an unsplit RDP tab is
                 // active — a split tab, even one containing an RDP pane,
                 // renders through the N-way repeater below instead) ────────
-                if rdp-active && pane-cells.length <= 1 : RdpSurface {
+                if rdp-active && !root.split-surface-active : RdpSurface {
                     vertical-stretch: 1;
                     frame: root.rdp-frame;
                     cursor: root.rdp-cursor;
@@ -3829,7 +3900,7 @@ export component AppWindow inherits Window {
                 // backdrop with `Theme.pane-split-gutter` (4px) outer margins
                 // and inter-pane gutters. Each cell carries its own `is-rdp`
                 // flag, so a split can freely mix terminal and RDP panes.
-                if pane-cells.length > 1 : pane-area := Rectangle {
+                if root.split-surface-active : pane-area := Rectangle {
                     vertical-stretch: 1;
                     background: Theme.color-strip;
                     clip: true;
@@ -3867,14 +3938,16 @@ export component AppWindow inherits Window {
                             scroll-rev: cell.scroll-rev;
                             always-show-scrollbar: root.settings-always-show-scrollbar;
                             scrub(f) => { root.pane-scroll-scrub(cell.pane, f); }
-                            // a split (more than one cell) is the only
+                            // a split (more than one cell, or a zoomed split) is the only
                             // time there's another pane to fall back to.
-                            show-disconnect: root.pane-cells.length > 1;
+                            show-disconnect: root.split-surface-active;
+                            is-zoomed: root.pane-zoomed;
                             pane-focused(i) => { root.pane-focused(i); }
                             chrome-pressed(i) => {
                                 root.pane-focused(i);
                                 root.focus-active-session();
                             }
+                            restore-zoom => { root.restore-pane-zoom(); }
                             split-right => {
                                 root.pane-focused(cell.pane);
                                 root.split-pane-h();
@@ -4148,7 +4221,7 @@ export component AppWindow inherits Window {
             // this cell: still full-bleed over the surface/broadcast bar, but the
             // tab strip above and the status bar below stay visible and honest
             // while a tab is connecting/failed/empty.
-            if overlay-connecting && pane-cells.length <= 1 : ConnectingOverlay {
+            if overlay-connecting && !root.split-surface-active : ConnectingOverlay {
                 x: 0; y: 0; width: 100%; height: 100%;
                 identity: session-identity;
                 kind: connecting-kind;
@@ -4158,7 +4231,7 @@ export component AppWindow inherits Window {
                 // the empty/launchpad tab).
                 cancel => { root.close-tab(root.active-tab); }
             }
-            if overlay-error && pane-cells.length <= 1 : ErrorOverlay {
+            if overlay-error && !root.split-surface-active : ErrorOverlay {
                 x: 0; y: 0; width: 100%; height: 100%;
                 identity: session-identity;
                 reason: error-reason;
@@ -4825,7 +4898,8 @@ export component AppWindow inherits Window {
             pane-split-available: root.pane-split-available;
             pane-move-available: root.pane-move-available;
             can-split: root.can-split-active-tab;
-            has-multiple-panes: root.pane-cells.length > 1;
+            has-multiple-panes: root.split-surface-active;
+            pane-zoomed: root.pane-zoomed;
             has-move-target-tabs: root.has-move-target-tabs;
             pane-detach-available: root.pane-detach-available;
             pane-broadcast-available: root.pane-broadcast-available;
@@ -4856,6 +4930,8 @@ export component AppWindow inherits Window {
             split-right-with => { root.session-actions-open = false; root.split-pane-h-with(); }
             split-down-with => { root.session-actions-open = false; root.split-pane-v-with(); }
             equalize-panes => { root.session-actions-open = false; root.equalize-panes(); }
+            toggle-pane-zoom => { root.session-actions-open = false; root.toggle-pane-zoom(); }
+            swap-with-next-pane => { root.session-actions-open = false; root.swap-with-next-pane(); }
             move-pane-to-new-tab => {
                 root.session-actions-open = false;
                 root.pane-move-to-new-tab(root.active-pane);

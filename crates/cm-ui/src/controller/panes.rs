@@ -41,6 +41,9 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_split_pane_h_with(ctx);
     wire_split_pane_v_with(ctx);
     wire_equalize_panes(ctx);
+    wire_toggle_pane_zoom(ctx);
+    wire_restore_pane_zoom(ctx);
+    wire_swap_with_next_pane(ctx);
     wire_tab_move_into_split(ctx);
     wire_pane_move_to_new_tab(ctx);
     wire_open_move_pane_to_tab(ctx);
@@ -182,6 +185,12 @@ pub(super) fn refresh_broadcast_menu_models_for_state(st: &State) {
 
 pub(super) fn toggle_broadcast(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let now_on = !ui.get_broadcast_active();
+    if now_on {
+        // Spec P14.7 Item 4: hidden panes receiving broadcast input is
+        // dangerous; restore layout first while leaving broadcast recipients
+        // unchanged.
+        restore_zoom_active_tab(state, ui);
+    }
     ui.set_broadcast_active(now_on);
     if now_on {
         refresh_broadcast_label(state, ui);
@@ -382,6 +391,22 @@ pub(super) fn rebuild_pane_cells(state: &Rc<RefCell<State>>) {
 /// structural split/close/tab-switch transitions) that already hold a live
 /// `&mut State` borrow and would otherwise double-borrow the `RefCell` by going
 /// through the `Rc` wrapper.
+fn effective_pane_rects(tab: &Tab) -> Vec<cm_session::PaneRect> {
+    if let Some(zoomed) = tab.zoomed_pane
+        && tab.pane_group.count() > 1
+        && zoomed < tab.pane_group.count()
+    {
+        return vec![cm_session::PaneRect {
+            pane: zoomed,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }];
+    }
+    tab.pane_group.rects()
+}
+
 pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
     let pane_model = st.pane_model.clone();
@@ -396,21 +421,7 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
         divider_model.set_vec(Vec::new());
         return;
     }
-    divider_model.set_vec(
-        tab.pane_group
-            .dividers()
-            .into_iter()
-            .map(|divider| crate::PaneDivider {
-                split: divider.split as i32,
-                is_vertical: divider.is_vertical,
-                x: divider.x,
-                y: divider.y,
-                extent: divider.extent,
-                axis_extent: divider.axis_extent,
-                ratio: divider.ratio,
-            })
-            .collect::<Vec<_>>(),
-    );
+    divider_model.set_vec(build_pane_divider_rows(tab));
     pane_model.set_vec(build_pane_cells(tab, st.scroll_rev));
 }
 
@@ -447,7 +458,7 @@ pub(super) fn sync_pane_cells_in_place_for_state(
         }
         return;
     }
-    let rects = tab.pane_group.rects();
+    let rects = effective_pane_rects(tab);
     let geometry_matches = pane_model.row_count() == rects.len()
         && rects.iter().enumerate().all(|(row, rect)| {
             pane_model.row_data(row).is_some_and(|cell| {
@@ -516,13 +527,17 @@ pub(super) fn refresh_pane_frames_for_focus_change(
         if tab.pane_group.count() <= 1 {
             return;
         }
+        let zoomed_pane = tab.zoomed_pane;
         let mut frames = Vec::with_capacity(2);
         if old_focused != new_focused
+            && zoomed_pane.is_none_or(|z| z == old_focused)
             && let Some(img) = render_pane_terminal_image(tab, old_focused, false)
         {
             frames.push((old_focused as i32, img));
         }
-        if let Some(img) = render_pane_terminal_image(tab, new_focused, true) {
+        if zoomed_pane.is_none_or(|z| z == new_focused)
+            && let Some(img) = render_pane_terminal_image(tab, new_focused, true)
+        {
             frames.push((new_focused as i32, img));
         }
         st.scroll_rev = st.scroll_rev.wrapping_add(1);
@@ -638,7 +653,7 @@ fn build_pane_cell(
 }
 
 fn build_pane_cells(tab: &mut Tab, scroll_rev: u64) -> Vec<crate::PaneCell> {
-    let rects = tab.pane_group.rects();
+    let rects = effective_pane_rects(tab);
     let focused_pane = tab.pane_group.focused();
     let scroll_rev = scroll_rev as i32;
     let mut out = Vec::with_capacity(rects.len());
@@ -849,6 +864,18 @@ fn wire_pane_focused(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |pane_idx| {
             let Some(ui) = weak.upgrade() else { return };
+            let unzoom_first = {
+                let st = state.borrow();
+                usize::try_from(pane_idx).ok().is_some_and(|requested| {
+                    st.tabs.get(st.active).is_some_and(|tab| {
+                        requested < tab.pane_group.count()
+                            && tab.zoomed_pane.is_some_and(|z| z != requested)
+                    })
+                })
+            };
+            if unzoom_first {
+                restore_zoom_active_tab(&state, &ui);
+            }
             let focus_transition = {
                 let mut st = state.borrow_mut();
                 let active = st.active;
@@ -941,7 +968,7 @@ fn wire_pane_resized(ctx: &Ctx) {
 }
 
 fn build_pane_divider_rows(tab: &Tab) -> Vec<crate::PaneDivider> {
-    if tab.pane_group.count() <= 1 {
+    if tab.pane_group.count() <= 1 || tab.zoomed_pane.is_some() {
         return Vec::new();
     }
     tab.pane_group
@@ -999,7 +1026,7 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                 divider_model,
             }
         } else {
-            let rects = tab.pane_group.rects();
+            let rects = effective_pane_rects(tab);
             let dividers = build_pane_divider_rows(tab);
             let same_slots = pane_model.row_count() == rects.len()
                 && rects.iter().enumerate().all(|(row, rect)| {
@@ -1173,9 +1200,243 @@ fn wire_equalize_panes(ctx: &Ctx) {
     });
 }
 
+fn wire_toggle_pane_zoom(ctx: &Ctx) {
+    ctx.ui.on_toggle_pane_zoom({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                toggle_zoom_active_tab(&state, &ui);
+            }
+        }
+    });
+}
+
+fn wire_restore_pane_zoom(ctx: &Ctx) {
+    ctx.ui.on_restore_pane_zoom({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                restore_zoom_active_tab(&state, &ui);
+            }
+        }
+    });
+}
+
+fn wire_swap_with_next_pane(ctx: &Ctx) {
+    ctx.ui.on_swap_with_next_pane({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                swap_focused_pane_next(&state, &ui);
+            }
+        }
+    });
+}
+
+/// Toggle presentation-only zoom on the active multi-pane tab's focused pane.
+///
+/// The `PaneGroup` tree is never modified, so restoring returns the exact
+/// previous layout. While zoomed, hidden sibling panes keep draining `Latest`
+/// surface updates without rasterizing pixels until restore.
+pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let is_currently_zoomed = {
+        let st = state.borrow();
+        st.tabs
+            .get(st.active)
+            .is_some_and(|tab| tab.zoomed_pane.is_some())
+    };
+    if is_currently_zoomed {
+        restore_zoom_active_tab(state, ui);
+        return;
+    }
+
+    let can_zoom = {
+        let st = state.borrow();
+        st.tabs
+            .get(st.active)
+            .is_some_and(|tab| !tab.is_empty && tab.pane_group.count() > 1)
+    };
+    if !can_zoom {
+        return;
+    }
+
+    // Prevent hidden panes from ever receiving unseen broadcast input while
+    // leaving `Tab::broadcast_target` (recipients) untouched.
+    if ui.get_broadcast_active() {
+        ui.set_broadcast_active(false);
+        let (toast_model, toast_next_id) = {
+            let st = state.borrow();
+            (st.io.toast_model.clone(), st.io.toast_next_id.clone())
+        };
+        push_toast_with_kind(
+            &toast_model,
+            &toast_next_id,
+            "Broadcast turned off while pane is zoomed.".to_owned(),
+            2,
+        );
+    }
+
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let update = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let pane_model = st.pane_model.clone();
+        let divider_model = st.pane_divider_model.clone();
+        let scroll_rev = st.scroll_rev;
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.is_empty || tab.pane_group.count() <= 1 {
+            return;
+        }
+        let focused = tab.pane_group.focused();
+        tab.zoomed_pane = Some(focused);
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        let cells = build_pane_cells(tab, scroll_rev);
+        st.wake_if_live();
+        (pane_model, divider_model, cells)
+    };
+
+    let (pane_model, divider_model, cells) = update;
+    // Flip `pane-zoomed` BEFORE shrinking `pane-cells` to 1 entry so
+    // `split-surface-active` stays true continuously without unmounting
+    // `pane-area`.
+    ui.set_pane_zoomed(true);
+    divider_model.set_vec(Vec::new());
+    pane_model.set_vec(cells);
+    tabs::defer_focus_active_session(ui);
+}
+
+/// Restore the active tab's split layout if zoomed, settling the previously
+/// zoomed pane back to its split rect and catching up hidden sibling frames
+/// once. Returns `true` if zoom was active and restored.
+pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow) -> bool {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let update = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let pane_model = st.pane_model.clone();
+        let divider_model = st.pane_divider_model.clone();
+        let scroll_rev = st.scroll_rev;
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.zoomed_pane.take().is_none() {
+            return false;
+        }
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        let dividers = build_pane_divider_rows(tab);
+        let cells = build_pane_cells(tab, scroll_rev);
+        st.wake_if_live();
+        (pane_model, divider_model, cells, dividers)
+    };
+
+    let (pane_model, divider_model, cells, dividers) = update;
+    // Restore all split cells BEFORE clearing `pane-zoomed` so
+    // `split-surface-active` stays true continuously without flicker.
+    divider_model.set_vec(dividers);
+    pane_model.set_vec(cells);
+    ui.set_pane_zoomed(false);
+    tabs::defer_focus_active_session(ui);
+    true
+}
+
+/// Swap the focused pane with the neighbour that `PaneGroup::focus_dir(dir)`
+/// would pick, keeping focus, search, broadcast targets, and selections on
+/// their same sessions and settling affected pane sizes once.
+pub(super) fn swap_focused_pane_dir(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    dir: FocusDir,
+) -> bool {
+    restore_zoom_active_tab(state, ui);
+    swap_focused_pane_with(state, ui, |group| {
+        let focused = group.focused();
+        let mut probe = group.clone();
+        let neighbour = probe.focus_dir(dir);
+        (neighbour != focused).then_some(neighbour)
+    })
+}
+
+/// Swap the focused pane with the next pane id (`(focused + 1) % count`).
+pub(super) fn swap_focused_pane_next(state: &Rc<RefCell<State>>, ui: &AppWindow) -> bool {
+    restore_zoom_active_tab(state, ui);
+    swap_focused_pane_with(state, ui, |group| {
+        let count = group.count();
+        (count > 1).then(|| (group.focused() + 1) % count)
+    })
+}
+
+fn swap_focused_pane_with(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    pick_neighbour: impl FnOnce(&PaneGroup) -> Option<usize>,
+) -> bool {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let swapped = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.is_empty || tab.pane_group.count() <= 1 {
+            return false;
+        }
+        let focused = tab.pane_group.focused();
+        let Some(neighbour) = pick_neighbour(&tab.pane_group) else {
+            return false;
+        };
+        if !tab.pane_group.swap(focused, neighbour) {
+            return false;
+        }
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        st.wake_if_live();
+        true
+    };
+    if swapped {
+        sync_pane_geometry_update(state, true);
+        tabs::defer_focus_active_session(ui);
+    }
+    swapped
+}
+
 /// Equalize every split divider in the active tab via `PaneGroup::equalize()`,
 /// settle affected pane sizes once, and refresh `pane-cells`/`pane-dividers`.
 pub(super) fn equalize_panes(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    restore_zoom_active_tab(state, ui);
     let (chrome_height, gutter) = split_pane_metrics(ui);
     let changed = {
         let mut st = state.borrow_mut();
@@ -1223,7 +1484,7 @@ pub(super) fn move_pane_divider(
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
-        if tab.is_empty || tab.pane_group.count() <= 1 {
+        if tab.is_empty || tab.pane_group.count() <= 1 || tab.zoomed_pane.is_some() {
             return;
         }
         if !tab.pane_group.resize_split(split, ratio) {
@@ -1263,7 +1524,7 @@ pub(super) fn keyboard_resize_pane(
         let Some(tab) = st.tabs.get_mut(active) else {
             return false;
         };
-        if tab.is_empty || tab.pane_group.count() <= 1 {
+        if tab.is_empty || tab.pane_group.count() <= 1 || tab.zoomed_pane.is_some() {
             return false;
         }
         let Some((split, next_ratio)) = keyboard_resize_target(&tab.pane_group, dir) else {
@@ -1397,7 +1658,24 @@ struct SplitPaneMetadata {
 /// funnel for every split entry point (tab-strip buttons, pane-header buttons,
 /// menus, command palette, keyboard shortcuts, and connect-in-split). Emits
 /// one pane-limit toast when the tab is already at `cm_session::MAX_PANES`.
-fn reserve_split_slot(state: &Rc<RefCell<State>>, layout: PaneLayout) -> Option<SplitSlot> {
+fn reserve_split_slot(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    layout: PaneLayout,
+) -> Option<SplitSlot> {
+    // Spec P14.7 Item 4: splitting while zoomed restores the layout first so
+    // the incumbent pane reports its true split dimensions before halving.
+    let should_unzoom = {
+        let st = state.borrow();
+        st.tabs.get(st.active).is_some_and(|tab| {
+            !tab.is_empty
+                && tab.pane_group.count() < cm_session::MAX_PANES
+                && tab.zoomed_pane.is_some()
+        })
+    };
+    if should_unzoom {
+        restore_zoom_active_tab(state, ui);
+    }
     enum ReserveOutcome {
         Reserved(SplitSlot),
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
@@ -1869,7 +2147,7 @@ pub(super) fn do_local_split(
     saved_name: Option<&str>,
     saved_origin: Option<cm_core::ConnectionId>,
 ) {
-    let Some(slot) = reserve_split_slot(state, layout) else {
+    let Some(slot) = reserve_split_slot(state, ui, layout) else {
         return;
     };
 
@@ -1991,7 +2269,7 @@ pub(super) fn connect_in_split(
             );
         }
         cm_core::ConnectionSettings::Telnet(settings) => {
-            let Some(slot) = reserve_split_slot(state, layout) else {
+            let Some(slot) = reserve_split_slot(state, ui, layout) else {
                 return;
             };
             let renderer = TerminalRenderer::with_font_system(
@@ -2123,7 +2401,7 @@ pub(super) fn connect_in_split(
                 );
             }
 
-            let Some(slot) = reserve_split_slot(state, layout) else {
+            let Some(slot) = reserve_split_slot(state, ui, layout) else {
                 return;
             };
 
@@ -2258,7 +2536,7 @@ pub(super) fn connect_in_split(
                 );
             }
 
-            let Some(slot) = reserve_split_slot(state, layout) else {
+            let Some(slot) = reserve_split_slot(state, ui, layout) else {
                 return;
             };
 
@@ -2425,9 +2703,12 @@ pub(super) fn do_close_pane(
     pane_id: usize,
     detach: bool,
 ) {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
     let (closed_session, search_closed, closed_label, new_layout, new_focused, tab_label) = {
         let mut st = state.borrow_mut();
         let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
         let Some(tab) = st.tabs.get(active) else {
             return;
         };
@@ -2442,6 +2723,8 @@ pub(super) fn do_close_pane(
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
+        let was_zoomed = tab.zoomed_pane.is_some();
+        tab.zoomed_pane = None;
         let was_focused = tab.pane_group.focused();
         tab.pane_group.set_focused(pane_id);
         let closed_id = tab.pane_group.focused();
@@ -2489,6 +2772,20 @@ pub(super) fn do_close_pane(
             format!("{fallback_label} [pane {}]", closed_id + 1)
         };
         remap_pane_set_after_removal(&mut st.bc_draft, closed_id);
+        if was_zoomed
+            && let Some(tab) = st.tabs.get_mut(active)
+            && tab.pane_group.count() > 1
+        {
+            settle_tab_pane_sizes(
+                tab,
+                area_w,
+                area_h,
+                scale,
+                font_size_px,
+                chrome_height,
+                gutter,
+            );
+        }
         tabs::restore_single_pane_surface_size(&mut st, active);
         (
             Some(removed.pane),
@@ -2567,9 +2864,14 @@ pub(super) fn do_close_pane(
     // Re-render and structurally rebuild the active tab's pane model once.
     let mut st = state.borrow_mut();
     sessions::render_active_structural(&mut st, ui);
+    let zoomed_after = st
+        .tabs
+        .get(st.active)
+        .is_some_and(|tab| tab.zoomed_pane.is_some());
     st.wake_if_live();
     refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
+    ui.set_pane_zoomed(zoomed_after);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
     tabs::defer_focus_active_session(ui);
@@ -2666,6 +2968,7 @@ pub(super) fn reattach_session(
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
             needs_resize: false,
+            zoomed_pane: None,
         });
         st.active = st.tabs.len() - 1;
         let active = st.active;
@@ -2692,6 +2995,7 @@ pub(super) fn reattach_session(
         ui.set_active_tab(active as i32);
         ui.set_pane_layout(0);
         ui.set_active_pane(0);
+        ui.set_pane_zoomed(false);
         ui.set_session_status(SharedString::from(initial_status));
         ui.set_session_identity(SharedString::from(label.as_str()));
         ui.set_connecting_kind(SharedString::from(kind));
@@ -2748,7 +3052,7 @@ fn settle_tab_pane_sizes(
     }
     let cards_w = (area_w - gutter).max(0.0);
     let cards_h = (area_h - gutter).max(0.0);
-    for rect in tab.pane_group.rects() {
+    for rect in effective_pane_rects(tab) {
         let pane_w = (rect.w * cards_w - gutter).max(1.0);
         let pane_h = (rect.h * cards_h - gutter - chrome_height).max(1.0);
         let Some(pane) = tab.pane_mut(rect.pane) else {
@@ -2972,7 +3276,17 @@ fn finalize_pane_move_ui(
             search::refresh_search_ui_from(ui, &st);
         }
         st.scroll_rev = st.scroll_rev.wrapping_add(1);
+        let zoomed_after = st
+            .tabs
+            .get(active)
+            .is_some_and(|tab| tab.zoomed_pane.is_some());
+        if zoomed_after {
+            ui.set_pane_zoomed(true);
+        }
         sessions::render_active_structural(&mut st, ui);
+        if !zoomed_after {
+            ui.set_pane_zoomed(false);
+        }
         ui.set_term_scroll_rev(st.scroll_rev as i32);
         st.wake_redraw();
     }
@@ -3104,8 +3418,10 @@ pub(super) fn move_pane_to_tab(
             }
         }
         reset_tab_broadcast_state(&mut st.tabs[src_tab]);
+        st.tabs[src_tab].zoomed_pane = None;
         if dst_tab != src_tab {
             reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
+            st.tabs[dst_tab].zoomed_pane = None;
         }
         st.bc_draft.clear();
 
@@ -3305,6 +3621,7 @@ pub(super) fn move_pane_to_new_tab(
             }
         }
         reset_tab_broadcast_state(&mut st.tabs[src_tab]);
+        st.tabs[src_tab].zoomed_pane = None;
         st.bc_draft.clear();
 
         let used: Vec<u32> = st.tabs.iter().map(|t| t.num).collect();
@@ -3342,6 +3659,7 @@ pub(super) fn move_pane_to_new_tab(
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
             needs_resize: false,
+            zoomed_pane: None,
         };
         settle_tab_pane_sizes(
             &mut new_tab,
@@ -3476,6 +3794,7 @@ pub(super) fn reattach_into_split(
             }
         }
         reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
+        st.tabs[dst_tab].zoomed_pane = None;
         st.bc_draft.clear();
 
         let dst = &mut st.tabs[dst_tab];
@@ -3727,6 +4046,7 @@ mod tests {
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
             needs_resize: false,
+            zoomed_pane: None,
         };
         (tab, sinks)
     }

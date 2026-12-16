@@ -239,6 +239,8 @@ fn wire_key_input(ctx: &Ctx) {
 /// move focus in the active tab's pane group by screen direction
 /// (`Ctrl⇧Arrows`) and push the new focused pane id to the UI.
 fn dispatch_focus_dir(state: &Rc<RefCell<State>>, ui: &AppWindow, dir: FocusDir) {
+    // Spec P14.7 Item 4: switching focus by direction restores zoom first.
+    panes::restore_zoom_active_tab(state, ui);
     let (old_focus, new_focus) = {
         let mut st = state.borrow_mut();
         let active = st.active;
@@ -276,9 +278,12 @@ fn wire_global_ctrl_shift_key(ctx: &Ctx) {
                 return false;
             }
             let action = classify_ctrl_shift_shortcut(special, text.as_str());
-            // Let Ctrl+Shift+Arrow pass through on Home / editable inputs for
-            // standard word-by-word selection in LineEdit.
-            if matches!(action, CtrlShiftAction::FocusPane(_)) {
+            // Let Ctrl+Shift+Arrow and Ctrl+Shift+Enter pass through on Home /
+            // editable inputs for standard text editing and Launchpad submit.
+            if matches!(
+                action,
+                CtrlShiftAction::FocusPane(_) | CtrlShiftAction::ToggleZoom
+            ) {
                 return false;
             }
             dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
@@ -308,6 +313,8 @@ pub(super) enum CtrlShiftAction {
     FocusPane(FocusDir),
     /// Ctrl+Shift+Alt+Arrows — resize the divider adjacent to the focused pane.
     ResizePane(FocusDir),
+    /// Ctrl+Shift+Enter — toggle zoom on the focused split pane.
+    ToggleZoom,
     /// Ctrl+Shift+T — open a new local tab.
     NewTab,
     /// Ctrl+Shift+E — toggle the side panel.
@@ -329,6 +336,7 @@ pub(super) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShif
         (6, _) => CtrlShiftAction::FocusPane(FocusDir::Down),
         (7, _) => CtrlShiftAction::FocusPane(FocusDir::Left),
         (8, _) => CtrlShiftAction::FocusPane(FocusDir::Right),
+        (1, _) => CtrlShiftAction::ToggleZoom,
         (0, "t" | "T") => CtrlShiftAction::NewTab,
         (0, "e" | "E") => CtrlShiftAction::ToggleSidebar,
         (0, "f" | "F") => CtrlShiftAction::ToggleSearch,
@@ -406,6 +414,13 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
                 return false;
             }
             let _ = panes::keyboard_resize_pane(state, ui, dir);
+            true
+        }
+        CtrlShiftAction::ToggleZoom => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            panes::toggle_zoom_active_tab(state, ui);
             true
         }
         CtrlShiftAction::NewTab => {
@@ -4116,7 +4131,10 @@ fn tick_tab(
             {
                 ui.set_frame(img);
             }
-        } else {
+        } else if st.tabs[i]
+            .zoomed_pane
+            .is_none_or(|zoomed| zoomed == search_pane)
+        {
             dirty_panes.insert(search_pane);
         }
     }
@@ -4127,7 +4145,9 @@ fn tick_tab(
     let mut panes_to_close: Vec<usize> = Vec::new();
     let pane_count = st.tabs[i].pane_count();
     let is_split = st.tabs[i].pane_group.count() > 1;
+    let zoomed_pane = st.tabs[i].zoomed_pane;
     for pane_id in 0..pane_count {
+        let pane_visible = zoomed_pane.is_none_or(|z| z == pane_id);
         if let Some(cursor) = st.tabs[i]
             .pane(pane_id)
             .and_then(|pane| pane.session.take_rdp_cursor_update())
@@ -4136,7 +4156,7 @@ fn tick_tab(
             if i == active {
                 if !is_split && pane_id == 0 {
                     ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
-                } else if is_split {
+                } else if is_split && pane_visible {
                     dirty_panes.insert(pane_id);
                 }
             }
@@ -4153,6 +4173,9 @@ fn tick_tab(
                 had_activity = true;
                 // "Clears on new output that scrolls the region" (or a
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
+                // Hidden zoomed siblings still drain Latest so scrollback,
+                // selection invalidation, and staging budget stay current,
+                // while skipping CPU rasterization (`dirty_panes`) until unzoom.
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
                     pane.sel.invalidate_if_stale(&snap);
                     pane.set_last_snapshot(snap);
@@ -4167,7 +4190,7 @@ fn tick_tab(
                             }
                             publish_scroll_state(Some(&snap), ui);
                         }
-                    } else if is_split {
+                    } else if is_split && pane_visible {
                         dirty_panes.insert(pane_id);
                     }
                 }
@@ -4191,7 +4214,7 @@ fn tick_tab(
                             {
                                 ui.set_rdp_frame(img);
                             }
-                        } else if is_split {
+                        } else if is_split && pane_visible {
                             dirty_panes.insert(pane_id);
                         }
                     }
@@ -4326,6 +4349,7 @@ fn tick_tab(
             let new_focused = st.tabs[i].pane_group.focused();
             ui.set_pane_layout(panes::layout_to_int(new_layout));
             ui.set_active_pane(new_focused as i32);
+            ui.set_pane_zoomed(st.tabs[i].zoomed_pane.is_some());
             ui.set_session_insecure(st.tabs[i].has_insecure_transport());
             panes::refresh_broadcast_label_from(st, ui);
             if ui.get_broadcast_target_open() {

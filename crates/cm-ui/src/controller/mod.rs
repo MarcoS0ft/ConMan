@@ -578,6 +578,10 @@ struct Tab {
     /// `true` when a window/font resize settled while this tab was in the
     /// background; reconciled on demand when the tab becomes active.
     needs_resize: bool,
+    /// Presentation-only per-tab zoom flag (`Some(pane_id)` when the focused
+    /// pane temporarily fills the session area without mutating `pane_group`).
+    /// Always `None` when `pane_group.count() <= 1`.
+    zoomed_pane: Option<usize>,
 }
 
 struct RemovedPane {
@@ -636,6 +640,14 @@ impl Tab {
                 panes::remap_pane_set_after_removal(panes, id);
             }
             let search_closed = self.search.on_pane_removed(id, pane.session.as_ref());
+            match self.zoomed_pane {
+                Some(z) if z == id => self.zoomed_pane = None,
+                Some(z) if z > id => self.zoomed_pane = Some(z - 1),
+                _ => {}
+            }
+            if self.panes.len() <= 1 {
+                self.zoomed_pane = None;
+            }
             Some(RemovedPane {
                 pane,
                 search_closed,
