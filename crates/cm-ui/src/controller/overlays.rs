@@ -94,7 +94,7 @@ fn wire_edit_failed_profile(ctx: &Ctx) {
                 let st = state.borrow();
                 st.tabs
                     .get(st.active)
-                    .and_then(|t| t.primary.origin_connection_id)
+                    .and_then(|t| t.primary_pane().origin_connection_id)
             };
             match resolve_edit_action(origin) {
                 EditAction::EditConnection(id) => ui.invoke_edit_conn(connection_id_text(id)),
@@ -162,7 +162,7 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
             ui.set_session_status(SharedString::from("connected"));
         }
         SessionStatus::Failed(reason) => {
-            if tab.primary.is_remote {
+            if tab.primary_pane().is_remote {
                 ui.set_overlay_connecting(false);
                 ui.set_overlay_error(true);
                 ui.set_launchpad_open(false);
@@ -185,7 +185,7 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
             // #3: a clean disconnect is not a failure - neutral
             // "Session ended" framing (see `error_is_failure`'s doc comment,
             // ErrorOverlay). Reconnect stays available either way.
-            if tab.primary.is_remote {
+            if tab.primary_pane().is_remote {
                 ui.set_overlay_connecting(false);
                 ui.set_overlay_error(true);
                 ui.set_launchpad_open(false);
@@ -201,7 +201,7 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
             // (the connection itself worked; the remote command just
             // ended). Neutral framing either way, matching `Disconnected`
             // above; the exit code itself is still surfaced in `detail`.
-            if tab.primary.is_remote {
+            if tab.primary_pane().is_remote {
                 ui.set_overlay_connecting(false);
                 ui.set_overlay_error(true);
                 ui.set_launchpad_open(false);

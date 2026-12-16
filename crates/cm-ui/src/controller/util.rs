@@ -370,9 +370,10 @@ fn wire_autodrive(ctx: &Ctx, hooks: &mut Vec<Timer>) {
             move || {
                 let st = state.borrow();
                 if let Some(tab) = st.tabs.get(st.active) {
+                    let primary = tab.primary_pane();
                     for ch in cmd.chars() {
                         admit_session_input(
-                            tab.primary.session.as_ref(),
+                            primary.session.as_ref(),
                             SessionInput::Key(KeyEvent {
                                 key: Key::Char(ch),
                                 mods: KeyModifiers::default(),
@@ -380,7 +381,7 @@ fn wire_autodrive(ctx: &Ctx, hooks: &mut Vec<Timer>) {
                         );
                     }
                     admit_session_input(
-                        tab.primary.session.as_ref(),
+                        primary.session.as_ref(),
                         SessionInput::Key(KeyEvent {
                             key: Key::Enter,
                             mods: KeyModifiers::default(),

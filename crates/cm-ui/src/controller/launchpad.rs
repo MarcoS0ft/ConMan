@@ -174,12 +174,11 @@ fn recent_item_for(conn: &Connection, meta: String, status: &'static str) -> Rec
 /// The status dot for a connection's Launchpad row: reflects a currently-open
 /// tab launched from it, if any, else "disconnected" (not currently open).
 fn status_for(st: &State, conn_id: i64) -> &'static str {
-    let tab = st
-        .tabs
-        .iter()
-        .find(|t| t.primary.origin_connection_id == Some(cm_core::ConnectionId::new(conn_id)));
+    let tab = st.tabs.iter().find(|t| {
+        t.primary_pane().origin_connection_id == Some(cm_core::ConnectionId::new(conn_id))
+    });
     match tab {
-        Some(tab) => super::session_status_dot(&tab.primary.session.status()),
+        Some(tab) => super::session_status_dot(&tab.primary_pane().session.status()),
         None => "disconnected",
     }
 }

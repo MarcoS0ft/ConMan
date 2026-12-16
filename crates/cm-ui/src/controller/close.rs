@@ -58,12 +58,9 @@ fn tab_active_count(tab: &Tab) -> usize {
     if tab.is_empty {
         return 0;
     }
-    usize::from(is_active(tab.primary.session.status()))
-        + tab
-            .extra_panes
-            .iter()
-            .filter(|pane| is_active(pane.session.status()))
-            .count()
+    tab.panes_iter()
+        .filter(|pane| is_active(pane.session.status()))
+        .count()
 }
 
 fn total_active_count(state: &State) -> usize {
@@ -76,11 +73,7 @@ fn total_active_count(state: &State) -> usize {
 }
 
 fn pane_active(tab: &Tab, endpoint_id: cm_core::SessionEndpointId) -> bool {
-    if tab.primary.endpoint_id == endpoint_id {
-        return is_active(tab.primary.session.status());
-    }
-    tab.extra_panes
-        .iter()
+    tab.panes_iter()
         .find(|pane| pane.endpoint_id == endpoint_id)
         .is_some_and(|pane| is_active(pane.session.status()))
 }
@@ -98,7 +91,7 @@ fn plural_shells(count: usize) -> &'static str {
 }
 
 fn tab_all_local(tab: &Tab) -> bool {
-    !tab.primary.is_remote && tab.extra_panes.iter().all(|pane| !pane.is_remote)
+    tab.panes_iter().all(|pane| !pane.is_remote)
 }
 
 fn show_confirmation(
@@ -335,18 +328,14 @@ pub(super) fn request_pane_close(
         let Some(tab) = st.tabs.get(st.active) else {
             return;
         };
-        let pane_info = if pane_id == 0 {
-            let title = tab_model
-                .row_data(st.active)
-                .map(|item| item.title.to_string())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| tab.primary.identity.clone());
-            Some((tab.primary.endpoint_id, tab.primary.is_remote, title))
-        } else {
-            tab.extra_panes
-                .get(pane_id - 1)
-                .map(|pane| (pane.endpoint_id, pane.is_remote, pane.title.clone()))
-        };
+        let pane_info = tab.pane(pane_id).map(|pane| {
+            let title = if !pane.title.is_empty() {
+                pane.title.clone()
+            } else {
+                pane.identity.clone()
+            };
+            (pane.endpoint_id, pane.is_remote, title)
+        });
         let Some((endpoint_id, is_remote, pane_title)) = pane_info else {
             return;
         };
@@ -435,8 +424,7 @@ fn begin_update_shutdown(state: &Rc<RefCell<State>>, ui: &AppWindow) {
         return;
     }
     for tab in &st.tabs {
-        tab.primary.session.shutdown();
-        for pane in &tab.extra_panes {
+        for pane in tab.panes_iter() {
             pane.session.shutdown();
         }
     }
@@ -638,14 +626,9 @@ pub(super) fn wire_close_confirmation(ctx: &Ctx) {
                             return;
                         };
                         let tab = &st.tabs[tab_idx];
-                        let pane_id = if tab.primary.endpoint_id == endpoint_id {
-                            Some(0)
-                        } else {
-                            tab.extra_panes
-                                .iter()
-                                .position(|pane| pane.endpoint_id == endpoint_id)
-                                .map(|idx| idx + 1)
-                        };
+                        let pane_id = tab
+                            .panes_iter()
+                            .position(|pane| pane.endpoint_id == endpoint_id);
                         pane_id.map(|pane_id| (tab_idx, pane_id))
                     };
                     let Some((tab_idx, pane_id)) = target else { return };

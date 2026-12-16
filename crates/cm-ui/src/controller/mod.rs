@@ -724,14 +724,8 @@ pub(crate) fn terminal_selection_probe(ctx: &Ctx) -> Box<dyn Fn() -> bool> {
         let Some(tab) = st.tabs.get(st.active) else {
             return false;
         };
-        let focused = tab.pane_group.focused();
-        if focused == 0 {
-            tab.primary.sel.selection().is_some()
-        } else {
-            tab.extra_panes
-                .get(focused - 1)
-                .is_some_and(|pane| pane.sel.selection().is_some())
-        }
+        tab.focused_pane()
+            .is_some_and(|pane| pane.sel.selection().is_some())
     })
 }
 
@@ -1126,8 +1120,7 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
                     let resolved = st.fonts.resolve_family(&configured_family);
                     st.font_family.clone_from(&resolved);
                     for tab in &mut st.tabs {
-                        tab.primary.renderer.set_preferred_family(&resolved);
-                        for pane in &mut tab.extra_panes {
+                        for pane in tab.panes_iter_mut() {
                             pane.renderer.set_preferred_family(&resolved);
                         }
                     }

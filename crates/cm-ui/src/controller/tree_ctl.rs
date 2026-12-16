@@ -457,7 +457,7 @@ fn wire_duplicate_conn_row(ctx: &Ctx) {
 // — the same default a user reaches via Ctrl+Shift+\ / the "Split
 // horizontal" palette action. See `panes::connect_in_split` for the
 // per-connection-kind dispatch — Local/SSH/RDP/Telnet are all wired
-// the RDP-in-pane deferral (`ExtraPaneState` now carries the
+// the RDP-in-pane deferral (`PaneState` carries the
 // `last_frame`/`rdp_w`/`rdp_h` fields a `Surface::Framebuffer` pane needs).
 fn wire_connect_in_split_row(ctx: &Ctx) {
     ctx.ui.on_connect_in_split_row({
@@ -1153,10 +1153,11 @@ fn overlay_live_status(state: &State, mut row: ConnRow) -> ConnRow {
     };
     let mut best: Option<&'static str> = None;
     for tab in &state.tabs {
-        if tab.primary.origin_connection_id != Some(row_id) {
+        let primary = tab.primary_pane();
+        if primary.origin_connection_id != Some(row_id) {
             continue;
         }
-        match tab.primary.session.status() {
+        match primary.session.status() {
             SessionStatus::Connected => {
                 best = Some("connected");
                 break; // Nothing outranks "connected" - stop looking.
