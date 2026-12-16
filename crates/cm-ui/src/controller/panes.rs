@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use cm_core::LocalSettings;
 use cm_core::terminal::TerminalSize;
-use cm_session::{CertDecision, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface};
+use cm_session::{
+    CertDecision, FocusDir, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface,
+};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, TimerMode, VecModel};
 
 use crate::selection::PaneSelectionState;
@@ -31,11 +33,14 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     ctx.ui.set_pane_detach_available(true);
     ctx.ui.set_pane_broadcast_available(true);
     ctx.ui.set_max_panes(cm_session::MAX_PANES as i32);
+    ctx.ui.set_min_split_ratio(cm_session::MIN_SPLIT_RATIO);
+    ctx.ui.set_max_split_ratio(cm_session::MAX_SPLIT_RATIO);
     wire_toggle_broadcast(ctx);
     wire_split_pane_h(ctx);
     wire_split_pane_v(ctx);
     wire_split_pane_h_with(ctx);
     wire_split_pane_v_with(ctx);
+    wire_equalize_panes(ctx);
     wire_tab_move_into_split(ctx);
     wire_pane_move_to_new_tab(ctx);
     wire_open_move_pane_to_tab(ctx);
@@ -935,23 +940,382 @@ fn wire_pane_resized(ctx: &Ctx) {
     });
 }
 
+fn build_pane_divider_rows(tab: &Tab) -> Vec<crate::PaneDivider> {
+    if tab.pane_group.count() <= 1 {
+        return Vec::new();
+    }
+    tab.pane_group
+        .dividers()
+        .into_iter()
+        .map(|divider| crate::PaneDivider {
+            split: divider.split as i32,
+            is_vertical: divider.is_vertical,
+            x: divider.x,
+            y: divider.y,
+            extent: divider.extent,
+            axis_extent: divider.axis_extent,
+            ratio: divider.ratio,
+        })
+        .collect()
+}
+
+/// Apply updated pane/divider geometry to `pane-cells` and `pane-dividers`
+/// while dropping the `RefCell<State>` borrow before mutating Slint models
+/// (so any synchronous Slint `changed width/height` -> `pane-resized` callback
+/// never conflicts with an active borrow). Uses `set_row_data` in place when
+/// topology and pane order are unchanged so live `PaneSlot` focus stays intact.
+fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) {
+    enum ModelUpdate {
+        Clear {
+            pane_model: Rc<VecModel<crate::PaneCell>>,
+            divider_model: Rc<VecModel<crate::PaneDivider>>,
+        },
+        InPlace {
+            pane_model: Rc<VecModel<crate::PaneCell>>,
+            divider_model: Rc<VecModel<crate::PaneDivider>>,
+            cells: Vec<crate::PaneCell>,
+            dividers: Vec<crate::PaneDivider>,
+        },
+        Rebuild {
+            pane_model: Rc<VecModel<crate::PaneCell>>,
+            divider_model: Rc<VecModel<crate::PaneDivider>>,
+            cells: Vec<crate::PaneCell>,
+            dividers: Vec<crate::PaneDivider>,
+        },
+    }
+
+    let update = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let pane_model = st.pane_model.clone();
+        let divider_model = st.pane_divider_model.clone();
+        let scroll_rev = st.scroll_rev;
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.pane_group.count() <= 1 {
+            ModelUpdate::Clear {
+                pane_model,
+                divider_model,
+            }
+        } else {
+            let rects = tab.pane_group.rects();
+            let dividers = build_pane_divider_rows(tab);
+            let same_slots = pane_model.row_count() == rects.len()
+                && rects.iter().enumerate().all(|(row, rect)| {
+                    pane_model
+                        .row_data(row)
+                        .is_some_and(|cell| cell.pane == rect.pane as i32)
+                });
+            if same_slots {
+                let focused_pane = tab.pane_group.focused();
+                let mut cells = Vec::with_capacity(rects.len());
+                for (row, rect) in rects.into_iter().enumerate() {
+                    if rerender_frames {
+                        let cell_scroll_rev = pane_model
+                            .row_data(row)
+                            .map_or(scroll_rev as i32, |cell| cell.scroll_rev);
+                        cells.push(build_pane_cell(tab, rect, focused_pane, cell_scroll_rev));
+                    } else if let Some(mut cell) = pane_model.row_data(row) {
+                        cell.x = rect.x;
+                        cell.y = rect.y;
+                        cell.w = rect.w;
+                        cell.h = rect.h;
+                        cells.push(cell);
+                    }
+                }
+                ModelUpdate::InPlace {
+                    pane_model,
+                    divider_model,
+                    cells,
+                    dividers,
+                }
+            } else {
+                let cells = build_pane_cells(tab, scroll_rev);
+                ModelUpdate::Rebuild {
+                    pane_model,
+                    divider_model,
+                    cells,
+                    dividers,
+                }
+            }
+        }
+    };
+
+    match update {
+        ModelUpdate::Clear {
+            pane_model,
+            divider_model,
+        } => {
+            if pane_model.row_count() > 0 {
+                pane_model.set_vec(Vec::new());
+            }
+            if divider_model.row_count() > 0 {
+                divider_model.set_vec(Vec::new());
+            }
+        }
+        ModelUpdate::InPlace {
+            pane_model,
+            divider_model,
+            cells,
+            dividers,
+        } => {
+            if divider_model.row_count() == dividers.len() {
+                for (row, divider) in dividers.into_iter().enumerate() {
+                    divider_model.set_row_data(row, divider);
+                }
+            } else {
+                divider_model.set_vec(dividers);
+            }
+            for (row, cell) in cells.into_iter().enumerate() {
+                pane_model.set_row_data(row, cell);
+            }
+        }
+        ModelUpdate::Rebuild {
+            pane_model,
+            divider_model,
+            cells,
+            dividers,
+        } => {
+            divider_model.set_vec(dividers);
+            pane_model.set_vec(cells);
+        }
+    }
+}
+
+/// Fixed step (5% of the split's axis) used by keyboard pane resize
+/// (`Ctrl+Shift+Alt+Arrows`).
+pub(super) const KEY_RESIZE_STEP: f32 = 0.05;
+
+/// Pick the split divider adjacent to `group.focused()` that should move for a
+/// keyboard resize in `dir`, returning `(split_id, next_ratio)` clamped to
+/// `[cm_session::MIN_SPLIT_RATIO, cm_session::MAX_SPLIT_RATIO]`.
+///
+/// Prefers the focused pane's trailing edge (right for `Left`/`Right`, bottom
+/// for `Up`/`Down`) and falls back to its leading edge when the focused pane
+/// sits on the outer boundary. Returns `None` when no matching divider exists
+/// or when the chosen divider is already clamped at its limit in `dir`.
+pub(super) fn keyboard_resize_target(group: &PaneGroup, dir: FocusDir) -> Option<(usize, f32)> {
+    if group.count() <= 1 {
+        return None;
+    }
+    let focused = group.focused();
+    let rects = group.rects();
+    let focused_rect = rects.iter().find(|r| r.pane == focused)?;
+    let is_horiz = matches!(dir, FocusDir::Left | FocusDir::Right);
+    let delta = match dir {
+        FocusDir::Right | FocusDir::Down => KEY_RESIZE_STEP,
+        FocusDir::Left | FocusDir::Up => -KEY_RESIZE_STEP,
+    };
+    const EPS: f32 = 1e-3;
+
+    let mut trailing: Option<cm_session::PaneDivider> = None;
+    let mut leading: Option<cm_session::PaneDivider> = None;
+
+    for d in group.dividers() {
+        if d.is_vertical != is_horiz {
+            continue;
+        }
+        let (d_axis, d_cross_start, f_axis_start, f_axis_end, f_cross_start, f_cross_end) =
+            if is_horiz {
+                (
+                    d.x,
+                    d.y,
+                    focused_rect.x,
+                    focused_rect.x + focused_rect.w,
+                    focused_rect.y,
+                    focused_rect.y + focused_rect.h,
+                )
+            } else {
+                (
+                    d.y,
+                    d.x,
+                    focused_rect.y,
+                    focused_rect.y + focused_rect.h,
+                    focused_rect.x,
+                    focused_rect.x + focused_rect.w,
+                )
+            };
+        let cross_covers =
+            d_cross_start <= f_cross_start + EPS && d_cross_start + d.extent >= f_cross_end - EPS;
+        if !cross_covers {
+            continue;
+        }
+        if (d_axis - f_axis_end).abs() <= EPS {
+            if trailing.is_none_or(|prev| d.axis_extent < prev.axis_extent) {
+                trailing = Some(d);
+            }
+        } else if (d_axis - f_axis_start).abs() <= EPS
+            && leading.is_none_or(|prev| d.axis_extent < prev.axis_extent)
+        {
+            leading = Some(d);
+        }
+    }
+
+    let chosen = trailing.or(leading)?;
+    let next =
+        (chosen.ratio + delta).clamp(cm_session::MIN_SPLIT_RATIO, cm_session::MAX_SPLIT_RATIO);
+    if (next - chosen.ratio).abs() <= 1e-5 {
+        return None;
+    }
+    Some((chosen.split, next))
+}
+
+fn wire_equalize_panes(ctx: &Ctx) {
+    ctx.ui.on_equalize_panes({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                equalize_panes(&state, &ui);
+            }
+        }
+    });
+}
+
+/// Equalize every split divider in the active tab via `PaneGroup::equalize()`,
+/// settle affected pane sizes once, and refresh `pane-cells`/`pane-dividers`.
+pub(super) fn equalize_panes(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let changed = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.is_empty || tab.pane_group.count() <= 1 {
+            return;
+        }
+        tab.pane_group.equalize();
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        st.wake_if_live();
+        true
+    };
+    if changed {
+        sync_pane_geometry_update(state, true);
+    }
+}
+
+/// Commit a single completed divider drag (`split`, `ratio`), settling each
+/// affected session's size once and updating `pane-cells`/`pane-dividers`.
+pub(super) fn move_pane_divider(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    split: usize,
+    ratio: f32,
+) {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let changed = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return;
+        };
+        if tab.is_empty || tab.pane_group.count() <= 1 {
+            return;
+        }
+        if !tab.pane_group.resize_split(split, ratio) {
+            return;
+        }
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        st.wake_if_live();
+        true
+    };
+    if changed {
+        sync_pane_geometry_update(state, true);
+    }
+}
+
+/// Step the divider adjacent to the focused pane in `dir` by `KEY_RESIZE_STEP`
+/// (5% of its split axis), updating visual geometry immediately in place and
+/// coalescing remote PTY/RDP resizes through the shared `RESIZE_DEBOUNCE` timer.
+pub(super) fn keyboard_resize_pane(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    dir: FocusDir,
+) -> bool {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let debounce = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale) = (st.surface_w, st.surface_h, st.scale);
+        let debounce = st.resize_debounce.upgrade();
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.is_empty || tab.pane_group.count() <= 1 {
+            return false;
+        }
+        let Some((split, next_ratio)) = keyboard_resize_target(&tab.pane_group, dir) else {
+            return false;
+        };
+        if !tab.pane_group.resize_split(split, next_ratio) {
+            return false;
+        }
+        if area_w > 0.0 && area_h > 0.0 {
+            let cards_w = (area_w - gutter).max(0.0);
+            let cards_h = (area_h - gutter).max(0.0);
+            for rect in tab.pane_group.rects() {
+                let pane_w = (rect.w * cards_w - gutter).max(1.0);
+                let pane_h = (rect.h * cards_h - gutter - chrome_height).max(1.0);
+                if let Some(pane) = tab.pane_mut(rect.pane)
+                    && ((pane.surface_w - pane_w).abs() > 0.5
+                        || (pane.surface_h - pane_h).abs() > 0.5
+                        || (pane.scale - scale).abs() > f32::EPSILON)
+                {
+                    pane.surface_w = pane_w;
+                    pane.surface_h = pane_h;
+                    pane.scale = scale;
+                    pane.cached_terminal_key = None;
+                }
+            }
+        }
+        st.wake_if_live();
+        debounce
+    };
+    sync_pane_geometry_update(state, false);
+    if let Some(debounce) = debounce {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        debounce.start(TimerMode::SingleShot, RESIZE_DEBOUNCE, move || {
+            if let Some(ui) = weak.upgrade() {
+                tabs::apply_settled_resize(&state, &ui);
+            }
+        });
+    }
+    true
+}
+
 fn wire_pane_divider_moved(ctx: &Ctx) {
     ctx.ui.on_pane_divider_moved({
         let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
         move |split, ratio| {
+            let Some(ui) = weak.upgrade() else { return };
             let Ok(split) = usize::try_from(split) else {
                 return;
             };
-            let changed = {
-                let mut st = state.borrow_mut();
-                let active = st.active;
-                st.tabs
-                    .get_mut(active)
-                    .is_some_and(|tab| tab.pane_group.resize_split(split, ratio))
-            };
-            if changed {
-                rebuild_pane_cells(&state);
-            }
+            move_pane_divider(&state, &ui, split, ratio);
         }
     });
 }

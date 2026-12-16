@@ -53,6 +53,7 @@ pub(super) enum PaletteCommand {
     SplitDown,
     SplitRightWith,
     SplitDownWith,
+    EqualizePanes,
     MovePaneToNewTab,
     ClosePane,
     DetachSession,
@@ -130,6 +131,13 @@ impl PaletteActiveTabContext {
 
     fn can_move_pane_to_new_tab(self) -> bool {
         self.pane_move_available
+            && self.active_tab.is_some()
+            && !self.active_is_home
+            && self.active_pane_count > 1
+    }
+
+    fn can_manipulate_split_panes(self) -> bool {
+        self.pane_split_available
             && self.active_tab.is_some()
             && !self.active_is_home
             && self.active_pane_count > 1
@@ -703,6 +711,9 @@ pub(super) fn dispatch_palette_action(
             PaneLayout::VSplit,
             panes::SplitPickerReason::Explicit,
         ),
+        PalettePayload::Command(PaletteCommand::EqualizePanes) => {
+            panes::equalize_panes(state, ui);
+        }
         PalettePayload::Command(PaletteCommand::MovePaneToNewTab) => {
             let (active, pane_id) = {
                 let st = state.borrow();
@@ -1494,6 +1505,24 @@ fn filter_palette_entries_for(
 ) -> Vec<(PaletteAction, PalettePayload)> {
     // Build the full list: static actions + contextual PANES + SESSION + CONNECTIONS + TABS + SESSIONS.
     let mut all = initial_palette_candidates();
+    if active_ctx.can_manipulate_split_panes() {
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("PANES"),
+                first_in_group: false,
+                label: SharedString::from("Equalize panes"),
+                detail: SharedString::from("Reset pane dividers to equal sizes"),
+                kind: SharedString::from(""),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::Command(PaletteCommand::EqualizePanes),
+            keywords: &["balance", "reset", "divider", "even", "size"],
+            extra_search: Vec::new(),
+        });
+    }
     if active_ctx.can_move_pane_to_new_tab() {
         all.push(PaletteCandidate {
             action: PaletteAction {

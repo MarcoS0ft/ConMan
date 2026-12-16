@@ -88,24 +88,24 @@ fn wire_key_input(ctx: &Ctx) {
                 return;
             }
 
-            // ──: Ctrl+Shift shortcut layer (reserved by GUI_DESIGN §5) ──
+            // ──: Reserved shortcut layer (GUI_DESIGN §5) ──
             // Intercepted before forwarding to the session so these chords
-            // never reach the remote shell. Shared via `classify_ctrl_shift_shortcut`
+            // never reach the remote shell. Shared via `classify_reserved_shortcut`
             // and `dispatch_ctrl_shift_shortcut` with the RDP and Home/global
             // paths; text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
+            let t = text.as_str();
+            if dispatch_ctrl_shift_shortcut(
+                &state,
+                &tab_model_kb,
+                &ui,
+                classify_reserved_shortcut(special, t, mods),
+            ) {
+                return;
+            }
             let ctrl_shift = mods
                 & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META)
                 == (input::MOD_CTRL | input::MOD_SHIFT);
             if ctrl_shift {
-                let t = text.as_str();
-                if dispatch_ctrl_shift_shortcut(
-                    &state,
-                    &tab_model_kb,
-                    &ui,
-                    classify_ctrl_shift_shortcut(special, t),
-                ) {
-                    return;
-                }
                 match (special, t) {
                     // Ctrl+Shift+C → copy the focused pane's selection.
                     (0, "c" | "C") if focused_pane_is_terminal(&state.borrow()) => {
@@ -306,6 +306,8 @@ pub(super) enum CtrlShiftAction {
     DetachSession,
     /// Ctrl+Shift+Arrows — move pane focus in a screen direction.
     FocusPane(FocusDir),
+    /// Ctrl+Shift+Alt+Arrows — resize the divider adjacent to the focused pane.
+    ResizePane(FocusDir),
     /// Ctrl+Shift+T — open a new local tab.
     NewTab,
     /// Ctrl+Shift+E — toggle the side panel.
@@ -330,6 +332,23 @@ pub(super) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShif
         (0, "t" | "T") => CtrlShiftAction::NewTab,
         (0, "e" | "E") => CtrlShiftAction::ToggleSidebar,
         (0, "f" | "F") => CtrlShiftAction::ToggleSearch,
+        _ => CtrlShiftAction::None,
+    }
+}
+
+pub(super) fn classify_reserved_shortcut(special: i32, text: &str, mods: i32) -> CtrlShiftAction {
+    const ALL_MODS: i32 = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META;
+    match mods & ALL_MODS {
+        m if m == (input::MOD_CTRL | input::MOD_SHIFT) => {
+            classify_ctrl_shift_shortcut(special, text)
+        }
+        m if m == (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT) => match special {
+            5 => CtrlShiftAction::ResizePane(FocusDir::Up),
+            6 => CtrlShiftAction::ResizePane(FocusDir::Down),
+            7 => CtrlShiftAction::ResizePane(FocusDir::Left),
+            8 => CtrlShiftAction::ResizePane(FocusDir::Right),
+            _ => CtrlShiftAction::None,
+        },
         _ => CtrlShiftAction::None,
     }
 }
@@ -380,6 +399,13 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
                 return false;
             }
             dispatch_focus_dir(state, ui, dir);
+            true
+        }
+        CtrlShiftAction::ResizePane(dir) => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            let _ = panes::keyboard_resize_pane(state, ui, dir);
             true
         }
         CtrlShiftAction::NewTab => {
@@ -1926,25 +1952,20 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if ui.get_session_actions_open() {
                 return;
             }
-            let ctrl_shift = mods
-                & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META)
-                == (input::MOD_CTRL | input::MOD_SHIFT);
-            if ctrl_shift {
-                let action = classify_ctrl_shift_shortcut(special, text.as_str());
-                if action != CtrlShiftAction::None {
-                    let release_modifiers = state.borrow().rdp_modifiers_held;
-                    if release_modifiers {
-                        ui.invoke_rdp_release_keys();
-                    }
-                    if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
-                        state
-                            .borrow_mut()
-                            .suppressed_rdp_shortcut_keys
-                            .insert(scancode);
-                    }
-                    dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action);
-                    return;
+            let action = classify_reserved_shortcut(special, text.as_str(), mods);
+            if action != CtrlShiftAction::None {
+                let release_modifiers = state.borrow().rdp_modifiers_held;
+                if release_modifiers {
+                    ui.invoke_rdp_release_keys();
                 }
+                if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action);
+                return;
             }
             let mut st = state.borrow_mut();
             let active = st.active;

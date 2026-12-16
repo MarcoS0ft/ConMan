@@ -832,6 +832,10 @@ struct State {
     /// `TestHarness` (weak so dropping the harness breaks ownership cleanly
     /// without reference cycles).
     redraw: Weak<RedrawScheduler>,
+    /// Weak handle to the shared resize-debounce timer owned by `Ctx`, allowing
+    /// keyboard pane-resize repeats to coalesce remote resizes without creating
+    /// a `State -> Timer -> State` reference cycle.
+    resize_debounce: Weak<Timer>,
 }
 
 impl Drop for State {
@@ -1324,6 +1328,7 @@ fn assemble(
         update_poll_until: None,
         update_started_at: std::time::Instant::now(),
         redraw: Weak::new(),
+        resize_debounce: Rc::downgrade(&resize_debounce),
     }));
 
     settings_ctl::apply_terminal_font_settings_to_ui(&state.borrow(), &ui);

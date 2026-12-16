@@ -1015,6 +1015,7 @@ component SessionActionsMenu inherits Rectangle {
     callback split-down();
     callback split-right-with();
     callback split-down-with();
+    callback equalize-panes();
     callback move-pane-to-new-tab();
     callback move-pane-to-tab();
     callback close-pane();
@@ -1029,6 +1030,7 @@ component SessionActionsMenu inherits Rectangle {
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
     property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
+        + (root.pane-split-available && root.has-multiple-panes ? 1 : 0)
         + (root.pane-move-available && root.has-multiple-panes ? 1 : 0)
         + (root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs ? 1 : 0)
         + (root.has-multiple-panes ? 1 : 0)
@@ -1165,6 +1167,10 @@ component SessionActionsMenu inherits Rectangle {
                 label: "Split down with…";
                 enabled: root.can-split;
                 activated => { root.split-down-with(); }
+            }
+            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+                label: "Equalize panes";
+                activated => { root.equalize-panes(); }
             }
             if root.pane-move-available && root.has-multiple-panes : SessionActionItem {
                 label: "Move pane to new tab";
@@ -2112,10 +2118,36 @@ component PaneDividerHandle inherits Rectangle {
     in property <float> extent;
     in property <float> axis-extent;
     in property <float> ratio;
+    in property <float> min-ratio;
+    in property <float> max-ratio;
     in property <length> area-width;
     in property <length> area-height;
+    in property <bool> equalize-available: false;
+    in property <int> cancel-rev: 0;
+    callback drag-updated(bool /* is-vertical */, float /* x-fraction */, float /* y-fraction */, float /* extent */);
+    callback drag-ended();
     callback moved(int, float);
+    callback equalized();
     property <float> drag-base-ratio: root.ratio;
+    property <bool> drag-pressed: false;
+    property <bool> drag-moved: false;
+    property <bool> drag-cancelled: false;
+
+    pure function drag-target-ratio(mouse-pos: length, pressed-pos: length) -> float {
+        let axis-px = root.axis-extent * (root.is-vertical ? root.area-width : root.area-height);
+        axis-px > 0px
+            ? clamp(root.drag-base-ratio + (mouse-pos - pressed-pos) / axis-px, root.min-ratio, root.max-ratio)
+            : clamp(root.drag-base-ratio, root.min-ratio, root.max-ratio)
+    }
+
+    changed cancel-rev => {
+        if (root.drag-pressed) {
+            root.drag-pressed = false;
+            root.drag-moved = false;
+            root.drag-cancelled = true;
+            root.drag-ended();
+        }
+    }
 
     width: root.is-vertical ? 12px : root.extent * root.area-width;
     height: root.is-vertical ? root.extent * root.area-height : 12px;
@@ -2142,16 +2174,55 @@ component PaneDividerHandle inherits Rectangle {
         width: 100%;
         height: 100%;
         mouse-cursor: root.is-vertical ? MouseCursor.ew-resize : MouseCursor.ns-resize;
+        double-clicked => {
+            root.drag-pressed = false;
+            root.drag-moved = false;
+            root.drag-cancelled = false;
+            root.drag-ended();
+            if (root.equalize-available) {
+                root.equalized();
+            }
+        }
         pointer-event(e) => {
-            if (e.kind == PointerEventKind.down) {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                 root.drag-base-ratio = root.ratio;
-            } else if (e.kind == PointerEventKind.up) {
-                let extent = root.axis-extent * (root.is-vertical ? root.area-width : root.area-height);
-                if (extent > 0px) {
-                    let delta = root.is-vertical
-                        ? (divider-area.mouse-x - divider-area.pressed-x) / extent
-                        : (divider-area.mouse-y - divider-area.pressed-y) / extent;
-                    root.moved(root.split, clamp(root.drag-base-ratio + delta, 0.15, 0.85));
+                root.drag-pressed = true;
+                root.drag-moved = false;
+                root.drag-cancelled = false;
+            } else if (e.kind == PointerEventKind.cancel) {
+                if (root.drag-pressed) {
+                    root.drag-pressed = false;
+                    root.drag-moved = false;
+                    root.drag-cancelled = true;
+                    root.drag-ended();
+                }
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                let should-commit = root.drag-pressed && root.drag-moved && !root.drag-cancelled;
+                root.drag-pressed = false;
+                root.drag-moved = false;
+                root.drag-cancelled = false;
+                root.drag-ended();
+                if (should-commit) {
+                    let mouse-pos = root.is-vertical ? divider-area.mouse-x : divider-area.mouse-y;
+                    let pressed-pos = root.is-vertical ? divider-area.pressed-x : divider-area.pressed-y;
+                    root.moved(root.split, root.drag-target-ratio(mouse-pos, pressed-pos));
+                }
+            }
+        }
+        moved => {
+            if (root.drag-pressed && !root.drag-cancelled) {
+                let mouse-pos = root.is-vertical ? divider-area.mouse-x : divider-area.mouse-y;
+                let pressed-pos = root.is-vertical ? divider-area.pressed-x : divider-area.pressed-y;
+                if (root.drag-moved || mouse-pos - pressed-pos >= 3px || pressed-pos - mouse-pos >= 3px) {
+                    root.drag-moved = true;
+                    let target = root.drag-target-ratio(mouse-pos, pressed-pos);
+                    let delta-frac = (target - root.drag-base-ratio) * root.axis-extent;
+                    root.drag-updated(
+                        root.is-vertical,
+                        root.is-vertical ? root.x-fraction + delta-frac : root.x-fraction,
+                        root.is-vertical ? root.y-fraction : root.y-fraction + delta-frac,
+                        root.extent,
+                    );
                 }
             }
         }
@@ -2276,6 +2347,7 @@ export component AppWindow inherits Window {
     // ── Session / tabs ──────────────────────
     in property <[TabItem]> tabs;
     in property <int>       active-tab;
+    changed active-tab => { root.divider-drag-active = false; }
     in property <image>     frame;
     property <length> tab-strip-content-width: tabs.length * 180px
         + max(0, tabs.length - 1) * Theme.space-1;
@@ -2360,6 +2432,18 @@ export component AppWindow inherits Window {
     // HSplit/VSplit branches.
     in property <[PaneCell]> pane-cells;
     in property <[PaneDivider]> pane-dividers;
+    // Authoritative split-ratio clamp seeded from `cm_session::{MIN_SPLIT_RATIO,
+    // MAX_SPLIT_RATIO}` by the native controller so Slint never drifts from the model.
+    in property <float> min-split-ratio: 0.15;
+    in property <float> max-split-ratio: 0.85;
+    // Live 2px accent guide line state while dragging a pane divider.
+    property <bool>  divider-drag-active: false;
+    property <bool>  divider-drag-vertical: true;
+    property <float> divider-drag-x: 0.0;
+    property <float> divider-drag-y: 0.0;
+    property <float> divider-drag-extent: 0.0;
+    property <int>   divider-drag-cancel-rev: 0;
+    property <bool>  divider-escape-swallowed: false;
     // Which pane is currently focused (0-based pane id).
     in-out property <int> active-pane: 0;
     // Number of detached (background) sessions — shown in palette.
@@ -2369,6 +2453,7 @@ export component AppWindow inherits Window {
     callback split-pane-v();
     callback split-pane-h-with();
     callback split-pane-v-with();
+    callback equalize-panes();
     callback tab-move-into-split(int, int, int);
     callback pane-move-to-new-tab(int);
     callback open-move-pane-to-tab(int);
@@ -2969,6 +3054,11 @@ export component AppWindow inherits Window {
                         : e.text == Key.Return || e.text == Key.Space ? 4
                         : 0);
                 accept
+            } else if (root.divider-drag-active && e.text == Key.Escape) {
+                root.divider-drag-active = false;
+                root.divider-drag-cancel-rev += 1;
+                root.divider-escape-swallowed = true;
+                accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
                 root.open-palette();
@@ -2988,6 +3078,9 @@ export component AppWindow inherits Window {
         capture-key-released(e) => {
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-up(e.text);
+                accept
+            } else if (root.divider-escape-swallowed && e.text == Key.Escape) {
+                root.divider-escape-swallowed = false;
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -3816,9 +3909,35 @@ export component AppWindow inherits Window {
                             extent: divider.extent;
                             axis-extent: divider.axis-extent;
                             ratio: divider.ratio;
+                            min-ratio: root.min-split-ratio;
+                            max-ratio: root.max-split-ratio;
                             area-width: parent.width;
                             area-height: parent.height;
+                            equalize-available: root.pane-split-available;
+                            cancel-rev: root.divider-drag-cancel-rev;
+                            drag-updated(is-vert, gx, gy, gext) => {
+                                root.divider-drag-vertical = is-vert;
+                                root.divider-drag-x = gx;
+                                root.divider-drag-y = gy;
+                                root.divider-drag-extent = gext;
+                                root.divider-drag-active = true;
+                            }
+                            drag-ended => {
+                                root.divider-drag-active = false;
+                            }
                             moved(split, ratio) => { root.pane-divider-moved(split, ratio); }
+                            equalized => { root.equalize-panes(); }
+                        }
+                        if root.divider-drag-active : divider-drag-guide := Rectangle {
+                            x: root.divider-drag-vertical
+                                ? root.divider-drag-x * parent.width - 1px
+                                : root.divider-drag-x * parent.width;
+                            y: root.divider-drag-vertical
+                                ? root.divider-drag-y * parent.height
+                                : root.divider-drag-y * parent.height - 1px;
+                            width: root.divider-drag-vertical ? 2px : root.divider-drag-extent * parent.width;
+                            height: root.divider-drag-vertical ? root.divider-drag-extent * parent.height : 2px;
+                            background: Theme.color-accent;
                         }
                     }
                 }
@@ -4736,6 +4855,7 @@ export component AppWindow inherits Window {
             split-down => { root.session-actions-open = false; root.split-pane-v(); }
             split-right-with => { root.session-actions-open = false; root.split-pane-h-with(); }
             split-down-with => { root.session-actions-open = false; root.split-pane-v-with(); }
+            equalize-panes => { root.session-actions-open = false; root.equalize-panes(); }
             move-pane-to-new-tab => {
                 root.session-actions-open = false;
                 root.pane-move-to-new-tab(root.active-pane);
