@@ -724,6 +724,9 @@ component Tab inherits Rectangle {
     in property <bool>   pane-move-available: false;
     in property <bool>   can-split: false;
     in property <[PaneMoveTarget]> move-targets;
+    in property <int>    drag-cancel-rev: 0;
+    in property <length> dock-origin-x: 0px;
+    in property <length> dock-origin-y: 0px;
     callback clicked();
     callback closed();
     // the tab context menu's session actions - Home never wires
@@ -742,6 +745,9 @@ component Tab inherits Rectangle {
     callback drag-began();
     callback drag-preview(int);
     callback drag-cancelled();
+    callback dock-move(length, length);
+    callback dock-drop(length, length);
+    callback dock-exit();
 
     // one tab per session; label is the (dynamic) tab title.
     accessible-role: tab;
@@ -787,39 +793,87 @@ component Tab inherits Rectangle {
     }
 
     property <bool> drag-started: false;
+    property <bool> dock-active: false;
+    property <bool> drag-cancelled-latch: false;
+    changed drag-cancel-rev => {
+        if (root.drag-started || root.dock-active) {
+            root.drag-started = false;
+            root.dock-active = false;
+            root.drag-cancelled-latch = true;
+        }
+    }
     touch := TouchArea {
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                 root.drag-started = false;
+                root.dock-active = false;
+                root.drag-cancelled-latch = false;
                 if (!root.is-home) {
                     root.drag-began();
                 }
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                if (root.drag-started) {
+                let was-cancelled = root.drag-cancelled-latch;
+                let was-dock = root.dock-active;
+                let was-drag = root.drag-started;
+                root.drag-started = false;
+                root.dock-active = false;
+                root.drag-cancelled-latch = false;
+                if (was-cancelled) {
+                    root.drag-cancelled();
+                } else if (was-dock) {
+                    let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
+                    let py = touch.absolute-position.y + touch.mouse-y - root.dock-origin-y;
+                    root.drag-cancelled();
+                    root.dock-drop(px, py);
+                } else if (was-drag) {
                     root.reordered(clamp(
                         root.item-index
                             + round((touch.mouse-x - touch.pressed-x) / root.item-stride),
                         root.home-pinned ? 1 : 0,
                         root.item-count - 1));
+                    root.drag-cancelled();
                 } else {
                     root.clicked();
+                    root.drag-cancelled();
                 }
-                root.drag-started = false;
-                root.drag-cancelled();
             } else if (e.kind == PointerEventKind.cancel) {
+                let was-dock = root.dock-active;
                 root.drag-started = false;
+                root.dock-active = false;
+                root.drag-cancelled-latch = false;
                 root.drag-cancelled();
+                if (was-dock) {
+                    root.dock-exit();
+                }
             }
         }
         moved => {
-            if (!root.is-home && (touch.mouse-x - touch.pressed-x > 8px
-                || touch.mouse-x - touch.pressed-x < -8px)) {
-                root.drag-started = true;
-                root.drag-preview(clamp(
-                    root.item-index
-                        + round((touch.mouse-x - touch.pressed-x) / root.item-stride),
-                    root.home-pinned ? 1 : 0,
-                    root.item-count - 1));
+            if (!root.is-home && !root.drag-cancelled-latch) {
+                let dx = touch.mouse-x - touch.pressed-x;
+                let dy = touch.mouse-y - touch.pressed-y;
+                let past-threshold = root.drag-started
+                    || dx > 8px || dx < -8px
+                    || (root.pane-split-available && (dy > 8px || dy < -8px));
+                if (past-threshold) {
+                    root.drag-started = true;
+                    let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
+                    let py = touch.absolute-position.y + touch.mouse-y - root.dock-origin-y;
+                    if (root.pane-split-available && py > Theme.tab-dock-threshold) {
+                        root.dock-active = true;
+                        root.drag-preview(-1);
+                        root.dock-move(px, py);
+                    } else {
+                        if (root.dock-active) {
+                            root.dock-active = false;
+                            root.dock-exit();
+                        }
+                        root.drag-preview(clamp(
+                            root.item-index
+                                + round((touch.mouse-x - touch.pressed-x) / root.item-stride),
+                            root.home-pinned ? 1 : 0,
+                            root.item-count - 1));
+                    }
+                }
             }
         }
     }
@@ -1812,8 +1866,15 @@ component PaneSlot inherits Rectangle {
     // no affordance to show there at all.
     in property <bool>   show-disconnect: false;
     in property <bool>   is-zoomed: false;
+    in property <bool>   pane-drag-available: false;
+    in property <int>    drag-cancel-rev: 0;
+    in property <length> drag-origin-x: 0px;
+    in property <length> drag-origin-y: 0px;
     callback pane-focused(int);   // tell the parent which pane was clicked
     callback chrome-pressed(int); // header press: focus pane and reclaim session FocusScope
+    callback pane-drag-move(int, length, length);
+    callback pane-drag-drop(int, length, length);
+    callback pane-drag-cancel();
     callback restore-zoom();
     callback split-right();
     callback split-down();
@@ -1855,6 +1916,17 @@ component PaneSlot inherits Rectangle {
     property <bool> action-hover-held: false;
     property <bool> show-chrome-actions: root.is-focused
         || root.action-hover-live || root.action-hover-held;
+    property <bool> chrome-drag-pressed: false;
+    property <bool> chrome-drag-started: false;
+    property <bool> chrome-drag-cancelled: false;
+
+    changed drag-cancel-rev => {
+        if (root.chrome-drag-pressed || root.chrome-drag-started) {
+            root.chrome-drag-pressed = false;
+            root.chrome-drag-started = false;
+            root.chrome-drag-cancelled = true;
+        }
+    }
 
     changed action-hover-live => {
         if (root.action-hover-live) {
@@ -1990,15 +2062,59 @@ component PaneSlot inherits Rectangle {
             padding-right: Theme.space-1;
             spacing: Theme.space-1;
 
-            // Non-overlapping clickable header body: pressing anywhere outside
-            // the action buttons focuses this pane.
+            // Non-overlapping clickable/draggable header body: clicking
+            // focuses this pane; dragging >= 8px rearranges it among sibling
+            // panes without overlapping the action buttons.
             chrome-body := Rectangle {
                 horizontal-stretch: 1;
+                border-radius: Theme.radius-xs;
+                background: root.chrome-drag-started ? Theme.color-accent-subtle : transparent;
                 chrome-touch := TouchArea {
+                    mouse-cursor: root.chrome-drag-started
+                        ? MouseCursor.grabbing
+                        : (root.pane-drag-available ? MouseCursor.grab : MouseCursor.default);
                     changed has-hover => { root.chrome-body-hover = self.has-hover; }
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                            root.chrome-pressed(root.pane-index);
+                            root.chrome-drag-pressed = true;
+                            root.chrome-drag-started = false;
+                            root.chrome-drag-cancelled = false;
+                        } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                            let was-started = root.chrome-drag-started;
+                            let was-cancelled = root.chrome-drag-cancelled;
+                            let was-pressed = root.chrome-drag-pressed;
+                            root.chrome-drag-pressed = false;
+                            root.chrome-drag-started = false;
+                            root.chrome-drag-cancelled = false;
+                            if (was-cancelled) {
+                                // Cancelled via Escape; ignore release.
+                            } else if (was-started) {
+                                let px = chrome-touch.absolute-position.x + chrome-touch.mouse-x - root.drag-origin-x;
+                                let py = chrome-touch.absolute-position.y + chrome-touch.mouse-y - root.drag-origin-y;
+                                root.pane-drag-drop(root.pane-index, px, py);
+                            } else if (was-pressed) {
+                                root.chrome-pressed(root.pane-index);
+                            }
+                        } else if (e.kind == PointerEventKind.cancel) {
+                            let was-started = root.chrome-drag-started;
+                            root.chrome-drag-pressed = false;
+                            root.chrome-drag-started = false;
+                            root.chrome-drag-cancelled = false;
+                            if (was-started) {
+                                root.pane-drag-cancel();
+                            }
+                        }
+                    }
+                    moved => {
+                        if (root.pane-drag-available && root.chrome-drag-pressed && !root.chrome-drag-cancelled) {
+                            let dx = chrome-touch.mouse-x - chrome-touch.pressed-x;
+                            let dy = chrome-touch.mouse-y - chrome-touch.pressed-y;
+                            if (root.chrome-drag-started || dx >= 8px || dx <= -8px || dy >= 8px || dy <= -8px) {
+                                root.chrome-drag-started = true;
+                                let px = chrome-touch.absolute-position.x + chrome-touch.mouse-x - root.drag-origin-x;
+                                let py = chrome-touch.absolute-position.y + chrome-touch.mouse-y - root.drag-origin-y;
+                                root.pane-drag-move(root.pane-index, px, py);
+                            }
                         }
                     }
                 }
@@ -2402,7 +2518,17 @@ export component AppWindow inherits Window {
     // ── Session / tabs ──────────────────────
     in property <[TabItem]> tabs;
     in property <int>       active-tab;
-    changed active-tab => { root.divider-drag-active = false; }
+    changed active-tab => {
+        root.divider-drag-active = false;
+        if (root.drop-drag-active) {
+            root.drop-drag-cancel-rev += 1;
+            root.drop-drag-active = false;
+            root.drop-zone-visible = false;
+            root.drag-status-hint = "";
+            root.tab-dock-cancel();
+            root.pane-drag-cancel();
+        }
+    }
     in property <image>     frame;
     property <length> tab-strip-content-width: tabs.length * 180px
         + max(0, tabs.length - 1) * Theme.space-1;
@@ -2496,6 +2622,14 @@ export component AppWindow inherits Window {
     changed pane-zoomed => {
         if (self.pane-zoomed) {
             root.divider-drag-active = false;
+            if (root.drop-drag-active) {
+                root.drop-drag-cancel-rev += 1;
+                root.drop-drag-active = false;
+                root.drop-zone-visible = false;
+                root.drag-status-hint = "";
+                root.tab-dock-cancel();
+                root.pane-drag-cancel();
+            }
         }
     }
     // Live 2px accent guide line state while dragging a pane divider.
@@ -2506,6 +2640,17 @@ export component AppWindow inherits Window {
     property <float> divider-drag-extent: 0.0;
     property <int>   divider-drag-cancel-rev: 0;
     property <bool>  divider-escape-swallowed: false;
+    // Live drop-zone overlay and status-bar hint for P14.14 Slice (a) tab dock
+    // and intra-tab pane-chrome drag. Safe inert defaults for `conman-web`.
+    in-out property <bool>   drop-drag-active: false;
+    in-out property <bool>   drop-zone-visible: false;
+    in-out property <length> drop-zone-x: 0px;
+    in-out property <length> drop-zone-y: 0px;
+    in-out property <length> drop-zone-w: 0px;
+    in-out property <length> drop-zone-h: 0px;
+    in-out property <string> drag-status-hint: "";
+    property <int>           drop-drag-cancel-rev: 0;
+    property <bool>          drop-escape-swallowed: false;
     // Which pane is currently focused (0-based pane id).
     in-out property <int> active-pane: 0;
     // Number of detached (background) sessions — shown in palette.
@@ -2522,6 +2667,12 @@ export component AppWindow inherits Window {
     callback tab-move-into-split(int, int, int);
     callback pane-move-to-new-tab(int);
     callback open-move-pane-to-tab(int);
+    callback tab-dock-move(int, length, length, length, length);
+    callback tab-dock-drop(int, length, length, length, length);
+    callback tab-dock-cancel();
+    callback pane-drag-move(int, length, length, length, length);
+    callback pane-drag-drop(int, length, length, length, length);
+    callback pane-drag-cancel();
     callback close-pane();
     callback detach-session();
     callback pane-focused(int);
@@ -3125,6 +3276,9 @@ export component AppWindow inherits Window {
             if (!root.divider-drag-active && e.text == Key.Escape) {
                 root.divider-escape-swallowed = false;
             }
+            if (!root.drop-drag-active && e.text == Key.Escape) {
+                root.drop-escape-swallowed = false;
+            }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-down(
                     e.text,
@@ -3138,6 +3292,17 @@ export component AppWindow inherits Window {
                 root.divider-drag-active = false;
                 root.divider-drag-cancel-rev += 1;
                 root.divider-escape-swallowed = true;
+                accept
+            } else if (root.drop-drag-active && e.text == Key.Escape) {
+                root.drop-drag-cancel-rev += 1;
+                root.drop-escape-swallowed = true;
+                root.drop-drag-active = false;
+                root.drop-zone-visible = false;
+                root.drag-status-hint = "";
+                root.tab-drag-source = -1;
+                root.tab-drag-target = -1;
+                root.tab-dock-cancel();
+                root.pane-drag-cancel();
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -3161,6 +3326,9 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.divider-escape-swallowed && e.text == Key.Escape) {
                 root.divider-escape-swallowed = false;
+                accept
+            } else if (root.drop-escape-swallowed && e.text == Key.Escape) {
+                root.drop-escape-swallowed = false;
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -3866,8 +4034,16 @@ export component AppWindow inherits Window {
                         frame: root.frame;
                         focus-request: root.session-focus-request;
                         key-input(t, s, m) => { root.key-input(t, s, m); }
-                        pointer(b, k, x, y, m, w, h) => { root.pointer(b, k, x, y, m, w, h); }
-                        scroll(dx, dy) => { root.scroll(dx, dy); }
+                        pointer(b, k, x, y, m, w, h) => {
+                            if (!root.drop-drag-active) {
+                                root.pointer(b, k, x, y, m, w, h);
+                            }
+                        }
+                        scroll(dx, dy) => {
+                            if (!root.drop-drag-active) {
+                                root.scroll(dx, dy);
+                            }
+                        }
                         resized(w, h) => { root.surface-resized(w, h); }
                     }
                     TerminalScrollbar {
@@ -3896,8 +4072,16 @@ export component AppWindow inherits Window {
                     key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
                     key-up(t, s, m)   => { root.rdp-key-up(t, s, m); }
                     release-keys => { root.rdp-release-keys(); }
-                    pointer(b, k, x, y, m, w, h) => { root.rdp-pointer(b, k, x, y, m, w, h); }
-                    rdp-scroll(x, y, dx, dy, w, h) => { root.rdp-scroll(x, y, dx, dy, w, h); }
+                    pointer(b, k, x, y, m, w, h) => {
+                        if (!root.drop-drag-active) {
+                            root.rdp-pointer(b, k, x, y, m, w, h);
+                        }
+                    }
+                    rdp-scroll(x, y, dx, dy, w, h) => {
+                        if (!root.drop-drag-active) {
+                            root.rdp-scroll(x, y, dx, dy, w, h);
+                        }
+                    }
                     resized(w, h)     => { root.surface-resized(w, h); }
                     geometry-changed(id, generation, x, y, w, h) => {
                         root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
@@ -3964,11 +4148,37 @@ export component AppWindow inherits Window {
                             // time there's another pane to fall back to.
                             show-disconnect: root.split-surface-active;
                             is-zoomed: root.pane-zoomed;
+                            pane-drag-available: root.pane-split-available
+                                && !root.pane-zoomed
+                                && root.pane-cells.length > 1;
+                            drag-cancel-rev: root.drop-drag-cancel-rev;
+                            drag-origin-x: session-area.absolute-position.x;
+                            drag-origin-y: session-area.absolute-position.y;
                             pane-focused(i) => { root.pane-focused(i); }
                             chrome-pressed(i) => {
                                 root.pane-focused(i);
                                 root.focus-active-session();
                             }
+                            pane-drag-move(src, px, py) => {
+                                if (!root.drop-drag-active) {
+                                    root.drop-escape-swallowed = false;
+                                }
+                                root.pane-drag-move(
+                                    src,
+                                    px,
+                                    py,
+                                    session-area.width,
+                                    max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                            }
+                            pane-drag-drop(src, px, py) => {
+                                root.pane-drag-drop(
+                                    src,
+                                    px,
+                                    py,
+                                    session-area.width,
+                                    max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                            }
+                            pane-drag-cancel => { root.pane-drag-cancel(); }
                             restore-zoom => { root.restore-pane-zoom(); }
                             split-right => {
                                 root.pane-focused(cell.pane);
@@ -3986,10 +4196,26 @@ export component AppWindow inherits Window {
                             key-down(t, s, m) => { root.rdp-key-down(t, s, m); }
                             key-up(t, s, m) => { root.rdp-key-up(t, s, m); }
                             rdp-release-keys => { root.rdp-release-keys(); }
-                            pointer(b, k, px, py, m, w, h) => { root.pointer(b, k, px, py, m, w, h); }
-                            scroll(pane, dx, dy) => { root.pane-scroll(pane, dx, dy); }
-                            rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
-                            rdp-scroll(pane, px, py, dx, dy, w, h) => { root.pane-rdp-scroll(pane, px, py, dx, dy, w, h); }
+                            pointer(b, k, px, py, m, w, h) => {
+                                if (!root.drop-drag-active) {
+                                    root.pointer(b, k, px, py, m, w, h);
+                                }
+                            }
+                            scroll(pane, dx, dy) => {
+                                if (!root.drop-drag-active) {
+                                    root.pane-scroll(pane, dx, dy);
+                                }
+                            }
+                            rdp-pointer(b, k, px, py, m, w, h) => {
+                                if (!root.drop-drag-active) {
+                                    root.rdp-pointer(b, k, px, py, m, w, h);
+                                }
+                            }
+                            rdp-scroll(pane, px, py, dx, dy, w, h) => {
+                                if (!root.drop-drag-active) {
+                                    root.pane-rdp-scroll(pane, px, py, dx, dy, w, h);
+                                }
+                            }
                             resized(w, h) => { root.pane-resized(cell.pane, w, h); }
                             geometry-changed(id, generation, x, y, w, h) => {
                                 root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
@@ -4298,6 +4524,30 @@ export component AppWindow inherits Window {
                 close => { root.search-close(); }
                 retry => { root.search-retry(); }
             }
+            // ── Drag-to-split & intra-tab pane rearrange drop-zone overlay ──
+            // Single top-level session-area layer active only while a drag is
+            // in progress: blocks pointer input from reaching terminal/RDP
+            // surfaces underneath and previews the exact drop rectangle.
+            if root.drop-drag-active : drop-zone-overlay := Rectangle {
+                x: 0px; y: 0px;
+                width: 100%; height: 100%;
+                background: transparent;
+
+                drop-zone-blocker := TouchArea {
+                    width: 100%; height: 100%;
+                }
+
+                if root.drop-zone-visible : drop-zone-preview := Rectangle {
+                    x: root.drop-zone-x;
+                    y: root.drop-zone-y;
+                    width: root.drop-zone-w;
+                    height: root.drop-zone-h;
+                    background: Theme.color-accent-subtle;
+                    border-width: 2px;
+                    border-color: Theme.color-accent;
+                    border-radius: Theme.radius-sm;
+                }
+            }
             }
 
             // Status bar (scoped to this column only — NOT full window
@@ -4311,7 +4561,16 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: Theme.space-3; padding-right: Theme.space-3;
                     spacing: Theme.space-4;
-                    VerticalLayout {
+                    if root.drag-status-hint != "" : drag-status-hint-label := Text {
+                        text: root.drag-status-hint;
+                        color: Theme.color-text;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.drag-status-hint == "" : VerticalLayout {
                         alignment: center;
                         StatusPill {
                             state: session-status;
@@ -4325,7 +4584,7 @@ export component AppWindow inherits Window {
                                     : "Disconnected · ") + session-identity;
                         }
                     }
-                    if connecting-kind != "" : Text {
+                    if root.drag-status-hint == "" && connecting-kind != "" : Text {
                         text: connecting-kind;
                         color: Theme.color-text-secondary;
                         font-size: Theme.font-xs;
@@ -4333,7 +4592,7 @@ export component AppWindow inherits Window {
                         font-weight: 700;
                         vertical-alignment: center;
                     }
-                    if session-insecure : insecure-transport-label := Rectangle {
+                    if root.drag-status-hint == "" && session-insecure : insecure-transport-label := Rectangle {
                         height: 18px;
                         border-radius: Theme.radius-xs;
                         background: Theme.color-connecting.with-alpha(0.16);
@@ -4575,9 +4834,13 @@ export component AppWindow inherits Window {
                                 home-pinned: tabs.length > 0 && tabs[0].is-home;
                                 drag-source-index: root.tab-drag-source;
                                 drag-target-index: root.tab-drag-target;
+                                drag-cancel-rev: root.drop-drag-cancel-rev;
+                                dock-origin-x: session-area.absolute-position.x;
+                                dock-origin-y: session-area.absolute-position.y;
                                 clicked => { root.request-tab-select(idx); }
                                 reordered(target) => { root.move-tab(idx, target); }
                                 drag-began => {
+                                    root.drop-escape-swallowed = false;
                                     root.tab-drag-source = idx;
                                     root.tab-drag-target = idx;
                                 }
@@ -4586,6 +4849,23 @@ export component AppWindow inherits Window {
                                     root.tab-drag-source = -1;
                                     root.tab-drag-target = -1;
                                 }
+                                dock-move(px, py) => {
+                                    root.tab-dock-move(
+                                        idx,
+                                        px,
+                                        py,
+                                        session-area.width,
+                                        max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                                }
+                                dock-drop(px, py) => {
+                                    root.tab-dock-drop(
+                                        idx,
+                                        px,
+                                        py,
+                                        session-area.width,
+                                        max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                                }
+                                dock-exit => { root.tab-dock-cancel(); }
                                 closed => { root.close-tab(idx); }
                                 reconnect-clicked => { root.tab-reconnect(idx); }
                                 disconnect-clicked => { root.tab-disconnect(idx); }

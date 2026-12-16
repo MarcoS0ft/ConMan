@@ -56,6 +56,8 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_pane_scroll(ctx);
     wire_pane_rdp_scroll(ctx);
     wire_broadcast_target(ctx);
+    wire_tab_dock_drag(ctx);
+    wire_pane_chrome_drag(ctx);
 }
 
 // broadcast targeting
@@ -1388,6 +1390,59 @@ pub(super) fn swap_focused_pane_next(state: &Rc<RefCell<State>>, ui: &AppWindow)
         let count = group.count();
         (count > 1).then(|| (group.focused() + 1) % count)
     })
+}
+
+/// Swap two explicit panes (`source_pane`, `target_pane`) within the active
+/// unzoomed multi-pane tab, keeping sessions, selections, scrollback,
+/// broadcast membership, and focus (on the moved `source_pane`) intact with a
+/// single settled resize pass.
+pub(super) fn swap_panes_in_active_tab(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    source_pane: usize,
+    target_pane: usize,
+) -> bool {
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let swapped = {
+        let mut st = state.borrow_mut();
+        let active = st.active;
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let Some(tab) = st.tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.is_empty
+            || tab.pane_group.count() <= 1
+            || tab.zoomed_pane.is_some()
+            || source_pane == target_pane
+            || source_pane >= tab.pane_group.count()
+            || target_pane >= tab.pane_group.count()
+        {
+            return false;
+        }
+        if !tab.pane_group.swap(source_pane, target_pane) {
+            return false;
+        }
+        tab.pane_group.set_focused(source_pane);
+        tab.last_focused_pane = source_pane;
+        settle_tab_pane_sizes(
+            tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        st.wake_if_live();
+        true
+    };
+    if swapped {
+        ui.set_active_pane(source_pane as i32);
+        sync_pane_geometry_update(state, true);
+        tabs::defer_focus_active_session(ui);
+    }
+    swapped
 }
 
 fn swap_focused_pane_with(
@@ -3382,7 +3437,10 @@ pub(super) fn move_pane_to_tab(
         }
     }
 
-    disarm_broadcast_for_pane_move(state, ui);
+    let intra_tab = src_tab == dst_tab;
+    if !intra_tab {
+        disarm_broadcast_for_pane_move(state, ui);
+    }
     let (chrome_height, gutter) = split_pane_metrics(ui);
 
     let (removed_src_tab, final_dst_tab, search_closed) = {
@@ -3400,71 +3458,100 @@ pub(super) fn move_pane_to_tab(
 
         let prev_active = st.active;
         let mut search_closed = false;
-        if let Some(tab) = st.tabs.get_mut(prev_active) {
-            search_closed |= close_tab_search(tab);
-        }
-        if src_tab != prev_active {
-            search_closed |= close_tab_search(&mut st.tabs[src_tab]);
-        }
-        if dst_tab != prev_active && dst_tab != src_tab {
-            search_closed |= close_tab_search(&mut st.tabs[dst_tab]);
-        }
-        if prev_active != src_tab
-            && prev_active != dst_tab
-            && let Some(tab) = st.tabs.get_mut(prev_active)
-        {
-            for pane in tab.panes_iter_mut() {
-                pane.sel.clear();
-            }
-        }
-        reset_tab_broadcast_state(&mut st.tabs[src_tab]);
-        st.tabs[src_tab].zoomed_pane = None;
-        if dst_tab != src_tab {
-            reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
-            st.tabs[dst_tab].zoomed_pane = None;
-        }
-        st.bc_draft.clear();
 
-        if src_tab == dst_tab {
-            // Intra-tab move (re-split beside a sibling pane).
-            let tab = &mut st.tabs[src_tab];
-            debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
-            let adjusted_dst = if dst_pane > src_pane {
-                dst_pane - 1
-            } else {
-                dst_pane
-            };
-            let closed = tab.pane_group.close(src_pane);
-            debug_assert_eq!(closed, Some(src_pane));
-            let moved_pane = tab.panes.remove(src_pane);
-            for pane in tab.panes_iter_mut() {
-                pane.sel.clear();
+        if intra_tab {
+            // Intra-tab move (re-split beside a sibling pane): keep live
+            // sessions, selections, scrollback, SearchState, broadcast target
+            // membership (including Custom & saved groups), and C2 autobalance
+            // intact while remapping dense pane ids in lockstep with PaneGroup.
+            if prev_active != src_tab
+                && let Some(tab) = st.tabs.get_mut(prev_active)
+            {
+                search_closed |= close_tab_search(tab);
+                for pane in tab.panes_iter_mut() {
+                    pane.sel.clear();
+                }
             }
-            let new_pane_idx = tab
-                .pane_group
-                .split_at(adjusted_dst, layout, side)
-                .expect("intra-tab move preserves pane count <= MAX_PANES");
-            tab.panes.push(moved_pane);
-            debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
-            debug_assert_eq!(new_pane_idx, tab.panes.len() - 1);
-            tab.last_focused_pane = new_pane_idx;
-            settle_tab_pane_sizes(
-                tab,
-                area_w,
-                area_h,
-                scale,
-                font_size_px,
-                chrome_height,
-                gutter,
-            );
+            let adjusted_dst = drag_drop::adjust_target_after_source_removal(src_pane, dst_pane);
+            let new_pane_idx = {
+                let tab = &mut st.tabs[src_tab];
+                debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
+                tab.zoomed_pane = None;
+                let closed = tab.pane_group.close(src_pane);
+                debug_assert_eq!(closed, Some(src_pane));
+                if closed.is_none() {
+                    return false;
+                }
+                let moved_pane = tab.panes.remove(src_pane);
+                let Some(new_pane_idx) = tab.pane_group.split_at(adjusted_dst, layout, side) else {
+                    // Defensive rollback should never trigger after validation.
+                    tab.panes.insert(src_pane, moved_pane);
+                    return false;
+                };
+                tab.panes.push(moved_pane);
+                debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
+                debug_assert_eq!(new_pane_idx, tab.panes.len() - 1);
+                if let BroadcastTarget::Custom { panes, .. } = &mut tab.broadcast_target {
+                    drag_drop::remap_pane_set_after_intra_tab_move(panes, src_pane, new_pane_idx);
+                }
+                for (_, panes) in &mut tab.broadcast_saved_groups {
+                    drag_drop::remap_pane_set_after_intra_tab_move(panes, src_pane, new_pane_idx);
+                }
+                tab.search.on_pane_moved_intra_tab(src_pane, new_pane_idx);
+                tab.last_focused_pane = new_pane_idx;
+                settle_tab_pane_sizes(
+                    tab,
+                    area_w,
+                    area_h,
+                    scale,
+                    font_size_px,
+                    chrome_height,
+                    gutter,
+                );
+                new_pane_idx
+            };
+            if prev_active == src_tab {
+                drag_drop::remap_pane_set_after_intra_tab_move(
+                    &mut st.bc_draft,
+                    src_pane,
+                    new_pane_idx,
+                );
+            } else {
+                st.bc_draft.clear();
+            }
             st.active = src_tab;
             st.last_active_tab = src_tab;
             (false, src_tab, search_closed)
         } else {
+            if let Some(tab) = st.tabs.get_mut(prev_active) {
+                search_closed |= close_tab_search(tab);
+            }
+            if src_tab != prev_active {
+                search_closed |= close_tab_search(&mut st.tabs[src_tab]);
+            }
+            if dst_tab != prev_active {
+                search_closed |= close_tab_search(&mut st.tabs[dst_tab]);
+            }
+            if prev_active != src_tab
+                && prev_active != dst_tab
+                && let Some(tab) = st.tabs.get_mut(prev_active)
+            {
+                for pane in tab.panes_iter_mut() {
+                    pane.sel.clear();
+                }
+            }
+            reset_tab_broadcast_state(&mut st.tabs[src_tab]);
+            st.tabs[src_tab].zoomed_pane = None;
+            reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
+            st.tabs[dst_tab].zoomed_pane = None;
+            st.bc_draft.clear();
+
             let src_had_single = st.tabs[src_tab].pane_group.count() == 1;
             let (moved_pane, final_dst_tab) = if src_had_single {
                 let mut removed = st.tabs.remove(src_tab);
-                let pane = removed.panes.pop().expect("non-empty Tab::panes invariant");
+                let Some(pane) = removed.panes.pop() else {
+                    return false;
+                };
                 let final_dst = if src_tab < dst_tab {
                     dst_tab - 1
                 } else {
@@ -3476,6 +3563,9 @@ pub(super) fn move_pane_to_tab(
                 debug_assert_eq!(src.panes.len(), src.pane_group.count());
                 let closed = src.pane_group.close(src_pane);
                 debug_assert_eq!(closed, Some(src_pane));
+                if closed.is_none() {
+                    return false;
+                }
                 let pane = src.panes.remove(src_pane);
                 for surviving in src.panes_iter_mut() {
                     surviving.sel.clear();
@@ -3498,10 +3588,9 @@ pub(super) fn move_pane_to_tab(
             for incumbent in dst.panes_iter_mut() {
                 incumbent.sel.clear();
             }
-            let new_pane_idx = dst
-                .pane_group
-                .split_at(dst_pane, layout, side)
-                .expect("validated destination below MAX_PANES");
+            let Some(new_pane_idx) = dst.pane_group.split_at(dst_pane, layout, side) else {
+                return false;
+            };
             dst.panes.push(moved_pane);
             debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
             debug_assert_eq!(new_pane_idx, dst.panes.len() - 1);
@@ -3857,6 +3946,366 @@ pub(super) fn reattach_into_split(
     ui.set_detached_count(detached_remaining as i32);
     finalize_pane_move_ui(state, tab_model, ui, search_closed);
     true
+}
+
+// ── P14.14 Slice (a): Tab dock into split & intra-tab pane-chrome drag ────────
+
+/// Cached scalar state of the session-area drop-zone overlay.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct DropOverlayCache {
+    pub(super) active: bool,
+    pub(super) visible: bool,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
+    pub(super) hint: String,
+}
+
+fn resolve_drop_area_dims(area_w: f32, area_h: f32, st: &State) -> (f32, f32) {
+    let w = if area_w.is_finite() && area_w > 0.0 {
+        area_w
+    } else {
+        st.surface_w
+    };
+    let h = if area_h.is_finite() && area_h > 0.0 {
+        area_h
+    } else {
+        st.surface_h
+    };
+    (w, h)
+}
+
+fn apply_drop_overlay_ui(ui: &AppWindow, next: &DropOverlayCache) {
+    if ui.get_drop_drag_active() != next.active {
+        ui.set_drop_drag_active(next.active);
+    }
+    if ui.get_drop_zone_visible() != next.visible {
+        ui.set_drop_zone_visible(next.visible);
+    }
+    if next.visible {
+        if (ui.get_drop_zone_x() - next.x).abs() > 0.25 {
+            ui.set_drop_zone_x(next.x);
+        }
+        if (ui.get_drop_zone_y() - next.y).abs() > 0.25 {
+            ui.set_drop_zone_y(next.y);
+        }
+        if (ui.get_drop_zone_w() - next.w).abs() > 0.25 {
+            ui.set_drop_zone_w(next.w);
+        }
+        if (ui.get_drop_zone_h() - next.h).abs() > 0.25 {
+            ui.set_drop_zone_h(next.h);
+        }
+    }
+    if ui.get_drag_status_hint().as_str() != next.hint.as_str() {
+        ui.set_drag_status_hint(SharedString::from(next.hint.as_str()));
+    }
+}
+
+fn clear_drop_overlay(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let cleared = DropOverlayCache::default();
+    state.borrow_mut().drop_overlay = cleared.clone();
+    apply_drop_overlay_ui(ui, &cleared);
+}
+
+fn evaluate_tab_dock_hit(
+    st: &State,
+    src_tab: usize,
+    pointer_x: f32,
+    pointer_y: f32,
+    area_w: f32,
+    area_h: f32,
+) -> (
+    DropOverlayCache,
+    Option<(usize, usize, drag_drop::DropZone)>,
+) {
+    let active_tab = st.active;
+    let (Some(src), Some(dst)) = (st.tabs.get(src_tab), st.tabs.get(active_tab)) else {
+        return (DropOverlayCache::default(), None);
+    };
+    match drag_drop::check_tab_dock_eligibility(
+        src_tab,
+        src.is_empty,
+        src.pane_group.count(),
+        active_tab,
+        dst.is_empty,
+        dst.pane_group.count(),
+    ) {
+        drag_drop::TabDockEligibility::Ineligible(hint) => (
+            DropOverlayCache {
+                active: !src.is_empty,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: hint.into_owned(),
+            },
+            None,
+        ),
+        drag_drop::TabDockEligibility::Eligible => {
+            let (w, h) = resolve_drop_area_dims(area_w, area_h, st);
+            let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(dst), w, h);
+            let hit = drag_drop::hit_test_drop_zone(
+                drag_drop::HitMode::EdgeOnly,
+                pointer_x,
+                pointer_y,
+                &rects,
+                None,
+            );
+            if let Some((target_pane, zone)) = hit
+                && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+            {
+                let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
+                (
+                    DropOverlayCache {
+                        active: true,
+                        visible: true,
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                        hint: String::new(),
+                    },
+                    Some((active_tab, target_pane, zone)),
+                )
+            } else {
+                (
+                    DropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: String::new(),
+                    },
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn evaluate_pane_drag_hit(
+    st: &State,
+    source_pane: usize,
+    pointer_x: f32,
+    pointer_y: f32,
+    area_w: f32,
+    area_h: f32,
+) -> (
+    DropOverlayCache,
+    Option<(usize, usize, drag_drop::DropZone)>,
+) {
+    let active_tab = st.active;
+    let Some(tab) = st.tabs.get(active_tab) else {
+        return (DropOverlayCache::default(), None);
+    };
+    if tab.is_empty
+        || tab.pane_group.count() <= 1
+        || tab.zoomed_pane.is_some()
+        || source_pane >= tab.pane_group.count()
+    {
+        return (DropOverlayCache::default(), None);
+    }
+    let (w, h) = resolve_drop_area_dims(area_w, area_h, st);
+    let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(tab), w, h);
+    let hit = drag_drop::hit_test_drop_zone(
+        drag_drop::HitMode::CenterAndEdges,
+        pointer_x,
+        pointer_y,
+        &rects,
+        Some(source_pane),
+    );
+    if let Some((target_pane, zone)) = hit
+        && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+    {
+        let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
+        (
+            DropOverlayCache {
+                active: true,
+                visible: true,
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                hint: String::new(),
+            },
+            Some((active_tab, target_pane, zone)),
+        )
+    } else {
+        (
+            DropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: String::new(),
+            },
+            None,
+        )
+    }
+}
+
+fn wire_tab_dock_drag(ctx: &Ctx) {
+    ctx.ui.on_tab_dock_move({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(src_tab) = usize::try_from(tab_idx) else {
+                clear_drop_overlay(&state, &ui);
+                return;
+            };
+            let next = {
+                let mut st = state.borrow_mut();
+                let (next, _) =
+                    evaluate_tab_dock_hit(&st, src_tab, pointer_x, pointer_y, area_w, area_h);
+                if st.drop_overlay == next && ui.get_drop_drag_active() == next.active {
+                    None
+                } else {
+                    st.drop_overlay = next.clone();
+                    Some(next)
+                }
+            };
+            if let Some(next) = next {
+                apply_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ctx.ui.on_tab_dock_drop({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let drop_plan = {
+                let mut st = state.borrow_mut();
+                st.drop_overlay = DropOverlayCache::default();
+                usize::try_from(tab_idx).ok().and_then(|src_tab| {
+                    let (_, hit) =
+                        evaluate_tab_dock_hit(&st, src_tab, pointer_x, pointer_y, area_w, area_h);
+                    hit.and_then(|(active_tab, target_pane, zone)| {
+                        zone.to_split()
+                            .map(|(layout, side)| (src_tab, active_tab, target_pane, layout, side))
+                    })
+                })
+            };
+            apply_drop_overlay_ui(&ui, &DropOverlayCache::default());
+            if let Some((src_tab, active_tab, target_pane, layout, side)) = drop_plan {
+                move_pane_to_tab(
+                    &state,
+                    &tab_model,
+                    &ui,
+                    src_tab,
+                    0,
+                    active_tab,
+                    target_pane,
+                    layout,
+                    side,
+                );
+            }
+        }
+    });
+
+    ctx.ui.on_tab_dock_cancel({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_drop_overlay(&state, &ui);
+            }
+        }
+    });
+}
+
+fn wire_pane_chrome_drag(ctx: &Ctx) {
+    ctx.ui.on_pane_drag_move({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |source_pane, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(source_pane) = usize::try_from(source_pane) else {
+                clear_drop_overlay(&state, &ui);
+                return;
+            };
+            let next = {
+                let mut st = state.borrow_mut();
+                let (next, _) =
+                    evaluate_pane_drag_hit(&st, source_pane, pointer_x, pointer_y, area_w, area_h);
+                if st.drop_overlay == next && ui.get_drop_drag_active() == next.active {
+                    None
+                } else {
+                    st.drop_overlay = next.clone();
+                    Some(next)
+                }
+            };
+            if let Some(next) = next {
+                apply_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ctx.ui.on_pane_drag_drop({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |source_pane, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let drop_plan = {
+                let mut st = state.borrow_mut();
+                st.drop_overlay = DropOverlayCache::default();
+                usize::try_from(source_pane).ok().and_then(|source_pane| {
+                    let (_, hit) = evaluate_pane_drag_hit(
+                        &st,
+                        source_pane,
+                        pointer_x,
+                        pointer_y,
+                        area_w,
+                        area_h,
+                    );
+                    hit.map(|(active_tab, target_pane, zone)| {
+                        (active_tab, source_pane, target_pane, zone)
+                    })
+                })
+            };
+            apply_drop_overlay_ui(&ui, &DropOverlayCache::default());
+            if let Some((active_tab, source_pane, target_pane, zone)) = drop_plan {
+                match zone.to_split() {
+                    None => {
+                        swap_panes_in_active_tab(&state, &ui, source_pane, target_pane);
+                    }
+                    Some((layout, side)) => {
+                        move_pane_to_tab(
+                            &state,
+                            &tab_model,
+                            &ui,
+                            active_tab,
+                            source_pane,
+                            active_tab,
+                            target_pane,
+                            layout,
+                            side,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    ctx.ui.on_pane_drag_cancel({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_drop_overlay(&state, &ui);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -5223,5 +5672,209 @@ mod tests {
         assert_eq!(middle_right, 1);
         h3.set_focused(0);
         assert_eq!(keyboard_resize_target(&h3, FocusDir::Right).unwrap().0, 0);
+    }
+
+    #[test]
+    fn intra_tab_resplit_preserves_sessions_selections_broadcast_search_and_autobalance() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.surface_w = 1200.0;
+            st.surface_h = 800.0;
+            st.scale = 1.0;
+        }
+        // Build a 3-pane horizontal split: [0=A | 1=B | 2=C].
+        ui.invoke_split_pane_h();
+        ui.invoke_split_pane_h();
+        assert_eq!(ctx.state.borrow().tabs[0].pane_group.count(), 3);
+
+        let (s_a, sent_a) = RecordingSession::new();
+        let (s_b, sent_b) = RecordingSession::new();
+        let (s_c, sent_c) = RecordingSession::new();
+        let (ep_a, ep_b, ep_c) = {
+            let mut st = ctx.state.borrow_mut();
+            let tab = &mut st.tabs[0];
+            tab.pane_mut(0).unwrap().session = Box::new(s_a);
+            tab.pane_mut(0).unwrap().title = "pane-A".to_owned();
+            tab.pane_mut(1).unwrap().session = Box::new(s_b);
+            tab.pane_mut(1).unwrap().title = "pane-B".to_owned();
+            tab.pane_mut(2).unwrap().session = Box::new(s_c);
+            tab.pane_mut(2).unwrap().title = "pane-C".to_owned();
+
+            // Seed a selection on pane 0 (A) and pane 2 (C).
+            let now = std::time::Instant::now();
+            tab.pane_mut(0)
+                .unwrap()
+                .sel
+                .on_pointer(1, 1, (0, 1), None, now);
+            tab.pane_mut(0)
+                .unwrap()
+                .sel
+                .on_pointer(1, 3, (0, 5), None, now);
+            tab.pane_mut(0)
+                .unwrap()
+                .sel
+                .on_pointer(1, 2, (0, 5), None, now);
+            tab.pane_mut(2)
+                .unwrap()
+                .sel
+                .on_pointer(1, 1, (2, 0), None, now);
+            tab.pane_mut(2)
+                .unwrap()
+                .sel
+                .on_pointer(1, 3, (2, 4), None, now);
+            tab.pane_mut(2)
+                .unwrap()
+                .sel
+                .on_pointer(1, 2, (2, 4), None, now);
+
+            // Seed scrollback snapshot on pane 0 (A).
+            let snap_a = cm_core::StagedArc::new(
+                GridSnapshot {
+                    owner_content_revision: cm_core::TerminalContentRevision::new(
+                        std::num::NonZeroU64::new(1).unwrap(),
+                    ),
+                    size: cm_core::TerminalSize { rows: 24, cols: 80 },
+                    cells: Vec::new(),
+                    cursor: cm_core::CursorState {
+                        row: 0,
+                        col: 0,
+                        visible: false,
+                        shape: cm_core::CursorShape::Block,
+                    },
+                    scrollback_len: 42,
+                    scroll_offset: 0,
+                    mouse_tracking: false,
+                },
+                cm_core::StreamStagingBudget::with_limit(64)
+                    .try_reserve(64)
+                    .unwrap()
+                    .commit(),
+            );
+            tab.pane_mut(0).unwrap().set_last_snapshot(snap_a);
+
+            // Open search targeting pane 0 (A).
+            let ep_a = tab.pane(0).unwrap().endpoint_id;
+            let ep_b = tab.pane(1).unwrap().endpoint_id;
+            let ep_c = tab.pane(2).unwrap().endpoint_id;
+            let snap_clone = tab.pane(0).unwrap().last.clone().unwrap();
+            let (search, pane0) = tab.search_and_pane_mut(0).unwrap();
+            search.open(0, ep_a, pane0.session.as_ref(), &snap_clone);
+
+            // Arm broadcast targeting {0 (A), 2 (C)} plus saved group "AC".
+            tab.broadcast_target = BroadcastTarget::Custom {
+                name: Some("AC".to_owned()),
+                panes: BTreeSet::from([0, 2]),
+            };
+            tab.broadcast_saved_groups
+                .push(("AC".to_owned(), BTreeSet::from([0, 2])));
+            st.bc_draft = BTreeSet::from([0, 2]);
+            (ep_a, ep_b, ep_c)
+        };
+        ui.set_broadcast_active(true);
+
+        // 1) source < target: move pane 0 (A) to Right of pane 2 (C) -> [B | C | A].
+        assert!(move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            0,
+            0,
+            2,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert!(
+            ui.get_broadcast_active(),
+            "intra-tab re-split must keep broadcast armed"
+        );
+        {
+            let st = ctx.state.borrow();
+            let tab = &st.tabs[0];
+            assert_eq!(tab.pane_group.count(), 3);
+            assert_eq!(tab.pane(0).unwrap().endpoint_id, ep_b);
+            assert_eq!(tab.pane(1).unwrap().endpoint_id, ep_c);
+            assert_eq!(tab.pane(2).unwrap().endpoint_id, ep_a);
+            assert_eq!(tab.pane_group.focused(), 2);
+            assert_eq!(tab.last_focused_pane, 2);
+
+            // Selections & scrollback survived intact on moved pane A (now id 2) and C (now id 1).
+            assert!(tab.pane(2).unwrap().sel.selection().is_some());
+            assert!(tab.pane(1).unwrap().sel.selection().is_some());
+            assert_eq!(
+                tab.pane(2).unwrap().last.as_deref().unwrap().scrollback_len,
+                42
+            );
+
+            // Search target followed pane A from 0 -> 2.
+            assert!(tab.search.is_open());
+            assert_eq!(tab.search.target_pane(), 2);
+            assert!(tab.search.targets_endpoint(ep_a));
+
+            // Broadcast custom target, saved groups, and draft remapped {0, 2} -> {1, 2} (C and A).
+            assert_eq!(
+                tab.broadcast_target,
+                BroadcastTarget::Custom {
+                    name: Some("AC".to_owned()),
+                    panes: BTreeSet::from([1, 2]),
+                }
+            );
+            assert_eq!(tab.broadcast_saved_groups[0].1, BTreeSet::from([1, 2]));
+            assert_eq!(st.bc_draft, BTreeSet::from([1, 2]));
+
+            // C2 autobalance: three horizontal panes get ~1/3 width each.
+            let rects = tab.pane_group.rects();
+            for rect in &rects {
+                assert!(
+                    (rect.w - (1.0 / 3.0)).abs() < 0.02,
+                    "C2 autobalance expected ~1/3 width, got {:?}",
+                    rects
+                );
+            }
+
+            // Broadcast fan-out still hits A and C only (never B).
+            broadcast_fan_out(tab, &[SessionInput::Paste(b"hi".to_vec())]);
+        }
+        assert_eq!(sent_a.lock().unwrap().len(), 1);
+        assert_eq!(sent_b.lock().unwrap().len(), 0);
+        assert_eq!(sent_c.lock().unwrap().len(), 1);
+
+        // 2) source > target: move pane 2 (A) to Top of pane 0 (B) -> A stacked above B, C on right.
+        assert!(move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            2,
+            0,
+            0,
+            PaneLayout::VSplit,
+            Side::Before,
+        ));
+        {
+            let st = ctx.state.borrow();
+            let tab = &st.tabs[0];
+            assert_eq!(tab.pane_group.count(), 3);
+            assert_eq!(tab.pane(0).unwrap().endpoint_id, ep_b);
+            assert_eq!(tab.pane(1).unwrap().endpoint_id, ep_c);
+            assert_eq!(tab.pane(2).unwrap().endpoint_id, ep_a);
+            assert_eq!(tab.pane_group.focused(), 2);
+            assert_eq!(tab.search.target_pane(), 2);
+            assert_eq!(
+                tab.broadcast_target,
+                BroadcastTarget::Custom {
+                    name: Some("AC".to_owned()),
+                    panes: BTreeSet::from([1, 2]),
+                }
+            );
+            let rects = tab.pane_group.rects();
+            let rect_b = rects.iter().find(|r| r.pane == 0).unwrap();
+            let rect_a = rects.iter().find(|r| r.pane == 2).unwrap();
+            assert!(
+                rect_a.y < rect_b.y && (rect_a.x - rect_b.x).abs() < 1e-4,
+                "pane A must be stacked directly above pane B (a={rect_a:?}, b={rect_b:?})"
+            );
+        }
     }
 }

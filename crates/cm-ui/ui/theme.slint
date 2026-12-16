@@ -194,4 +194,7 @@ export global Theme {
   // of truth shared with Rust via `ui.global::<Theme>()`).
   out property <length> pane-chrome-height: 28px;
   out property <length> pane-split-gutter: space-1;
+  // Downward pointer travel past the bottom of the tab strip before a tab drag
+  // switches from horizontal reorder into split-dock mode (P14.14 Slice a).
+  out property <length> tab-dock-threshold: space-4;
 }

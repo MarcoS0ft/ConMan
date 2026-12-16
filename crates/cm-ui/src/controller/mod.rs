@@ -78,6 +78,7 @@ pub(super) fn session_status_dot(status: &SessionStatus) -> &'static str {
 mod util;
 
 mod close;
+mod drag_drop;
 mod import_export;
 mod keys_ctl;
 mod launchpad;
@@ -844,6 +845,9 @@ struct State {
     /// `TestHarness` (weak so dropping the harness breaks ownership cleanly
     /// without reference cycles).
     redraw: Weak<RedrawScheduler>,
+    /// Cached scalar state of the P14.14a drop-zone overlay so drag motion
+    /// only writes changed properties to `AppWindow` and never rebuilds models.
+    drop_overlay: panes::DropOverlayCache,
     /// Weak handle to the shared resize-debounce timer owned by `Ctx`, allowing
     /// keyboard pane-resize repeats to coalesce remote resizes without creating
     /// a `State -> Timer -> State` reference cycle.
@@ -1340,6 +1344,7 @@ fn assemble(
         update_poll_until: None,
         update_started_at: std::time::Instant::now(),
         redraw: Weak::new(),
+        drop_overlay: panes::DropOverlayCache::default(),
         resize_debounce: Rc::downgrade(&resize_debounce),
     }));
 

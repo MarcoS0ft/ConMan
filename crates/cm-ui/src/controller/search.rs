@@ -461,6 +461,23 @@ impl SearchState {
         }
     }
 
+    /// Remap `target_pane` in lockstep with an intra-tab pane re-split that
+    /// removes `source_pane` and appends it at `new_pane_idx` (`count - 1`).
+    pub(crate) fn on_pane_moved_intra_tab(&mut self, source_pane: usize, new_pane_idx: usize) {
+        if !self.is_open() {
+            return;
+        }
+        let remapped = super::drag_drop::remap_pane_id_after_intra_tab_move(
+            self.target_pane,
+            source_pane,
+            new_pane_idx,
+        );
+        if remapped != self.target_pane {
+            self.target_pane = remapped;
+            self.bump_revision();
+        }
+    }
+
     pub(crate) fn set_query(
         &mut self,
         query: String,
