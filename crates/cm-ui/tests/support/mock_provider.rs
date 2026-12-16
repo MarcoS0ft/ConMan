@@ -42,6 +42,7 @@ pub(crate) struct ScriptedSession {
 struct ScriptedSessionShared {
     inputs: Arc<Mutex<Vec<SessionInput>>>,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
+    tagged_resize_cells: Arc<Mutex<Vec<(usize, TerminalSize)>>>,
     terminal_search_operations: Arc<AtomicUsize>,
     terminal_buffer_export_requests: Arc<AtomicUsize>,
     terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
@@ -136,17 +137,27 @@ impl Session for ScriptedSession {
         self.shared.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
     fn try_admit(&self, command: SessionCommand) -> AdmissionResult {
-        if let SessionCommand::Input(input) = command {
-            self.shared
-                .tagged_inputs
-                .lock()
-                .expect("ScriptedSession tagged inputs mutex poisoned")
-                .push((self.session_id, input.clone()));
-            self.shared
-                .inputs
-                .lock()
-                .expect("ScriptedSession inputs mutex poisoned")
-                .push(input);
+        match command {
+            SessionCommand::Input(input) => {
+                self.shared
+                    .tagged_inputs
+                    .lock()
+                    .expect("ScriptedSession tagged inputs mutex poisoned")
+                    .push((self.session_id, input.clone()));
+                self.shared
+                    .inputs
+                    .lock()
+                    .expect("ScriptedSession inputs mutex poisoned")
+                    .push(input);
+            }
+            SessionCommand::ResizeCells { cols, rows } => {
+                self.shared
+                    .tagged_resize_cells
+                    .lock()
+                    .expect("ScriptedSession tagged resize cells mutex poisoned")
+                    .push((self.session_id, TerminalSize { cols, rows }));
+            }
+            _ => {}
         }
         AdmissionResult::Accepted { sequence: 1 }
     }
@@ -231,6 +242,8 @@ pub(crate) struct MockSessionProvider {
     cursors: Mutex<Vec<SharedCursor>>,
     next_session_id: AtomicUsize,
     tagged_inputs: Arc<Mutex<Vec<(usize, SessionInput)>>>,
+    tagged_resize_cells: Arc<Mutex<Vec<(usize, TerminalSize)>>>,
+    local_spawn_sizes: Mutex<Vec<TerminalSize>>,
     terminal_search_operations: Arc<AtomicUsize>,
     terminal_buffer_export_requests: Arc<AtomicUsize>,
     terminal_buffer_export_sessions: Arc<Mutex<Vec<usize>>>,
@@ -247,6 +260,7 @@ impl MockSessionProvider {
         ScriptedSessionShared {
             inputs: self.inputs.clone(),
             tagged_inputs: self.tagged_inputs.clone(),
+            tagged_resize_cells: self.tagged_resize_cells.clone(),
             terminal_search_operations: self.terminal_search_operations.clone(),
             terminal_buffer_export_requests: self.terminal_buffer_export_requests.clone(),
             terminal_buffer_export_sessions: self.terminal_buffer_export_sessions.clone(),
@@ -276,6 +290,8 @@ impl MockSessionProvider {
             cursors: Mutex::new(Vec::new()),
             next_session_id: AtomicUsize::new(0),
             tagged_inputs: Arc::new(Mutex::new(Vec::new())),
+            tagged_resize_cells: Arc::new(Mutex::new(Vec::new())),
+            local_spawn_sizes: Mutex::new(Vec::new()),
             terminal_search_operations: Arc::new(AtomicUsize::new(0)),
             terminal_buffer_export_requests: Arc::new(AtomicUsize::new(0)),
             terminal_buffer_export_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -443,6 +459,23 @@ impl MockSessionProvider {
             .collect()
     }
 
+    pub(crate) fn resize_cells_for(&self, session_id: usize) -> Vec<TerminalSize> {
+        self.tagged_resize_cells
+            .lock()
+            .expect("MockSessionProvider tagged resize cells mutex poisoned")
+            .iter()
+            .filter(|(id, _)| *id == session_id)
+            .map(|(_, size)| *size)
+            .collect()
+    }
+
+    pub(crate) fn local_spawn_sizes(&self) -> Vec<TerminalSize> {
+        self.local_spawn_sizes
+            .lock()
+            .expect("MockSessionProvider local spawn sizes mutex poisoned")
+            .clone()
+    }
+
     /// Publish a terminal grid to the selected scripted session. Sessions
     /// are indexed in provider creation order; the startup local tab is 0.
     pub(crate) fn publish_terminal_grid(&self, session_index: usize, snapshot: GridSnapshot) {
@@ -576,10 +609,14 @@ impl SessionProvider for MockSessionProvider {
     fn spawn_local(
         &self,
         _settings: &LocalSettings,
-        _size: TerminalSize,
+        size: TerminalSize,
         _options: cm_core::TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         self.local_spawn_calls.fetch_add(1, Ordering::SeqCst);
+        self.local_spawn_sizes
+            .lock()
+            .expect("MockSessionProvider local spawn sizes mutex poisoned")
+            .push(size);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new(
             Arc::new(Mutex::new(SessionStatus::Connected)),

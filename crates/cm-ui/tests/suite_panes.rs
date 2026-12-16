@@ -45,6 +45,8 @@ fn panes_suite() {
     split_from_rdp_quick_connect_and_deleted_profile_opens_picker();
     split_picker_selection_opens_with_requested_layout_right_vs_down();
     execute_gate_refuses_default_remote_split_and_picker_selection();
+    quick_connect_pane_reconnect_info_is_gone_after_detach();
+    pane_resized_updates_only_subpane_and_preserves_global_session_area();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -447,12 +449,16 @@ fn telnet_connect_in_split_dispatches_and_marks_insecure() {
     );
 }
 
-/// Adversarial split-promotion regression: a saved SSH primary and saved
-/// Telnet extra pane carry different protocol, security, identity, origin,
-/// and reconnect metadata. Closing pane 0 promotes Telnet and must update all
-/// of those fields together; reconnect must dispatch Telnet, not stale SSH.
+/// Adversarial split-promotion regression: a 3-pane tab with saved SSH primary,
+/// saved Telnet pane 1, and saved SSH pane 2 carries distinct protocol,
+/// security, identity, origin, selection, and reconnect metadata per pane.
+/// Closing pane 0 promotes Telnet to pane 0 and shifts SSH Third to pane 1
+/// while preserving all of those fields; closing the promoted Telnet pane next
+/// promotes SSH Third with its own title, kind, origin, and SSH reconnect info.
 fn promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch() {
     let (h, repo, provider) = harness();
+    h.ui.invoke_surface_resized(1200.0, 800.0);
+    pump_ticks(1);
 
     h.ui.invoke_new_connection("".into());
     let mut ssh_form = h.ui.get_profile_form();
@@ -490,17 +496,100 @@ fn promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch() {
         .id
         .get();
 
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_third_form = h.ui.get_profile_form();
+    ssh_third_form.name = "SSH Third".into();
+    ssh_third_form.host = "third-ssh".into();
+    ssh_third_form.username = "ops".into();
+    ssh_third_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_third_form);
+    h.ui.invoke_profile_save();
+    let ssh_third_id = repo
+        .list_connections()
+        .expect("list SSH Third connection")
+        .into_iter()
+        .find(|conn| conn.name == "SSH Third")
+        .expect("saved SSH Third connection")
+        .id
+        .get();
+
+    // Build a 3-pane tab: pane 0 = SSH Primary, pane 1 = Telnet Extra, pane 2 = SSH Third.
     h.ui.invoke_connect_in_split_row(telnet_id.to_string().into());
     pump_ticks(1);
     assert_eq!(provider.telnet_connect_count(), 1);
     assert_eq!(active_tab_pane_count(&h), 2);
 
+    h.ui.invoke_connect_in_split_row(ssh_third_id.to_string().into());
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 2);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    // Publish terminal grids to pane 1 (Telnet Extra, session index 2) and pane 2
+    // (SSH Third, session index 3), focus pane 1, and drag-select text in it.
+    let grid = cm_core::GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        size: cm_core::TerminalSize { rows: 24, cols: 80 },
+        cells: (0..24 * 80)
+            .map(|_| cm_core::Cell {
+                grapheme: "a".to_owned(),
+                fg: cm_core::Color::Default,
+                bg: cm_core::Color::Default,
+                attrs: cm_core::CellAttrs::empty(),
+                width: 1,
+            })
+            .collect(),
+        cursor: cm_core::CursorState {
+            row: 0,
+            col: 0,
+            visible: false,
+            shape: cm_core::CursorShape::Block,
+        },
+        scrollback_len: 0,
+        scroll_offset: 0,
+        mouse_tracking: false,
+    };
+    provider.publish_terminal_grid(2, grid.clone());
+    provider.publish_terminal_grid(3, grid);
+    pump_ticks(1);
+
+    h.ui.invoke_pane_focused(1);
+    pump_ticks(1);
+    let pane1_frame =
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .expect("pane 1 cell")
+            .frame
+            .size();
+    let (p1_w, p1_h) = (pane1_frame.width as f32, pane1_frame.height as f32);
+    h.ui.invoke_pointer(1, 1, p1_w * 0.15, p1_h * 0.15, 0, p1_w, p1_h);
+    h.ui.invoke_pointer(1, 3, p1_w * 0.75, p1_h * 0.15, 0, p1_w, p1_h);
+    h.ui.invoke_pointer(1, 2, p1_w * 0.75, p1_h * 0.15, 0, p1_w, p1_h);
+    assert!(
+        h.has_active_terminal_selection(),
+        "seed: pane 1 must hold an active selection before pane 0 closes"
+    );
+
+    // Close pane 0 (SSH Primary): Telnet Extra becomes pane 0 and SSH Third becomes pane 1.
     h.ui.invoke_pane_disconnect(0);
     assert!(h.ui.get_close_confirm_open());
     h.ui.invoke_close_confirm_accept();
+    assert!(
+        h.has_active_terminal_selection(),
+        "promoted pane 0 must keep its selection state immediately across Vec::remove(0)"
+    );
     pump_ticks(1);
 
-    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 2);
+    let cell0 = cells.row_data(0).expect("remaining pane 0 cell");
+    let cell1 = cells.row_data(1).expect("remaining pane 1 cell");
+    assert_eq!(cell0.title.as_str(), "Telnet Extra");
+    assert_eq!(cell0.kind.as_str(), "TELNET");
+    assert_eq!(cell1.title.as_str(), "SSH Third");
+    assert_eq!(cell1.kind.as_str(), "SSH");
     assert_eq!(h.ui.get_connecting_kind().as_str(), "TELNET");
     assert_eq!(h.ui.get_session_identity().as_str(), "Telnet Extra");
     assert!(h.ui.get_session_insecure());
@@ -514,6 +603,13 @@ fn promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch() {
         "Telnet Extra"
     );
 
+    // Promoted pane 0 keeps its saved origin ("Edit…" opens Telnet Extra's profile).
+    h.ui.invoke_edit_failed_profile();
+    assert!(h.ui.get_profile_editor_open());
+    assert_eq!(h.ui.get_profile_form().name.as_str(), "Telnet Extra");
+    h.ui.invoke_profile_editor_cancelled();
+
+    // Promoted pane 0 reconnect dispatches Telnet, not stale primary SSH.
     h.ui.invoke_tab_reconnect(active);
     pump_ticks(1);
     assert_eq!(
@@ -523,11 +619,45 @@ fn promoted_telnet_split_keeps_identity_origin_and_reconnect_dispatch() {
     );
     assert_eq!(
         provider.ssh_connect_count(),
-        1,
+        2,
         "stale primary SSH reconnect metadata must be gone"
     );
     assert_eq!(h.ui.get_connecting_kind().as_str(), "TELNET");
     assert!(h.ui.get_session_insecure());
+
+    // Now close pane 0 (Telnet Extra) as well: SSH Third promotes to pane 0,
+    // collapsing the tab to 1 pane while keeping its own title, kind, origin,
+    // and SSH reconnect metadata.
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(h.ui.get_connecting_kind().as_str(), "SSH");
+    assert_eq!(h.ui.get_session_identity().as_str(), "SSH Third");
+    assert!(!h.ui.get_session_insecure());
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(active as usize)
+            .expect("second promoted tab row")
+            .title
+            .as_str(),
+        "SSH Third"
+    );
+    h.ui.invoke_edit_failed_profile();
+    assert!(h.ui.get_profile_editor_open());
+    assert_eq!(h.ui.get_profile_form().name.as_str(), "SSH Third");
+    h.ui.invoke_profile_editor_cancelled();
+
+    h.ui.invoke_tab_reconnect(active);
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        3,
+        "second surviving pane must retain its SSH reconnect info"
+    );
+    assert_eq!(provider.telnet_connect_count(), 2);
 }
 
 /// An asynchronously failed extra pane is collapsed by the tick loop, but
@@ -1244,5 +1374,147 @@ fn execute_gate_refuses_default_remote_split_and_picker_selection() {
             .expect("picker toast")
             .message
             .contains("execute scope not granted")
+    );
+}
+
+/// P14.4 / memo C1 invariant: a quick-connect pane's `Direct` `ConnectInfo`
+/// drops with its `PaneState` on detach — neither the surviving split pane nor
+/// the reattached `DetachedEntry` tab retains reconnect info.
+fn quick_connect_pane_reconnect_info_is_gone_after_detach() {
+    let (h, _repo, provider) = harness();
+
+    // Open a quick-connect SSH tab (pane 0 holds `SshAuthSource::Direct`).
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(0); // SSH
+    h.ui.set_qc_host("qc-detach.example".into());
+    h.ui.set_qc_port("22".into());
+    h.ui.set_qc_username("alice".into());
+    h.ui.set_qc_auth_method(1); // Password
+    h.ui.set_qc_secret("s3cr3t".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+
+    // Split with a local shell so the tab has 2 panes and pane 0 can be detached.
+    h.ui.invoke_split_pane_h_with();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Focus pane 0 (the quick-connect SSH pane) and detach it.
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_detach_session();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(h.ui.get_detached_count(), 1);
+
+    // Reconnect on the surviving local tab must not replay the detached SSH auth.
+    let surviving_tab = h.ui.get_active_tab();
+    h.ui.invoke_tab_reconnect(surviving_tab);
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        1,
+        "surviving pane must not inherit the detached quick-connect ConnectInfo"
+    );
+
+    // Reattach the detached SSH session via the command palette.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("Reattach");
+    pump_ticks(1);
+    h.ui.invoke_palette_activated(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_detached_count(), 0);
+
+    // Reconnect on the reattached tab must be a no-op: its `Direct` ConnectInfo
+    // was dropped when the pane detached.
+    let reattached_tab = h.ui.get_active_tab();
+    h.ui.invoke_tab_reconnect(reattached_tab);
+    h.ui.invoke_reconnect();
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        1,
+        "quick-connect pane reconnect info must be gone after detach and reattach"
+    );
+}
+
+/// P14.4 calibrated surface-size invariant: `pane-resized(0, sub_w, sub_h)` on
+/// a split tab updates only `tab.pane(0)`'s dimensions and NEVER overwrites
+/// global `State::{surface_w, surface_h}` — background unsplit tabs keep the
+/// full session-area dimensions, and a new single-pane tab opened afterward
+/// inherits the full session-area grid rather than pane 0's half-width split rect.
+fn pane_resized_updates_only_subpane_and_preserves_global_session_area() {
+    let (h, _repo, provider) = harness();
+
+    // Establish the full unsplit session-area size on Tab 0 (session 0).
+    h.ui.invoke_surface_resized(1200.0, 800.0);
+    pump_ticks(10); // > 90ms RESIZE_DEBOUNCE
+    let full_grid = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("Tab 0 must settle to the full session-area grid");
+    assert!(
+        full_grid.cols >= 100,
+        "1200px wide session area should yield >=100 cols (got {})",
+        full_grid.cols
+    );
+
+    // Open Tab 1 (session 1) — inherits the full session-area grid — and split it.
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    assert_eq!(
+        provider.local_spawn_sizes().last().copied(),
+        Some(full_grid),
+        "Tab 1 must spawn with the full session-area grid"
+    );
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Drive `pane-resized(0, sub_w, sub_h)` on the split tab and settle debounce.
+    let tab0_resizes_before = provider.resize_cells_for(0).len();
+    h.ui.invoke_pane_resized(0, 560.0, 740.0);
+    h.ui.invoke_pane_resized(1, 560.0, 740.0);
+    pump_ticks(10); // > 90ms RESIZE_DEBOUNCE
+
+    // Pane 0 of the split tab (session 1) must resize to the narrower split width.
+    let pane0_grid = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("split tab pane 0 must receive a resize for its sub-pane rect");
+    assert!(
+        pane0_grid.cols < full_grid.cols,
+        "pane 0 split grid ({}) must be narrower than full session area ({})",
+        pane0_grid.cols,
+        full_grid.cols
+    );
+
+    // Background unsplit Tab 0 (session 0) must keep the full session-area
+    // dimensions (no shrunk resize emitted by `apply_settled_resize`).
+    let tab0_resizes_after = provider.resize_cells_for(0);
+    assert_eq!(
+        tab0_resizes_after.len(),
+        tab0_resizes_before,
+        "background unsplit Tab 0 must not be resized by another tab's pane-resized(0)"
+    );
+    assert_eq!(
+        tab0_resizes_after.last().copied(),
+        Some(full_grid),
+        "background unsplit Tab 0 must retain the full session-area grid"
+    );
+
+    // Opening a brand-new single-pane tab afterward must still inherit the full
+    // session-area dimensions, not pane 0's half-width split rect.
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    assert_eq!(
+        provider.local_spawn_sizes().last().copied(),
+        Some(full_grid),
+        "new single-pane tab must inherit global session-area grid, not pane 0's split rect"
     );
 }
