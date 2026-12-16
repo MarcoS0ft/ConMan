@@ -25,6 +25,9 @@ pub(super) fn wire_tabs(ctx: &Ctx) {
     wire_defer_tab_select(ctx);
     wire_move_tab(ctx);
     wire_close_tab(ctx);
+    wire_close_other_tabs(ctx);
+    wire_close_tabs_to_right(ctx);
+    wire_tab_rename(ctx);
     wire_tab_reconnect(ctx);
     wire_tab_disconnect(ctx);
     wire_tab_duplicate(ctx);
@@ -43,6 +46,7 @@ pub(super) fn defer_focus_active_session(ui: &AppWindow) {
         let Some(ui) = weak.upgrade() else { return };
         if ui.get_close_confirm_open()
             || ui.get_palette_open()
+            || ui.get_tab_rename_open()
             || (ui.get_editable_focus_active() && ui.get_editable_focus_revision() != editable_rev)
         {
             return;
@@ -126,6 +130,106 @@ fn wire_close_tab(ctx: &Ctx) {
         move |idx| {
             if let Some(ui) = weak.upgrade() {
                 close::request_tab_close(&state, &tab_model, &ui, idx as usize);
+            }
+        }
+    });
+}
+
+fn wire_close_other_tabs(ctx: &Ctx) {
+    ctx.ui.on_tab_close_others({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |idx| {
+            if let Some(ui) = weak.upgrade() {
+                close::request_close_other_tabs(&state, &tab_model, &ui, idx as usize);
+            }
+        }
+    });
+}
+
+fn wire_close_tabs_to_right(ctx: &Ctx) {
+    ctx.ui.on_tab_close_right({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |idx| {
+            if let Some(ui) = weak.upgrade() {
+                close::request_close_tabs_to_right(&state, &tab_model, &ui, idx as usize);
+            }
+        }
+    });
+}
+
+fn wire_tab_rename(ctx: &Ctx) {
+    ctx.ui.on_open_tab_rename({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = idx as usize;
+            let initial = {
+                let mut st = state.borrow_mut();
+                let Some(tab) = st.tabs.get(idx) else {
+                    return;
+                };
+                if tab.is_empty {
+                    return;
+                }
+                let title = tab.effective_title();
+                let num = tab.num;
+                st.pending_rename_tab_num = Some(num);
+                title
+            };
+            ui.set_tab_list_open(false);
+            ui.set_session_actions_open(false);
+            ui.set_tab_rename_text(SharedString::from(initial));
+            ui.set_tab_rename_open(true);
+            ui.set_tab_rename_open_revision(ui.get_tab_rename_open_revision().wrapping_add(1));
+        }
+    });
+
+    ctx.ui.on_commit_tab_rename({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |raw| {
+            let Some(ui) = weak.upgrade() else { return };
+            let updated = {
+                let mut st = state.borrow_mut();
+                let Some(tab_num) = st.pending_rename_tab_num.take() else {
+                    ui.set_tab_rename_open(false);
+                    return;
+                };
+                st.tabs
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, tab)| tab.num == tab_num && !tab.is_empty)
+                    .map(|(idx, tab)| {
+                        tab.custom_title = normalize_custom_tab_title(raw.as_str());
+                        (idx, tab.effective_title())
+                    })
+            };
+            ui.set_tab_rename_open(false);
+            if let Some((idx, title)) = updated {
+                if let Some(mut item) = tab_model.row_data(idx) {
+                    item.title = SharedString::from(title);
+                    tab_model.set_row_data(idx, item);
+                }
+                panes::refresh_pane_move_targets(&state, &tab_model, &ui);
+            }
+            defer_focus_active_session(&ui);
+        }
+    });
+
+    ctx.ui.on_cancel_tab_rename({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            state.borrow_mut().pending_rename_tab_num = None;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_tab_rename_open(false);
+                defer_focus_active_session(&ui);
             }
         }
     });
@@ -492,6 +596,7 @@ pub(super) fn push_tab(
         pane_group: PaneGroup::single(),
         num,
         is_empty,
+        custom_title: None,
         last_focused_pane: 0,
         broadcast_target: panes::BroadcastTarget::default(),
         broadcast_saved_groups: Vec::new(),
@@ -502,13 +607,14 @@ pub(super) fn push_tab(
     st.active = st.tabs.len() - 1;
     st.drop_overlay = panes::DropOverlayCache::default();
     let active = st.active;
+    let effective_title = st.tabs[active].effective_title();
     if !is_empty {
         st.wake_redraw();
     }
     drop(st);
 
     tab_model.push(TabItem {
-        title: SharedString::from(title),
+        title: SharedString::from(effective_title),
         id: num as i32,
         status: SharedString::from(initial_status),
         image: slint::Image::default(),
@@ -924,6 +1030,103 @@ pub(super) fn close_tab(
     ui.set_active_tab(active as i32);
     ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     // Reset pane layout when switching to a single-pane tab.
+    let pane_layout = st.tabs[active].pane_group.layout();
+    ui.set_pane_layout(panes::layout_to_int(pane_layout));
+    ui.set_active_pane(st.tabs[active].pane_group.focused() as i32);
+    let status = st.tabs[active].primary_pane().session.status();
+    overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
+    let primary = st.tabs[active].primary_pane();
+    ui.set_session_identity(SharedString::from(primary.identity.as_str()));
+    ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+    if st.tabs[active].needs_resize {
+        let (chrome_height, gutter) = panes::split_pane_metrics(ui);
+        let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        reconcile_tab_resize(
+            &mut st.tabs[active],
+            w,
+            h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+    }
+    ui.set_session_insecure(st.tabs[active].has_insecure_transport());
+    sessions::render_active_structural(&mut st, ui);
+    st.wake_if_live();
+    panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
+    drop(st);
+    ui.invoke_cancel_active_drags();
+    drop(retired_pane_frames);
+    panes::refresh_broadcast_label(state, ui);
+    startup::persist_session_tabs(state);
+}
+
+/// Unconditionally close every non-Home tab whose stable `Tab::num` appears in
+/// `tab_nums`, updating UI state and session persistence once for the whole batch.
+pub(super) fn close_tabs_by_num(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    tab_nums: &[u32],
+) {
+    if tab_nums.is_empty() {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    let indices: Vec<usize> = st
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| !tab.is_empty && tab_nums.contains(&tab.num))
+        .map(|(idx, _)| idx)
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    st.drop_overlay = panes::DropOverlayCache::default();
+    let prev_active_num = st.tabs.get(st.active).map(|tab| tab.num);
+    let mut retired_pane_frames = Vec::new();
+    for &idx in indices.iter().rev() {
+        let closing_endpoints: Vec<_> = st.tabs[idx]
+            .panes_iter()
+            .map(|pane| pane.endpoint_id)
+            .collect();
+        for endpoint in closing_endpoints {
+            sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
+        }
+        let tab = st.tabs.remove(idx);
+        retired_pane_frames.extend(tab.panes_iter().filter_map(|pane| pane.last_frame.clone()));
+        for pane in tab.into_panes() {
+            match disposition(pane.session.as_ref()) {
+                Disposition::Shutdown => pane.session.shutdown(),
+                Disposition::AbortConnecting => abort_connecting(pane.session),
+            }
+        }
+        tab_model.remove(idx);
+    }
+
+    ui.set_detached_count(st.detached.len() as i32);
+
+    if st.tabs.is_empty() {
+        drop(st);
+        open_empty_tab(state, tab_model, ui);
+        panes::rebuild_pane_cells(state);
+        ui.invoke_cancel_active_drags();
+        drop(retired_pane_frames);
+        return;
+    }
+
+    if let Some(surviving_idx) =
+        prev_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num))
+    {
+        st.active = surviving_idx;
+    } else if st.active >= st.tabs.len() {
+        st.active = st.tabs.len() - 1;
+    }
+    let active = st.active;
+    ui.set_active_tab(active as i32);
+    ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     let pane_layout = st.tabs[active].pane_group.layout();
     ui.set_pane_layout(panes::layout_to_int(pane_layout));
     ui.set_active_pane(st.tabs[active].pane_group.focused() as i32);

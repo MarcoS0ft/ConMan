@@ -190,7 +190,7 @@ fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<Pa
             let title = tab_model
                 .row_data(tab_idx)
                 .map(|row| row.title.to_string())
-                .unwrap_or_else(|| tab.primary_pane().title.clone());
+                .unwrap_or_else(|| tab.effective_title());
             PaletteTabEntry {
                 tab_idx,
                 tab_id: tab.num,

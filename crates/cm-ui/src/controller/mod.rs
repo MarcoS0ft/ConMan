@@ -557,6 +557,21 @@ impl ClipboardSourceLease {
     }
 }
 
+/// Maximum character count accepted for a session-local custom tab title.
+pub(super) const MAX_CUSTOM_TAB_TITLE_LEN: usize = 64;
+
+/// Normalize a user-supplied custom tab title: trim surrounding whitespace,
+/// clamp to [`MAX_CUSTOM_TAB_TITLE_LEN`] Unicode scalar values, and return
+/// `None` when empty so the automatic title is restored.
+pub(super) fn normalize_custom_tab_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(MAX_CUSTOM_TAB_TITLE_LEN).collect())
+    }
+}
+
 struct Tab {
     /// Per-pane state indexed by `PaneGroup` leaf id; never empty.
     panes: Vec<PaneState>,
@@ -566,6 +581,10 @@ struct Tab {
     /// `true` for the Launchpad-fronted "home" tab — never persisted into the
     /// restore-last-session snapshot (`startup::persist_session_tabs`).
     is_empty: bool,
+    /// Session-local custom tab title set via Rename… or double-click.
+    /// When `Some`, always takes precedence over automatic pane/profile titles
+    /// via [`Tab::effective_title`]. Never persisted to disk.
+    custom_title: Option<String>,
     /// Last focused pane id observed on the previous tick, used to clear stale
     /// terminal selections on focus changes.
     last_focused_pane: usize,
@@ -666,6 +685,27 @@ impl Tab {
         self.panes.iter().any(|pane| pane.insecure_transport)
     }
 
+    fn auto_title(&self) -> String {
+        let primary = self.primary_pane();
+        if !primary.title.is_empty() {
+            primary.title.clone()
+        } else if !primary.identity.is_empty() {
+            primary.identity.clone()
+        } else if self.is_empty {
+            "Home".to_owned()
+        } else {
+            format!("shell {}", self.num)
+        }
+    }
+
+    pub(super) fn effective_title(&self) -> String {
+        if let Some(custom) = self.custom_title.as_deref() {
+            custom.to_owned()
+        } else {
+            self.auto_title()
+        }
+    }
+
     fn search_and_pane_mut(&mut self, id: usize) -> Option<(&mut search::SearchState, &PaneState)> {
         let pane = self.panes.get(id)?;
         Some((&mut self.search, pane))
@@ -709,6 +749,8 @@ struct State {
     /// executors never consult this field, so spontaneous termination and
     /// explicit detach continue to bypass confirmation.
     pending_close: Option<close::CloseIntent>,
+    /// Stable tab number (`Tab::num`) targeted by the open Rename tab modal.
+    pending_rename_tab_num: Option<u32>,
     /// Physical keys pressed while the modal owns the global Slint keyboard
     /// boundary. Key-up remains swallowed even when Escape or a mouse action
     /// closes the modal between the two.
@@ -1278,6 +1320,7 @@ fn assemble(
         auto_accept_ssh_host_keys: stored_settings.auto_accept_ssh_host_keys,
         auto_accept_rdp_certificates: stored_settings.auto_accept_rdp_certificates,
         pending_close: None,
+        pending_rename_tab_num: None,
         close_modal_global_keys: BTreeSet::new(),
         close_modal_rdp_keys: BTreeSet::new(),
         suppressed_rdp_shortcut_keys: BTreeSet::new(),

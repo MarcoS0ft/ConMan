@@ -16,6 +16,7 @@ use super::*;
 enum CloseAction {
     CloseHome,
     CloseTab,
+    CloseTabs,
     DisconnectTab,
     ClosePane,
     UpdateRestart,
@@ -33,10 +34,11 @@ const MODAL_CONTROL_COUNT: i32 = 3;
 /// Tab indices and pane ids can shift while an asynchronous session finishes,
 /// so the pending intent retains the process-local tab number and endpoint id
 /// instead. They are resolved back to the current index only on Confirm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CloseIntent {
     action: CloseAction,
     tab_num: Option<u32>,
+    tab_nums: Vec<u32>,
     endpoint_id: Option<cm_core::SessionEndpointId>,
 }
 
@@ -45,6 +47,7 @@ impl CloseIntent {
         Self {
             action: CloseAction::Quit,
             tab_num: None,
+            tab_nums: Vec::new(),
             endpoint_id: None,
         }
     }
@@ -209,6 +212,7 @@ pub(super) fn request_tab_close(
             CloseIntent {
                 action: CloseAction::CloseHome,
                 tab_num: Some(target.0),
+                tab_nums: Vec::new(),
                 endpoint_id: None,
             },
             "Close Home tab?",
@@ -248,11 +252,112 @@ pub(super) fn request_tab_close(
         CloseIntent {
             action: CloseAction::CloseTab,
             tab_num: Some(target.0),
+            tab_nums: Vec::new(),
             endpoint_id: None,
         },
         "Close active connection?",
         message,
         "Close tab",
+        true,
+    );
+}
+
+pub(super) fn request_close_other_tabs(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    anchor_idx: usize,
+) {
+    let target_nums: Vec<u32> = {
+        let st = state.borrow();
+        if anchor_idx >= st.tabs.len() {
+            return;
+        }
+        st.tabs
+            .iter()
+            .enumerate()
+            .filter(|(idx, tab)| *idx != anchor_idx && !tab.is_empty)
+            .map(|(_, tab)| tab.num)
+            .collect()
+    };
+    request_close_tabs(state, tab_model, ui, target_nums);
+}
+
+pub(super) fn request_close_tabs_to_right(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    anchor_idx: usize,
+) {
+    let target_nums: Vec<u32> = {
+        let st = state.borrow();
+        if anchor_idx >= st.tabs.len() {
+            return;
+        }
+        st.tabs
+            .iter()
+            .enumerate()
+            .filter(|(idx, tab)| *idx > anchor_idx && !tab.is_empty)
+            .map(|(_, tab)| tab.num)
+            .collect()
+    };
+    request_close_tabs(state, tab_model, ui, target_nums);
+}
+
+fn request_close_tabs(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    target_nums: Vec<u32>,
+) {
+    if target_nums.is_empty() {
+        return;
+    }
+    let (tab_count, active_count, confirm) = {
+        let st = state.borrow();
+        let mut count = 0usize;
+        let mut active = 0usize;
+        for tab in &st.tabs {
+            if !tab.is_empty && target_nums.contains(&tab.num) {
+                count += 1;
+                active += tab_active_count(tab);
+            }
+        }
+        (count, active, st.confirm_close_active_tab)
+    };
+    if tab_count == 0 {
+        return;
+    }
+    if active_count == 0 || !confirm {
+        tabs::close_tabs_by_num(state, tab_model, ui, &target_nums);
+        return;
+    }
+    let title = if tab_count == 1 {
+        "Close 1 tab?".to_owned()
+    } else {
+        format!("Close {tab_count} tabs?")
+    };
+    let message = format!(
+        "{active_count} active {} will be disconnected.",
+        plural_connections(active_count)
+    );
+    let action_label = if tab_count == 1 {
+        "Close tab"
+    } else {
+        "Close tabs"
+    };
+    show_confirmation(
+        state,
+        ui,
+        CloseIntent {
+            action: CloseAction::CloseTabs,
+            tab_num: None,
+            tab_nums: target_nums,
+            endpoint_id: None,
+        },
+        &title,
+        message,
+        action_label,
         true,
     );
 }
@@ -290,6 +395,7 @@ pub(super) fn request_tab_disconnect(
         CloseIntent {
             action: CloseAction::DisconnectTab,
             tab_num: Some(target.0),
+            tab_nums: Vec::new(),
             endpoint_id: None,
         },
         "Disconnect active connection?",
@@ -363,6 +469,7 @@ pub(super) fn request_pane_close(
         CloseIntent {
             action: CloseAction::ClosePane,
             tab_num: Some(target.0),
+            tab_nums: Vec::new(),
             endpoint_id: Some(target.1),
         },
         "Close this pane?",
@@ -402,6 +509,7 @@ pub(super) fn request_update_restart(state: &Rc<RefCell<State>>, ui: &AppWindow)
             CloseIntent {
                 action: CloseAction::UpdateRestart,
                 tab_num: None,
+                tab_nums: Vec::new(),
                 endpoint_id: None,
             },
             "Restart to complete update?",
@@ -574,9 +682,10 @@ pub(super) fn wire_close_confirmation(ctx: &Ctx) {
                 && ui.get_close_confirm_dont_ask())
             .then_some(match intent.action {
                 CloseAction::Quit => Some((SettingKey::ConfirmQuitActiveConnections, true)),
-                CloseAction::CloseTab | CloseAction::DisconnectTab | CloseAction::ClosePane => {
-                    Some((SettingKey::ConfirmCloseActiveTab, false))
-                }
+                CloseAction::CloseTab
+                | CloseAction::CloseTabs
+                | CloseAction::DisconnectTab
+                | CloseAction::ClosePane => Some((SettingKey::ConfirmCloseActiveTab, false)),
                 CloseAction::CloseHome => None,
                 CloseAction::UpdateRestart => None,
             })
@@ -617,6 +726,9 @@ pub(super) fn wire_close_confirmation(ctx: &Ctx) {
                         tabs::select_tab(&state, &ui, idx as i32);
                         sessions::disconnect_tab(&state, &tab_model, &ui, idx);
                     }
+                }
+                CloseAction::CloseTabs => {
+                    tabs::close_tabs_by_num(&state, &tab_model, &ui, &intent.tab_nums);
                 }
                 CloseAction::ClosePane => {
                     let (Some(tab_num), Some(endpoint_id)) =
@@ -683,6 +795,7 @@ mod tests {
         let intent = CloseIntent {
             action: CloseAction::ClosePane,
             tab_num: Some(42),
+            tab_nums: Vec::new(),
             endpoint_id: Some(cm_core::SessionEndpointId(7)),
         };
         assert_eq!(intent.tab_num, Some(42));

@@ -729,6 +729,9 @@ component Tab inherits Rectangle {
     in property <length> dock-origin-y: 0px;
     callback clicked();
     callback closed();
+    callback close-others-clicked();
+    callback close-right-clicked();
+    callback rename-clicked();
     // the tab context menu's session actions - Home never wires
     // these (see the ContextMenuArea below), so the controller doesn't need
     // its own `is-home` guard at the callback site, just the usual
@@ -796,12 +799,19 @@ component Tab inherits Rectangle {
     property <bool> drag-started: false;
     property <bool> dock-active: false;
     property <bool> drag-cancelled-latch: false;
+    property <bool> middle-pressed: false;
+    property <bool> suppress-click: false;
+    property <bool> double-click-handled: false;
+    property <bool> can-close-others:
+        ((root.item-count - (root.home-pinned ? 1 : 0)) - (root.is-home ? 0 : 1)) > 0;
+    property <bool> can-close-right: root.item-index + 1 < root.item-count;
     changed drag-cancel-rev => {
         if (root.drag-pressed || root.drag-started || root.dock-active) {
             root.drag-pressed = false;
             root.drag-started = false;
             root.dock-active = false;
             root.drag-cancelled-latch = true;
+            root.suppress-click = true;
         }
     }
     touch := TouchArea {
@@ -811,10 +821,22 @@ component Tab inherits Rectangle {
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
+                root.suppress-click = false;
+                root.double-click-handled = false;
+            } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.middle) {
                 if (!root.is-home) {
-                    root.drag-began();
+                    root.middle-pressed = true;
+                }
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
+                let was-middle = root.middle-pressed;
+                root.middle-pressed = false;
+                if (was-middle && !root.is-home
+                    && touch.mouse-x >= 0px && touch.mouse-x <= touch.width
+                    && touch.mouse-y >= 0px && touch.mouse-y <= touch.height) {
+                    root.closed();
                 }
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                let was-double-click = root.double-click-handled;
                 let was-cancelled = root.drag-cancelled-latch;
                 let was-dock = root.dock-active;
                 let was-drag = root.drag-started;
@@ -822,7 +844,12 @@ component Tab inherits Rectangle {
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
-                if (was-cancelled) {
+                root.suppress-click = false;
+                root.double-click-handled = false;
+                if (was-double-click) {
+                    // Rename modal was opened in `double-clicked`; do not
+                    // re-select the tab or steal focus back to the session.
+                } else if (was-cancelled) {
                     root.drag-cancelled();
                 } else if (was-dock) {
                     let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
@@ -846,6 +873,9 @@ component Tab inherits Rectangle {
                 root.drag-started = false;
                 root.dock-active = false;
                 root.drag-cancelled-latch = false;
+                root.middle-pressed = false;
+                root.suppress-click = false;
+                root.double-click-handled = false;
                 root.drag-cancelled();
                 if (was-dock) {
                     root.dock-exit();
@@ -853,7 +883,7 @@ component Tab inherits Rectangle {
             }
         }
         moved => {
-            if (!root.is-home && !root.drag-cancelled-latch) {
+            if (!root.is-home && root.drag-pressed && !root.drag-cancelled-latch) {
                 let dx = touch.mouse-x - touch.pressed-x;
                 let dy = touch.mouse-y - touch.pressed-y;
                 let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
@@ -865,7 +895,11 @@ component Tab inherits Rectangle {
                     || dx > 8px || dx < -8px
                     || enter-dock;
                 if (past-threshold) {
+                    if (!root.drag-started) {
+                        root.drag-began();
+                    }
                     root.drag-started = true;
+                    root.suppress-click = true;
                     if (root.pane-split-available && py > Theme.tab-dock-threshold) {
                         root.dock-active = true;
                         root.drag-preview(-1);
@@ -882,6 +916,15 @@ component Tab inherits Rectangle {
                             root.item-count - 1));
                     }
                 }
+            }
+        }
+        double-clicked => {
+            if (!root.is-home && !root.suppress-click && !root.drag-started
+                && !root.dock-active && !root.drag-cancelled-latch) {
+                root.double-click-handled = true;
+                root.drag-pressed = false;
+                root.drag-cancelled();
+                root.rename-clicked();
             }
         }
     }
@@ -963,6 +1006,10 @@ component Tab inherits Rectangle {
                 title: "Duplicate";
                 activated => { root.duplicate-clicked(); }
             }
+            if !root.is-home : MenuItem {
+                title: "Rename…";
+                activated => { root.rename-clicked(); }
+            }
             if !root.is-home && root.pane-split-available : MenuSeparator {}
             if !root.is-home && root.pane-split-available : MenuItem {
                 title: "Split right";
@@ -995,6 +1042,14 @@ component Tab inherits Rectangle {
             MenuItem {
                 title: "Close";
                 activated => { root.closed(); }
+            }
+            if root.can-close-others : MenuItem {
+                title: "Close other tabs";
+                activated => { root.close-others-clicked(); }
+            }
+            if root.can-close-right : MenuItem {
+                title: "Close tabs to the right";
+                activated => { root.close-right-clicked(); }
             }
         }
     }
@@ -2715,6 +2770,96 @@ component CloseConfirmationDialog inherits Rectangle {
     }
 }
 
+component TabRenameDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> open-revision: 0;
+    in-out property <string> title-text: "";
+    callback save();
+    callback cancel();
+
+    accessible-role: groupbox;
+    accessible-label: "Rename tab dialog";
+
+    width: 380px;
+    background: Theme.color-overlay;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.color-stroke;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: #00000044;
+    forward-focus: rename-input;
+
+    changed open => {
+        if (root.open) {
+            rename-input.focus();
+            rename-input.select-all();
+        }
+    }
+    changed open-revision => {
+        if (root.open) {
+            rename-input.focus();
+            rename-input.select-all();
+        }
+    }
+
+    TouchArea {}
+
+    rename-keyboard := FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancel();
+                accept
+            } else {
+                reject
+            }
+        }
+        capture-key-released(e) => {
+            if (e.text == Key.Escape) {
+                accept
+            } else {
+                reject
+            }
+        }
+
+        VerticalLayout {
+            padding: Theme.space-5;
+            spacing: Theme.space-4;
+
+            Text {
+                text: "Rename tab";
+                color: Theme.color-text;
+                font-size: Theme.font-lg;
+                font-family: Theme.font-family;
+                font-weight: 700;
+            }
+
+            rename-input := LineEdit {
+                text <=> root.title-text;
+                placeholder-text: "Leave empty to restore automatic title";
+                font-size: Theme.font-base;
+                accessible-label: "Tab title";
+                accepted => { root.save(); }
+                changed has-focus => { EditableFocus.report(self.has-focus); }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                Rectangle { horizontal-stretch: 1; }
+                tab-rename-cancel-btn := SecondaryButton {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                tab-rename-save-btn := PrimaryButton {
+                    text: "Save";
+                    clicked => { root.save(); }
+                }
+            }
+        }
+    }
+}
+
 // ── AppWindow ──────────────────────────────────────────────────────────────
 export component AppWindow inherits Window {
     title: "Connection Manager";
@@ -2739,6 +2884,9 @@ export component AppWindow inherits Window {
     in-out property <length> tab-scroll: 0px;
     in-out property <int>    tab-scroll-reveal-rev: 0;
     in-out property <bool>   tab-list-open: false;
+    in-out property <bool>   tab-rename-open: false;
+    in-out property <string> tab-rename-text: "";
+    in-out property <int>    tab-rename-open-revision: 0;
     // Uniform dynamic tab width: shrinks smoothly from Theme.tab-max-width
     // down to Theme.tab-min-width before overflowing. Depends strictly on the
     // stable no-overflow viewport width so showing overflow controls can never
@@ -3436,6 +3584,11 @@ export component AppWindow inherits Window {
     }
     callback move-tab(int, int);
     callback close-tab(int);
+    callback tab-close-others(int);
+    callback tab-close-right(int);
+    callback open-tab-rename(int);
+    callback commit-tab-rename(string);
+    callback cancel-tab-rename();
     // the tab strip's right-click context menu (mirrors the
     // connection tree row's ContextMenuArea/MenuItem shape). Home suppresses
     // these entirely (see the `Tab` instantiation below) - there is no
@@ -3592,6 +3745,9 @@ export component AppWindow inherits Window {
                 root.tab-dock-cancel();
                 root.pane-drag-cancel();
                 root.tree-drag-cancel();
+                accept
+            } else if (root.tab-rename-open && e.text == Key.Escape) {
+                root.cancel-tab-rename();
                 accept
             } else if (root.tab-list-open && e.text == Key.Escape) {
                 root.tab-list-open = false;
@@ -5353,6 +5509,9 @@ export component AppWindow inherits Window {
                                     }
                                     dock-exit => { root.tab-dock-cancel(); }
                                     closed => { root.close-tab(idx); }
+                                    close-others-clicked => { root.tab-close-others(idx); }
+                                    close-right-clicked => { root.tab-close-right(idx); }
+                                    rename-clicked => { root.open-tab-rename(idx); }
                                     reconnect-clicked => { root.tab-reconnect(idx); }
                                     disconnect-clicked => { root.tab-disconnect(idx); }
                                     duplicate-clicked => { root.tab-duplicate(idx); }
@@ -5898,6 +6057,18 @@ export component AppWindow inherits Window {
                     PrimaryButton { text: "Delete owner"; destructive: true; clicked => { root.recovery-delete-confirmed(); } }
                 }
             }
+        }
+    }
+
+    tab-rename-modal := Modal {
+        open: root.tab-rename-open;
+        dismissed => { root.cancel-tab-rename(); }
+        tab-rename-dialog := TabRenameDialog {
+            open: root.tab-rename-open;
+            open-revision: root.tab-rename-open-revision;
+            title-text <=> root.tab-rename-text;
+            save => { root.commit-tab-rename(root.tab-rename-text); }
+            cancel => { root.cancel-tab-rename(); }
         }
     }
 

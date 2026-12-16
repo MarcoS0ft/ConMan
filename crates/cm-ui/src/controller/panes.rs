@@ -2916,11 +2916,7 @@ pub(super) fn do_close_pane(
         }
         let new_layout = tab.pane_group.layout();
         let new_focused = tab.pane_group.focused();
-        let tab_label = if !tab.primary_pane().title.is_empty() {
-            tab.primary_pane().title.clone()
-        } else {
-            fallback_label.clone()
-        };
+        let tab_label = tab.effective_title();
         let closed_label = if !removed.pane.title.is_empty() {
             format!("{} [pane {}]", removed.pane.title, closed_id + 1)
         } else {
@@ -3114,6 +3110,7 @@ pub(super) fn reattach_session(
             pane_group: PaneGroup::single(),
             num,
             is_empty: false,
+            custom_title: None,
             last_focused_pane: 0,
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
@@ -3124,10 +3121,10 @@ pub(super) fn reattach_session(
         st.active = st.tabs.len() - 1;
         st.drop_overlay = DropOverlayCache::default();
         let active = st.active;
+        let tab_title = st.tabs[active].effective_title();
         st.wake_redraw();
         drop(st);
 
-        let tab_title = format!("[r] {label}");
         tab_model.push(TabItem {
             title: SharedString::from(tab_title),
             id: num as i32,
@@ -3256,19 +3253,9 @@ fn disarm_broadcast_for_pane_move(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     );
 }
 
-fn pane_display_title(pane: &PaneState, tab_num: u32) -> String {
-    if !pane.title.is_empty() {
-        pane.title.clone()
-    } else if !pane.identity.is_empty() {
-        pane.identity.clone()
-    } else {
-        format!("shell {tab_num}")
-    }
-}
-
 fn build_tab_item(tab: &Tab) -> TabItem {
     let primary = tab.primary_pane();
-    let title = pane_display_title(primary, tab.num);
+    let title = tab.effective_title();
     let status = if tab.is_empty {
         ""
     } else {
@@ -3318,7 +3305,7 @@ pub(super) fn refresh_pane_move_targets_for_state(
             tab_model
                 .row_data(i)
                 .map(|row| row.title.to_string())
-                .unwrap_or_else(|| pane_display_title(st.tabs[i].primary_pane(), st.tabs[i].num))
+                .unwrap_or_else(|| st.tabs[i].effective_title())
         })
         .collect();
 
@@ -3376,7 +3363,7 @@ pub(super) fn refresh_pane_move_targets_for_state(
 fn sync_tab_model_row(tab: &Tab, tab_model: &Rc<VecModel<TabItem>>, idx: usize) {
     if let Some(mut item) = tab_model.row_data(idx) {
         let primary = tab.primary_pane();
-        item.title = SharedString::from(pane_display_title(primary, tab.num));
+        item.title = SharedString::from(tab.effective_title());
         item.id = tab.num as i32;
         item.status = SharedString::from(if tab.is_empty {
             ""
@@ -3828,6 +3815,7 @@ pub(super) fn move_pane_to_new_tab(
             pane_group: PaneGroup::single(),
             num,
             is_empty: false,
+            custom_title: None,
             last_focused_pane: 0,
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
@@ -4842,6 +4830,7 @@ mod tests {
             pane_group,
             num: 1,
             is_empty: false,
+            custom_title: None,
             last_focused_pane: 0,
             broadcast_target: BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),

@@ -2304,7 +2304,7 @@ fn apply_saved_profile_label(
     origin_connection_id: Option<cm_core::ConnectionId>,
     label: &str,
 ) {
-    let tab_idx = {
+    let (tab_idx, effective_title) = {
         let mut st = state.borrow_mut();
         if st.tabs.len() != tab_count_before + 1 || st.active != tab_count_before {
             return;
@@ -2317,11 +2317,12 @@ fn apply_saved_profile_label(
         primary.origin_connection_id = origin_connection_id;
         primary.identity = label.to_owned();
         primary.title = label.to_owned();
-        tab_count_before
+        let effective = st.tabs[tab_count_before].effective_title();
+        (tab_count_before, effective)
     };
 
     if let Some(mut item) = tab_model.row_data(tab_idx) {
-        item.title = SharedString::from(label);
+        item.title = SharedString::from(effective_title);
         item.can_duplicate = true;
         tab_model.set_row_data(tab_idx, item);
     }
@@ -3818,7 +3819,7 @@ pub(super) fn reconnect_rdp_tab(
                 settings,
                 auth_source,
             };
-            let retired_frame = {
+            let (retired_frame, effective_title) = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
                     let primary = tab.primary_pane_mut();
@@ -3838,13 +3839,17 @@ pub(super) fn reconnect_rdp_tab(
                     // original one (that would report a stale, way-too-long
                     // "perceived_ms" spanning the whole prior session).
                     primary.connect_started = std::time::Instant::now();
+                    let effective = tab.effective_title();
                     st.wake_redraw();
-                    retired_frame
+                    (retired_frame, Some(effective))
                 } else {
-                    None
+                    (None, None)
                 }
             };
             if let Some(mut item) = tab_model.row_data(tab_idx) {
+                if let Some(title) = effective_title {
+                    item.title = SharedString::from(title);
+                }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
             }
@@ -3933,7 +3938,7 @@ pub(super) fn reconnect_ssh_tab(
                 settings,
                 auth_source,
             };
-            {
+            let effective_title = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
                     let primary = tab.primary_pane_mut();
@@ -3948,10 +3953,17 @@ pub(super) fn reconnect_ssh_tab(
                     // I2: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
                     primary.connect_started = std::time::Instant::now();
+                    let effective = tab.effective_title();
                     st.wake_redraw();
+                    Some(effective)
+                } else {
+                    None
                 }
-            }
+            };
             if let Some(mut item) = tab_model.row_data(tab_idx) {
+                if let Some(title) = effective_title {
+                    item.title = SharedString::from(title);
+                }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
             }
@@ -4011,7 +4023,7 @@ pub(super) fn reconnect_telnet_tab(
         terminal_options,
     ) {
         Ok(new_session) => {
-            {
+            let effective_title = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
                     let primary = tab.primary_pane_mut();
@@ -4022,10 +4034,17 @@ pub(super) fn reconnect_telnet_tab(
                     primary.kind = "TELNET".to_owned();
                     primary.insecure_transport = true;
                     primary.connect_started = std::time::Instant::now();
+                    let effective = tab.effective_title();
                     st.wake_redraw();
+                    Some(effective)
+                } else {
+                    None
                 }
-            }
+            };
             if let Some(mut item) = tab_model.row_data(tab_idx) {
+                if let Some(title) = effective_title {
+                    item.title = SharedString::from(title);
+                }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
             }
