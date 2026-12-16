@@ -108,13 +108,9 @@ impl BroadcastTarget {
 pub(super) fn broadcast_fan_out(tab: &Tab, evs: &[SessionInput]) {
     let targets = tab.broadcast_target.resolve(tab.pane_group.count());
     for id in targets {
-        if id == 0 {
+        if let Some(pane) = tab.pane(id) {
             for ev in evs {
-                admit_session_input(tab.primary.session.as_ref(), ev.clone());
-            }
-        } else if let Some(ep) = tab.extra_panes.get(id - 1) {
-            for ev in evs {
-                admit_session_input(ep.session.as_ref(), ev.clone());
+                admit_session_input(pane.session.as_ref(), ev.clone());
             }
         }
     }
@@ -354,7 +350,6 @@ pub(super) fn rebuild_pane_cells(state: &Rc<RefCell<State>>) {
 /// otherwise double-borrow the `RefCell` by going through the `Rc` wrapper.
 pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
-    let primary_target = st.target_px();
     let pane_model = st.pane_model.clone();
     let divider_model = st.pane_divider_model.clone();
     let Some(tab) = st.tabs.get_mut(active) else {
@@ -382,7 +377,7 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
             })
             .collect::<Vec<_>>(),
     );
-    pane_model.set_vec(build_pane_cells(tab, primary_target, st.scroll_rev));
+    pane_model.set_vec(build_pane_cells(tab, st.scroll_rev));
 }
 
 fn pane_kind_tag(kind: &str, is_remote: bool) -> &str {
@@ -395,52 +390,15 @@ fn pane_kind_tag(kind: &str, is_remote: bool) -> &str {
     }
 }
 
-fn render_pane_terminal_image(
-    tab: &mut Tab,
-    pane_id: usize,
-    primary_target: Option<(u32, u32)>,
-    focused: bool,
-) -> Option<Image> {
-    if pane_id == 0 {
-        if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
+fn render_pane_terminal_image(tab: &mut Tab, pane_id: usize, focused: bool) -> Option<Image> {
+    let (snap, target) = {
+        let pane = tab.pane(pane_id)?;
+        if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
             return None;
         }
-        let snap = tab.primary.last.clone()?;
-        return Some(sessions::render_frame(tab, &snap, primary_target, focused));
-    }
-    let ep_idx = pane_id - 1;
-    let search_highlights = tab
-        .search
-        .applies_to(pane_id)
-        .then(|| {
-            tab.extra_panes
-                .get(ep_idx)
-                .and_then(|pane| pane.last.as_deref())
-                .map(|snap| sessions::visible_search_highlights(&tab.search, snap))
-        })
-        .flatten()
-        .unwrap_or_default();
-    let ep = tab.extra_panes.get_mut(ep_idx)?;
-    if !matches!(ep.session.surface(), Surface::TerminalGrid(_)) {
-        return None;
-    }
-    let ep_target = if ep.surface_w > 0.0 && ep.surface_h > 0.0 {
-        Some((
-            (ep.surface_w * ep.scale).round().max(1.0) as u32,
-            (ep.surface_h * ep.scale).round().max(1.0) as u32,
-        ))
-    } else {
-        None
+        (pane.last.clone()?, pane.target_px())
     };
-    let snap = ep.last.clone()?;
-    Some(sessions::render_frame_ep(
-        ep,
-        &snap,
-        ep_target,
-        &search_highlights.0,
-        search_highlights.1,
-        focused,
-    ))
+    sessions::render_pane_frame(tab, pane_id, &snap, target, focused)
 }
 
 /// Re-render both the outgoing and incoming focused terminal panes in place
@@ -455,7 +413,6 @@ pub(super) fn refresh_pane_frames_for_focus_change(
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let primary_target = st.target_px();
         let pane_model = st.pane_model.clone();
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
@@ -465,11 +422,11 @@ pub(super) fn refresh_pane_frames_for_focus_change(
         }
         let mut frames = Vec::with_capacity(2);
         if old_focused != new_focused
-            && let Some(img) = render_pane_terminal_image(tab, old_focused, primary_target, false)
+            && let Some(img) = render_pane_terminal_image(tab, old_focused, false)
         {
             frames.push((old_focused as i32, img));
         }
-        if let Some(img) = render_pane_terminal_image(tab, new_focused, primary_target, true) {
+        if let Some(img) = render_pane_terminal_image(tab, new_focused, true) {
             frames.push((new_focused as i32, img));
         }
         st.scroll_rev = st.scroll_rev.wrapping_add(1);
@@ -497,144 +454,70 @@ pub(super) fn refresh_pane_frames_for_focus_change(
     }
 }
 
-fn build_pane_cells(
-    tab: &mut Tab,
-    primary_target: Option<(u32, u32)>,
-    scroll_rev: u64,
-) -> Vec<crate::PaneCell> {
+fn build_pane_cells(tab: &mut Tab, scroll_rev: u64) -> Vec<crate::PaneCell> {
     let rects = tab.pane_group.rects();
     let focused_pane = tab.pane_group.focused();
     let mut out = Vec::with_capacity(rects.len());
     for rect in rects {
         let pane_focused = rect.pane == focused_pane;
-        let (frame, is_rdp) = if rect.pane == 0 {
-            match tab.primary.session.surface() {
+        let render_plan = tab
+            .pane(rect.pane)
+            .map(|pane| match pane.session.surface() {
                 Surface::TerminalGrid(_) => {
-                    let img = match &tab.primary.last {
-                        Some(snap) => {
-                            let snap = snap.clone();
-                            sessions::render_frame(tab, &snap, primary_target, pane_focused)
-                        }
-                        None => Image::default(),
-                    };
-                    (img, false)
+                    (false, pane.last.clone(), pane.target_px(), Image::default())
                 }
                 Surface::Framebuffer(_) => (
-                    tab.primary
-                        .last_frame
+                    true,
+                    None,
+                    None,
+                    pane.last_frame
                         .as_ref()
                         .map(|frame| frame.image.clone())
                         .unwrap_or_default(),
-                    true,
                 ),
-            }
-        } else {
-            let ep_idx = rect.pane - 1;
-            let search_highlights = tab
-                .search
-                .applies_to(rect.pane)
-                .then(|| {
-                    tab.extra_panes
-                        .get(ep_idx)
-                        .and_then(|pane| pane.last.as_deref())
-                        .map(|snap| sessions::visible_search_highlights(&tab.search, snap))
-                })
-                .flatten()
-                .unwrap_or_default();
-            match tab.extra_panes.get_mut(ep_idx) {
-                Some(ep) => {
-                    let ep_target = if ep.surface_w > 0.0 && ep.surface_h > 0.0 {
-                        Some((
-                            (ep.surface_w * ep.scale).round().max(1.0) as u32,
-                            (ep.surface_h * ep.scale).round().max(1.0) as u32,
-                        ))
-                    } else {
-                        None
-                    };
-                    match ep.session.surface() {
-                        Surface::TerminalGrid(_) => {
-                            let img = match &ep.last {
-                                Some(snap) => {
-                                    let snap = snap.clone();
-                                    sessions::render_frame_ep(
-                                        ep,
-                                        &snap,
-                                        ep_target,
-                                        &search_highlights.0,
-                                        search_highlights.1,
-                                        pane_focused,
-                                    )
-                                }
-                                None => Image::default(),
-                            };
-                            (img, false)
-                        }
-                        Surface::Framebuffer(_) => (
-                            ep.last_frame
-                                .as_ref()
-                                .map(|frame| frame.image.clone())
-                                .unwrap_or_default(),
-                            true,
-                        ),
-                    }
-                }
-                None => (Image::default(), false),
-            }
+            });
+        let (frame, is_rdp) = match render_plan {
+            Some((false, Some(snap), target, _)) => (
+                sessions::render_pane_frame(tab, rect.pane, &snap, target, pane_focused)
+                    .unwrap_or_default(),
+                false,
+            ),
+            Some((false, None, _, _)) => (Image::default(), false),
+            Some((true, _, _, img)) => (img, true),
+            None => (Image::default(), false),
         };
         // Latest scrollback viewport for this pane's overlay scrollbar
         // (`None` before the first snapshot / for RDP panes → zeros hide it).
-        let (scrollback_len, scroll_offset, view_rows) = if rect.pane == 0 {
-            tab.primary.last.as_deref().map_or((0, 0, 0), |snap| {
+        let (scrollback_len, scroll_offset, view_rows) = tab
+            .pane(rect.pane)
+            .and_then(|pane| pane.last.as_deref())
+            .map_or((0, 0, 0), |snap| {
                 (
                     snap.scrollback_len as i32,
                     snap.scroll_offset as i32,
                     snap.size.rows as i32,
                 )
-            })
-        } else {
-            tab.extra_panes
-                .get(rect.pane - 1)
-                .and_then(|ep| ep.last.as_deref())
-                .map_or((0, 0, 0), |snap| {
-                    (
-                        snap.scrollback_len as i32,
-                        snap.scroll_offset as i32,
-                        snap.size.rows as i32,
-                    )
-                })
-        };
-        let cursor = if rect.pane == 0 {
-            sessions::cursor_to_ui(tab.primary.session.rdp_cursor())
-        } else {
-            sessions::cursor_to_ui(
-                tab.extra_panes
-                    .get(rect.pane - 1)
-                    .and_then(|ep| ep.session.rdp_cursor()),
-            )
-        };
-        let (title, kind) = if rect.pane == 0 {
-            let title = if !tab.primary.title.is_empty() {
-                tab.primary.title.as_str()
-            } else if !tab.primary.identity.is_empty() {
-                tab.primary.identity.as_str()
-            } else {
-                "Local shell"
-            };
-            (
-                title,
-                pane_kind_tag(&tab.primary.kind, tab.primary.is_remote),
-            )
-        } else if let Some(ep) = tab.extra_panes.get(rect.pane - 1) {
-            let title = if !ep.title.is_empty() {
-                ep.title.as_str()
-            } else if !ep.identity.is_empty() {
-                ep.identity.as_str()
-            } else {
-                "Local shell"
-            };
-            (title, pane_kind_tag(&ep.kind, ep.is_remote))
-        } else {
-            ("", "")
+            });
+        let cursor = sessions::cursor_to_ui(
+            tab.pane(rect.pane)
+                .and_then(|pane| pane.session.rdp_cursor()),
+        );
+        let (title, kind, status) = match tab.pane(rect.pane) {
+            Some(pane) => {
+                let title = if !pane.title.is_empty() {
+                    pane.title.as_str()
+                } else if !pane.identity.is_empty() {
+                    pane.identity.as_str()
+                } else {
+                    "Local shell"
+                };
+                (
+                    title,
+                    pane_kind_tag(&pane.kind, pane.is_remote),
+                    super::session_status_dot(&pane.session.status()),
+                )
+            }
+            None => ("", "", "disconnected"),
         };
         out.push(crate::PaneCell {
             pane: rect.pane as i32,
@@ -648,15 +531,7 @@ fn build_pane_cells(
             h: rect.h,
             frame,
             is_rdp,
-            status: if rect.pane == 0 {
-                super::session_status_dot(&tab.primary.session.status()).into()
-            } else {
-                tab.extra_panes
-                    .get(rect.pane - 1)
-                    .map(|pane| super::session_status_dot(&pane.session.status()))
-                    .unwrap_or("disconnected")
-                    .into()
-            },
+            status: status.into(),
             cursor,
             scrollback_len,
             scroll_offset,
@@ -801,13 +676,7 @@ fn wire_pane_focused(ctx: &Ctx) {
                     if requested == old_focused || requested >= tab.pane_group.count() {
                         return None;
                     }
-                    if old_focused == 0 {
-                        Some(tab.primary.endpoint_id)
-                    } else {
-                        tab.extra_panes
-                            .get(old_focused - 1)
-                            .map(|pane| pane.endpoint_id)
-                    }
+                    tab.pane(old_focused).map(|pane| pane.endpoint_id)
                 });
                 if let Some(endpoint) = old_endpoint {
                     sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
@@ -822,9 +691,8 @@ fn wire_pane_focused(ctx: &Ctx) {
                         // pointer press. Clear synchronously and acknowledge the
                         // new focus now, so the following press/drag can create a
                         // selection that tick_tab's defensive fallback preserves.
-                        tab.primary.sel.clear();
-                        for ep in &mut tab.extra_panes {
-                            ep.sel.clear();
+                        for pane in tab.panes_iter_mut() {
+                            pane.sel.clear();
                         }
                         tab.last_focused_pane = focused_now;
                     }
@@ -855,24 +723,24 @@ fn wire_pane_resized(ctx: &Ctx) {
         move |pane_idx, w, h| {
             {
                 let mut st = state.borrow_mut();
+                if let Some(ui) = weak.upgrade() {
+                    st.scale = ui.window().scale_factor();
+                }
                 let scale = st.scale;
-                if pane_idx == 0 {
-                    st.surface_w = w;
-                    st.surface_h = h;
-                    // Update scale from UI if available.
-                    if let Some(ui) = weak.upgrade() {
-                        st.scale = ui.window().scale_factor();
-                    }
-                } else {
-                    let active = st.active;
-                    if let Some(tab) = st.tabs.get_mut(active) {
-                        let pidx = pane_idx as usize - 1;
-                        if let Some(ep) = tab.extra_panes.get_mut(pidx) {
-                            ep.surface_w = w;
-                            ep.surface_h = h;
-                            ep.scale = scale;
-                        }
-                    }
+                let active = st.active;
+                // Update only the resized sub-pane's own `PaneState::{surface_w,
+                // surface_h, scale}`. Global `State::{surface_w, surface_h}`
+                // stays strictly the full unsplit session area, written only by
+                // `tabs::wire_surface_resized`.
+                if let Ok(pane_id) = usize::try_from(pane_idx)
+                    && let Some(pane) = st
+                        .tabs
+                        .get_mut(active)
+                        .and_then(|tab| tab.pane_mut(pane_id))
+                {
+                    pane.surface_w = w;
+                    pane.surface_h = h;
+                    pane.scale = scale;
                 }
             }
             let state = state.clone();
@@ -968,11 +836,10 @@ fn reserve_split_slot(state: &Rc<RefCell<State>>, layout: PaneLayout) -> Option<
             Some(tab) => {
                 let incumbent_pane_idx = tab.pane_group.focused();
                 let incumbent_has_chrome = tab.pane_group.count() > 1;
-                let dims = if incumbent_pane_idx == 0 {
+                let dims = if !incumbent_has_chrome {
                     Some(primary_surface)
                 } else {
-                    tab.extra_panes
-                        .get(incumbent_pane_idx - 1)
+                    tab.pane(incumbent_pane_idx)
                         .map(|incumbent| (incumbent.surface_w, incumbent.surface_h))
                 };
                 match dims {
@@ -1114,62 +981,40 @@ fn split_pane_dims(
 fn settle_split_incumbent(
     tab: &mut Tab,
     incumbent_pane_idx: usize,
-    primary_surface: &mut (f32, f32),
     pane_w: f32,
     pane_h: f32,
     scale: f32,
 ) {
-    if incumbent_pane_idx == 0 {
-        *primary_surface = (pane_w, pane_h);
-        match tab.primary.session.surface() {
-            Surface::TerminalGrid(_) => {
-                let size = util::grid_for(&tab.primary.renderer, pane_w, pane_h, scale);
-                if size.cols != tab.primary.cols || size.rows != tab.primary.rows {
-                    admit_session_resize_cells(tab.primary.session.as_ref(), size.cols, size.rows);
-                    tab.primary.cols = size.cols;
-                    tab.primary.rows = size.rows;
-                }
-            }
-            Surface::Framebuffer(_) => {
-                let pw = (pane_w * scale).round().max(1.0) as u32;
-                let ph = (pane_h * scale).round().max(1.0) as u32;
-                admit_session_resize_pixels(tab.primary.session.as_ref(), pw, ph);
-            }
-        }
-        return;
-    }
-
-    let Some(ep) = tab.extra_panes.get_mut(incumbent_pane_idx - 1) else {
+    let Some(pane) = tab.pane_mut(incumbent_pane_idx) else {
         return;
     };
-    ep.surface_w = pane_w;
-    ep.surface_h = pane_h;
-    ep.scale = scale;
-    match ep.session.surface() {
+    pane.surface_w = pane_w;
+    pane.surface_h = pane_h;
+    pane.scale = scale;
+    match pane.session.surface() {
         Surface::TerminalGrid(_) => {
-            let size = util::grid_for(&ep.renderer, pane_w, pane_h, scale);
-            if size.cols != ep.cols || size.rows != ep.rows {
-                admit_session_resize_cells(ep.session.as_ref(), size.cols, size.rows);
-                ep.cols = size.cols;
-                ep.rows = size.rows;
+            let size = util::grid_for(&pane.renderer, pane_w, pane_h, scale);
+            if size.cols != pane.cols || size.rows != pane.rows {
+                admit_session_resize_cells(pane.session.as_ref(), size.cols, size.rows);
+                pane.cols = size.cols;
+                pane.rows = size.rows;
             }
         }
         Surface::Framebuffer(_) => {
             let pw = (pane_w * scale).round().max(1.0) as u32;
             let ph = (pane_h * scale).round().max(1.0) as u32;
-            admit_session_resize_pixels(ep.session.as_ref(), pw, ph);
+            admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
         }
     }
 }
 
 /// Commit a session into the pane slot reserved by `reserve_split_slot`:
-/// push `ExtraPaneState`, refresh the tab-strip pane-count badge, rebuild the
+/// push `PaneState`, refresh the tab-strip pane-count badge, rebuild the
 /// N-way pane-cells geometry, and update the UI's pane-layout/focus. Shared
 /// by [`do_split`] and [`connect_in_split`] — both terminal (`TerminalGrid`)
 /// and RDP (`Framebuffer`) sessions go through this same path; the
 /// `size`/`renderer` args are meaningless dead weight for an RDP session
-/// (mirrors how `Tab` already carries an always-present but RDP-tabs-ignore
-/// `renderer`/`cols`/`rows` — see `tabs::push_tab`).
+/// (mirrors how pane 0 carries an always-present renderer — see `tabs::push_tab`).
 #[allow(clippy::too_many_arguments)]
 fn commit_split_pane(
     state: &Rc<RefCell<State>>,
@@ -1189,17 +1034,9 @@ fn commit_split_pane(
     {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let mut primary_surface = (st.surface_w, st.surface_h);
         if let Some(tab) = st.tabs.get_mut(active) {
-            settle_split_incumbent(
-                tab,
-                incumbent_pane_idx,
-                &mut primary_surface,
-                pane_w,
-                pane_h,
-                scale,
-            );
-            let ep = PaneState {
+            settle_split_incumbent(tab, incumbent_pane_idx, pane_w, pane_h, scale);
+            let pane = PaneState {
                 endpoint_id: metadata.endpoint_id,
                 session,
                 renderer,
@@ -1224,12 +1061,11 @@ fn commit_split_pane(
             };
             // New pane ids are always appended (`PaneGroup::split` returns
             // `count - 1` after the split, i.e. the previous `count`),
-            // so `extra_panes.len` and `new_pane_idx - 1` always agree.
+            // so `pane_count()` and `new_pane_idx` always agree.
             if tab.extra_panes.len() <= new_pane_idx {
-                tab.extra_panes.push(ep);
+                tab.extra_panes.push(pane);
             }
         }
-        (st.surface_w, st.surface_h) = primary_surface;
     }
 
     // Update the tab-strip badge.
@@ -1250,9 +1086,9 @@ fn commit_split_pane(
     ui.set_active_pane(new_pane_idx as i32);
     let insecure = {
         let st = state.borrow();
-        st.tabs.get(st.active).is_some_and(|tab| {
-            tab.primary.insecure_transport || tab.extra_panes.iter().any(|ep| ep.insecure_transport)
-        })
+        st.tabs
+            .get(st.active)
+            .is_some_and(Tab::has_insecure_transport)
     };
     ui.set_session_insecure(insecure);
     rebuild_pane_cells(state);
@@ -1332,23 +1168,12 @@ fn focused_pane_facts(st: &State) -> Option<FocusedPaneFacts> {
     if tab.is_empty {
         return None;
     }
-    let focused = tab.pane_group.focused();
-    let (origin_connection_id, is_remote, is_rdp) = if focused == 0 {
-        let is_rdp = matches!(tab.primary.session.surface(), Surface::Framebuffer(_))
-            || tab.primary.kind.eq_ignore_ascii_case("RDP")
-            || matches!(tab.primary.connect_info, Some(ConnectInfo::Rdp(_)));
-        (
-            tab.primary.origin_connection_id,
-            tab.primary.is_remote,
-            is_rdp,
-        )
-    } else {
-        let ep = tab.extra_panes.get(focused - 1)?;
-        let is_rdp = matches!(ep.session.surface(), Surface::Framebuffer(_))
-            || ep.kind.eq_ignore_ascii_case("RDP")
-            || matches!(ep.connect_info, Some(ConnectInfo::Rdp(_)));
-        (ep.origin_connection_id, ep.is_remote, is_rdp)
-    };
+    let pane = tab.focused_pane()?;
+    let is_rdp = matches!(pane.session.surface(), Surface::Framebuffer(_))
+        || pane.kind.eq_ignore_ascii_case("RDP")
+        || matches!(pane.connect_info, Some(ConnectInfo::Rdp(_)));
+    let origin_connection_id = pane.origin_connection_id;
+    let is_remote = pane.is_remote;
     let saved_connection_kind = origin_connection_id
         .and_then(|id| st.conn_tree.conn_by_id(id.get()))
         .map(|conn| conn.kind);
@@ -2061,15 +1886,11 @@ pub(super) fn do_close_pane(
     let (closed_session, closed_label, new_layout, new_focused, tab_label) = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let closing_endpoint = st.tabs.get(active).and_then(|tab| {
-            if pane_id == 0 {
-                Some(tab.primary.endpoint_id)
-            } else {
-                tab.extra_panes
-                    .get(pane_id - 1)
-                    .map(|pane| pane.endpoint_id)
-            }
-        });
+        let closing_endpoint = st
+            .tabs
+            .get(active)
+            .and_then(|tab| tab.pane(pane_id))
+            .map(|pane| pane.endpoint_id);
         if let Some(endpoint) = closing_endpoint {
             sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
         }
@@ -2157,8 +1978,8 @@ pub(super) fn do_close_pane(
                 .unwrap_or(1);
             item.title = SharedString::from(tab_label.as_str());
             if let Some(tab) = st.tabs.get(active) {
-                item.can_duplicate =
-                    tab.primary.origin_connection_id.is_some() || !tab.primary.is_remote;
+                let primary = tab.primary_pane();
+                item.can_duplicate = primary.origin_connection_id.is_some() || !primary.is_remote;
                 item.is_home = tab.is_empty;
             }
             tab_model.set_row_data(active, item);
@@ -2170,12 +1991,10 @@ pub(super) fn do_close_pane(
     {
         let st = state.borrow();
         if let Some(tab) = st.tabs.get(st.active) {
-            ui.set_session_identity(SharedString::from(tab.primary.identity.as_str()));
-            ui.set_connecting_kind(SharedString::from(tab.primary.kind.as_str()));
-            ui.set_session_insecure(
-                tab.primary.insecure_transport
-                    || tab.extra_panes.iter().any(|ep| ep.insecure_transport),
-            );
+            let primary = tab.primary_pane();
+            ui.set_session_identity(SharedString::from(primary.identity.as_str()));
+            ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+            ui.set_session_insecure(tab.has_insecure_transport());
         }
     }
     rebuild_pane_cells(state);
@@ -2577,12 +2396,13 @@ mod tests {
             _source: source,
         };
         let expected_frame_size = rdp_frame.image.size();
-        tab.extra_panes[0].session = Box::new(rdp_session);
-        tab.extra_panes[0].last_frame = Some(rdp_frame);
-        tab.extra_panes[0].rdp_w = 4;
-        tab.extra_panes[0].rdp_h = 4;
+        let rdp_pane = tab.pane_mut(1).unwrap();
+        rdp_pane.session = Box::new(rdp_session);
+        rdp_pane.last_frame = Some(rdp_frame);
+        rdp_pane.rdp_w = 4;
+        rdp_pane.rdp_h = 4;
 
-        let cells = build_pane_cells(&mut tab, None, 0);
+        let cells = build_pane_cells(&mut tab, 0);
         assert_eq!(cells.len(), 2);
         let primary = cells.iter().find(|c| c.pane == 0).unwrap();
         assert!(!primary.is_rdp, "primary pane is still a plain terminal");
@@ -2598,18 +2418,18 @@ mod tests {
     fn first_horizontal_split_settles_content_target_below_chrome() {
         let (mut tab, _sinks) = test_tab(1);
         let (primary, _sent, resized) = RecordingSession::new_with_resize_sink();
-        tab.primary.session = Box::new(primary);
+        tab.primary_pane_mut().session = Box::new(primary);
 
         let scale: f32 = 1.5;
-        let mut primary_surface: (f32, f32) = (1200.0, 800.0);
+        let full_surface: (f32, f32) = (1200.0, 800.0);
         let old_target = (
-            (primary_surface.0 * scale).round() as u32,
-            (primary_surface.1 * scale).round() as u32,
+            (full_surface.0 * scale).round() as u32,
+            (full_surface.1 * scale).round() as u32,
         );
         let (pane_w, pane_h) = split_pane_dims(
             PaneLayout::HSplit,
-            primary_surface.0,
-            primary_surface.1,
+            full_surface.0,
+            full_surface.1,
             false,
             28.0,
             4.0,
@@ -2617,23 +2437,21 @@ mod tests {
 
         // This is the synchronous operation performed by commit_split_pane;
         // no Slint pane-resized callback is involved in the regression.
-        settle_split_incumbent(&mut tab, 0, &mut primary_surface, pane_w, pane_h, scale);
+        settle_split_incumbent(&mut tab, 0, pane_w, pane_h, scale);
 
-        let committed_target = (
-            (primary_surface.0 * scale).round() as u32,
-            (primary_surface.1 * scale).round() as u32,
-        );
+        let primary = tab.primary_pane();
+        let committed_target = primary.target_px().expect("settled primary target");
         assert_eq!(old_target, (1800, 1200));
         assert_eq!(committed_target, (891, 1146));
         assert_ne!(committed_target, old_target);
-        assert_eq!(primary_surface, (594.0, 764.0));
+        assert_eq!((primary.surface_w, primary.surface_h), (594.0, 764.0));
 
         let resize_calls = resized.lock().unwrap();
         assert_eq!(
             resize_calls.as_slice(),
             &[TerminalSize {
-                cols: tab.primary.cols,
-                rows: tab.primary.rows,
+                cols: primary.cols,
+                rows: primary.rows,
             }]
         );
     }

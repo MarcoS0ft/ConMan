@@ -2723,15 +2723,6 @@ pub(super) fn render_pane_frame(
     Some(Image::from_rgba8(buf))
 }
 
-pub(super) fn render_frame(
-    tab: &mut Tab,
-    snap: &GridSnapshot,
-    target: Option<(u32, u32)>,
-    focused: bool,
-) -> Image {
-    render_pane_frame(tab, 0, snap, target, focused).unwrap_or_default()
-}
-
 /// the active tab's search matches that fall within `snap`'s currently
 /// displayed viewport window, translated to the index `render_to_full`
 /// expects for `current_match` — `terminal_renderer::render_to_full`'s doc
@@ -5063,29 +5054,6 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
     // no-op (clears the model) otherwise, so single-pane tabs never pay for
     // this beyond the `count` check.
     panes::rebuild_pane_cells_for_state(st);
-}
-
-pub(super) fn render_frame_ep(
-    ep: &mut PaneState,
-    snap: &GridSnapshot,
-    target: Option<(u32, u32)>,
-    matches: &[crate::terminal_renderer::SearchMatch],
-    current: Option<usize>,
-    focused: bool,
-) -> Image {
-    let sel = ep.sel.selection().copied();
-    let buf = match target {
-        Some((w, h)) => {
-            ep.renderer
-                .render_to_full(snap, w, h, sel.as_ref(), matches, current, focused)
-        }
-        None => {
-            let (w, h) = ep.renderer.pixel_size(snap.size);
-            ep.renderer
-                .render_to_full(snap, w, h, sel.as_ref(), matches, current, focused)
-        }
-    };
-    Image::from_rgba8(buf)
 }
 
 pub(super) fn frame_to_image(frame: &FrameUpdate) -> Image {
