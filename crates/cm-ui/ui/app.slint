@@ -720,6 +720,7 @@ component Tab inherits Rectangle {
     // whether "Duplicate" has a target to relaunch - see
     // `TabItem::can_duplicate`'s doc comment (Rust side) for the exact rule.
     in property <bool>   can-duplicate: false;
+    in property <bool>   tab-management-available: false;
     in property <bool>   pane-split-available: false;
     in property <bool>   pane-move-available: false;
     in property <bool>   can-split: false;
@@ -919,8 +920,8 @@ component Tab inherits Rectangle {
             }
         }
         double-clicked => {
-            if (!root.is-home && !root.suppress-click && !root.drag-started
-                && !root.dock-active && !root.drag-cancelled-latch) {
+            if (root.tab-management-available && !root.is-home && !root.suppress-click
+                && !root.drag-started && !root.dock-active && !root.drag-cancelled-latch) {
                 root.double-click-handled = true;
                 root.drag-pressed = false;
                 root.drag-cancelled();
@@ -1006,7 +1007,7 @@ component Tab inherits Rectangle {
                 title: "Duplicate";
                 activated => { root.duplicate-clicked(); }
             }
-            if !root.is-home : MenuItem {
+            if root.tab-management-available && !root.is-home : MenuItem {
                 title: "Rename…";
                 activated => { root.rename-clicked(); }
             }
@@ -1043,11 +1044,11 @@ component Tab inherits Rectangle {
                 title: "Close";
                 activated => { root.closed(); }
             }
-            if root.can-close-others : MenuItem {
+            if root.tab-management-available && root.can-close-others : MenuItem {
                 title: "Close other tabs";
                 activated => { root.close-others-clicked(); }
             }
-            if root.can-close-right : MenuItem {
+            if root.tab-management-available && root.can-close-right : MenuItem {
                 title: "Close tabs to the right";
                 activated => { root.close-right-clicked(); }
             }
@@ -2774,8 +2775,8 @@ component TabRenameDialog inherits Rectangle {
     in property <bool> open: false;
     in property <int> open-revision: 0;
     in-out property <string> title-text: "";
-    callback save();
-    callback cancel();
+    callback save(bool /* from-enter */);
+    callback cancel(bool /* from-escape */);
 
     accessible-role: groupbox;
     accessible-label: "Rename tab dialog";
@@ -2809,14 +2810,14 @@ component TabRenameDialog inherits Rectangle {
         height: 100%;
         capture-key-pressed(e) => {
             if (e.text == Key.Escape) {
-                root.cancel();
+                root.cancel(true);
                 accept
             } else {
                 reject
             }
         }
         capture-key-released(e) => {
-            if (e.text == Key.Escape) {
+            if (e.text == Key.Escape || e.text == Key.Return) {
                 accept
             } else {
                 reject
@@ -2840,7 +2841,7 @@ component TabRenameDialog inherits Rectangle {
                 placeholder-text: "Leave empty to restore automatic title";
                 font-size: Theme.font-base;
                 accessible-label: "Tab title";
-                accepted => { root.save(); }
+                accepted => { root.save(true); }
                 changed has-focus => { EditableFocus.report(self.has-focus); }
             }
 
@@ -2849,11 +2850,11 @@ component TabRenameDialog inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
                 tab-rename-cancel-btn := SecondaryButton {
                     text: "Cancel";
-                    clicked => { root.cancel(); }
+                    clicked => { root.cancel(false); }
                 }
                 tab-rename-save-btn := PrimaryButton {
                     text: "Save";
-                    clicked => { root.save(); }
+                    clicked => { root.save(false); }
                 }
             }
         }
@@ -2882,13 +2883,25 @@ export component AppWindow inherits Window {
     in property <[TabItem]> tabs;
     in property <int>       active-tab;
     in property <bool>      new-tab-available: false;
+    in property <bool>      tab-management-available: false;
     in property <[RecentItem]> new-tab-recents;
     in-out property <length> tab-scroll: 0px;
     in-out property <int>    tab-scroll-reveal-rev: 0;
     in-out property <bool>   tab-list-open: false;
     in-out property <bool>   tab-rename-open: false;
+    changed tab-rename-open => {
+        if (self.tab-rename-open) {
+            root.tab-rename-enter-swallowed = false;
+            root.tab-rename-escape-swallowed = false;
+        } else {
+            global-shortcuts.focus();
+        }
+    }
     in-out property <string> tab-rename-text: "";
     in-out property <int>    tab-rename-open-revision: 0;
+    property <bool>          tab-list-escape-swallowed: false;
+    property <bool>          tab-rename-enter-swallowed: false;
+    property <bool>          tab-rename-escape-swallowed: false;
     // Uniform dynamic tab width: shrinks smoothly from Theme.tab-max-width
     // down to Theme.tab-min-width before overflowing. Depends strictly on the
     // stable no-overflow viewport width so showing overflow controls can never
@@ -3730,6 +3743,13 @@ export component AppWindow inherits Window {
             if (!(root.drop-drag-active || root.tab-drag-active || root.tree-drag-active) && e.text == Key.Escape) {
                 root.drop-escape-swallowed = false;
             }
+            if (!root.tab-list-open) {
+                root.tab-list-escape-swallowed = false;
+            }
+            if (!root.tab-rename-open) {
+                root.tab-rename-enter-swallowed = false;
+                root.tab-rename-escape-swallowed = false;
+            }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-down(
                     e.text,
@@ -3751,11 +3771,23 @@ export component AppWindow inherits Window {
                 root.pane-drag-cancel();
                 root.tree-drag-cancel();
                 accept
-            } else if (root.tab-rename-open && e.text == Key.Escape) {
-                root.cancel-tab-rename();
+            } else if (root.tab-rename-open) {
+                if (e.text == Key.Escape) {
+                    root.tab-rename-escape-swallowed = true;
+                    root.tab-rename-open = false;
+                    global-shortcuts.focus();
+                    root.cancel-tab-rename();
+                }
                 accept
-            } else if (root.tab-list-open && e.text == Key.Escape) {
-                root.tab-list-open = false;
+            } else if (root.tab-list-open) {
+                if (e.text == Key.Escape) {
+                    root.tab-list-open = false;
+                    root.tab-list-escape-swallowed = true;
+                } else if (e.modifiers.control &&
+                    (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
+                    root.tab-list-open = false;
+                    root.open-palette();
+                }
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -3766,7 +3798,7 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.tab-shortcut-chord-active) {
                 accept
-            } else if (root.launchpad-open && !root.session-actions-open
+            } else if (root.launchpad-open && !root.session-actions-open && !root.tab-list-open
                 && root.is-ctrl-shift-chord(e)
                 && root.global-ctrl-shift-key(e.text, root.ctrl-shift-special(e.text))) {
                 accept
@@ -3783,6 +3815,17 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.drop-escape-swallowed && e.text == Key.Escape) {
                 root.drop-escape-swallowed = false;
+                accept
+            } else if (root.tab-list-escape-swallowed && e.text == Key.Escape) {
+                root.tab-list-escape-swallowed = false;
+                accept
+            } else if (root.tab-rename-escape-swallowed && e.text == Key.Escape) {
+                root.tab-rename-escape-swallowed = false;
+                accept
+            } else if (root.tab-rename-enter-swallowed && e.text == Key.Return) {
+                root.tab-rename-enter-swallowed = false;
+                accept
+            } else if (root.tab-list-open || root.tab-rename-open) {
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -5470,6 +5513,7 @@ export component AppWindow inherits Window {
                                     active: idx == active-tab;
                                     is-home: tab.is-home;
                                     can-duplicate: tab.can-duplicate;
+                                    tab-management-available: root.tab-management-available;
                                     pane-split-available: root.pane-split-available;
                                     pane-move-available: root.pane-move-available;
                                     can-split: !tab.is-home && tab.pane-count < root.max-panes;
@@ -6112,13 +6156,31 @@ export component AppWindow inherits Window {
 
     tab-rename-modal := Modal {
         open: root.tab-rename-open;
-        dismissed => { root.cancel-tab-rename(); }
+        dismissed => {
+            root.tab-rename-open = false;
+            global-shortcuts.focus();
+            root.cancel-tab-rename();
+        }
         tab-rename-dialog := TabRenameDialog {
             open: root.tab-rename-open;
             open-revision: root.tab-rename-open-revision;
             title-text <=> root.tab-rename-text;
-            save => { root.commit-tab-rename(root.tab-rename-text); }
-            cancel => { root.cancel-tab-rename(); }
+            save(from-enter) => {
+                if (from-enter) {
+                    root.tab-rename-enter-swallowed = true;
+                }
+                root.tab-rename-open = false;
+                global-shortcuts.focus();
+                root.commit-tab-rename(root.tab-rename-text);
+            }
+            cancel(from-escape) => {
+                if (from-escape) {
+                    root.tab-rename-escape-swallowed = true;
+                }
+                root.tab-rename-open = false;
+                global-shortcuts.focus();
+                root.cancel-tab-rename();
+            }
         }
     }
 

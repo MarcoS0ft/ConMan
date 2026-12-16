@@ -69,9 +69,10 @@ fn wire_key_input(ctx: &Ctx) {
             if close::guard_terminal_key(&state, &ui, special) {
                 return;
             }
-            if ui.get_session_actions_open() {
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
                     ui.set_session_actions_open(false);
+                    ui.set_tab_list_open(false);
                 }
                 // A menu owns keyboard input while open. In particular, Esc
                 // dismisses without becoming a remote terminal/RDP key and
@@ -274,7 +275,10 @@ fn wire_global_ctrl_shift_key(ctx: &Ctx) {
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
-            if close::guard_terminal_key(&state, &ui, special) || ui.get_session_actions_open() {
+            if close::guard_terminal_key(&state, &ui, special)
+                || ui.get_session_actions_open()
+                || ui.get_tab_list_open()
+            {
                 return false;
             }
             let action = classify_ctrl_shift_shortcut(special, text.as_str());
@@ -1964,7 +1968,7 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if close::guard_rdp_key_down(&state, &ui, text.as_str(), special) {
                 return;
             }
-            if ui.get_session_actions_open() {
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
             let action = classify_reserved_shortcut(special, text.as_str(), mods);
@@ -2020,9 +2024,10 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             {
                 return;
             }
-            if ui.get_session_actions_open() {
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
                     ui.set_session_actions_open(false);
+                    ui.set_tab_list_open(false);
                 }
                 return;
             }

@@ -35,6 +35,9 @@ fn tab_qol_suite() {
     close_other_tabs_and_close_tabs_to_right_single_confirmation_and_home_survival();
     tab_rename_modal_persists_across_reconnect_and_pane_promotion_and_clears_on_empty();
     double_click_rename_does_not_drag_or_double_select_and_drag_suppresses_rename();
+    batch_close_and_home_insert_keep_last_active_tab_selection_and_search_in_sync();
+    tab_list_menu_and_tab_rename_dialog_never_leak_keys_to_rdp();
+    tab_management_available_gates_double_click_rename_and_defaults_false();
 }
 
 fn ctrl_zero_targets_home_and_digits_number_connections() {
@@ -934,5 +937,297 @@ fn double_click_rename_does_not_drag_or_double_select_and_drag_suppresses_rename
     assert!(
         !h.ui.get_tab_rename_open(),
         "a >=8px drag or Esc-cancelled drag must suppress double-click rename"
+    );
+}
+
+fn drag_terminal_selection(ui: &cm_ui::AppWindow) {
+    let area = find_by_id(ui, "TerminalSurface::ta");
+    let pos = area.absolute_position();
+    let size = area.size();
+    let start = LogicalPosition::new(pos.x + size.width * 0.2, pos.y + size.height * 0.25);
+    let end = LogicalPosition::new(pos.x + size.width * 0.6, pos.y + size.height * 0.45);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: end });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button: PointerEventButton::Left,
+    });
+}
+
+fn batch_close_and_home_insert_keep_last_active_tab_selection_and_search_in_sync() {
+    // Part 1: "Close other tabs" shifts the surviving active tab left (2 -> 1).
+    // Its live terminal selection and open Find bar must survive across ticks,
+    // and `last_active_tab` must stay in bounds.
+    let (h, _repo, _provider) = harness_with(false);
+    open_local_tabs(&h.ui, 3); // [Home (0), shell 2 (1), shell 3 (2)]
+    h.ui.invoke_settings_confirm_close_active_tab_changed(false);
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_tab(), 2);
+
+    drag_terminal_selection(&h.ui);
+    h.ui.invoke_session_find();
+    pump_ticks(1);
+    assert!(
+        h.has_active_terminal_selection(),
+        "seed: active tab 2 must hold a terminal selection before Close other tabs"
+    );
+    assert!(
+        h.ui.get_terminal_search_open(),
+        "seed: active tab 2 must have the Find bar open before Close other tabs"
+    );
+
+    h.ui.invoke_tab_close_others(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    pump_ticks(2);
+    assert!(
+        h.has_active_terminal_selection(),
+        "surviving active tab shifted left by Close other tabs must keep its terminal selection across ticks"
+    );
+    assert!(
+        h.ui.get_terminal_search_open(),
+        "surviving active tab shifted left by Close other tabs must keep its Find bar open across ticks"
+    );
+
+    // Part 2: Closing the active tab via batch close ("Close tabs to the right")
+    // shrinks the tab vector below the old active index; `last_active_tab` must
+    // be synced immediately so `move_tab` drag-reorder works without waiting for
+    // a redraw tick (no `validated_move_plan` rejection).
+    let (h2, _repo2, _provider2) = harness();
+    open_local_tabs(&h2.ui, 3); // [shell 1 (0), shell 2 (1), shell 3 (2)]
+    h2.ui
+        .invoke_settings_confirm_close_active_tab_changed(false);
+    pump_ticks(2);
+    assert_eq!(h2.ui.get_active_tab(), 2);
+    let before_titles = titles(&h2.ui);
+
+    h2.ui.invoke_tab_close_right(1); // closes shell 3; [shell 1 (0), shell 2 (1)], active -> 1
+    assert_eq!(h2.ui.get_tabs().row_count(), 2);
+    assert_eq!(h2.ui.get_active_tab(), 1);
+    // Immediately reorder without pumping ticks first.
+    h2.ui.invoke_move_tab(0, 1);
+    assert_eq!(
+        titles(&h2.ui),
+        [before_titles[1].clone(), before_titles[0].clone()],
+        "move_tab immediately after batch close must succeed without last_active_tab drift"
+    );
+
+    // Part 3: `open_or_focus_home_tab` inserting Home at index 0 must close the
+    // open Find bar and clear the outgoing tab's terminal selection immediately.
+    let (h3, _repo3, _provider3) = harness(); // single local shell tab, no Home
+    pump_ticks(2);
+    drag_terminal_selection(&h3.ui);
+    h3.ui.invoke_session_find();
+    pump_ticks(1);
+    assert!(h3.has_active_terminal_selection());
+    assert!(h3.ui.get_terminal_search_open());
+
+    h3.ui.invoke_open_home_tab();
+    assert_eq!(h3.ui.get_active_tab(), 0);
+    assert!(h3.ui.get_tabs().row_data(0).unwrap().is_home);
+    assert!(
+        !h3.ui.get_terminal_search_open(),
+        "open_or_focus_home_tab must close the outgoing tab's open Find bar"
+    );
+    // Switch back to the shifted outgoing tab (now index 1) and verify its
+    // terminal selection was already cleared when Home was inserted.
+    h3.ui.invoke_select_tab(1);
+    assert!(
+        !h3.has_active_terminal_selection(),
+        "open_or_focus_home_tab must clear the outgoing tab's terminal selection"
+    );
+}
+
+fn tab_list_menu_and_tab_rename_dialog_never_leak_keys_to_rdp() {
+    let (h, _repo, provider) = harness_with(false);
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("rdp-key-leak.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(2);
+    let rdp_idx = h.ui.get_active_tab();
+    assert!(h.ui.get_rdp_active());
+    find_by_id(&h.ui, "RdpSurface::rdp-ta").mock_single_click(PointerEventButton::Left);
+
+    // (a) TabListMenu open over active RDP pane: non-Escape keys AND Escape
+    // down+up must send 0 RDP key PDUs.
+    let rdp_before = provider.rdp_keyboard_events().len();
+    h.ui.set_tab_list_open(true);
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    dispatch_key_pair(&h.ui, Key::Return);
+    dispatch_key_pair(&h.ui, " ");
+    dispatch_key_pair(&h.ui, "a");
+    assert!(
+        h.ui.get_tab_list_open(),
+        "non-Escape keys must keep TabListMenu open"
+    );
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before,
+        "non-Escape keys while TabListMenu is open must send 0 RDP key PDUs"
+    );
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tab_list_open(), "Escape must close TabListMenu");
+    pump_ticks(1);
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before,
+        "Escape down+up closing TabListMenu must send 0 RDP key PDUs"
+    );
+
+    // Subsequent normal Escape press+release forwards cleanly to RDP.
+    dispatch_key_pair(&h.ui, Key::Escape);
+    let after_escape = provider.rdp_keyboard_events();
+    assert_eq!(
+        after_escape.len(),
+        rdp_before + 2,
+        "normal Escape after TabListMenu close must forward KeyDown+KeyUp to RDP"
+    );
+    assert!(matches!(
+        &after_escape[rdp_before..],
+        [
+            cm_core::RdpInputEvent::KeyDown { scancode: 0x01, .. },
+            cm_core::RdpInputEvent::KeyUp { scancode: 0x01, .. },
+        ]
+    ));
+
+    // (b) TabRenameDialog closed via Return: pump_ticks restores rdp-fs focus
+    // before Return is released -> 0 unpaired RDP KeyUp PDUs, then normal Return works.
+    h.ui.invoke_open_tab_rename(rdp_idx);
+    pump_ticks(1);
+    assert!(h.ui.get_tab_rename_open());
+    let rdp_before_enter = provider.rdp_keyboard_events().len();
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert!(
+        !h.ui.get_tab_rename_open(),
+        "Return in TabRenameDialog must commit and close immediately"
+    );
+    pump_ticks(2);
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_enter,
+        "releasing Return after TabRenameDialog close + defer_focus_active_session must send 0 RDP KeyUp PDUs"
+    );
+
+    dispatch_key_pair(&h.ui, Key::Return);
+    let after_enter = provider.rdp_keyboard_events();
+    assert_eq!(
+        after_enter.len(),
+        rdp_before_enter + 2,
+        "normal Return after TabRenameDialog close must forward KeyDown+KeyUp to RDP"
+    );
+    assert!(matches!(
+        &after_enter[rdp_before_enter..],
+        [
+            cm_core::RdpInputEvent::KeyDown { scancode: 0x1c, .. },
+            cm_core::RdpInputEvent::KeyUp { scancode: 0x1c, .. },
+        ]
+    ));
+
+    // (c) TabRenameDialog closed via Escape: same check for 0 unpaired Escape KeyUp,
+    // plus immediate post-close global shortcut (Ctrl+K) works without waiting for ticks.
+    h.ui.invoke_open_tab_rename(rdp_idx);
+    pump_ticks(1);
+    assert!(h.ui.get_tab_rename_open());
+    let rdp_before_esc = provider.rdp_keyboard_events().len();
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_tab_rename_open());
+    pump_ticks(2);
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_esc,
+        "releasing Escape after TabRenameDialog close + defer_focus_active_session must send 0 RDP KeyUp PDUs"
+    );
+
+    dispatch_key_pair(&h.ui, Key::Escape);
+    let after_esc2 = provider.rdp_keyboard_events();
+    assert_eq!(after_esc2.len(), rdp_before_esc + 2);
+    assert!(matches!(
+        &after_esc2[rdp_before_esc..],
+        [
+            cm_core::RdpInputEvent::KeyDown { scancode: 0x01, .. },
+            cm_core::RdpInputEvent::KeyUp { scancode: 0x01, .. },
+        ]
+    ));
+
+    // Immediate post-close Ctrl+K (before any pump_ticks) must work because
+    // global-shortcuts.focus() ran synchronously on close.
+    h.ui.invoke_open_tab_rename(rdp_idx);
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_tab_rename_open());
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    dispatch_key_pair(&h.ui, "k");
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert!(
+        h.ui.get_palette_open(),
+        "global shortcut Ctrl+K must work immediately after closing TabRenameDialog"
+    );
+}
+
+fn tab_management_available_gates_double_click_rename_and_defaults_false() {
+    // Raw AppWindow defaults `tab-management-available` to false (WASM / browser default).
+    let raw = cm_ui::AppWindow::new().expect("raw AppWindow");
+    assert!(
+        !raw.get_tab_management_available(),
+        "raw AppWindow must default tab-management-available to false"
+    );
+
+    let (h, _repo, _provider) = harness_with(false);
+    assert!(
+        h.ui.get_tab_management_available(),
+        "native controller wire_tabs must enable tab-management-available"
+    );
+    open_local_tabs(&h.ui, 2); // [Home (0), shell 2 (1)]
+    pump_ticks(1);
+
+    h.ui.set_tab_management_available(false);
+    let tab1_pos = center(&tab_touch(&h.ui, 1));
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: tab1_pos });
+    for _ in 0..2 {
+        h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: tab1_pos,
+            button: PointerEventButton::Left,
+        });
+        h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: tab1_pos,
+            button: PointerEventButton::Left,
+        });
+    }
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_tab_rename_open(),
+        "double-clicking a non-Home tab must not open TabRenameDialog when tab-management-available is false"
     );
 }

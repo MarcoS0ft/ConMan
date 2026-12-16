@@ -1798,6 +1798,13 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
+                if special == 4 {
+                    ui.set_session_actions_open(false);
+                    ui.set_tab_list_open(false);
+                }
+                return;
+            }
             if ui.get_terminal_search_open() {
                 handle_terminal_search_key(&ui, &shared, text.as_str(), special, mods);
                 return;
@@ -3770,7 +3777,7 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_session_actions_open() {
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
             let events = crate::input::map_rdp_key_down(text.as_str(), special, mods);
@@ -3782,9 +3789,10 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_session_actions_open() {
+            if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
                     ui.set_session_actions_open(false);
+                    ui.set_tab_list_open(false);
                     ui.invoke_focus_active_session();
                 }
                 return;

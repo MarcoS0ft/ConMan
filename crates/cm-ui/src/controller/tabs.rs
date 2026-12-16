@@ -20,6 +20,7 @@ use super::*;
 
 pub(super) fn wire_tabs(ctx: &Ctx) {
     ctx.ui.set_new_tab_available(true);
+    ctx.ui.set_tab_management_available(true);
     wire_new_tab(ctx);
     wire_open_home_tab(ctx);
     wire_select_tab(ctx);
@@ -750,6 +751,8 @@ pub(super) fn open_or_focus_home_tab(
             return;
         };
         let (surface_w, surface_h) = (st.surface_w, st.surface_h);
+        let old_active = st.active;
+        let old_last_active = st.last_active_tab;
         st.tabs.insert(
             0,
             Tab {
@@ -792,6 +795,25 @@ pub(super) fn open_or_focus_home_tab(
                 zoomed_pane: None,
             },
         );
+        // Clean up the outgoing active tab (now shifted right by 1, plus any
+        // un-ticked `last_active_tab` shifted by 1) before landing on Home.
+        for outgoing_idx in [old_active + 1, old_last_active + 1] {
+            if let Some(tab) = st.tabs.get_mut(outgoing_idx) {
+                for pane in tab.panes_iter_mut() {
+                    pane.sel.clear();
+                }
+                if tab.search.is_open() {
+                    let target = tab.search.target_pane();
+                    if let Some((search, pane)) = tab.search_and_pane_mut(target) {
+                        search.close(pane.session.as_ref());
+                    }
+                }
+            }
+        }
+        st.bc_draft.clear();
+        if ui.get_terminal_search_open() {
+            ui.set_terminal_search_open(false);
+        }
         st.active = 0;
         st.last_active_tab = 0;
         st.drop_overlay = panes::DropOverlayCache::default();
@@ -1224,6 +1246,7 @@ pub(super) fn close_tabs_by_num(
     }
     st.drop_overlay = panes::DropOverlayCache::default();
     let prev_active_num = st.tabs.get(st.active).map(|tab| tab.num);
+    let prev_last_active_num = st.tabs.get(st.last_active_tab).map(|tab| tab.num);
     let mut retired_pane_frames = Vec::new();
     for &idx in indices.iter().rev() {
         let closing_endpoints: Vec<_> = st.tabs[idx]
@@ -1247,6 +1270,9 @@ pub(super) fn close_tabs_by_num(
     ui.set_detached_count(st.detached.len() as i32);
 
     if st.tabs.is_empty() {
+        st.last_active_tab = 0;
+        st.bc_draft.clear();
+        ui.set_terminal_search_open(false);
         drop(st);
         open_empty_tab(state, tab_model, ui);
         panes::rebuild_pane_cells(state);
@@ -1255,12 +1281,52 @@ pub(super) fn close_tabs_by_num(
         return;
     }
 
-    if let Some(surviving_idx) =
-        prev_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num))
-    {
+    let surviving_idx =
+        prev_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num));
+    if let Some(surviving_idx) = surviving_idx {
         st.active = surviving_idx;
-    } else if st.active >= st.tabs.len() {
-        st.active = st.tabs.len() - 1;
+        if let Some(last_idx) =
+            prev_last_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num))
+        {
+            st.last_active_tab = last_idx;
+        } else {
+            // An un-ticked outgoing tab (`prev_last_active_num`) was closed;
+            // flush cross-tab state it would have cleared on the next tick.
+            st.bc_draft.clear();
+            if ui.get_terminal_search_open() {
+                ui.set_terminal_search_open(false);
+            }
+            for pane in st.tabs[surviving_idx].panes_iter_mut() {
+                pane.sel.clear();
+            }
+            st.last_active_tab = surviving_idx;
+        }
+    } else {
+        if st.active >= st.tabs.len() {
+            st.active = st.tabs.len() - 1;
+        }
+        let active = st.active;
+        if let Some(old_idx) =
+            prev_last_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num))
+        {
+            for pane in st.tabs[old_idx].panes_iter_mut() {
+                pane.sel.clear();
+            }
+            if st.tabs[old_idx].search.is_open() {
+                let target = st.tabs[old_idx].search.target_pane();
+                if let Some((search, pane)) = st.tabs[old_idx].search_and_pane_mut(target) {
+                    search.close(pane.session.as_ref());
+                }
+            }
+        }
+        for pane in st.tabs[active].panes_iter_mut() {
+            pane.sel.clear();
+        }
+        st.bc_draft.clear();
+        if ui.get_terminal_search_open() {
+            ui.set_terminal_search_open(false);
+        }
+        st.last_active_tab = active;
     }
     let active = st.active;
     ui.set_active_tab(active as i32);
