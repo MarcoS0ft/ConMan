@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use cm_core::{Connection, ConnectionId, ConnectionSettings, Group, GroupId};
-use cm_session::PaneLayout;
+use cm_session::{PaneLayout, Side};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 use crate::tree::{conn_host_kind, cred_name_idx};
@@ -16,15 +16,21 @@ use super::*;
 
 pub(super) const DEFAULT_PALETTE_PLACEHOLDER: &str = "Type a host, action, or setting\u{2026}";
 pub(super) const SPLIT_PALETTE_PLACEHOLDER: &str = "Open in split\u{2026}";
+pub(super) const MOVE_PANE_PALETTE_PLACEHOLDER: &str = "Move pane to tab\u{2026}";
 const MAX_GROUP_PATH_DEPTH: usize = 64;
 
-/// Active command-palette mode: normal command launcher vs split-pane target picker.
+/// Active command-palette mode: normal command launcher, split-pane target
+/// picker, or move-pane destination tab picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum PaletteMode {
     #[default]
     Normal,
     SplitPicker {
         layout: PaneLayout,
+    },
+    MovePaneTarget {
+        src_tab_id: u32,
+        src_pane: usize,
     },
 }
 
@@ -47,6 +53,7 @@ pub(super) enum PaletteCommand {
     SplitDown,
     SplitRightWith,
     SplitDownWith,
+    MovePaneToNewTab,
     ClosePane,
     DetachSession,
     ToggleBroadcast,
@@ -70,13 +77,70 @@ pub(super) enum PaletteCommand {
 pub(super) enum PalettePayload {
     Command(PaletteCommand),
     ConnectSaved(ConnectionId),
+    ConnectInSplitSaved(ConnectionId),
     SelectTab(usize),
+    JoinTab(u32),
     ReattachDetached(usize),
+    ReattachInSplit(usize),
     SplitWithSaved {
         conn_id: ConnectionId,
         layout: PaneLayout,
     },
     SplitWithLocal(PaneLayout),
+    MovePaneToTab {
+        src_tab_id: u32,
+        src_pane: usize,
+        dst_tab_id: u32,
+        layout: PaneLayout,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PaletteTabEntry {
+    pub(super) tab_idx: usize,
+    pub(super) tab_id: u32,
+    pub(super) title: String,
+    pub(super) is_home: bool,
+    pub(super) pane_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PaletteActiveTabContext {
+    pub(super) active_tab: Option<usize>,
+    pub(super) active_is_home: bool,
+    pub(super) active_pane_count: usize,
+    pub(super) pane_split_available: bool,
+    pub(super) pane_move_available: bool,
+}
+
+impl PaletteActiveTabContext {
+    fn can_split_active(self) -> bool {
+        self.pane_split_available
+            && self.active_tab.is_some()
+            && !self.active_is_home
+            && self.active_pane_count < cm_session::MAX_PANES
+    }
+
+    fn can_join_from_active(self) -> bool {
+        self.pane_move_available
+            && self.active_tab.is_some()
+            && !self.active_is_home
+            && self.active_pane_count == 1
+    }
+
+    fn can_move_pane_to_new_tab(self) -> bool {
+        self.pane_move_available
+            && self.active_tab.is_some()
+            && !self.active_is_home
+            && self.active_pane_count > 1
+    }
+
+    fn can_reattach_in_split(self) -> bool {
+        self.pane_move_available
+            && self.active_tab.is_some()
+            && !self.active_is_home
+            && self.active_pane_count < cm_session::MAX_PANES
+    }
 }
 
 /// Lightweight snapshot of a saved connection for palette listing and filtering.
@@ -104,6 +168,39 @@ pub(super) fn wire_palette(ctx: &Ctx) {
     wire_palette_activated(ctx);
 }
 
+fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<PaletteTabEntry> {
+    st.tabs
+        .iter()
+        .enumerate()
+        .map(|(tab_idx, tab)| {
+            let title = tab_model
+                .row_data(tab_idx)
+                .map(|row| row.title.to_string())
+                .unwrap_or_else(|| tab.primary_pane().title.clone());
+            PaletteTabEntry {
+                tab_idx,
+                tab_id: tab.num,
+                title,
+                is_home: tab.is_empty,
+                pane_count: tab.pane_group.count(),
+            }
+        })
+        .collect()
+}
+
+fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabContext {
+    match st.tabs.get(st.active) {
+        Some(tab) => PaletteActiveTabContext {
+            active_tab: Some(st.active),
+            active_is_home: tab.is_empty,
+            active_pane_count: tab.pane_group.count(),
+            pane_split_available: ui.get_pane_split_available(),
+            pane_move_available: ui.get_pane_move_available(),
+        },
+        None => PaletteActiveTabContext::default(),
+    }
+}
+
 fn wire_open_palette(ctx: &Ctx) {
     ctx.ui.on_open_palette({
         let weak = ctx.ui.as_weak();
@@ -113,7 +210,7 @@ fn wire_open_palette(ctx: &Ctx) {
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let (labels, saved, focused) = {
+                let (labels, saved, focused, tabs, active_ctx) = {
                     let mut st = state.borrow_mut();
                     st.palette_mode = PaletteMode::Normal;
                     let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
@@ -122,11 +219,10 @@ fn wire_open_palette(ctx: &Ctx) {
                         st.conn_tree.connections(),
                     );
                     let focused = sessions::focused_session_kind(&st);
-                    (labels, saved, focused)
+                    let tabs = collect_palette_tabs(&st, &tab_model_op);
+                    let active_ctx = collect_active_tab_context(&st, &ui);
+                    (labels, saved, focused, tabs, active_ctx)
                 };
-                let tabs: Vec<(usize, String)> = (0..tab_model_op.row_count())
-                    .filter_map(|i| tab_model_op.row_data(i).map(|t| (i, t.title.to_string())))
-                    .collect();
                 let q = SharedString::default();
                 ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
                 ui.set_palette_hint(SharedString::default());
@@ -139,6 +235,7 @@ fn wire_open_palette(ctx: &Ctx) {
                     &tabs,
                     &saved,
                     focused,
+                    active_ctx,
                 );
                 ui.set_session_actions_open(false);
                 ui.set_palette_selected(0);
@@ -226,6 +323,59 @@ pub(super) fn open_split_picker(
     }
 }
 
+/// Open the command palette in move-pane target picker mode ("Move pane to
+/// tab…") listing "Right of <title>" and "Below <title>" for every other
+/// session tab below `cm_session::MAX_PANES`.
+pub(super) fn open_move_pane_picker(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    src_tab: usize,
+    src_pane: usize,
+) {
+    let ready = {
+        let mut st = state.borrow_mut();
+        let Some(tab) = st.tabs.get(src_tab) else {
+            return;
+        };
+        if tab.is_empty || src_pane >= tab.pane_group.count() {
+            return;
+        }
+        let src_tab_id = tab.num;
+        let tabs = collect_palette_tabs(&st, tab_model);
+        let has_target = tabs
+            .iter()
+            .any(|t| t.tab_id != src_tab_id && !t.is_home && t.pane_count < cm_session::MAX_PANES);
+        if !has_target {
+            return;
+        }
+        st.palette_mode = PaletteMode::MovePaneTarget {
+            src_tab_id,
+            src_pane,
+        };
+        (
+            st.palette_model.clone(),
+            st.palette_payloads.clone(),
+            src_tab_id,
+            tabs,
+        )
+    };
+    let (pal_model, pal_payloads, src_tab_id, tabs) = ready;
+    let q = SharedString::default();
+    apply_palette_entries(
+        &pal_model,
+        &pal_payloads,
+        filter_move_pane_picker_entries(q.as_str(), src_tab_id, src_pane, &tabs),
+    );
+    ui.set_session_actions_open(false);
+    ui.set_palette_placeholder(SharedString::from(MOVE_PANE_PALETTE_PLACEHOLDER));
+    ui.set_palette_hint(SharedString::default());
+    ui.set_palette_query(q);
+    ui.set_palette_selected(0);
+    ui.set_palette_open(true);
+    ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+}
+
 fn wire_palette_edited(ctx: &Ctx) {
     ctx.ui.on_palette_edited({
         let weak = ctx.ui.as_weak();
@@ -237,7 +387,7 @@ fn wire_palette_edited(ctx: &Ctx) {
             let mode = state.borrow().palette_mode;
             match mode {
                 PaletteMode::Normal => {
-                    let (labels, saved, focused) = {
+                    let (labels, saved, focused, tabs, active_ctx) = {
                         let st = state.borrow();
                         let labels: Vec<String> =
                             st.detached.iter().map(|d| d.label.clone()).collect();
@@ -246,11 +396,13 @@ fn wire_palette_edited(ctx: &Ctx) {
                             st.conn_tree.connections(),
                         );
                         let focused = sessions::focused_session_kind(&st);
-                        (labels, saved, focused)
+                        let tabs = collect_palette_tabs(&st, &tab_model_pe);
+                        let active_ctx = weak
+                            .upgrade()
+                            .map(|ui| collect_active_tab_context(&st, &ui))
+                            .unwrap_or_default();
+                        (labels, saved, focused, tabs, active_ctx)
                     };
-                    let tabs: Vec<(usize, String)> = (0..tab_model_pe.row_count())
-                        .filter_map(|i| tab_model_pe.row_data(i).map(|t| (i, t.title.to_string())))
-                        .collect();
                     rebuild_palette_model_for(
                         &pal_model,
                         &pal_payloads,
@@ -259,6 +411,7 @@ fn wire_palette_edited(ctx: &Ctx) {
                         &tabs,
                         &saved,
                         focused,
+                        active_ctx,
                     );
                 }
                 PaletteMode::SplitPicker { layout } => {
@@ -280,6 +433,25 @@ fn wire_palette_edited(ctx: &Ctx) {
                             layout,
                             local_available,
                             &saved,
+                        ),
+                    );
+                }
+                PaletteMode::MovePaneTarget {
+                    src_tab_id,
+                    src_pane,
+                } => {
+                    let tabs = {
+                        let st = state.borrow();
+                        collect_palette_tabs(&st, &tab_model_pe)
+                    };
+                    apply_palette_entries(
+                        &pal_model,
+                        &pal_payloads,
+                        filter_move_pane_picker_entries(
+                            query.as_str(),
+                            src_tab_id,
+                            src_pane,
+                            &tabs,
                         ),
                     );
                 }
@@ -340,25 +512,38 @@ fn rebuild_palette_model(
     detached_labels: &[String],
     tab_entries: &[(usize, String)],
 ) {
+    let tabs: Vec<PaletteTabEntry> = tab_entries
+        .iter()
+        .map(|(tab_idx, title)| PaletteTabEntry {
+            tab_idx: *tab_idx,
+            tab_id: (*tab_idx + 1) as u32,
+            title: title.clone(),
+            is_home: false,
+            pane_count: 1,
+        })
+        .collect();
     rebuild_palette_model_for(
         pal_model,
         pal_payloads,
         query,
         detached_labels,
-        tab_entries,
+        &tabs,
         &[],
         sessions::FocusedSessionKind::None,
+        PaletteActiveTabContext::default(),
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_palette_model_for(
     pal_model: &Rc<VecModel<PaletteAction>>,
     pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
     query: &SharedString,
     detached_labels: &[String],
-    tab_entries: &[(usize, String)],
+    tab_entries: &[PaletteTabEntry],
     saved_connections: &[SavedConnectionEntry],
     focused: sessions::FocusedSessionKind,
+    active_ctx: PaletteActiveTabContext,
 ) {
     let filtered = filter_palette_entries_for(
         query.as_str(),
@@ -366,6 +551,7 @@ fn rebuild_palette_model_for(
         tab_entries,
         saved_connections,
         focused,
+        active_ctx,
     );
     apply_palette_entries(pal_model, pal_payloads, filtered);
 }
@@ -517,6 +703,18 @@ pub(super) fn dispatch_palette_action(
             PaneLayout::VSplit,
             panes::SplitPickerReason::Explicit,
         ),
+        PalettePayload::Command(PaletteCommand::MovePaneToNewTab) => {
+            let (active, pane_id) = {
+                let st = state.borrow();
+                (
+                    st.active,
+                    st.tabs.get(st.active).map(|t| t.pane_group.focused()),
+                )
+            };
+            if let Some(pane_id) = pane_id {
+                panes::move_pane_to_new_tab(state, tab_model, ui, active, pane_id);
+            }
+        }
         PalettePayload::Command(PaletteCommand::ClosePane) => {
             if let Some(pane_id) = panes::focused_pane_id(state) {
                 close::request_pane_close(state, tab_model, ui, pane_id);
@@ -587,12 +785,42 @@ pub(super) fn dispatch_palette_action(
                 );
             }
         }
-        // ── TABS (dynamic, by exact tab index) ────────────────────────────────
+        PalettePayload::ConnectInSplitSaved(conn_id) => {
+            panes::connect_in_split_from_state(
+                state,
+                tab_model,
+                ui,
+                conn_id.get(),
+                PaneLayout::HSplit,
+            );
+        }
+        // ── TABS (dynamic, by exact tab index / stable tab id) ────────────────
         PalettePayload::SelectTab(tab_idx) => {
             if tab_idx < tab_model.row_count() {
                 // User-triggered selection shares the same deferred focus
                 // settlement as tab clicks and keyboard shortcuts.
                 ui.invoke_request_tab_select(tab_idx as i32);
+            }
+        }
+        PalettePayload::JoinTab(dst_tab_id) => {
+            let target = {
+                let st = state.borrow();
+                let src_tab = st.active;
+                let dst_tab = st.tabs.iter().position(|t| t.num == dst_tab_id);
+                dst_tab.map(|d| (src_tab, d, st.tabs[d].pane_group.focused()))
+            };
+            if let Some((src_tab, dst_tab, dst_pane)) = target {
+                panes::move_pane_to_tab(
+                    state,
+                    tab_model,
+                    ui,
+                    src_tab,
+                    0,
+                    dst_tab,
+                    dst_pane,
+                    PaneLayout::HSplit,
+                    Side::After,
+                );
             }
         }
         // ── SESSIONS (dynamic, by exact detached index) ───────────────────────
@@ -607,6 +835,26 @@ pub(super) fn dispatch_palette_action(
             };
             if let Some(d) = entry {
                 panes::reattach_session(state, tab_model, ui, d);
+            }
+        }
+        PalettePayload::ReattachInSplit(detached_idx) => {
+            let target = {
+                let st = state.borrow();
+                st.tabs
+                    .get(st.active)
+                    .map(|tab| (st.active, tab.pane_group.focused()))
+            };
+            if let Some((dst_tab, dst_pane)) = target {
+                panes::reattach_into_split(
+                    state,
+                    tab_model,
+                    ui,
+                    detached_idx,
+                    dst_tab,
+                    dst_pane,
+                    PaneLayout::HSplit,
+                    Side::After,
+                );
             }
         }
         // ── SPLIT PICKER (dynamic, by exact connection id or local shell) ────
@@ -625,6 +873,39 @@ pub(super) fn dispatch_palette_action(
             ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
             ui.set_palette_hint(SharedString::default());
             panes::connect_in_split_from_state(state, tab_model, ui, conn_id.get(), layout);
+        }
+        PalettePayload::MovePaneToTab {
+            src_tab_id,
+            src_pane,
+            dst_tab_id,
+            layout,
+        } => {
+            state.borrow_mut().palette_mode = PaletteMode::Normal;
+            ui.set_palette_open(false);
+            ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::default());
+            let resolved = {
+                let st = state.borrow();
+                let src_idx = st.tabs.iter().position(|t| t.num == src_tab_id);
+                let dst_idx = st.tabs.iter().position(|t| t.num == dst_tab_id);
+                match (src_idx, dst_idx) {
+                    (Some(s), Some(d)) => Some((s, d, st.tabs[d].pane_group.focused())),
+                    _ => None,
+                }
+            };
+            if let Some((src_idx, dst_idx, dst_pane)) = resolved {
+                panes::move_pane_to_tab(
+                    state,
+                    tab_model,
+                    ui,
+                    src_idx,
+                    src_pane,
+                    dst_idx,
+                    dst_pane,
+                    layout,
+                    Side::After,
+                );
+            }
         }
     }
 }
@@ -1041,10 +1322,27 @@ fn filter_palette_actions_for(
     tab_entries: &[(usize, String)],
     focused: sessions::FocusedSessionKind,
 ) -> Vec<PaletteAction> {
-    filter_palette_entries_for(query, detached_labels, tab_entries, &[], focused)
-        .into_iter()
-        .map(|(action, _)| action)
-        .collect()
+    let tabs: Vec<PaletteTabEntry> = tab_entries
+        .iter()
+        .map(|(tab_idx, title)| PaletteTabEntry {
+            tab_idx: *tab_idx,
+            tab_id: (*tab_idx + 1) as u32,
+            title: title.clone(),
+            is_home: false,
+            pane_count: 1,
+        })
+        .collect();
+    filter_palette_entries_for(
+        query,
+        detached_labels,
+        &tabs,
+        &[],
+        focused,
+        PaletteActiveTabContext::default(),
+    )
+    .into_iter()
+    .map(|(action, _)| action)
+    .collect()
 }
 
 fn candidate_matches_tokens(candidate: &PaletteCandidate, tokens: &[String]) -> bool {
@@ -1134,17 +1432,89 @@ pub(super) fn filter_split_picker_entries(
     finalize_palette_candidates(all, query)
 }
 
+pub(super) fn filter_move_pane_picker_entries(
+    query: &str,
+    src_tab_id: u32,
+    src_pane: usize,
+    tabs: &[PaletteTabEntry],
+) -> Vec<(PaletteAction, PalettePayload)> {
+    let mut all = Vec::new();
+    for tab in tabs {
+        if tab.tab_id == src_tab_id || tab.is_home || tab.pane_count >= cm_session::MAX_PANES {
+            continue;
+        }
+        let detail = format!("tab {}", tab.tab_idx + 1);
+        for (prefix, layout, glyph, keywords) in [
+            (
+                "Right of",
+                PaneLayout::HSplit,
+                "\u{EB56}", // cod-split_horizontal
+                &["right", "horizontal", "side"][..],
+            ),
+            (
+                "Below",
+                PaneLayout::VSplit,
+                "\u{EB57}", // cod-split_vertical
+                &["below", "down", "vertical", "stack"][..],
+            ),
+        ] {
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("MOVE PANE TO TAB"),
+                    first_in_group: all.is_empty(),
+                    label: SharedString::from(format!("{prefix} {}", tab.title).as_str()),
+                    detail: SharedString::from(detail.as_str()),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from(glyph),
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::MovePaneToTab {
+                    src_tab_id,
+                    src_pane,
+                    dst_tab_id: tab.tab_id,
+                    layout,
+                },
+                keywords,
+                extra_search: vec![tab.title.clone()],
+            });
+        }
+    }
+    finalize_palette_candidates(all, query)
+}
+
 fn filter_palette_entries_for(
     query: &str,
     detached_labels: &[String],
-    tab_entries: &[(usize, String)],
+    tab_entries: &[PaletteTabEntry],
     saved_connections: &[SavedConnectionEntry],
     focused: sessions::FocusedSessionKind,
+    active_ctx: PaletteActiveTabContext,
 ) -> Vec<(PaletteAction, PalettePayload)> {
-    // Build the full list: static actions + SESSION + CONNECTIONS + TABS + SESSIONS.
+    // Build the full list: static actions + contextual PANES + SESSION + CONNECTIONS + TABS + SESSIONS.
     let mut all = initial_palette_candidates();
+    if active_ctx.can_move_pane_to_new_tab() {
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("PANES"),
+                first_in_group: false,
+                label: SharedString::from("Move pane to new tab"),
+                detail: SharedString::from("Separate focused pane into its own tab"),
+                kind: SharedString::from(""),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::Command(PaletteCommand::MovePaneToNewTab),
+            keywords: &["separate", "extract", "split", "tab"],
+            extra_search: Vec::new(),
+        });
+    }
     all.extend(session_palette_candidates(focused));
-    // One "Connect: <name>" entry per saved connection.
+    // One "Connect: <name>" entry per saved connection, followed by
+    // "Connect in split: <name>" when the active tab can accept another pane.
     for (i, conn) in saved_connections.iter().enumerate() {
         let detail = match (conn.group_path.is_empty(), conn.host.is_empty()) {
             (false, false) => format!("{} \u{00B7} {}", conn.group_path, conn.host),
@@ -1169,31 +1539,88 @@ fn filter_palette_entries_for(
             extra_search: vec![conn.group_path.clone(), conn.host.clone()],
         });
     }
-    // One "Switch to: <title>" entry per open tab.
-    for (i, (tab_idx, title)) in tab_entries.iter().enumerate() {
+    if active_ctx.can_split_active() {
+        for conn in saved_connections {
+            let detail = match (conn.group_path.is_empty(), conn.host.is_empty()) {
+                (false, false) => format!("{} \u{00B7} {}", conn.group_path, conn.host),
+                (false, true) => conn.group_path.clone(),
+                (true, false) => conn.host.clone(),
+                (true, true) => String::new(),
+            };
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("CONNECTIONS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Connect in split: {}", conn.name).as_str()),
+                    detail: SharedString::from(detail.as_str()),
+                    kind: SharedString::from(conn.kind),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::ConnectInSplitSaved(conn.id),
+                keywords: &["split", "pane"],
+                extra_search: vec![conn.group_path.clone(), conn.host.clone()],
+            });
+        }
+    }
+    // One "Switch to: <title>" entry per open tab, plus "Join tab: <title>"
+    // for eligible target tabs when the active tab is a single-pane session tab.
+    for (i, tab) in tab_entries.iter().enumerate() {
         all.push(PaletteCandidate {
             action: PaletteAction {
                 category: SharedString::from("TABS"),
                 first_in_group: i == 0,
-                label: SharedString::from(format!("Switch to: {title}").as_str()),
-                detail: SharedString::from(format!("tab {}", tab_idx + 1).as_str()),
+                label: SharedString::from(format!("Switch to: {}", tab.title).as_str()),
+                detail: SharedString::from(format!("tab {}", tab.tab_idx + 1).as_str()),
                 kind: SharedString::from(""),
                 shortcut: SharedString::from(""),
                 glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
                 status: SharedString::from(""),
                 selected: false,
             },
-            payload: PalettePayload::SelectTab(*tab_idx),
+            payload: PalettePayload::SelectTab(tab.tab_idx),
             keywords: &[],
             extra_search: Vec::new(),
         });
     }
-    // One "Reattach: <label>" per detached session.
+    if active_ctx.can_join_from_active() {
+        for tab in tab_entries {
+            if tab.is_home
+                || Some(tab.tab_idx) == active_ctx.active_tab
+                || tab.pane_count >= cm_session::MAX_PANES
+            {
+                continue;
+            }
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("TABS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Join tab: {}", tab.title).as_str()),
+                    detail: SharedString::from(
+                        format!("Move active tab right of tab {}", tab.tab_idx + 1).as_str(),
+                    ),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::JoinTab(tab.tab_id),
+                keywords: &["join", "split", "merge", "move"],
+                extra_search: Vec::new(),
+            });
+        }
+    }
+    // One "Reattach: <label>" per detached session, with "Reattach in split:
+    // <label>" right beside it when the active tab can accept another pane.
+    let mut first_session_entry = true;
     for (i, label) in detached_labels.iter().enumerate() {
         all.push(PaletteCandidate {
             action: PaletteAction {
                 category: SharedString::from("SESSIONS"),
-                first_in_group: i == 0,
+                first_in_group: first_session_entry,
                 label: SharedString::from(format!("Reattach: {label}").as_str()),
                 detail: SharedString::from("Restore detached session to a new tab"),
                 kind: SharedString::from(""),
@@ -1206,6 +1633,25 @@ fn filter_palette_entries_for(
             keywords: &[],
             extra_search: Vec::new(),
         });
+        first_session_entry = false;
+        if active_ctx.can_reattach_in_split() {
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("SESSIONS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Reattach in split: {label}").as_str()),
+                    detail: SharedString::from("Restore detached session into a split pane"),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::ReattachInSplit(i),
+                keywords: &["split", "pane"],
+                extra_search: Vec::new(),
+            });
+        }
     }
     finalize_palette_candidates(all, query)
 }
@@ -1576,7 +2022,22 @@ mod tests {
 
     #[test]
     fn palette_payload_disambiguates_duplicate_tab_and_detached_titles() {
-        let tabs = vec![(0usize, "shell".to_owned()), (1usize, "shell".to_owned())];
+        let tabs = vec![
+            PaletteTabEntry {
+                tab_idx: 0,
+                tab_id: 1,
+                title: "shell".to_owned(),
+                is_home: false,
+                pane_count: 1,
+            },
+            PaletteTabEntry {
+                tab_idx: 1,
+                tab_id: 2,
+                title: "shell".to_owned(),
+                is_home: false,
+                pane_count: 1,
+            },
+        ];
         let detached = vec!["prod [pane 1]".to_owned(), "prod [pane 1]".to_owned()];
         let entries = filter_palette_entries_for(
             "",
@@ -1584,6 +2045,7 @@ mod tests {
             &tabs,
             &[],
             sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext::default(),
         );
         let tab_payloads: Vec<PalettePayload> = entries
             .iter()
@@ -1767,8 +2229,14 @@ mod tests {
         let saved = ordered_palette_connections(&groups, &conns);
 
         // Name query surfaces both duplicate-named entries with distinct ConnectionIds.
-        let by_name =
-            filter_palette_entries_for("api", &[], &[], &saved, sessions::FocusedSessionKind::None);
+        let by_name = filter_palette_entries_for(
+            "api",
+            &[],
+            &[],
+            &saved,
+            sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext::default(),
+        );
         assert_eq!(by_name.len(), 2);
         assert_eq!(by_name[0].0.category.as_str(), "CONNECTIONS");
         assert_eq!(by_name[0].0.label.as_str(), "Connect: api");
@@ -1793,11 +2261,178 @@ mod tests {
             &[],
             &saved,
             sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext::default(),
         );
         assert_eq!(by_group_host.len(), 1);
         assert_eq!(
             by_group_host[0].1,
             PalettePayload::ConnectSaved(ConnectionId::new(11))
+        );
+
+        // With an active splittable session tab, Connect in split entries appear
+        // with typed ConnectionId payloads alongside Connect entries.
+        let active_ctx = PaletteActiveTabContext {
+            active_tab: Some(0),
+            active_is_home: false,
+            active_pane_count: 1,
+            pane_split_available: true,
+            pane_move_available: true,
+        };
+        let split_entries = filter_palette_entries_for(
+            "connect in split api",
+            &[],
+            &[],
+            &saved,
+            sessions::FocusedSessionKind::None,
+            active_ctx,
+        );
+        assert_eq!(split_entries.len(), 2);
+        assert_eq!(split_entries[0].0.label.as_str(), "Connect in split: api");
+        assert_eq!(
+            split_entries[0].1,
+            PalettePayload::ConnectInSplitSaved(ConnectionId::new(11))
+        );
+        assert_eq!(split_entries[1].0.label.as_str(), "Connect in split: api");
+        assert_eq!(
+            split_entries[1].1,
+            PalettePayload::ConnectInSplitSaved(ConnectionId::new(22))
+        );
+    }
+
+    #[test]
+    fn palette_join_separate_reattach_in_split_and_move_picker_payloads() {
+        let tabs = vec![
+            PaletteTabEntry {
+                tab_idx: 0,
+                tab_id: 1,
+                title: "Home".to_owned(),
+                is_home: true,
+                pane_count: 1,
+            },
+            PaletteTabEntry {
+                tab_idx: 1,
+                tab_id: 2,
+                title: "dup".to_owned(),
+                is_home: false,
+                pane_count: 1,
+            },
+            PaletteTabEntry {
+                tab_idx: 2,
+                tab_id: 3,
+                title: "dup".to_owned(),
+                is_home: false,
+                pane_count: 2,
+            },
+            PaletteTabEntry {
+                tab_idx: 3,
+                tab_id: 4,
+                title: "full".to_owned(),
+                is_home: false,
+                pane_count: cm_session::MAX_PANES,
+            },
+        ];
+        let detached = vec!["bg-1".to_owned()];
+
+        // Active single-pane session tab (idx 1, id 2): Join tab lists only other
+        // non-Home tabs below MAX_PANES (tab_id 3), never Home, self, or full;
+        // Move pane to new tab is omitted; Reattach in split appears next to Reattach.
+        let single_ctx = PaletteActiveTabContext {
+            active_tab: Some(1),
+            active_is_home: false,
+            active_pane_count: 1,
+            pane_split_available: true,
+            pane_move_available: true,
+        };
+        let entries = filter_palette_entries_for(
+            "",
+            &detached,
+            &tabs,
+            &[],
+            sessions::FocusedSessionKind::None,
+            single_ctx,
+        );
+        let join_payloads: Vec<_> = entries
+            .iter()
+            .filter(|(a, _)| a.label.as_str().starts_with("Join tab: "))
+            .map(|(a, p)| (a.label.to_string(), *p))
+            .collect();
+        assert_eq!(
+            join_payloads,
+            vec![("Join tab: dup".to_owned(), PalettePayload::JoinTab(3))]
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|(a, _)| a.label.as_str() == "Move pane to new tab")
+        );
+        let session_labels: Vec<_> = entries
+            .iter()
+            .filter(|(a, _)| a.category.as_str() == "SESSIONS")
+            .map(|(a, p)| (a.label.to_string(), *p))
+            .collect();
+        assert_eq!(
+            session_labels,
+            vec![
+                (
+                    "Reattach: bg-1".to_owned(),
+                    PalettePayload::ReattachDetached(0)
+                ),
+                (
+                    "Reattach in split: bg-1".to_owned(),
+                    PalettePayload::ReattachInSplit(0)
+                ),
+            ]
+        );
+
+        // Active multi-pane session tab (idx 2): Move pane to new tab appears;
+        // Join tab is omitted.
+        let multi_ctx = PaletteActiveTabContext {
+            active_tab: Some(2),
+            active_is_home: false,
+            active_pane_count: 2,
+            pane_split_available: true,
+            pane_move_available: true,
+        };
+        let multi_entries = filter_palette_entries_for(
+            "",
+            &detached,
+            &tabs,
+            &[],
+            sessions::FocusedSessionKind::None,
+            multi_ctx,
+        );
+        assert!(multi_entries.iter().any(|(a, p)| {
+            a.label.as_str() == "Move pane to new tab"
+                && *p == PalettePayload::Command(PaletteCommand::MovePaneToNewTab)
+        }));
+        assert!(
+            !multi_entries
+                .iter()
+                .any(|(a, _)| a.label.as_str().starts_with("Join tab: "))
+        );
+
+        // Move-pane picker for src_tab_id=3 lists Right of / Below for tab_id 2 only.
+        let picker = filter_move_pane_picker_entries("", 3, 1, &tabs);
+        assert_eq!(picker.len(), 2);
+        assert_eq!(picker[0].0.label.as_str(), "Right of dup");
+        assert_eq!(
+            picker[0].1,
+            PalettePayload::MovePaneToTab {
+                src_tab_id: 3,
+                src_pane: 1,
+                dst_tab_id: 2,
+                layout: PaneLayout::HSplit,
+            }
+        );
+        assert_eq!(picker[1].0.label.as_str(), "Below dup");
+        assert_eq!(
+            picker[1].1,
+            PalettePayload::MovePaneToTab {
+                src_tab_id: 3,
+                src_pane: 1,
+                dst_tab_id: 2,
+                layout: PaneLayout::VSplit,
+            }
         );
     }
 }

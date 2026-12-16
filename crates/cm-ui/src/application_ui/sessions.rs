@@ -657,6 +657,7 @@ pub(super) fn reconcile_bootstrap_roster(
                     pane_count: group.panes.len() as i32,
                     is_home: false,
                     can_duplicate: false,
+                    move_targets: Default::default(),
                 })
             })
             .collect::<Vec<_>>()
@@ -4960,6 +4961,7 @@ pub(super) fn handle_completion(
                     pane_count,
                     is_home: false,
                     can_duplicate: false,
+                    move_targets: Default::default(),
                 });
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == tab_id) {
                 row.pane_count = pane_count;
@@ -9980,6 +9982,7 @@ mod tests {
             pane_count: 1,
             is_home: false,
             can_duplicate: false,
+            move_targets: Default::default(),
         }]))));
         let surface = snapshot("A");
         handle_notification(
@@ -10365,6 +10368,7 @@ mod tests {
             pane_count: 1,
             is_home: false,
             can_duplicate: false,
+            move_targets: Default::default(),
         }]))));
         ui.set_active_tab(0);
 

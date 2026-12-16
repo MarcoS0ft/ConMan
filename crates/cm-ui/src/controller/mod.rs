@@ -428,6 +428,10 @@ struct PaneState {
     last_frame: Option<PresentedRdpFrame>,
     rdp_w: u16,
     rdp_h: u16,
+    /// Last physical pixel size submitted via `ResizePixels`, so immediate
+    /// split/move settlement and Slint's follow-up debounced `pane-resized`
+    /// never emit a duplicate geometry update for the same dimensions.
+    last_rdp_resize_px: Option<(u32, u32)>,
     /// Reconnect metadata for this pane. Present for remote sessions (SSH,
     /// RDP, Telnet). Moves and drops with its `PaneState`; never cloned for
     /// `Direct` auth sources.

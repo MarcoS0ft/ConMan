@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use cm_core::LocalSettings;
 use cm_core::terminal::TerminalSize;
-use cm_session::{CertDecision, PaneGroup, PaneLayout, SessionInput, SessionStatus, Surface};
-use slint::{ComponentHandle, Image, Model, SharedString, TimerMode, VecModel};
+use cm_session::{CertDecision, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, TimerMode, VecModel};
 
 use crate::selection::PaneSelectionState;
 use crate::terminal_renderer::{TerminalFontSystem, TerminalRenderer};
@@ -27,6 +27,7 @@ use super::*;
 
 pub(super) fn wire_panes(ctx: &Ctx) {
     ctx.ui.set_pane_split_available(true);
+    ctx.ui.set_pane_move_available(true);
     ctx.ui.set_pane_detach_available(true);
     ctx.ui.set_pane_broadcast_available(true);
     ctx.ui.set_max_panes(cm_session::MAX_PANES as i32);
@@ -35,6 +36,9 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_split_pane_v(ctx);
     wire_split_pane_h_with(ctx);
     wire_split_pane_v_with(ctx);
+    wire_tab_move_into_split(ctx);
+    wire_pane_move_to_new_tab(ctx);
+    wire_open_move_pane_to_tab(ctx);
     wire_close_pane(ctx);
     wire_detach_session(ctx);
     wire_pane_disconnect(ctx);
@@ -699,6 +703,82 @@ fn wire_split_pane_v_with(ctx: &Ctx) {
     });
 }
 
+fn wire_tab_move_into_split(ctx: &Ctx) {
+    ctx.ui.on_tab_move_into_split({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |src_tab_id, dst_tab_id, layout_int| {
+            let Some(ui) = weak.upgrade() else { return };
+            let layout = match layout_int {
+                1 => PaneLayout::HSplit,
+                2 => PaneLayout::VSplit,
+                _ => return,
+            };
+            let resolved = {
+                let st = state.borrow();
+                let src_idx = st
+                    .tabs
+                    .iter()
+                    .position(|t| i32::try_from(t.num).ok() == Some(src_tab_id));
+                let dst_idx = st
+                    .tabs
+                    .iter()
+                    .position(|t| i32::try_from(t.num).ok() == Some(dst_tab_id));
+                match (src_idx, dst_idx) {
+                    (Some(s), Some(d)) => Some((s, d, st.tabs[d].pane_group.focused())),
+                    _ => None,
+                }
+            };
+            if let Some((src_idx, dst_idx, dst_pane)) = resolved {
+                move_pane_to_tab(
+                    &state,
+                    &tab_model,
+                    &ui,
+                    src_idx,
+                    0,
+                    dst_idx,
+                    dst_pane,
+                    layout,
+                    Side::After,
+                );
+            }
+        }
+    });
+}
+
+fn wire_pane_move_to_new_tab(ctx: &Ctx) {
+    ctx.ui.on_pane_move_to_new_tab({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |pane_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane_id) = usize::try_from(pane_id) else {
+                return;
+            };
+            let active = state.borrow().active;
+            move_pane_to_new_tab(&state, &tab_model, &ui, active, pane_id);
+        }
+    });
+}
+
+fn wire_open_move_pane_to_tab(ctx: &Ctx) {
+    ctx.ui.on_open_move_pane_to_tab({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move |pane_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane_id) = usize::try_from(pane_id) else {
+                return;
+            };
+            let active = state.borrow().active;
+            palette::open_move_pane_picker(&state, &tab_model, &ui, active, pane_id);
+        }
+    });
+}
+
 /// The active tab's currently-focused pane id - every "close/detach
 /// whatever I'm looking at" caller of the now-generalized [`do_close_pane`]
 /// (the keyboard shortcuts here, the command palette, `wire_key_input`'s own
@@ -1126,6 +1206,7 @@ fn settle_split_incumbent(
     pane.surface_w = pane_w;
     pane.surface_h = pane_h;
     pane.scale = scale;
+    pane.cached_terminal_key = None;
     match pane.session.surface() {
         Surface::TerminalGrid(_) => {
             let size = util::grid_for(&pane.renderer, pane_w, pane_h, scale);
@@ -1138,7 +1219,10 @@ fn settle_split_incumbent(
         Surface::Framebuffer(_) => {
             let pw = (pane_w * scale).round().max(1.0) as u32;
             let ph = (pane_h * scale).round().max(1.0) as u32;
-            admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+            if pane.last_rdp_resize_px != Some((pw, ph)) {
+                admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+                pane.last_rdp_resize_px = Some((pw, ph));
+            }
         }
     }
 }
@@ -1188,6 +1272,7 @@ fn commit_split_pane(
                 last_frame: None,
                 rdp_w: 0,
                 rdp_h: 0,
+                last_rdp_resize_px: None,
                 connect_info: metadata.connect_info,
                 is_remote: metadata.is_remote,
                 origin_connection_id: metadata.origin_connection_id,
@@ -1232,6 +1317,7 @@ fn commit_split_pane(
     ui.set_session_insecure(insecure);
     rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
+    refresh_pane_move_targets(state, tab_model, ui);
     tabs::defer_focus_active_session(ui);
 }
 
@@ -2114,6 +2200,7 @@ pub(super) fn do_close_pane(
     let mut st = state.borrow_mut();
     sessions::render_active_structural(&mut st, ui);
     st.wake_if_live();
+    refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
@@ -2182,6 +2269,7 @@ pub(super) fn reattach_session(
                 last_frame: None,
                 rdp_w: 0,
                 rdp_h: 0,
+                last_rdp_resize_px: None,
                 connect_info: None,
                 is_remote,
                 // `DetachedEntry` doesn't carry the originating profile id, so a
@@ -2231,6 +2319,7 @@ pub(super) fn reattach_session(
             //... }` construction) - can only "duplicate" as a new local
             // shell, and only if this reattached session actually was one.
             can_duplicate: !is_remote,
+            move_targets: ModelRc::default(),
         });
         ui.set_active_tab(active as i32);
         ui.set_pane_layout(0);
@@ -2247,9 +2336,786 @@ pub(super) fn reattach_session(
     }
     rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
+    refresh_pane_move_targets(state, tab_model, ui);
     // Update the detached count.
     let count = state.borrow().detached.len();
     ui.set_detached_count(count as i32);
+}
+
+// ── P14.6: Join, separate, and reattach-into-split operations ─────────────────
+
+/// Compute and settle every pane's logical surface dimensions in `tab` from
+/// the unsplit session area (`area_w`, `area_h`) and `PaneGroup::rects()`,
+/// sending at most one resize per pane whose dimensions or scale changed.
+fn settle_tab_pane_sizes(
+    tab: &mut Tab,
+    area_w: f32,
+    area_h: f32,
+    scale: f32,
+    font_size_px: f32,
+    chrome_height: f32,
+    gutter: f32,
+) {
+    if tab.is_empty {
+        tab.needs_resize = false;
+        return;
+    }
+    if area_w <= 0.0 || area_h <= 0.0 {
+        tab.needs_resize = true;
+        return;
+    }
+    tab.needs_resize = false;
+    if tab.pane_group.count() <= 1 {
+        let primary = tab.primary_pane_mut();
+        if (primary.surface_w - area_w).abs() > 0.5
+            || (primary.surface_h - area_h).abs() > 0.5
+            || (primary.scale - scale).abs() > f32::EPSILON
+        {
+            primary.surface_w = area_w;
+            primary.surface_h = area_h;
+            primary.cached_terminal_key = None;
+            tabs::resize_pane_settled(primary, area_w, area_h, scale, font_size_px);
+        }
+        return;
+    }
+    let cards_w = (area_w - gutter).max(0.0);
+    let cards_h = (area_h - gutter).max(0.0);
+    for rect in tab.pane_group.rects() {
+        let pane_w = (rect.w * cards_w - gutter).max(1.0);
+        let pane_h = (rect.h * cards_h - gutter - chrome_height).max(1.0);
+        let Some(pane) = tab.pane_mut(rect.pane) else {
+            continue;
+        };
+        if (pane.surface_w - pane_w).abs() > 0.5
+            || (pane.surface_h - pane_h).abs() > 0.5
+            || (pane.scale - scale).abs() > f32::EPSILON
+        {
+            pane.surface_w = pane_w;
+            pane.surface_h = pane_h;
+            pane.cached_terminal_key = None;
+            tabs::resize_pane_settled(pane, pane_w, pane_h, scale, font_size_px);
+        }
+    }
+}
+
+fn close_tab_search(tab: &mut Tab) -> bool {
+    if !tab.search.is_open() {
+        return false;
+    }
+    let target = tab.search.target_pane();
+    if let Some((search, pane)) = tab.search_and_pane_mut(target) {
+        search.close(pane.session.as_ref());
+    }
+    true
+}
+
+fn reset_tab_broadcast_state(tab: &mut Tab) {
+    tab.broadcast_target = BroadcastTarget::Visible;
+    tab.broadcast_saved_groups.clear();
+}
+
+/// Turn off active broadcast with a toast whenever panes move or a detached
+/// session reattaches into a split so a moved pane can never silently receive
+/// broadcast input.
+fn disarm_broadcast_for_pane_move(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    if !ui.get_broadcast_active() {
+        return;
+    }
+    ui.set_broadcast_active(false);
+    let (toast_model, toast_next_id) = {
+        let st = state.borrow();
+        (st.io.toast_model.clone(), st.io.toast_next_id.clone())
+    };
+    push_toast_with_kind(
+        &toast_model,
+        &toast_next_id,
+        "Broadcast turned off because panes changed.".to_owned(),
+        2, // warning
+    );
+}
+
+fn pane_display_title(pane: &PaneState, tab_num: u32) -> String {
+    if !pane.title.is_empty() {
+        pane.title.clone()
+    } else if !pane.identity.is_empty() {
+        pane.identity.clone()
+    } else {
+        format!("shell {tab_num}")
+    }
+}
+
+fn build_tab_item(tab: &Tab) -> TabItem {
+    let primary = tab.primary_pane();
+    let title = pane_display_title(primary, tab.num);
+    let status = if tab.is_empty {
+        ""
+    } else {
+        super::session_status_dot(&primary.session.status())
+    };
+    TabItem {
+        title: SharedString::from(title),
+        id: tab.num as i32,
+        status: SharedString::from(status),
+        image: slint::Image::default(),
+        pane_count: tab.pane_group.count() as i32,
+        is_home: tab.is_empty,
+        can_duplicate: !tab.is_empty
+            && (primary.origin_connection_id.is_some() || !primary.is_remote),
+        move_targets: ModelRc::default(),
+    }
+}
+
+pub(super) fn refresh_has_move_target_tabs(st: &State, ui: &AppWindow) {
+    let has_target = st.tabs.iter().enumerate().any(|(idx, tab)| {
+        idx != st.active && !tab.is_empty && tab.pane_group.count() < cm_session::MAX_PANES
+    });
+    ui.set_has_move_target_tabs(has_target);
+}
+
+/// Synchronize each single-pane session tab's `"Move into split"` submenu
+/// targets (`TabItem.move_targets`) and `AppWindow.has_move_target_tabs`.
+/// Skips `set_row_data` for rows whose target list is unchanged so steady-state
+/// ticks never churn `Tab` instances.
+pub(super) fn refresh_pane_move_targets(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+) {
+    let st = state.borrow();
+    refresh_pane_move_targets_for_state(&st, tab_model, ui);
+}
+
+pub(super) fn refresh_pane_move_targets_for_state(
+    st: &State,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+) {
+    refresh_has_move_target_tabs(st, ui);
+    let titles: Vec<String> = (0..st.tabs.len())
+        .map(|i| {
+            tab_model
+                .row_data(i)
+                .map(|row| row.title.to_string())
+                .unwrap_or_else(|| pane_display_title(st.tabs[i].primary_pane(), st.tabs[i].num))
+        })
+        .collect();
+
+    for (src_idx, src_tab) in st.tabs.iter().enumerate() {
+        let Some(mut row) = tab_model.row_data(src_idx) else {
+            continue;
+        };
+        let desired: Vec<crate::generated_ui::PaneMoveTarget> =
+            if !src_tab.is_empty && src_tab.pane_group.count() == 1 {
+                let mut targets = Vec::new();
+                for (dst_idx, dst_tab) in st.tabs.iter().enumerate() {
+                    if dst_idx == src_idx
+                        || dst_tab.is_empty
+                        || dst_tab.pane_group.count() >= cm_session::MAX_PANES
+                    {
+                        continue;
+                    }
+                    let title = &titles[dst_idx];
+                    let tab_id = dst_tab.num as i32;
+                    targets.push(crate::generated_ui::PaneMoveTarget {
+                        tab_id,
+                        label: SharedString::from(format!("Right of {title}")),
+                        is_vertical: false,
+                    });
+                    targets.push(crate::generated_ui::PaneMoveTarget {
+                        tab_id,
+                        label: SharedString::from(format!("Below {title}")),
+                        is_vertical: true,
+                    });
+                }
+                targets
+            } else {
+                Vec::new()
+            };
+
+        let unchanged = row.move_targets.row_count() == desired.len()
+            && desired.iter().enumerate().all(|(idx, want)| {
+                row.move_targets.row_data(idx).is_some_and(|have| {
+                    have.tab_id == want.tab_id
+                        && have.is_vertical == want.is_vertical
+                        && have.label == want.label
+                })
+            });
+        if !unchanged {
+            row.move_targets = if desired.is_empty() {
+                ModelRc::default()
+            } else {
+                ModelRc::from(Rc::new(VecModel::from(desired)))
+            };
+            tab_model.set_row_data(src_idx, row);
+        }
+    }
+}
+
+fn sync_tab_model_row(tab: &Tab, tab_model: &Rc<VecModel<TabItem>>, idx: usize) {
+    if let Some(mut item) = tab_model.row_data(idx) {
+        let primary = tab.primary_pane();
+        item.title = SharedString::from(pane_display_title(primary, tab.num));
+        item.id = tab.num as i32;
+        item.status = SharedString::from(if tab.is_empty {
+            ""
+        } else {
+            super::session_status_dot(&primary.session.status())
+        });
+        item.pane_count = tab.pane_group.count() as i32;
+        item.is_home = tab.is_empty;
+        item.can_duplicate =
+            !tab.is_empty && (primary.origin_connection_id.is_some() || !primary.is_remote);
+        tab_model.set_row_data(idx, item);
+    }
+}
+
+fn finalize_pane_move_ui(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    close_search_ui: bool,
+) {
+    let (active, pane_layout, active_pane) = {
+        let st = state.borrow();
+        let Some(tab) = st.tabs.get(st.active) else {
+            return;
+        };
+        (st.active, tab.pane_group.layout(), tab.pane_group.focused())
+    };
+    // Update tab/pane selection properties before re-borrowing `State` for
+    // structural rendering so any synchronous Slint observer cannot conflict.
+    ui.set_active_tab(active as i32);
+    ui.set_pane_layout(layout_to_int(pane_layout));
+    ui.set_active_pane(active_pane as i32);
+
+    {
+        let mut st = state.borrow_mut();
+        if let Some(tab) = st.tabs.get(active) {
+            let status = tab.primary_pane().session.status();
+            overlays::update_overlays_from_status(ui, tab, &status);
+            let primary = tab.primary_pane();
+            ui.set_session_identity(SharedString::from(primary.identity.as_str()));
+            ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+            ui.set_session_insecure(tab.has_insecure_transport());
+        }
+        if close_search_ui && ui.get_terminal_search_open() {
+            ui.set_terminal_search_open(false);
+            search::refresh_search_ui_from(ui, &st);
+        }
+        st.scroll_rev = st.scroll_rev.wrapping_add(1);
+        sessions::render_active_structural(&mut st, ui);
+        ui.set_term_scroll_rev(st.scroll_rev as i32);
+        st.wake_redraw();
+    }
+
+    refresh_broadcast_label(state, ui);
+    if ui.get_broadcast_target_open() {
+        ui.set_broadcast_target_open(false);
+        refresh_broadcast_menu_models_for_state(&state.borrow());
+    }
+    refresh_pane_move_targets(state, tab_model, ui);
+    startup::persist_session_tabs(state);
+    tabs::defer_focus_active_session(ui);
+}
+
+/// Move pane `(src_tab, src_pane)` beside `(dst_tab, dst_pane)` in `layout` on
+/// `side` without restarting or dropping the live session.
+///
+/// If the source tab had a single pane, the source tab is removed. Refuses
+/// with a toast and changes nothing when either tab is Home, when source and
+/// destination are the same pane, when `layout == PaneLayout::Single`, or when
+/// a different destination tab is already at `cm_session::MAX_PANES`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_pane_to_tab(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    src_tab: usize,
+    src_pane: usize,
+    dst_tab: usize,
+    dst_pane: usize,
+    layout: PaneLayout,
+    side: Side,
+) -> bool {
+    enum MoveCheck {
+        Proceed,
+        OutOfRange,
+        HomeRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        SamePaneRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+    }
+
+    let check = {
+        let st = state.borrow();
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        match (st.tabs.get(src_tab), st.tabs.get(dst_tab)) {
+            (None, _) | (_, None) => MoveCheck::OutOfRange,
+            _ if layout == PaneLayout::Single => MoveCheck::OutOfRange,
+            (Some(src), Some(dst)) if src.is_empty || dst.is_empty => {
+                MoveCheck::HomeRefused(toast_model, toast_next_id)
+            }
+            (Some(src), Some(dst))
+                if src_pane >= src.pane_group.count() || dst_pane >= dst.pane_group.count() =>
+            {
+                MoveCheck::OutOfRange
+            }
+            _ if src_tab == dst_tab && src_pane == dst_pane => {
+                MoveCheck::SamePaneRefused(toast_model, toast_next_id)
+            }
+            (_, Some(dst))
+                if src_tab != dst_tab && dst.pane_group.count() >= cm_session::MAX_PANES =>
+            {
+                MoveCheck::AtLimit(toast_model, toast_next_id)
+            }
+            _ => MoveCheck::Proceed,
+        }
+    };
+
+    match check {
+        MoveCheck::Proceed => {}
+        MoveCheck::OutOfRange => return false,
+        MoveCheck::HomeRefused(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                "Cannot move panes to or from Home.".to_owned(),
+                2,
+            );
+            return false;
+        }
+        MoveCheck::SamePaneRefused(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                "Cannot move a pane beside itself.".to_owned(),
+                2,
+            );
+            return false;
+        }
+        MoveCheck::AtLimit(toast_model, toast_next_id) => {
+            push_pane_limit_toast(&toast_model, &toast_next_id);
+            return false;
+        }
+    }
+
+    disarm_broadcast_for_pane_move(state, ui);
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+
+    let (removed_src_tab, final_dst_tab, search_closed) = {
+        let mut st = state.borrow_mut();
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        if let Some(endpoint) = st
+            .tabs
+            .get(src_tab)
+            .and_then(|t| t.pane(src_pane))
+            .map(|p| p.endpoint_id)
+        {
+            sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
+        }
+
+        let mut search_closed = false;
+        search_closed |= close_tab_search(&mut st.tabs[src_tab]);
+        if dst_tab != src_tab {
+            search_closed |= close_tab_search(&mut st.tabs[dst_tab]);
+        }
+        reset_tab_broadcast_state(&mut st.tabs[src_tab]);
+        if dst_tab != src_tab {
+            reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
+        }
+        st.bc_draft.clear();
+
+        if src_tab == dst_tab {
+            // Intra-tab move (re-split beside a sibling pane).
+            let tab = &mut st.tabs[src_tab];
+            debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
+            let adjusted_dst = if dst_pane > src_pane {
+                dst_pane - 1
+            } else {
+                dst_pane
+            };
+            let closed = tab.pane_group.close(src_pane);
+            debug_assert_eq!(closed, Some(src_pane));
+            let moved_pane = tab.panes.remove(src_pane);
+            let new_pane_idx = tab
+                .pane_group
+                .split_at(adjusted_dst, layout, side)
+                .expect("intra-tab move preserves pane count <= MAX_PANES");
+            tab.panes.push(moved_pane);
+            debug_assert_eq!(tab.panes.len(), tab.pane_group.count());
+            debug_assert_eq!(new_pane_idx, tab.panes.len() - 1);
+            tab.last_focused_pane = new_pane_idx;
+            settle_tab_pane_sizes(
+                tab,
+                area_w,
+                area_h,
+                scale,
+                font_size_px,
+                chrome_height,
+                gutter,
+            );
+            st.active = src_tab;
+            st.last_active_tab = src_tab;
+            (false, src_tab, search_closed)
+        } else {
+            let src_had_single = st.tabs[src_tab].pane_group.count() == 1;
+            let (moved_pane, final_dst_tab) = if src_had_single {
+                let mut removed = st.tabs.remove(src_tab);
+                let pane = removed.panes.pop().expect("non-empty Tab::panes invariant");
+                let final_dst = if src_tab < dst_tab {
+                    dst_tab - 1
+                } else {
+                    dst_tab
+                };
+                (pane, final_dst)
+            } else {
+                let src = &mut st.tabs[src_tab];
+                debug_assert_eq!(src.panes.len(), src.pane_group.count());
+                let closed = src.pane_group.close(src_pane);
+                debug_assert_eq!(closed, Some(src_pane));
+                let pane = src.panes.remove(src_pane);
+                src.last_focused_pane = src.pane_group.focused();
+                settle_tab_pane_sizes(
+                    src,
+                    area_w,
+                    area_h,
+                    scale,
+                    font_size_px,
+                    chrome_height,
+                    gutter,
+                );
+                (pane, dst_tab)
+            };
+
+            let dst = &mut st.tabs[final_dst_tab];
+            debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+            let new_pane_idx = dst
+                .pane_group
+                .split_at(dst_pane, layout, side)
+                .expect("validated destination below MAX_PANES");
+            dst.panes.push(moved_pane);
+            debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+            debug_assert_eq!(new_pane_idx, dst.panes.len() - 1);
+            dst.last_focused_pane = new_pane_idx;
+            settle_tab_pane_sizes(
+                dst,
+                area_w,
+                area_h,
+                scale,
+                font_size_px,
+                chrome_height,
+                gutter,
+            );
+            st.active = final_dst_tab;
+            st.last_active_tab = final_dst_tab;
+            (src_had_single, final_dst_tab, search_closed)
+        }
+    };
+
+    if removed_src_tab {
+        tab_model.remove(src_tab);
+    } else if src_tab != final_dst_tab {
+        let st = state.borrow();
+        sync_tab_model_row(&st.tabs[src_tab], tab_model, src_tab);
+    }
+    {
+        let st = state.borrow();
+        sync_tab_model_row(&st.tabs[final_dst_tab], tab_model, final_dst_tab);
+    }
+
+    finalize_pane_move_ui(state, tab_model, ui, search_closed);
+    true
+}
+
+/// Separate pane `(src_tab, src_pane)` into pane 0 of a new tab inserted right
+/// after `src_tab` and selected. Refused (with a toast) for Home or a
+/// single-pane tab.
+pub(super) fn move_pane_to_new_tab(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    src_tab: usize,
+    src_pane: usize,
+) -> bool {
+    enum SeparateCheck {
+        Proceed,
+        OutOfRange,
+        HomeRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        SinglePaneRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+    }
+
+    let check = {
+        let st = state.borrow();
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        match st.tabs.get(src_tab) {
+            None => SeparateCheck::OutOfRange,
+            Some(tab) if tab.is_empty => SeparateCheck::HomeRefused(toast_model, toast_next_id),
+            Some(tab) if tab.pane_group.count() <= 1 => {
+                SeparateCheck::SinglePaneRefused(toast_model, toast_next_id)
+            }
+            Some(tab) if src_pane >= tab.pane_group.count() => SeparateCheck::OutOfRange,
+            Some(_) => SeparateCheck::Proceed,
+        }
+    };
+
+    match check {
+        SeparateCheck::Proceed => {}
+        SeparateCheck::OutOfRange => return false,
+        SeparateCheck::HomeRefused(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                "Cannot move panes to or from Home.".to_owned(),
+                2,
+            );
+            return false;
+        }
+        SeparateCheck::SinglePaneRefused(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                "This tab only has one pane.".to_owned(),
+                2,
+            );
+            return false;
+        }
+    }
+
+    disarm_broadcast_for_pane_move(state, ui);
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+
+    let (new_tab_idx, search_closed) = {
+        let mut st = state.borrow_mut();
+        let (area_w, area_h, scale, font_size_px) =
+            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        if let Some(endpoint) = st
+            .tabs
+            .get(src_tab)
+            .and_then(|t| t.pane(src_pane))
+            .map(|p| p.endpoint_id)
+        {
+            sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
+        }
+
+        let search_closed = close_tab_search(&mut st.tabs[src_tab]);
+        reset_tab_broadcast_state(&mut st.tabs[src_tab]);
+        st.bc_draft.clear();
+
+        let used: Vec<u32> = st.tabs.iter().map(|t| t.num).collect();
+        let num = tabs::lowest_free_number(&used);
+
+        let moved_pane = {
+            let src = &mut st.tabs[src_tab];
+            debug_assert_eq!(src.panes.len(), src.pane_group.count());
+            let closed = src.pane_group.close(src_pane);
+            debug_assert_eq!(closed, Some(src_pane));
+            let pane = src.panes.remove(src_pane);
+            src.last_focused_pane = src.pane_group.focused();
+            settle_tab_pane_sizes(
+                src,
+                area_w,
+                area_h,
+                scale,
+                font_size_px,
+                chrome_height,
+                gutter,
+            );
+            pane
+        };
+
+        let mut new_tab = Tab {
+            panes: vec![moved_pane],
+            pane_group: PaneGroup::single(),
+            num,
+            is_empty: false,
+            last_focused_pane: 0,
+            broadcast_target: BroadcastTarget::default(),
+            broadcast_saved_groups: Vec::new(),
+            search: super::search::SearchState::default(),
+            needs_resize: false,
+        };
+        settle_tab_pane_sizes(
+            &mut new_tab,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        let new_tab_idx = src_tab + 1;
+        st.tabs.insert(new_tab_idx, new_tab);
+        st.active = new_tab_idx;
+        st.last_active_tab = new_tab_idx;
+        (new_tab_idx, search_closed)
+    };
+
+    {
+        let st = state.borrow();
+        sync_tab_model_row(&st.tabs[src_tab], tab_model, src_tab);
+        tab_model.insert(new_tab_idx, build_tab_item(&st.tabs[new_tab_idx]));
+    }
+
+    finalize_pane_move_ui(state, tab_model, ui, search_closed);
+    true
+}
+
+/// Reattach a previously detached session (`detached_idx`) directly into a
+/// split pane slot beside `(dst_tab, dst_pane)` in `layout` on `side`.
+///
+/// Refuses (with a toast) when `dst_tab` is Home or already at
+/// `cm_session::MAX_PANES`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reattach_into_split(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    detached_idx: usize,
+    dst_tab: usize,
+    dst_pane: usize,
+    layout: PaneLayout,
+    side: Side,
+) -> bool {
+    enum ReattachCheck {
+        Proceed,
+        OutOfRange,
+        HomeRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+    }
+
+    let check = {
+        let st = state.borrow();
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        if detached_idx >= st.detached.len() || layout == PaneLayout::Single {
+            ReattachCheck::OutOfRange
+        } else {
+            match st.tabs.get(dst_tab) {
+                None => ReattachCheck::OutOfRange,
+                Some(tab) if tab.is_empty => ReattachCheck::HomeRefused(toast_model, toast_next_id),
+                Some(tab) if dst_pane >= tab.pane_group.count() => ReattachCheck::OutOfRange,
+                Some(tab) if tab.pane_group.count() >= cm_session::MAX_PANES => {
+                    ReattachCheck::AtLimit(toast_model, toast_next_id)
+                }
+                Some(_) => ReattachCheck::Proceed,
+            }
+        }
+    };
+
+    match check {
+        ReattachCheck::Proceed => {}
+        ReattachCheck::OutOfRange => return false,
+        ReattachCheck::HomeRefused(toast_model, toast_next_id) => {
+            push_toast_with_kind(
+                &toast_model,
+                &toast_next_id,
+                "Cannot reattach a session into Home.".to_owned(),
+                2,
+            );
+            return false;
+        }
+        ReattachCheck::AtLimit(toast_model, toast_next_id) => {
+            push_pane_limit_toast(&toast_model, &toast_next_id);
+            return false;
+        }
+    }
+
+    disarm_broadcast_for_pane_move(state, ui);
+    let (chrome_height, gutter) = split_pane_metrics(ui);
+
+    let (scale, fonts, font_family, font_size_px) = {
+        let st = state.borrow();
+        (
+            st.scale,
+            st.fonts.clone(),
+            st.font_family.clone(),
+            st.font_size_px,
+        )
+    };
+    let renderer = TerminalRenderer::with_font_system(
+        fonts,
+        &font_family,
+        font_size_px,
+        scale,
+        util::terminal_theme_for(ui),
+    );
+
+    let (search_closed, detached_remaining) = {
+        let mut st = state.borrow_mut();
+        let (area_w, area_h) = (st.surface_w, st.surface_h);
+        let entry = st.detached.remove(detached_idx);
+        let DetachedEntry {
+            endpoint_id,
+            session,
+            label,
+            is_remote,
+            insecure_transport,
+            kind,
+        } = entry;
+
+        let search_closed = close_tab_search(&mut st.tabs[dst_tab]);
+        reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
+        st.bc_draft.clear();
+
+        let dst = &mut st.tabs[dst_tab];
+        debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+        let new_pane_idx = dst
+            .pane_group
+            .split_at(dst_pane, layout, side)
+            .expect("validated destination below MAX_PANES");
+        dst.panes.push(PaneState {
+            endpoint_id,
+            session,
+            renderer,
+            last: None,
+            snapshot_gen: 0,
+            cached_terminal_image: None,
+            cached_terminal_key: None,
+            cols: INITIAL_SIZE.cols,
+            rows: INITIAL_SIZE.rows,
+            scale,
+            surface_w: 0.0,
+            surface_h: 0.0,
+            sel: PaneSelectionState::default(),
+            last_frame: None,
+            rdp_w: 0,
+            rdp_h: 0,
+            last_rdp_resize_px: None,
+            connect_info: None,
+            is_remote,
+            origin_connection_id: None,
+            identity: label.clone(),
+            title: format!("[r] {label}"),
+            insecure_transport,
+            kind,
+            connect_started: std::time::Instant::now(),
+        });
+        debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+        debug_assert_eq!(new_pane_idx, dst.panes.len() - 1);
+        dst.last_focused_pane = new_pane_idx;
+        settle_tab_pane_sizes(
+            dst,
+            area_w,
+            area_h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
+        st.active = dst_tab;
+        st.last_active_tab = dst_tab;
+        (search_closed, st.detached.len())
+    };
+
+    {
+        let st = state.borrow();
+        sync_tab_model_row(&st.tabs[dst_tab], tab_model, dst_tab);
+    }
+    ui.set_detached_count(detached_remaining as i32);
+    finalize_pane_move_ui(state, tab_model, ui, search_closed);
+    true
 }
 
 #[cfg(test)]
@@ -2417,6 +3283,7 @@ mod tests {
                 last_frame: None,
                 rdp_w: 0,
                 rdp_h: 0,
+                last_rdp_resize_px: None,
                 connect_info: None,
                 is_remote: false,
                 origin_connection_id: None,
@@ -3053,5 +3920,348 @@ mod tests {
             pixel_resizes.lock().unwrap().last().copied(),
             Some((1800, 1200))
         );
+    }
+
+    #[test]
+    fn move_pane_to_tab_joins_single_pane_tabs_preserving_metadata_and_removes_source() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.surface_w = 1200.0;
+            st.surface_h = 800.0;
+            st.scale = 1.0;
+        }
+        tabs::open_local_tab(&ctx.state, &ctx.tab_model, &ui);
+        assert_eq!(ctx.state.borrow().tabs.len(), 2);
+
+        let origin_id = cm_core::ConnectionId::new(77);
+        let started_at = std::time::Instant::now() - std::time::Duration::from_secs(42);
+        let (src_endpoint, src_resizes, dst_resizes) = {
+            let (s0, _sent0, r0) = RecordingSession::new_with_resize_sink();
+            let (s1, _sent1, r1) = RecordingSession::new_with_resize_sink();
+            let mut st = ctx.state.borrow_mut();
+            st.tabs[0].primary_pane_mut().session = Box::new(s0);
+            st.tabs[0].primary_pane_mut().title = "alpha".to_owned();
+            st.tabs[0].primary_pane_mut().surface_w = 1200.0;
+            st.tabs[0].primary_pane_mut().surface_h = 800.0;
+
+            let p1 = st.tabs[1].primary_pane_mut();
+            p1.session = Box::new(s1);
+            p1.title = "beta-telnet".to_owned();
+            p1.identity = "beta.example:23".to_owned();
+            p1.kind = "TELNET".to_owned();
+            p1.is_remote = true;
+            p1.insecure_transport = true;
+            p1.origin_connection_id = Some(origin_id);
+            p1.connect_info = Some(ConnectInfo::Telnet(cm_core::TelnetSettings {
+                host: "beta.example".to_owned(),
+                port: 23,
+            }));
+            p1.connect_started = started_at;
+            p1.surface_w = 1200.0;
+            p1.surface_h = 800.0;
+            let now = std::time::Instant::now();
+            p1.sel.on_pointer(1, 1, (1, 2), None, now);
+            p1.sel.on_pointer(1, 3, (1, 8), None, now);
+            p1.sel.on_pointer(1, 2, (1, 8), None, now);
+            assert!(p1.sel.selection().is_some());
+            (p1.endpoint_id, r1, r0)
+        };
+
+        assert!(move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            1,
+            0,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+
+        let st = ctx.state.borrow();
+        assert_eq!(st.tabs.len(), 1, "emptied source tab must be removed");
+        assert_eq!(ctx.tab_model.row_count(), 1);
+        assert_eq!(st.active, 0);
+        assert_eq!(st.last_active_tab, 0);
+        let tab = &st.tabs[0];
+        assert_eq!(tab.pane_group.count(), 2);
+        assert_eq!(tab.panes.len(), 2);
+        assert_eq!(tab.pane_group.focused(), 1);
+        assert_eq!(tab.last_focused_pane, 1);
+        assert_eq!(ui.get_active_tab(), 0);
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(ctx.tab_model.row_data(0).unwrap().pane_count, 2);
+        assert!(ui.get_session_insecure());
+
+        let moved = tab.pane(1).expect("moved pane at dense id 1");
+        assert_eq!(moved.endpoint_id, src_endpoint);
+        assert_eq!(moved.title, "beta-telnet");
+        assert_eq!(moved.identity, "beta.example:23");
+        assert_eq!(moved.kind, "TELNET");
+        assert!(moved.is_remote);
+        assert!(moved.insecure_transport);
+        assert_eq!(moved.origin_connection_id, Some(origin_id));
+        assert!(matches!(moved.connect_info, Some(ConnectInfo::Telnet(_))));
+        assert_eq!(moved.connect_started, started_at);
+        assert_eq!(
+            moved.sel.selection().copied(),
+            Some(crate::terminal_renderer::Selection::new(
+                crate::terminal_renderer::SelectionPoint { row: 1, col: 2 },
+                crate::terminal_renderer::SelectionPoint { row: 1, col: 8 },
+            ))
+        );
+        // Both incumbent and moved panes receive exactly one settled resize.
+        assert_eq!(dst_resizes.lock().unwrap().len(), 1);
+        assert_eq!(src_resizes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn move_pane_to_new_tab_separates_pane_inserts_after_source_and_restores_sizes() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.surface_w = 1200.0;
+            st.surface_h = 800.0;
+            st.scale = 1.0;
+        }
+        // Create [tab 0 (2 panes), tab 1 (single pane)] so we prove insertion
+        // lands right after source (at index 1, before old tab 1).
+        ui.invoke_split_pane_h();
+        tabs::open_local_tab(&ctx.state, &ctx.tab_model, &ui);
+        tabs::select_tab(&ctx.state, &ui, 0);
+
+        let (rdp_session, rdp_resizes) = RecordingSession::new_rdp_with_pixel_sink();
+        let (term_session, _sent, term_resizes) = RecordingSession::new_with_resize_sink();
+        let moved_endpoint = {
+            let mut st = ctx.state.borrow_mut();
+            st.tabs[0].pane_mut(0).unwrap().session = Box::new(term_session);
+            st.tabs[0].pane_mut(0).unwrap().title = "left-term".to_owned();
+            st.tabs[0].pane_mut(0).unwrap().surface_w = 594.0;
+            st.tabs[0].pane_mut(0).unwrap().surface_h = 764.0;
+
+            let p1 = st.tabs[0].pane_mut(1).unwrap();
+            p1.session = Box::new(rdp_session);
+            p1.title = "win-rdp".to_owned();
+            p1.kind = "RDP".to_owned();
+            p1.is_remote = true;
+            p1.surface_w = 594.0;
+            p1.surface_h = 764.0;
+            p1.last_rdp_resize_px = Some((594, 764));
+            let ep = p1.endpoint_id;
+
+            st.tabs[0].broadcast_target = BroadcastTarget::Custom {
+                name: Some("grp".to_owned()),
+                panes: BTreeSet::from([0, 1]),
+            };
+            st.tabs[0]
+                .broadcast_saved_groups
+                .push(("grp".to_owned(), BTreeSet::from([0, 1])));
+            ep
+        };
+
+        // Turn broadcast on to verify move disarms it with a toast.
+        ui.set_broadcast_active(true);
+
+        assert!(move_pane_to_new_tab(&ctx.state, &ctx.tab_model, &ui, 0, 1));
+
+        assert!(!ui.get_broadcast_active(), "broadcast must be turned off");
+        assert_eq!(ctx.toast_model.row_count(), 1);
+        assert!(
+            ctx.toast_model
+                .row_data(0)
+                .unwrap()
+                .message
+                .contains("Broadcast turned off")
+        );
+
+        let st = ctx.state.borrow();
+        assert_eq!(st.tabs.len(), 3);
+        assert_eq!(ctx.tab_model.row_count(), 3);
+        assert_eq!(st.active, 1, "new tab must be inserted right after source");
+        assert_eq!(ui.get_active_tab(), 1);
+        assert_eq!(ui.get_active_pane(), 0);
+        assert!(ui.get_rdp_active());
+
+        // Source tab collapsed 2->1 and reset broadcast state.
+        assert_eq!(st.tabs[0].pane_group.count(), 1);
+        assert_eq!(st.tabs[0].panes.len(), 1);
+        assert_eq!(st.tabs[0].broadcast_target, BroadcastTarget::Visible);
+        assert!(st.tabs[0].broadcast_saved_groups.is_empty());
+        assert_eq!(
+            (
+                st.tabs[0].primary_pane().surface_w,
+                st.tabs[0].primary_pane().surface_h
+            ),
+            (1200.0, 800.0)
+        );
+        assert_eq!(term_resizes.lock().unwrap().len(), 1);
+
+        // New tab at index 1 owns the moved RDP pane with exactly one resize to full size.
+        let new_tab = &st.tabs[1];
+        assert_eq!(new_tab.pane_group.count(), 1);
+        assert_eq!(new_tab.primary_pane().endpoint_id, moved_endpoint);
+        assert_eq!(new_tab.primary_pane().title, "win-rdp");
+        assert_eq!(ctx.tab_model.row_data(1).unwrap().title.as_str(), "win-rdp");
+        assert_eq!(rdp_resizes.lock().unwrap().as_slice(), &[(1200, 800)]);
+    }
+
+    #[test]
+    fn reattach_into_split_inserts_detached_session_and_settles_sizes() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.surface_w = 1200.0;
+            st.surface_h = 800.0;
+            st.scale = 1.0;
+        }
+        // Detach a split pane so st.detached holds one live session.
+        ui.invoke_split_pane_h();
+        let detached_endpoint = {
+            let st = ctx.state.borrow();
+            st.tabs[0].pane(1).unwrap().endpoint_id
+        };
+        do_close_pane(&ctx.state, &ctx.tab_model, &ui, 1, true);
+        assert_eq!(ctx.state.borrow().detached.len(), 1);
+        assert_eq!(ctx.state.borrow().tabs[0].pane_group.count(), 1);
+
+        assert!(reattach_into_split(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            0,
+            0,
+            PaneLayout::VSplit,
+            Side::After,
+        ));
+
+        let st = ctx.state.borrow();
+        assert!(st.detached.is_empty());
+        assert_eq!(ui.get_detached_count(), 0);
+        assert_eq!(st.tabs[0].pane_group.count(), 2);
+        assert_eq!(st.tabs[0].panes.len(), 2);
+        assert_eq!(st.tabs[0].pane_group.focused(), 1);
+        assert_eq!(st.tabs[0].pane(1).unwrap().endpoint_id, detached_endpoint);
+        assert_eq!(ctx.tab_model.row_data(0).unwrap().pane_count, 2);
+        assert_eq!(ui.get_pane_layout(), layout_to_int(PaneLayout::VSplit));
+    }
+
+    #[test]
+    fn move_and_reattach_refuse_home_limit_same_pane_and_single_pane_with_toasts() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        // Close the default tab so tab 0 becomes Home, then open two session tabs.
+        tabs::close_tab(&ctx.state, &ctx.tab_model, &ui, 0);
+        assert!(ctx.state.borrow().tabs[0].is_empty, "tab 0 is Home");
+        tabs::open_local_tab(&ctx.state, &ctx.tab_model, &ui); // tab 1
+        tabs::open_local_tab(&ctx.state, &ctx.tab_model, &ui); // tab 2
+
+        // 1) Refusal for Home as source or destination.
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            0,
+            1,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            1,
+            0,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(ctx.toast_model.row_count(), 2);
+
+        // 2) Refusal for same pane.
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            1,
+            0,
+            1,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(ctx.toast_model.row_count(), 3);
+
+        // 3) Refusal for single-pane move_pane_to_new_tab and Home move_pane_to_new_tab.
+        assert!(!move_pane_to_new_tab(&ctx.state, &ctx.tab_model, &ui, 1, 0));
+        assert!(!move_pane_to_new_tab(&ctx.state, &ctx.tab_model, &ui, 0, 0));
+        assert_eq!(ctx.toast_model.row_count(), 5);
+
+        // 4) Fill tab 1 to MAX_PANES and verify move_pane_to_tab & reattach_into_split refuse.
+        tabs::select_tab(&ctx.state, &ui, 1);
+        for _ in 1..cm_session::MAX_PANES {
+            ui.invoke_split_pane_h();
+        }
+        assert_eq!(
+            ctx.state.borrow().tabs[1].pane_group.count(),
+            cm_session::MAX_PANES
+        );
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            2,
+            0,
+            1,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(ctx.state.borrow().tabs.len(), 3, "nothing changed at limit");
+        assert_eq!(ctx.toast_model.row_count(), 6);
+
+        // Seed a detached entry and verify Home and MAX_PANES refusals.
+        {
+            let mut st = ctx.state.borrow_mut();
+            let ep = st.allocate_endpoint_id().unwrap();
+            st.detached.push(DetachedEntry {
+                endpoint_id: ep,
+                session: Box::new(RecordingSession::new().0),
+                label: "bg-shell".to_owned(),
+                is_remote: false,
+                insecure_transport: false,
+                kind: String::new(),
+            });
+        }
+        assert!(!reattach_into_split(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert!(!reattach_into_split(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            1,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(
+            ctx.state.borrow().detached.len(),
+            1,
+            "refused reattach must not consume the detached entry"
+        );
+        assert_eq!(ctx.toast_model.row_count(), 8);
     }
 }

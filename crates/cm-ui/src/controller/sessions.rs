@@ -536,6 +536,7 @@ fn wire_session_actions(ctx: &Ctx) {
                 let kind = focused_session_kind(&st);
                 let is_session_tab = st.tabs.get(st.active).is_some_and(|tab| !tab.is_empty)
                     && !ui.get_launchpad_open();
+                panes::refresh_has_move_target_tabs(&st, &ui);
                 (kind, is_session_tab)
             };
             ui.set_session_actions_terminal(matches!(kind, FocusedSessionKind::Terminal { .. }));
@@ -2289,6 +2290,7 @@ fn apply_saved_profile_label(
         tab_model.set_row_data(tab_idx, item);
     }
     ui.set_session_identity(SharedString::from(label));
+    panes::refresh_pane_move_targets(state, tab_model, ui);
 }
 
 /// What [`wire_reconnect`] resolved for the active tab, before the old
@@ -3787,6 +3789,7 @@ pub(super) fn reconnect_rdp_tab(
                     primary.endpoint_id = endpoint_id;
                     primary.session = new_session;
                     primary.connect_info = Some(ConnectInfo::Rdp(ci));
+                    primary.last_rdp_resize_px = None;
                     let retired_frame = primary.last_frame.take();
                     // #3: keep the cached identity/kind (select_tab
                     // re-pushes these on every switch) in step with a
@@ -4312,6 +4315,7 @@ fn tick_tab(
                 search::refresh_search_ui_from(ui, st);
             }
         }
+        panes::refresh_pane_move_targets_for_state(st, tab_model, ui);
     }
     // Keep each removed source credit until the pane model no longer
     // references its copied Slint image.
@@ -5183,6 +5187,7 @@ fn tick(
         }
         let active = st.active;
         ui.set_active_tab(active as i32);
+        panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
         if st.tabs[active].needs_resize {
             let (w, h, scale, font_size_px) =
                 (st.surface_w, st.surface_h, st.scale, st.font_size_px);

@@ -446,6 +446,7 @@ pub(super) fn push_tab(
             last_frame: None,
             rdp_w: 0,
             rdp_h: 0,
+            last_rdp_resize_px: None,
             connect_info,
             is_remote,
             origin_connection_id,
@@ -482,11 +483,13 @@ pub(super) fn push_tab(
         is_home: is_empty,
         // #1: see `TabItem::can_duplicate`'s doc comment.
         can_duplicate: !is_empty && (origin_connection_id.is_some() || !is_remote),
+        move_targets: Default::default(),
     });
     ui.set_active_tab(active as i32);
     ui.set_session_status(SharedString::from(initial_status));
     ui.set_connecting_kind(SharedString::from(kind));
     ui.set_session_insecure(insecure_transport);
+    panes::refresh_pane_move_targets(state, tab_model, ui);
     // keep the "restore last session" snapshot current on every tab
     // open (write-through rather than a single on-exit hook - robust
     // against a crash/kill, matching how other UI prefs already persist
@@ -649,6 +652,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     sessions::render_active_structural(&mut st, ui);
     ui.set_term_scroll_rev(st.scroll_rev as i32);
     st.wake_if_live();
+    panes::refresh_has_move_target_tabs(&st, ui);
     drop(st);
     panes::refresh_broadcast_label(state, ui);
     startup::persist_session_tabs(state);
@@ -706,6 +710,7 @@ fn move_tab(
         st.last_active_tab = plan.last_active;
     }
     tab_model.set_vec(rows);
+    panes::refresh_pane_move_targets(state, tab_model, ui);
     select_tab(state, ui, plan.active as i32);
 }
 
@@ -880,16 +885,24 @@ pub(super) fn close_tab(
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
     sessions::render_active_structural(&mut st, ui);
     st.wake_if_live();
+    panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
     drop(retired_pane_frames);
     panes::refresh_broadcast_label(state, ui);
     startup::persist_session_tabs(state);
 }
 
-fn resize_pane_settled(pane: &mut PaneState, w: f32, h: f32, scale: f32, font_size_px: f32) {
+pub(super) fn resize_pane_settled(
+    pane: &mut PaneState,
+    w: f32,
+    h: f32,
+    scale: f32,
+    font_size_px: f32,
+) {
     if (pane.scale - scale).abs() > f32::EPSILON {
         pane.renderer.set_scale(font_size_px, scale);
         pane.scale = scale;
+        pane.cached_terminal_key = None;
     }
     match pane.session.surface() {
         Surface::TerminalGrid(_) => {
@@ -908,7 +921,10 @@ fn resize_pane_settled(pane: &mut PaneState, w: f32, h: f32, scale: f32, font_si
         Surface::Framebuffer(_) => {
             let pw = (w * scale).round().max(1.0) as u32;
             let ph = (h * scale).round().max(1.0) as u32;
-            admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+            if pane.last_rdp_resize_px != Some((pw, ph)) {
+                admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+                pane.last_rdp_resize_px = Some((pw, ph));
+            }
         }
     }
 }

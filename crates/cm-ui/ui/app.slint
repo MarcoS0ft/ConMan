@@ -26,6 +26,12 @@ export struct ToastEntry {
     kind:    int,
 }
 
+export struct PaneMoveTarget {
+    tab-id: int,
+    label: string,
+    is-vertical: bool,
+}
+
 export struct TabItem {
     title: string,
     id: int,
@@ -48,6 +54,10 @@ export struct TabItem {
     // relaunch) and for a reattached tab whose origin wasn't preserved -
     // omit the item rather than launch nothing (spec's explicit rule).
     can-duplicate: bool,
+    // Eligible target tabs for the single-pane tab context menu's
+    // "Move into split" submenu (Right of / Below each other session tab
+    // below MAX_PANES). Empty for Home, multi-pane tabs, and browser mode.
+    move-targets: [PaneMoveTarget],
 }
 
 // one entry per pane in the active tab's N-way split, computed in Rust
@@ -711,7 +721,9 @@ component Tab inherits Rectangle {
     // `TabItem::can_duplicate`'s doc comment (Rust side) for the exact rule.
     in property <bool>   can-duplicate: false;
     in property <bool>   pane-split-available: false;
+    in property <bool>   pane-move-available: false;
     in property <bool>   can-split: false;
+    in property <[PaneMoveTarget]> move-targets;
     callback clicked();
     callback closed();
     // the tab context menu's session actions - Home never wires
@@ -725,6 +737,7 @@ component Tab inherits Rectangle {
     callback split-down-clicked();
     callback split-right-with-clicked();
     callback split-down-with-clicked();
+    callback move-into-split-clicked(int, bool);
     callback reordered(int);
     callback drag-began();
     callback drag-preview(int);
@@ -908,6 +921,13 @@ component Tab inherits Rectangle {
                 enabled: root.can-split;
                 activated => { root.split-down-with-clicked(); }
             }
+            if !root.is-home && root.pane-move-available && root.pane-count == 1 && root.move-targets.length > 0 : Menu {
+                title: "Move into split";
+                for target in root.move-targets : MenuItem {
+                    title: target.label;
+                    activated => { root.move-into-split-clicked(target.tab-id, target.is-vertical); }
+                }
+            }
             if !root.is-home : MenuSeparator {}
             MenuItem {
                 title: "Close";
@@ -973,8 +993,10 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> rdp-clipboard-copy-available;
     in property <string> rdp-clipboard-status;
     in property <bool> pane-split-available: false;
+    in property <bool> pane-move-available: false;
     in property <bool> can-split: false;
     in property <bool> has-multiple-panes: false;
+    in property <bool> has-move-target-tabs: false;
     in property <bool> pane-detach-available: false;
     in property <bool> pane-broadcast-available: false;
     in property <bool> broadcast-active: false;
@@ -993,6 +1015,8 @@ component SessionActionsMenu inherits Rectangle {
     callback split-down();
     callback split-right-with();
     callback split-down-with();
+    callback move-pane-to-new-tab();
+    callback move-pane-to-tab();
     callback close-pane();
     callback detach-session();
     callback toggle-broadcast();
@@ -1005,6 +1029,8 @@ component SessionActionsMenu inherits Rectangle {
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
     property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
+        + (root.pane-move-available && root.has-multiple-panes ? 1 : 0)
+        + (root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs ? 1 : 0)
         + (root.has-multiple-panes ? 1 : 0)
         + (root.pane-detach-available ? 1 : 0)
         + (root.pane-broadcast-available ? 1 : 0);
@@ -1117,6 +1143,14 @@ component SessionActionsMenu inherits Rectangle {
             label: "Split down with…";
             enabled: root.can-split;
             activated => { root.split-down-with(); }
+        }
+        if root.pane-move-available && root.has-multiple-panes : SessionActionItem {
+            label: "Move pane to new tab";
+            activated => { root.move-pane-to-new-tab(); }
+        }
+        if root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs : SessionActionItem {
+            label: "Move pane to tab…";
+            activated => { root.move-pane-to-tab(); }
         }
         if root.has-multiple-panes : SessionActionItem {
             label: "Close pane";
@@ -2311,6 +2345,9 @@ export component AppWindow inherits Window {
     callback split-pane-v();
     callback split-pane-h-with();
     callback split-pane-v-with();
+    callback tab-move-into-split(int, int, int);
+    callback pane-move-to-new-tab(int);
+    callback open-move-pane-to-tab(int);
     callback close-pane();
     callback detach-session();
     callback pane-focused(int);
@@ -2450,6 +2487,8 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-cwd: "";
     in property <bool> local-terminal-available: true;
     in property <bool> pane-split-available: false;      // split-pane-h/v are wired
+    in property <bool> pane-move-available: false;       // pane join/separate moves are wired
+    in property <bool> has-move-target-tabs: false;      // another session tab below max-panes exists
     in property <bool> pane-detach-available: false;     // detach-session is wired
     in property <bool> pane-broadcast-available: false;  // toggle-broadcast is wired
     // Authoritative split-pane limit seeded from `cm_session::MAX_PANES` by the
@@ -4278,7 +4317,9 @@ export component AppWindow inherits Window {
                                 is-home: tab.is-home;
                                 can-duplicate: tab.can-duplicate;
                                 pane-split-available: root.pane-split-available;
+                                pane-move-available: root.pane-move-available;
                                 can-split: !tab.is-home && tab.pane-count < root.max-panes;
+                                move-targets: tab.move-targets;
                                 item-index: idx;
                                 item-count: tabs.length;
                                 item-stride: 180px + Theme.space-1;
@@ -4315,6 +4356,9 @@ export component AppWindow inherits Window {
                                 split-down-with-clicked => {
                                     root.request-tab-select(idx);
                                     root.split-pane-v-with();
+                                }
+                                move-into-split-clicked(dst-tab-id, is-vertical) => {
+                                    root.tab-move-into-split(tab.id, dst-tab-id, is-vertical ? 2 : 1);
                                 }
                             }
                         }
@@ -4637,8 +4681,10 @@ export component AppWindow inherits Window {
             rdp-clipboard-copy-available: root.rdp-clipboard-copy-available;
             rdp-clipboard-status: root.rdp-clipboard-status;
             pane-split-available: root.pane-split-available;
+            pane-move-available: root.pane-move-available;
             can-split: root.can-split-active-tab;
             has-multiple-panes: root.pane-cells.length > 1;
+            has-move-target-tabs: root.has-move-target-tabs;
             pane-detach-available: root.pane-detach-available;
             pane-broadcast-available: root.pane-broadcast-available;
             broadcast-active: root.broadcast-active;
@@ -4667,6 +4713,14 @@ export component AppWindow inherits Window {
             split-down => { root.session-actions-open = false; root.split-pane-v(); }
             split-right-with => { root.session-actions-open = false; root.split-pane-h-with(); }
             split-down-with => { root.session-actions-open = false; root.split-pane-v-with(); }
+            move-pane-to-new-tab => {
+                root.session-actions-open = false;
+                root.pane-move-to-new-tab(root.active-pane);
+            }
+            move-pane-to-tab => {
+                root.session-actions-open = false;
+                root.open-move-pane-to-tab(root.active-pane);
+            }
             close-pane => {
                 root.session-actions-open = false;
                 root.pane-disconnect(root.active-pane);
