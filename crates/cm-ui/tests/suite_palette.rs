@@ -18,6 +18,7 @@ fn command_palette_keeps_groups_and_selection_visible() {
     split_keywords_multi_token_and_duplicate_tab_payload_dispatch();
     split_picker_dispatches_duplicate_named_connections_by_id();
     connections_group_filters_by_name_group_host_and_dispatches_by_id();
+    palette_connect_in_split_respects_agent_mode_execute_gate();
 }
 
 fn groups_and_selection_stay_visible() {
@@ -150,7 +151,7 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
     h.ui.invoke_open_palette();
     find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("duplicate-shell");
     let actions = h.ui.get_palette_actions();
-    assert_eq!(actions.row_count(), 2);
+    assert_eq!(actions.row_count(), 3);
     assert_eq!(
         actions.row_data(0).expect("row 0").label.as_str(),
         "Switch to: duplicate-shell"
@@ -158,6 +159,10 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
     assert_eq!(
         actions.row_data(1).expect("row 1").label.as_str(),
         "Switch to: duplicate-shell"
+    );
+    assert_eq!(
+        actions.row_data(2).expect("row 2").label.as_str(),
+        "Join tab: duplicate-shell"
     );
     // Activate the SECOND duplicate entry -> must switch to tab 1, not tab 0!
     nth_by_id(&h.ui, "CommandPalette::action-row", 1).invoke_accessible_default_action();
@@ -167,6 +172,20 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
         1,
         "PalettePayload::SelectTab must select the second identically titled tab"
     );
+
+    // Join tab from palette dispatches by stable tab id even when titles collide.
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("join tab duplicate-shell");
+    let join_actions = h.ui.get_palette_actions();
+    assert_eq!(join_actions.row_count(), 1);
+    assert_eq!(
+        join_actions.row_data(0).expect("join row").label.as_str(),
+        "Join tab: duplicate-shell"
+    );
+    nth_by_id(&h.ui, "CommandPalette::action-row", 0).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 2);
 }
 
 fn split_picker_dispatches_duplicate_named_connections_by_id() {
@@ -297,30 +316,43 @@ fn connections_group_filters_by_name_group_host_and_dispatches_by_id() {
     h.ui.set_profile_form(db_form);
     h.ui.invoke_profile_save();
 
-    // 1. Multi-token group + host query narrows to the exact Prod SSH connection.
+    // 1. Multi-token group + host query narrows to the exact Prod SSH connection
+    //    (both "Connect: api-01" and "Connect in split: api-01").
     h.ui.invoke_open_palette();
     find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("prod 10.42.0.10");
     let prod_matches = h.ui.get_palette_actions();
-    assert_eq!(prod_matches.row_count(), 1);
+    assert_eq!(prod_matches.row_count(), 2);
     let prod_row = prod_matches.row_data(0).expect("prod match");
     assert_eq!(prod_row.category.as_str(), "CONNECTIONS");
     assert_eq!(prod_row.label.as_str(), "Connect: api-01");
     assert_eq!(prod_row.kind.as_str(), "SSH");
+    let prod_split_row = prod_matches.row_data(1).expect("prod split match");
+    assert_eq!(prod_split_row.category.as_str(), "CONNECTIONS");
+    assert_eq!(prod_split_row.label.as_str(), "Connect in split: api-01");
+    assert_eq!(prod_split_row.kind.as_str(), "SSH");
 
     // 2. Multi-token group + host query for Staging db-01.
     find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("staging 10.50.0.5");
     let db_matches = h.ui.get_palette_actions();
-    assert_eq!(db_matches.row_count(), 1);
+    assert_eq!(db_matches.row_count(), 2);
     assert_eq!(
         db_matches.row_data(0).expect("db match").label.as_str(),
         "Connect: db-01"
     );
+    assert_eq!(
+        db_matches
+            .row_data(1)
+            .expect("db split match")
+            .label
+            .as_str(),
+        "Connect in split: db-01"
+    );
 
-    // 3. Name query "api-01" surfaces both duplicate-named entries; activating
-    // row 1 dispatches Telnet by ConnectionId via launch_saved_connection.
+    // 3. Name query "api-01" surfaces both duplicate-named entries (Connect and
+    //    Connect in split); activating row 1 dispatches Telnet by ConnectionId.
     find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("api-01");
     let dup_matches = h.ui.get_palette_actions();
-    assert_eq!(dup_matches.row_count(), 2);
+    assert_eq!(dup_matches.row_count(), 4);
     assert_eq!(
         dup_matches.row_data(0).unwrap().label.as_str(),
         "Connect: api-01"
@@ -331,6 +363,16 @@ fn connections_group_filters_by_name_group_host_and_dispatches_by_id() {
         "Connect: api-01"
     );
     assert_eq!(dup_matches.row_data(1).unwrap().kind.as_str(), "TELNET");
+    assert_eq!(
+        dup_matches.row_data(2).unwrap().label.as_str(),
+        "Connect in split: api-01"
+    );
+    assert_eq!(dup_matches.row_data(2).unwrap().kind.as_str(), "SSH");
+    assert_eq!(
+        dup_matches.row_data(3).unwrap().label.as_str(),
+        "Connect in split: api-01"
+    );
+    assert_eq!(dup_matches.row_data(3).unwrap().kind.as_str(), "TELNET");
 
     nth_by_id(&h.ui, "CommandPalette::action-row", 1).invoke_accessible_default_action();
     pump_ticks(1);
@@ -344,6 +386,61 @@ fn connections_group_filters_by_name_group_host_and_dispatches_by_id() {
         provider.ssh_connect_count(),
         0,
         "CONNECTIONS row 1 must not launch the first same-named SSH connection"
+    );
+
+    // 4. Activating "Connect in split: api-01" (SSH, index 0 of filtered query)
+    //    opens SSH into a split pane of the active tab via PalettePayload::ConnectInSplitSaved.
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("connect in split api-01");
+    let split_matches = h.ui.get_palette_actions();
+    assert_eq!(split_matches.row_count(), 2);
+    nth_by_id(&h.ui, "CommandPalette::action-row", 0).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    let active = h.ui.get_active_tab() as usize;
+    assert_eq!(h.ui.get_tabs().row_data(active).unwrap().pane_count, 2);
+}
+
+fn palette_connect_in_split_respects_agent_mode_execute_gate() {
+    let agent_mode = support::agent_mode_fixture(0, true, true, false);
+    let interaction_count = agent_mode.mcp_interaction_count.clone();
+    let (h, _repo, provider) = support::harness_with_agent_mode(true, Some(agent_mode));
+
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "Gated Split".into();
+    ssh_form.host = "gated.example".into();
+    ssh_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("connect in split gated");
+    let actions = h.ui.get_palette_actions();
+    assert_eq!(actions.row_count(), 1);
+    assert_eq!(
+        actions.row_data(0).unwrap().label.as_str(),
+        "Connect in split: Gated Split"
+    );
+
+    interaction_count.store(1, std::sync::atomic::Ordering::SeqCst);
+    nth_by_id(&h.ui, "CommandPalette::action-row", 0).invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(
+        provider.ssh_connect_count(),
+        0,
+        "palette Connect in split must not dial provider without execute scope"
+    );
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 1);
+    let toasts = h.ui.get_toasts();
+    assert_eq!(toasts.row_count(), 1);
+    assert!(
+        toasts
+            .row_data(0)
+            .unwrap()
+            .message
+            .contains("execute scope not granted")
     );
 }
 

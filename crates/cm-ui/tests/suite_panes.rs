@@ -56,6 +56,10 @@ fn panes_suite() {
     hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane();
     lazy_rdp_conversion_and_lazy_background_tab_resize();
     split_search_retarget_clear_and_advance_repaint_highlights_immediately();
+    join_and_separate_tabs_by_menu_and_move_pane_picker();
+    reattach_into_split_and_broadcast_disarm_on_move();
+    moved_saved_and_quick_connect_panes_preserve_reconnect_and_drop_auth_on_close();
+    mixed_rdp_and_terminal_join_separate_preserves_session_and_triggers_single_resize();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2543,5 +2547,435 @@ fn split_search_retarget_clear_and_advance_repaint_highlights_immediately() {
     assert!(
         !frame_has_search_highlight(&h.ui.get_frame()),
         "clearing search query to empty string must immediately clear highlight pixels on single-pane tab"
+    );
+}
+
+/// P14.6: Join two single-pane tabs through the tab context menu callback ->
+/// one tab with 2 panes, expected titles, selection & scrollback intact, and
+/// zero session teardown; separate a pane to a new tab -> two tabs; then move
+/// a pane into another tab via the Session Actions "Move pane to tab…" picker.
+fn join_and_separate_tabs_by_menu_and_move_pane_picker() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(2);
+
+    // Tab 0 (session 0) + Tab 1 (session 1) with distinct scrollback and selection.
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+
+    let tab0_row = h.ui.get_tabs().row_data(0).expect("tab 0");
+    let tab1_row = h.ui.get_tabs().row_data(1).expect("tab 1");
+    assert_eq!(tab0_row.move_targets.row_count(), 2);
+    assert_eq!(
+        tab0_row.move_targets.row_data(0).unwrap().label.as_str(),
+        format!("Right of {}", tab1_row.title)
+    );
+    assert_eq!(
+        tab0_row.move_targets.row_data(1).unwrap().label.as_str(),
+        format!("Below {}", tab1_row.title)
+    );
+    assert_eq!(tab1_row.move_targets.row_count(), 2);
+    assert_eq!(
+        tab1_row.move_targets.row_data(0).unwrap().label.as_str(),
+        format!("Right of {}", tab0_row.title)
+    );
+
+    // Publish terminal grids with scrollback and create a live selection on Tab 1.
+    provider.publish_terminal_grid(0, fixture_grid(24, 80, 12));
+    provider.publish_terminal_grid(1, fixture_grid(24, 80, 35));
+    pump_ticks(2);
+    let f_size = h.ui.get_frame().size();
+    let (fw, fh) = (f_size.width as f32, f_size.height as f32);
+    h.ui.invoke_pointer(1, 1, fw * 0.10, fh * 0.10, 0, fw, fh);
+    h.ui.invoke_pointer(1, 3, fw * 0.50, fh * 0.10, 0, fw, fh);
+    h.ui.invoke_pointer(1, 2, fw * 0.50, fh * 0.10, 0, fw, fh);
+    assert!(
+        h.has_active_terminal_selection(),
+        "seed: Tab 1 must hold an active selection before join"
+    );
+
+    let shutdowns_before = provider.shutdown_count();
+    let spawns_before = provider.local_spawn_count();
+
+    // Join Tab 1 right of Tab 0 via the tab context menu callback.
+    h.ui.invoke_tab_move_into_split(tab1_row.id, tab0_row.id, 1);
+    pump_ticks(2);
+
+    assert_eq!(
+        provider.shutdown_count(),
+        shutdowns_before,
+        "joining tabs must never shut down live sessions"
+    );
+    assert_eq!(
+        provider.local_spawn_count(),
+        spawns_before,
+        "joining tabs must never spawn replacement sessions"
+    );
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert!(
+        h.has_active_terminal_selection(),
+        "moved pane selection must survive join and subsequent ticks"
+    );
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 2);
+    assert_eq!(cells.row_data(0).unwrap().title, tab0_row.title);
+    assert_eq!(cells.row_data(0).unwrap().scrollback_len, 12);
+    assert_eq!(cells.row_data(1).unwrap().title, tab1_row.title);
+    assert_eq!(cells.row_data(1).unwrap().scrollback_len, 35);
+
+    // Separate pane 1 back to a new tab through Session Actions menu.
+    find_by_id(&h.ui, "AppWindow::session-actions-btn").invoke_accessible_default_action();
+    let menu = find_by_id(&h.ui, "AppWindow::session-actions-menu");
+    find_descendant_by_label(&menu, "Move pane to new tab").invoke_accessible_default_action();
+    pump_ticks(2);
+
+    assert_eq!(provider.shutdown_count(), shutdowns_before);
+    assert_eq!(provider.local_spawn_count(), spawns_before);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert_eq!(h.ui.get_active_pane(), 0);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 1);
+    assert_eq!(h.ui.get_tabs().row_data(1).unwrap().pane_count, 1);
+    assert_eq!(h.ui.get_tabs().row_data(1).unwrap().title, tab1_row.title);
+    assert_eq!(h.ui.get_term_scrollback_len(), 35);
+    assert!(
+        h.has_active_terminal_selection(),
+        "moved pane selection must survive separation to a new tab"
+    );
+
+    // Split Tab 0 (2 panes) and move its focused pane into Tab 1 via
+    // Session Actions -> "Move pane to tab…" palette picker ("Below ...").
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 2);
+
+    find_by_id(&h.ui, "AppWindow::session-actions-btn").invoke_accessible_default_action();
+    let menu = find_by_id(&h.ui, "AppWindow::session-actions-menu");
+    find_descendant_by_label(&menu, "Move pane to tab\u{2026}").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Move pane to tab\u{2026}"
+    );
+    let palette_actions = h.ui.get_palette_actions();
+    assert_eq!(palette_actions.row_count(), 2);
+    assert_eq!(
+        palette_actions.row_data(1).unwrap().label.as_str(),
+        format!("Below {}", tab1_row.title)
+    );
+    // Activate "Below <tab1>" (row 1).
+    h.ui.invoke_palette_activated(1);
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 1);
+    assert_eq!(h.ui.get_tabs().row_data(1).unwrap().pane_count, 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert_eq!(h.ui.get_pane_layout(), 2, "Below must produce VSplit");
+}
+
+/// P14.6: Reattach into split via palette "Reattach in split: <label>", and
+/// broadcast is turned off with a toast + target reset whenever panes move.
+fn reattach_into_split_and_broadcast_disarm_on_move() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Detach pane 1 so it lands in the detached pool.
+    h.ui.invoke_detach_session();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(h.ui.get_detached_count(), 1);
+
+    // Open palette and verify "Reattach in split: ..." is listed right next to
+    // "Reattach: ...", then activate it.
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("reattach");
+    let actions = h.ui.get_palette_actions();
+    assert_eq!(actions.row_count(), 2);
+    assert!(
+        actions
+            .row_data(0)
+            .unwrap()
+            .label
+            .as_str()
+            .starts_with("Reattach: ")
+    );
+    assert!(
+        actions
+            .row_data(1)
+            .unwrap()
+            .label
+            .as_str()
+            .starts_with("Reattach in split: ")
+    );
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    let reattach_split_label = actions.row_data(1).unwrap().label.to_string();
+    let reattach_split_detail = actions.row_data(1).unwrap().detail.to_string();
+    find_descendant_by_label(
+        &palette,
+        &format!("{reattach_split_label} — {reattach_split_detail}"),
+    )
+    .invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_detached_count(), 0);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert!(
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .unwrap()
+            .title
+            .as_str()
+            .starts_with("[r] ")
+    );
+
+    // Arm broadcast with a custom target, then move pane 1 to a new tab ->
+    // broadcast must turn off with a toast and target must reset to "all panes".
+    h.ui.invoke_toggle_broadcast();
+    assert!(h.ui.get_broadcast_active());
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "1 of 2 panes");
+
+    let toasts_before = h.ui.get_toasts().row_count();
+    h.ui.invoke_pane_move_to_new_tab(1);
+    pump_ticks(1);
+
+    assert!(
+        !h.ui.get_broadcast_active(),
+        "moving a pane out of a broadcast-active tab must turn broadcast off"
+    );
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+    assert!(h.ui.get_toasts().row_count() > toasts_before);
+    let last_toast =
+        h.ui.get_toasts()
+            .row_data(h.ui.get_toasts().row_count() - 1)
+            .unwrap();
+    assert!(
+        last_toast.message.contains("Broadcast turned off"),
+        "expected broadcast-off toast, got {:?}",
+        last_toast.message
+    );
+    // Source tab also reset its broadcast target to "all panes".
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+}
+
+/// P14.6 / Memo C1: Reconnect from a moved saved-profile pane targets its
+/// original connection id; a moved quick-connect pane can still reconnect;
+/// after closing/detaching it, no reconnect info remains.
+fn moved_saved_and_quick_connect_panes_preserve_reconnect_and_drop_auth_on_close() {
+    let (h, repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+
+    // 1) Saved SSH profile tab -> join into Tab 0 -> separate -> reconnect targets saved profile.
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "Moved Saved SSH".into();
+    ssh_form.host = "moved-saved.example".into();
+    ssh_form.username = "ops".into();
+    ssh_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+    let saved_row = repo
+        .list_connections()
+        .expect("list connections")
+        .iter()
+        .position(|c| c.name == "Moved Saved SSH")
+        .expect("saved SSH row");
+    h.ui.invoke_row_activated(saved_row as i32);
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+
+    let tab0_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let saved_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(saved_tab_id, tab0_id, 1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    h.ui.invoke_pane_move_to_new_tab(1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(
+        h.ui.get_tabs().row_data(1).unwrap().can_duplicate,
+        "moved saved-profile pane must retain origin_connection_id (can_duplicate)"
+    );
+    h.ui.invoke_tab_reconnect(1);
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        2,
+        "reconnect from moved saved-profile pane must dial the original saved connection"
+    );
+
+    // 2) Quick-connect SSH tab -> join into Tab 0 -> separate -> reconnect still works!
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(0); // SSH
+    h.ui.set_qc_host("moved-qc.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_auth_method(1); // Password (Direct auth)
+    h.ui.set_qc_secret("ephemeral-pass".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 3);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+
+    let qc_tab_id = h.ui.get_tabs().row_data(2).unwrap().id;
+    h.ui.invoke_tab_move_into_split(qc_tab_id, tab0_id, 1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 2);
+
+    // Separate the moved quick-connect pane into its own tab and verify reconnect works.
+    h.ui.invoke_pane_move_to_new_tab(1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(
+        !h.ui.get_tabs().row_data(1).unwrap().can_duplicate,
+        "moved quick-connect pane must keep can_duplicate == false"
+    );
+    h.ui.invoke_tab_reconnect(1);
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        4,
+        "moved quick-connect pane must still reconnect with its carried Direct ConnectInfo"
+    );
+
+    // Move it back into Tab 0 and close that pane: the surviving local pane
+    // becomes primary and must hold zero leftover ConnectInfo (Memo C1).
+    let qc_new_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(qc_new_tab_id, tab0_id, 1);
+    pump_ticks(1);
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().pane_count, 1);
+    h.ui.invoke_reconnect();
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        4,
+        "closing a moved quick-connect pane must leave zero ConnectInfo behind"
+    );
+}
+
+/// P14.6: Mixed RDP + Terminal join and separate without reconnecting the RDP
+/// session, preserving framebuffer + cursor, and triggering EXACTLY ONE RDP
+/// pixel geometry update per move (including across the 90ms resize debounce).
+fn mixed_rdp_and_terminal_join_separate_preserves_session_and_triggers_single_resize() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10); // settle initial layout & surface-resized
+
+    // Seed terminal Tab 0 (session 0).
+    provider.publish_terminal_grid(0, fixture_grid(24, 80, 5));
+    pump_ticks(2);
+
+    // Open RDP Tab 1 (session 1, rdp_index 0).
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("mixed-rdp.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    provider.publish_rdp_frame(0, 1280, 720);
+    provider.publish_rdp_cursor(
+        0,
+        cm_core::RdpCursor::Bitmap {
+            width: 16,
+            height: 16,
+            hotspot_x: 2,
+            hotspot_y: 3,
+            rgba: vec![255; 16 * 16 * 4].into(),
+        },
+    );
+    pump_ticks(10); // settle initial RDP resize
+
+    assert_eq!(provider.rdp_connect_count(), 1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert!(h.ui.get_rdp_active());
+    assert_eq!(h.ui.get_rdp_cursor().kind, 2);
+
+    let rdp_connects_before = provider.rdp_connect_count();
+    let shutdowns_before = provider.shutdown_count();
+    let rdp_resizes_before = provider.resize_pixels_for(1).len();
+
+    let term_tab_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let rdp_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+
+    // 1) Join RDP Tab 1 right of Terminal Tab 0.
+    h.ui.invoke_tab_move_into_split(rdp_tab_id, term_tab_id, 1);
+    pump_ticks(12); // well past 90ms RESIZE_DEBOUNCE
+
+    assert_eq!(
+        provider.rdp_connect_count(),
+        rdp_connects_before,
+        "joining RDP tab into terminal tab must not reconnect RDP"
+    );
+    assert_eq!(
+        provider.shutdown_count(),
+        shutdowns_before,
+        "joining RDP tab into terminal tab must not shut down any session"
+    );
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 2);
+    assert!(!cells.row_data(0).unwrap().is_rdp);
+    let rdp_cell = cells.row_data(1).unwrap();
+    assert!(rdp_cell.is_rdp);
+    assert_eq!(rdp_cell.frame.size().width, 1280);
+    assert_eq!(rdp_cell.frame.size().height, 720);
+    assert_eq!(rdp_cell.cursor.kind, 2);
+
+    let rdp_resizes_after_join = provider.resize_pixels_for(1);
+    assert_eq!(
+        rdp_resizes_after_join.len(),
+        rdp_resizes_before + 1,
+        "moving an RDP pane into a split must emit exactly one ResizePixels update, got {:?}",
+        &rdp_resizes_after_join[rdp_resizes_before..]
+    );
+
+    // 2) Separate RDP pane 1 back out to its own tab.
+    h.ui.invoke_pane_move_to_new_tab(1);
+    pump_ticks(12); // well past 90ms RESIZE_DEBOUNCE
+
+    assert_eq!(provider.rdp_connect_count(), rdp_connects_before);
+    assert_eq!(provider.shutdown_count(), shutdowns_before);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(h.ui.get_rdp_active());
+    assert_eq!(h.ui.get_rdp_frame().size().width, 1280);
+    assert_eq!(h.ui.get_rdp_frame().size().height, 720);
+    assert_eq!(h.ui.get_rdp_cursor().kind, 2);
+
+    let rdp_resizes_after_separate = provider.resize_pixels_for(1);
+    assert_eq!(
+        rdp_resizes_after_separate.len(),
+        rdp_resizes_before + 2,
+        "separating an RDP pane back to a new tab must emit exactly one ResizePixels update, got {:?}",
+        &rdp_resizes_after_separate[rdp_resizes_before..]
     );
 }

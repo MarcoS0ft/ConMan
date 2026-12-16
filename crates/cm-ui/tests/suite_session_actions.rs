@@ -347,6 +347,8 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Stop broadcast").is_none());
@@ -362,22 +364,36 @@ fn pane_section_gating_and_actionless_session_tab() {
     find_descendant_by_label(&menu, "Stop broadcast").invoke_accessible_default_action();
     assert!(!h.ui.get_broadcast_active());
 
-    // After splitting, Close pane appears in the menu.
+    // After splitting (with only one tab), Close pane and Move pane to new tab
+    // appear, while Move pane to tab… stays hidden until another target tab exists.
     h.ui.invoke_split_pane_h();
     pump_ticks(1);
     let menu = open_menu(&h.ui);
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
 
-    // Capability gating: disabling pane-split-available / pane-detach-available
-    // removes Split right / Split down / Detach session from the menu, while
-    // Broadcast input stays present until pane-broadcast-available is disabled.
+    // Adding a second tab reveals "Move pane to tab…" on the multi-pane tab.
+    h.ui.invoke_new_tab();
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_some());
+
+    // Capability gating: disabling pane-split-available / pane-move-available /
+    // pane-detach-available removes those entries cleanly, while Broadcast input
+    // stays present until pane-broadcast-available is disabled.
     h.ui.set_pane_split_available(false);
+    h.ui.set_pane_move_available(false);
     h.ui.set_pane_detach_available(false);
     pump_ticks(1);
     assert!(find_descendant_by_label_opt(&menu, "Split right").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
@@ -391,9 +407,10 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
     assert_compact_anchored_menu(&h.ui, &menu, "Close pane");
 
-    // Re-enable split/detach/broadcast and verify menu still opens and stays compact
+    // Re-enable split/move/detach/broadcast and verify menu still opens and stays compact
     // when neither terminal nor RDP actions are active on a session tab.
     h.ui.set_pane_split_available(true);
+    h.ui.set_pane_move_available(true);
     h.ui.set_pane_detach_available(true);
     h.ui.set_pane_broadcast_available(true);
     h.ui.set_session_actions_terminal(false);
