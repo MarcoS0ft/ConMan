@@ -5743,6 +5743,56 @@ mod tests {
                 CtrlShiftAction::ToggleSearch
             );
         }
+        assert_eq!(
+            classify_ctrl_shift_shortcut(1, ""),
+            CtrlShiftAction::ToggleZoom
+        );
+    }
+
+    #[test]
+    fn reserved_shortcut_layer_classifies_ctrl_shift_alt_arrows_and_zoom() {
+        let cs = input::MOD_CTRL | input::MOD_SHIFT;
+        let csa = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT;
+        assert_eq!(
+            classify_reserved_shortcut(1, "", cs),
+            CtrlShiftAction::ToggleZoom
+        );
+        assert_eq!(
+            classify_reserved_shortcut(5, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Up)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(6, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Down)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(7, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Left)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(8, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Right)
+        );
+        // Plain Ctrl+Alt+Arrows and Ctrl+Shift+Alt+letter must stay unclassified.
+        assert_eq!(
+            classify_reserved_shortcut(5, "", input::MOD_CTRL | input::MOD_ALT),
+            CtrlShiftAction::None
+        );
+        assert_eq!(
+            classify_reserved_shortcut(0, "a", csa),
+            CtrlShiftAction::None
+        );
+        assert_eq!(
+            classify_reserved_shortcut(1, "", csa),
+            CtrlShiftAction::None
+        );
+        // Enter and Arrow specials all carry PS/2 scancodes for RDP key-up suppression.
+        for special in [1, 5, 6, 7, 8] {
+            assert!(
+                input::char_to_ps2_scancode("", special).is_some(),
+                "special {special} must have a PS/2 scancode for RDP suppression"
+            );
+        }
     }
 
     #[test]

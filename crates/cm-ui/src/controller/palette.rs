@@ -2552,4 +2552,108 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn palette_pane_manipulation_entries_are_contextual_and_capability_gated() {
+        // Single-pane tab or browser (`pane_split_available: false`) must omit
+        // equalize, zoom/restore, and swap commands.
+        for ctx in [
+            PaletteActiveTabContext {
+                active_tab: Some(0),
+                active_is_home: false,
+                active_pane_count: 1,
+                active_is_zoomed: false,
+                pane_split_available: true,
+                pane_move_available: true,
+            },
+            PaletteActiveTabContext {
+                active_tab: Some(0),
+                active_is_home: false,
+                active_pane_count: 2,
+                active_is_zoomed: false,
+                pane_split_available: false,
+                pane_move_available: false,
+            },
+        ] {
+            let entries = filter_palette_entries_for(
+                "",
+                &[],
+                &[],
+                &[],
+                sessions::FocusedSessionKind::None,
+                ctx,
+            );
+            for label in [
+                "Zoom pane",
+                "Restore panes",
+                "Equalize panes",
+                "Swap pane left",
+                "Swap pane right",
+                "Swap pane up",
+                "Swap pane down",
+            ] {
+                assert!(
+                    !entries.iter().any(|(a, _)| a.label.as_str() == label),
+                    "unexpected palette entry {label:?} for ctx={ctx:?}"
+                );
+            }
+        }
+
+        // Unzoomed multi-pane tab exposes Zoom pane, Equalize panes, and all 4 Swap actions.
+        let split_ctx = PaletteActiveTabContext {
+            active_tab: Some(0),
+            active_is_home: false,
+            active_pane_count: 2,
+            active_is_zoomed: false,
+            pane_split_available: true,
+            pane_move_available: true,
+        };
+        let split_entries = filter_palette_entries_for(
+            "",
+            &[],
+            &[],
+            &[],
+            sessions::FocusedSessionKind::None,
+            split_ctx,
+        );
+        assert!(split_entries.iter().any(|(a, p)| {
+            a.label.as_str() == "Zoom pane"
+                && a.shortcut.as_str() == "Ctrl+Shift+Enter"
+                && *p == PalettePayload::Command(PaletteCommand::ToggleZoomPane)
+        }));
+        assert!(split_entries.iter().any(|(a, p)| {
+            a.label.as_str() == "Equalize panes"
+                && *p == PalettePayload::Command(PaletteCommand::EqualizePanes)
+        }));
+        for (label, cmd) in [
+            ("Swap pane left", PaletteCommand::SwapPaneLeft),
+            ("Swap pane right", PaletteCommand::SwapPaneRight),
+            ("Swap pane up", PaletteCommand::SwapPaneUp),
+            ("Swap pane down", PaletteCommand::SwapPaneDown),
+        ] {
+            assert!(
+                split_entries.iter().any(|(a, p)| {
+                    a.label.as_str() == label && *p == PalettePayload::Command(cmd)
+                })
+            );
+        }
+
+        // Zoomed multi-pane tab flips label to "Restore panes" and still matches "zoom".
+        let zoomed_ctx = PaletteActiveTabContext {
+            active_is_zoomed: true,
+            ..split_ctx
+        };
+        let zoomed_matches = filter_palette_entries_for(
+            "zoom",
+            &[],
+            &[],
+            &[],
+            sessions::FocusedSessionKind::None,
+            zoomed_ctx,
+        );
+        assert!(zoomed_matches.iter().any(|(a, p)| {
+            a.label.as_str() == "Restore panes"
+                && *p == PalettePayload::Command(PaletteCommand::ToggleZoomPane)
+        }));
+    }
 }

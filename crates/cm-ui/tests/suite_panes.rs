@@ -61,6 +61,11 @@ fn panes_suite() {
     moved_saved_and_quick_connect_panes_preserve_reconnect_and_drop_auth_on_close();
     mixed_rdp_and_terminal_join_separate_preserves_session_and_triggers_single_resize();
     background_join_closes_unrelated_active_search_and_clears_incumbent_selection();
+    divider_drag_guide_single_commit_cancel_and_double_click_equalize();
+    keyboard_resize_moves_right_divider_clamps_and_debounces_held_keys();
+    zoom_restore_full_area_pill_resizes_and_hidden_siblings_skip_rasterization();
+    zoom_auto_restores_on_broadcast_focus_dir_split_close_and_move();
+    swap_panes_exchanges_rects_keeps_focus_and_settles_once();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -3103,4 +3108,660 @@ fn background_join_closes_unrelated_active_search_and_clears_incumbent_selection
         frame_has_rgb(&cells.row_data(1).unwrap().frame, theme.selection_bg),
         "moved_pane (pane 1) must still render its preserved selection highlight"
     );
+}
+
+/// P14.7 Items 1 & 2:
+/// - `min-split-ratio` / `max-split-ratio` mirror `cm_session` constants.
+/// - Dragging a divider displays the 2px accent guide line clamped to those
+///   limits with ZERO intermediate resizes while dragging.
+/// - Pressing Escape during a drag discards without committing or leaking
+///   Escape into the focused session.
+/// - Releasing a completed drag commits ONCE (exactly one resize per affected
+///   session across the 90ms debounce).
+/// - Double-clicking a divider equalizes without starting a drag; palette and
+///   menu `"Equalize panes"` also equalize.
+fn divider_drag_guide_single_commit_cancel_and_double_click_equalize() {
+    use slint::LogicalPosition;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    assert!(
+        (h.ui.get_min_split_ratio() - cm_session::MIN_SPLIT_RATIO).abs() < 1e-6,
+        "min-split-ratio must mirror cm_session::MIN_SPLIT_RATIO"
+    );
+    assert!(
+        (h.ui.get_max_split_ratio() - cm_session::MAX_SPLIT_RATIO).abs() < 1e-6,
+        "max-split-ratio must mirror cm_session::MAX_SPLIT_RATIO"
+    );
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_pane_dividers().row_count(), 1);
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_element_id(
+            &h.ui,
+            "AppWindow::divider-drag-guide",
+        )
+        .next()
+        .is_none(),
+        "guide line must not be mounted at rest"
+    );
+
+    let divider = find_by_id(&h.ui, "PaneDividerHandle::divider-area");
+    let div_pos = divider.absolute_position();
+    let div_size = divider.size();
+    let start = LogicalPosition::new(
+        div_pos.x + div_size.width / 2.0,
+        div_pos.y + div_size.height / 2.0,
+    );
+    let cards = find_by_id(&h.ui, "AppWindow::pane-cards-area");
+    let cards_pos = cards.absolute_position();
+    let cards_size = cards.size();
+
+    let r0_before = provider.resize_cells_for(0).len();
+    let r1_before = provider.resize_cells_for(1).len();
+    let term_keys_before = provider.terminal_key_input_count();
+
+    // 1) Drag right, verify guide tracks & clamps at MAX_SPLIT_RATIO, ZERO resizes mid-drag,
+    //    then press Escape to cancel without committing or leaking Escape.
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    let mid_drag = LogicalPosition::new(start.x + 120.0, start.y);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: mid_drag });
+
+    let guide = find_by_id(&h.ui, "AppWindow::divider-drag-guide");
+    assert!(
+        (guide.size().width - 2.0).abs() <= 0.5,
+        "vertical drag guide must be 2px wide, got {:?}",
+        guide.size()
+    );
+    assert!(
+        guide.absolute_position().x > start.x + 100.0,
+        "guide line must track the dragged pointer"
+    );
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before);
+
+    // Drag far past the right boundary -> guide clamps to MAX_SPLIT_RATIO.
+    let over_drag = LogicalPosition::new(start.x + 2000.0, start.y);
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: over_drag,
+    });
+    let guide_clamped = find_by_id(&h.ui, "AppWindow::divider-drag-guide");
+    let expected_max_x = cards_pos.x + cm_session::MAX_SPLIT_RATIO * cards_size.width - 1.0;
+    assert!(
+        (guide_clamped.absolute_position().x - expected_max_x).abs() <= 2.0,
+        "guide must clamp to MAX_SPLIT_RATIO: got {}, expected {expected_max_x}",
+        guide_clamped.absolute_position().x
+    );
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before);
+
+    // Escape cancels the drag cleanly without committing or leaking Escape.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_element_id(
+            &h.ui,
+            "AppWindow::divider-drag-guide",
+        )
+        .next()
+        .is_none(),
+        "Escape must hide the drag guide immediately"
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: over_drag,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(10);
+    assert!(
+        (h.ui.get_pane_cells().row_data(0).unwrap().w - 0.5).abs() < 1e-4,
+        "cancelled drag must leave original 0.5/0.5 split unchanged"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        r0_before,
+        "cancelled drag must send 0 resizes to pane 0"
+    );
+    assert_eq!(
+        provider.resize_cells_for(1).len(),
+        r1_before,
+        "cancelled drag must send 0 resizes to pane 1"
+    );
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        term_keys_before,
+        "Escape cancelling a divider drag must not leak to the terminal"
+    );
+
+    // 2) Completed drag: drag +160px right and release -> ONE single resize per affected pane.
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    let commit_pos = LogicalPosition::new(start.x + 160.0, start.y);
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: commit_pos,
+    });
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before);
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: commit_pos,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(12); // well past 90ms RESIZE_DEBOUNCE
+    let w0_after_drag = h.ui.get_pane_cells().row_data(0).unwrap().w;
+    let w1_after_drag = h.ui.get_pane_cells().row_data(1).unwrap().w;
+    assert!(
+        w0_after_drag > 0.6 && w1_after_drag < 0.4,
+        "released drag must move split ratio: w0={w0_after_drag}, w1={w1_after_drag}"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        r0_before + 1,
+        "completed divider drag must emit exactly 1 resize for pane 0"
+    );
+    assert_eq!(
+        provider.resize_cells_for(1).len(),
+        r1_before + 1,
+        "completed divider drag must emit exactly 1 resize for pane 1"
+    );
+
+    // 3) Double-click on the moved divider equalizes back to 0.5/0.5 without starting a drag.
+    let moved_div = find_by_id(&h.ui, "PaneDividerHandle::divider-area");
+    let mpos = moved_div.absolute_position();
+    let msize = moved_div.size();
+    let mcenter = LogicalPosition::new(mpos.x + msize.width / 2.0, mpos.y + msize.height / 2.0);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: mcenter });
+    for _ in 0..2 {
+        h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: mcenter,
+            button: PointerEventButton::Left,
+        });
+        h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: mcenter,
+            button: PointerEventButton::Left,
+        });
+    }
+    pump_ticks(12);
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_element_id(
+            &h.ui,
+            "AppWindow::divider-drag-guide",
+        )
+        .next()
+        .is_none(),
+        "double-click must not leave a drag guide active"
+    );
+    assert!(
+        (h.ui.get_pane_cells().row_data(0).unwrap().w - 0.5).abs() < 1e-4
+            && (h.ui.get_pane_cells().row_data(1).unwrap().w - 0.5).abs() < 1e-4,
+        "double-clicking divider must equalize panes back to 0.5/0.5"
+    );
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before + 2);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before + 2);
+
+    // 4) Palette "Equalize panes" also equalizes an uneven split.
+    h.ui.invoke_pane_divider_moved(0, 0.25);
+    pump_ticks(10);
+    assert!((h.ui.get_pane_cells().row_data(0).unwrap().w - 0.25).abs() < 1e-4);
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("equalize panes");
+    assert_eq!(h.ui.get_palette_actions().row_count(), 1);
+    h.ui.invoke_palette_activated(0);
+    h.ui.set_palette_open(false);
+    pump_ticks(10);
+    assert!(
+        (h.ui.get_pane_cells().row_data(0).unwrap().w - 0.5).abs() < 1e-4,
+        "palette Equalize panes must restore 0.5/0.5"
+    );
+}
+
+/// P14.7 Item 3:
+/// - `Ctrl+Shift+Alt+Arrows` moves the adjacent divider in 5% steps and clamps.
+/// - Rapid held repeats debounce into ONE single resize per affected pane and
+///   send 0 resizes to unaffected panes.
+/// - Works from an RDP pane without leaking any key-down or key-up to RDP.
+fn keyboard_resize_moves_right_divider_clamps_and_debounces_held_keys() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    // Build 3-pane mixed split: 0 (left) | { 1 (top-right) / 2 (bottom-right) }.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    h.ui.invoke_pane_focused(1); // top-right
+    pump_ticks(2);
+
+    let r0_before = provider.resize_cells_for(0).len();
+    let r1_before = provider.resize_cells_for(1).len();
+    let r2_before = provider.resize_cells_for(2).len();
+
+    // Hold Ctrl+Shift+Alt+Down (special=6, mods=1|2|4) 5 times rapidly (within debounce).
+    for _ in 0..5 {
+        h.ui.invoke_key_input("".into(), 6, 1 | 2 | 4);
+    }
+    let cells = h.ui.get_pane_cells();
+    assert!(
+        (cells.row_data(1).unwrap().h - 0.75).abs() < 1e-4
+            && (cells.row_data(2).unwrap().h - 0.25).abs() < 1e-4
+            && (cells.row_data(0).unwrap().w - 0.5).abs() < 1e-4,
+        "5 steps of Ctrl+Shift+Alt+Down must move horizontal divider to 0.75/0.25 without touching pane 0"
+    );
+    // Still inside the 90ms debounce window: ZERO remote resizes sent yet!
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before);
+    assert_eq!(provider.resize_cells_for(2).len(), r2_before);
+
+    // Let RESIZE_DEBOUNCE (90ms) settle -> exactly ONE resize each for panes 1 & 2, 0 for pane 0.
+    pump_ticks(10);
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        r0_before,
+        "unaffected left pane 0 must receive 0 resizes"
+    );
+    assert_eq!(
+        provider.resize_cells_for(1).len(),
+        r1_before + 1,
+        "held keyboard resize must coalesce into 1 resize for pane 1"
+    );
+    assert_eq!(
+        provider.resize_cells_for(2).len(),
+        r2_before + 1,
+        "held keyboard resize must coalesce into 1 resize for pane 2"
+    );
+
+    // Repeat past MAX_SPLIT_RATIO -> clamps at 0.85.
+    for _ in 0..5 {
+        h.ui.invoke_key_input("".into(), 6, 1 | 2 | 4);
+    }
+    pump_ticks(10);
+    assert!(
+        (h.ui.get_pane_cells().row_data(1).unwrap().h - cm_session::MAX_SPLIT_RATIO).abs() < 1e-4,
+        "keyboard resize must clamp at MAX_SPLIT_RATIO"
+    );
+
+    // Ctrl+Shift+Alt+Left on pane 1 moves vertical divider 0 (shrinking pane 0 to 0.45).
+    h.ui.invoke_key_input("".into(), 7, 1 | 2 | 4);
+    pump_ticks(10);
+    assert!(
+        (h.ui.get_pane_cells().row_data(0).unwrap().w - 0.45).abs() < 1e-4,
+        "Ctrl+Shift+Alt+Left on right pane must move vertical divider to 0.45"
+    );
+
+    // RDP pane: Ctrl+Shift+Alt+Right and Ctrl+Shift+Enter must not leak keys to RDP.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP (session_id = 3)
+    h.ui.set_qc_host("rdp-key-resize.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(2);
+    h.ui.invoke_split_pane_h_with();
+    h.ui.invoke_palette_activated(0); // Local shell
+    pump_ticks(10);
+    h.ui.invoke_pane_focused(0); // focus RDP pane 0
+    pump_ticks(2);
+
+    let rdp_events_before = provider.rdp_keyboard_events_for(3).len();
+    h.ui.invoke_rdp_key_down("".into(), 8, 1 | 2 | 4); // Ctrl+Shift+Alt+Right
+    h.ui.invoke_rdp_key_up("".into(), 8, 1 | 2 | 4);
+    pump_ticks(10);
+    assert!(
+        (h.ui.get_pane_cells().row_data(0).unwrap().w - 0.55).abs() < 1e-4,
+        "Ctrl+Shift+Alt+Right from RDP pane must resize divider to 0.55"
+    );
+    assert!(
+        provider.rdp_keyboard_events_for(3)[rdp_events_before..]
+            .iter()
+            .all(|ev| matches!(ev, cm_core::RdpInputEvent::KeyUp { .. })),
+        "Ctrl+Shift+Alt+Right must not press any key on RDP"
+    );
+
+    // Ctrl+Shift+Enter from RDP pane toggles zoom cleanly without leaking Enter to RDP.
+    let rdp_events_before_zoom = provider.rdp_keyboard_events_for(3).len();
+    h.ui.invoke_rdp_key_down("".into(), 1, 1 | 4);
+    h.ui.invoke_rdp_key_up("".into(), 1, 1 | 4);
+    pump_ticks(2);
+    assert!(
+        h.ui.get_pane_zoomed(),
+        "Ctrl+Shift+Enter from RDP pane must zoom the RDP pane"
+    );
+    assert_eq!(h.ui.get_pane_cells().row_count(), 1);
+    assert!(
+        provider.rdp_keyboard_events_for(3)[rdp_events_before_zoom..]
+            .iter()
+            .all(|ev| matches!(ev, cm_core::RdpInputEvent::KeyUp { .. })),
+        "Ctrl+Shift+Enter must not leak Enter to RDP"
+    );
+}
+
+/// P14.7 Item 4 (including calibrated hidden-sibling skip-raster invariant):
+/// - Zoom sets 1 cell to `(0, 0, 1, 1)`, hides dividers, preserves tab
+///   `pane_count`, and shows the persistent clickable `"Zoomed"` pill.
+/// - Zoom/restore sends 1 resize per transition for the focused pane and 0 for
+///   hidden siblings until restore.
+/// - While zoomed, hidden terminal AND RDP siblings keep draining `Latest`
+///   updates with 0 `render_to_full` calls and 0 `frame_to_image` calls, then
+///   render/materialize 1 catch-up frame on restore.
+fn zoom_restore_full_area_pill_resizes_and_hidden_siblings_skip_rasterization() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    // Build a 3-pane mixed tab: Pane 0 = Terminal (sess 0), Pane 1 = Terminal (sess 1),
+    // Pane 2 = RDP (sess 2, rdp_index 0).
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    // Open an RDP tab and join it below pane 1 so tab 0 has mixed Terminal + Terminal + RDP.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP (sess 2, rdp_index 0)
+    h.ui.set_qc_host("zoom-rdp.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(2);
+    let term_tab_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let rdp_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(rdp_tab_id, term_tab_id, 2); // Below pane 1
+    pump_ticks(10);
+
+    assert_eq!(active_tab_pane_count(&h), 3);
+    provider.publish_terminal_grid(0, fixture_grid(24, 80, 10));
+    provider.publish_terminal_grid(1, fixture_grid(24, 80, 10));
+    provider.publish_rdp_frame(0, 640, 480);
+    pump_ticks(10);
+
+    // Customize divider ratio so restore proves the exact non-default layout returns.
+    h.ui.invoke_pane_divider_moved(0, 0.35);
+    pump_ticks(10);
+
+    let pre_zoom_rects: Vec<(i32, f32, f32, f32, f32)> = (0..3)
+        .map(|i| {
+            let c = h.ui.get_pane_cells().row_data(i).unwrap();
+            (c.pane, c.x, c.y, c.w, c.h)
+        })
+        .collect();
+    assert_eq!(h.ui.get_pane_dividers().row_count(), 2);
+
+    // Focus Pane 1 (terminal) and zoom via Ctrl+Shift+Enter.
+    h.ui.invoke_pane_focused(1);
+    pump_ticks(2);
+    let r0_before = provider.resize_cells_for(0).len();
+    let r1_before = provider.resize_cells_for(1).len();
+    let r2_before = provider.resize_pixels_for(2).len();
+
+    h.ui.invoke_key_input("".into(), 1, 1 | 4); // Ctrl+Shift+Enter
+    pump_ticks(12); // past RESIZE_DEBOUNCE
+
+    assert!(h.ui.get_pane_zoomed(), "pane must be zoomed");
+    assert_eq!(
+        active_tab_pane_count(&h),
+        3,
+        "tab pane-count badge must remain unchanged while zoomed"
+    );
+    assert_eq!(h.ui.get_pane_dividers().row_count(), 0);
+    let zoomed_cells = h.ui.get_pane_cells();
+    assert_eq!(zoomed_cells.row_count(), 1);
+    let zcell = zoomed_cells.row_data(0).unwrap();
+    assert_eq!(zcell.pane, 1);
+    assert!((zcell.x - 0.0).abs() < 1e-4 && (zcell.y - 0.0).abs() < 1e-4);
+    assert!((zcell.w - 1.0).abs() < 1e-4 && (zcell.h - 1.0).abs() < 1e-4);
+
+    // Persistent clickable "Zoomed" pill with button role and label.
+    let pill = find_by_id(&h.ui, "PaneSlot::pane-zoomed-pill");
+    assert_eq!(
+        pill.accessible_role(),
+        Some(i_slint_backend_testing::AccessibleRole::Button)
+    );
+    assert_eq!(pill.accessible_label().as_deref(), Some("Zoomed"));
+
+    // Resize invariant on zoom: 1 resize for zoomed pane 1, 0 for hidden panes 0 & 2.
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before + 1);
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_pixels_for(2).len(), r2_before);
+
+    // Calibrated skip-raster invariant: publish 4 updates each to hidden terminal
+    // Pane 0 (growing scrollback 11..=14) and hidden RDP Pane 2 across 4 ticks.
+    let renders_before_hidden_burst = h.active_tab_pane_render_counts();
+    let rdp_conv_before_hidden_burst = h.rdp_frame_to_image_count();
+    for step in 1..=4u32 {
+        provider.publish_terminal_grid(0, fixture_grid(24, 80, 10 + step));
+        provider.publish_rdp_frame(0, 640 + (step as u16) * 16, 480);
+        pump_ticks(1);
+    }
+    let renders_while_zoomed = h.active_tab_pane_render_counts();
+    assert_eq!(
+        renders_while_zoomed[0], renders_before_hidden_burst[0],
+        "hidden terminal sibling pane 0 must perform 0 render_to_full calls while zoomed"
+    );
+    assert_eq!(
+        h.rdp_frame_to_image_count(),
+        rdp_conv_before_hidden_burst,
+        "hidden RDP sibling pane 2 must perform 0 frame_to_image conversions while zoomed"
+    );
+
+    // Click the "Zoomed" pill to restore.
+    pill.invoke_accessible_default_action();
+    pump_ticks(12); // past RESIZE_DEBOUNCE
+
+    assert!(!h.ui.get_pane_zoomed(), "clicking Zoomed pill must restore");
+    assert_eq!(h.ui.get_pane_dividers().row_count(), 2);
+    let restored_rects: Vec<(i32, f32, f32, f32, f32)> = (0..3)
+        .map(|i| {
+            let c = h.ui.get_pane_cells().row_data(i).unwrap();
+            (c.pane, c.x, c.y, c.w, c.h)
+        })
+        .collect();
+    assert_eq!(
+        restored_rects, pre_zoom_rects,
+        "restore must return the exact pre-zoom rects"
+    );
+    // Hidden siblings catch up with exactly 1 render / 1 RDP conversion and latest scrollback.
+    let renders_after_restore = h.active_tab_pane_render_counts();
+    assert_eq!(
+        renders_after_restore[0],
+        renders_before_hidden_burst[0] + 1,
+        "hidden terminal sibling pane 0 must render 1 catch-up frame on restore"
+    );
+    assert_eq!(
+        h.ui.get_pane_cells().row_data(0).unwrap().scrollback_len,
+        14,
+        "hidden terminal sibling must have kept draining Latest while zoomed"
+    );
+    assert_eq!(
+        h.rdp_frame_to_image_count(),
+        rdp_conv_before_hidden_burst + 1,
+        "hidden RDP sibling pane 2 must materialize 1 catch-up frame on restore"
+    );
+    // Resize invariant on restore: 1 resize for pane 1, 0 for hidden panes 0 & 2.
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before + 2);
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before);
+    assert_eq!(provider.resize_pixels_for(2).len(), r2_before);
+}
+
+/// P14.7 Item 4 auto-restore matrix:
+/// - Broadcast-while-zoomed restores the layout and preserves broadcast recipients.
+/// - Switching focus by direction (`Ctrl+Shift+Arrows`), splitting, closing the
+///   zoomed pane, and moving panes all restore zoom cleanly.
+fn zoom_auto_restores_on_broadcast_focus_dir_split_close_and_move() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(2);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Seed custom broadcast target ("1 of 2 panes") then turn broadcast off.
+    h.ui.invoke_toggle_broadcast();
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "1 of 2 panes");
+    h.ui.invoke_toggle_broadcast();
+    assert!(!h.ui.get_broadcast_active());
+
+    // 1) Broadcast ON while zoomed restores layout and keeps custom target unchanged.
+    h.ui.invoke_toggle_pane_zoom();
+    assert!(h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 1);
+    h.ui.invoke_toggle_broadcast();
+    assert!(
+        !h.ui.get_pane_zoomed(),
+        "turning broadcast on while zoomed must restore the layout"
+    );
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "1 of 2 panes",
+        "broadcast recipients must be unchanged across zoom/restore"
+    );
+    h.ui.invoke_toggle_broadcast();
+
+    // 2) Switching focus by direction (`Ctrl+Shift+Left`, special=7, mods=1|4) restores first.
+    h.ui.invoke_pane_focused(1);
+    h.ui.invoke_toggle_pane_zoom();
+    assert!(h.ui.get_pane_zoomed());
+    h.ui.invoke_key_input("".into(), 7, 1 | 4);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    // 3) Splitting while zoomed restores first, then splits (2 -> 3 panes).
+    h.ui.invoke_toggle_pane_zoom();
+    assert!(h.ui.get_pane_zoomed());
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(active_tab_pane_count(&h), 3);
+    assert_eq!(h.ui.get_pane_cells().row_count(), 3);
+
+    // 4) Closing the zoomed pane restores cleanly (3 -> 2 panes).
+    h.ui.invoke_toggle_pane_zoom();
+    assert!(h.ui.get_pane_zoomed());
+    let zoomed_id = h.ui.get_active_pane();
+    h.ui.invoke_pane_disconnect(zoomed_id);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(2);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+
+    // 5) Moving a zoomed pane to a new tab restores/clears zoom cleanly.
+    h.ui.invoke_toggle_pane_zoom();
+    assert!(h.ui.get_pane_zoomed());
+    let zoomed_id = h.ui.get_active_pane();
+    h.ui.invoke_pane_move_to_new_tab(zoomed_id);
+    pump_ticks(2);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+}
+
+/// P14.7 Item 5:
+/// - Palette `"Swap pane left/right/up/down"` and menu `"Swap with next pane"`
+///   exchange pane rects while keeping `active-pane` on the same session id,
+///   preserving broadcast target & input routing, and settling each affected
+///   pane once.
+fn swap_panes_exchanges_rects_keeps_focus_and_settles_once() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(10);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Use an asymmetric 0.35 / 0.65 split so swapping changes both panes' sizes.
+    h.ui.invoke_pane_divider_moved(0, 0.35);
+    pump_ticks(10);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    let p0_before = h.ui.get_pane_cells().row_data(0).unwrap();
+    let p1_before = h.ui.get_pane_cells().row_data(1).unwrap();
+    assert!((p0_before.x - 0.0).abs() < 1e-4 && (p0_before.w - 0.35).abs() < 1e-4);
+    assert!((p1_before.x - 0.35).abs() < 1e-4 && (p1_before.w - 0.65).abs() < 1e-4);
+
+    let r0_before = provider.resize_cells_for(0).len();
+    let r1_before = provider.resize_cells_for(1).len();
+
+    // Swap pane 1 left via Command Palette ("Swap pane left").
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("swap pane left");
+    assert_eq!(h.ui.get_palette_actions().row_count(), 1);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .label
+            .as_str(),
+        "Swap pane left"
+    );
+    h.ui.invoke_palette_activated(0);
+    h.ui.set_palette_open(false);
+    pump_ticks(12); // past RESIZE_DEBOUNCE
+
+    // Rects exchanged while `active-pane` stays on pane 1 (session 1)!
+    assert_eq!(h.ui.get_active_pane(), 1);
+    let p0_after = h.ui.get_pane_cells().row_data(0).unwrap();
+    let p1_after = h.ui.get_pane_cells().row_data(1).unwrap();
+    assert!((p0_after.x - 0.35).abs() < 1e-4 && (p0_after.w - 0.65).abs() < 1e-4);
+    assert!((p1_after.x - 0.0).abs() < 1e-4 && (p1_after.w - 0.35).abs() < 1e-4);
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        r0_before + 1,
+        "swap must emit exactly 1 resize for pane 0"
+    );
+    assert_eq!(
+        provider.resize_cells_for(1).len(),
+        r1_before + 1,
+        "swap must emit exactly 1 resize for pane 1"
+    );
+
+    // Typing still lands in session 1 (not session 0).
+    let s0_keys_before = provider.terminal_key_events_for(0).len();
+    let s1_keys_before = provider.terminal_key_events_for(1).len();
+    h.ui.invoke_key_input("z".into(), 0, 0);
+    assert_eq!(provider.terminal_key_events_for(0).len(), s0_keys_before);
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        s1_keys_before + 1,
+        "focus must remain on session 1 after swap"
+    );
+
+    // Swap with next pane (from SessionActionsMenu callback) exchanges them back.
+    h.ui.invoke_swap_with_next_pane();
+    pump_ticks(12);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    let p0_back = h.ui.get_pane_cells().row_data(0).unwrap();
+    let p1_back = h.ui.get_pane_cells().row_data(1).unwrap();
+    assert!((p0_back.x - 0.0).abs() < 1e-4 && (p0_back.w - 0.35).abs() < 1e-4);
+    assert!((p1_back.x - 0.35).abs() < 1e-4 && (p1_back.w - 0.65).abs() < 1e-4);
+    assert_eq!(provider.resize_cells_for(0).len(), r0_before + 2);
+    assert_eq!(provider.resize_cells_for(1).len(), r1_before + 2);
 }

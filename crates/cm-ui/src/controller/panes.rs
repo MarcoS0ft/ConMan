@@ -5153,4 +5153,75 @@ mod tests {
             assert_eq!(accepted2.lock().unwrap().as_slice(), &[(640, 480)]);
         }
     }
+
+    #[test]
+    fn keyboard_resize_target_selects_adjacent_divider_and_clamps() {
+        // Single pane has no dividers.
+        let single = PaneGroup::single();
+        for dir in [
+            FocusDir::Left,
+            FocusDir::Right,
+            FocusDir::Up,
+            FocusDir::Down,
+        ] {
+            assert_eq!(keyboard_resize_target(&single, dir), None);
+        }
+
+        // 2-pane H-split: Left/Right move split 0 by +/- KEY_RESIZE_STEP; Up/Down no-op.
+        let mut h2 = PaneGroup::single();
+        h2.split(PaneLayout::HSplit).unwrap(); // 0 | 1, focus 1
+        assert_eq!(keyboard_resize_target(&h2, FocusDir::Up), None);
+        assert_eq!(keyboard_resize_target(&h2, FocusDir::Down), None);
+        let (split, r_left) = keyboard_resize_target(&h2, FocusDir::Left).unwrap();
+        assert_eq!(split, 0);
+        assert!((r_left - (0.5 - KEY_RESIZE_STEP)).abs() < 1e-4);
+        let (split, r_right) = keyboard_resize_target(&h2, FocusDir::Right).unwrap();
+        assert_eq!(split, 0);
+        assert!((r_right - (0.5 + KEY_RESIZE_STEP)).abs() < 1e-4);
+
+        // Clamp at MIN_SPLIT_RATIO / MAX_SPLIT_RATIO returns None once saturated.
+        assert!(h2.resize_split(0, cm_session::MIN_SPLIT_RATIO));
+        assert_eq!(keyboard_resize_target(&h2, FocusDir::Left), None);
+        assert!(keyboard_resize_target(&h2, FocusDir::Right).is_some());
+        assert!(h2.resize_split(0, cm_session::MAX_SPLIT_RATIO));
+        assert_eq!(keyboard_resize_target(&h2, FocusDir::Right), None);
+        assert!(keyboard_resize_target(&h2, FocusDir::Left).is_some());
+
+        // 3-pane mixed split: H-split (0 | {1 / 2}):
+        // - Pane 0 only has vertical divider 0 (Up/Down None).
+        // - Pane 1 (top-right) has vertical divider 0 (Left/Right) AND horizontal divider 1 (Up/Down).
+        // - Pane 2 (bottom-right) has vertical divider 0 (Left/Right) AND horizontal divider 1 (Up/Down).
+        let mut mixed = PaneGroup::single();
+        mixed.split(PaneLayout::HSplit).unwrap(); // 0 | 1
+        mixed.split(PaneLayout::VSplit).unwrap(); // 0 | (1 / 2), focus 2
+        mixed.set_focused(0);
+        assert_eq!(
+            keyboard_resize_target(&mixed, FocusDir::Right).unwrap().0,
+            0
+        );
+        assert_eq!(keyboard_resize_target(&mixed, FocusDir::Down), None);
+        mixed.set_focused(1);
+        assert_eq!(keyboard_resize_target(&mixed, FocusDir::Left).unwrap().0, 0);
+        assert_eq!(keyboard_resize_target(&mixed, FocusDir::Down).unwrap().0, 1);
+        mixed.set_focused(2);
+        assert_eq!(keyboard_resize_target(&mixed, FocusDir::Left).unwrap().0, 0);
+        assert_eq!(keyboard_resize_target(&mixed, FocusDir::Up).unwrap().0, 1);
+
+        // 3-pane H-split [0 | 1 | 2]: middle pane 1 prefers its trailing divider (right edge).
+        let mut h3 = PaneGroup::single();
+        h3.split(PaneLayout::HSplit).unwrap(); // 0 | 1
+        h3.split(PaneLayout::HSplit).unwrap(); // 0 | 1 | 2
+        let divs = h3.dividers();
+        assert_eq!(divs.len(), 2);
+        h3.set_focused(1);
+        let middle_right = keyboard_resize_target(&h3, FocusDir::Right).unwrap().0;
+        let middle_left = keyboard_resize_target(&h3, FocusDir::Left).unwrap().0;
+        assert_eq!(
+            middle_right, middle_left,
+            "middle pane's Left and Right must both move its trailing divider so grow and shrink are reversible"
+        );
+        assert_eq!(middle_right, 1);
+        h3.set_focused(0);
+        assert_eq!(keyboard_resize_target(&h3, FocusDir::Right).unwrap().0, 0);
+    }
 }
