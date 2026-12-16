@@ -69,6 +69,7 @@ pub(super) enum PaletteCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PalettePayload {
     Command(PaletteCommand),
+    ConnectSaved(ConnectionId),
     SelectTab(usize),
     ReattachDetached(usize),
     SplitWithSaved {
@@ -112,12 +113,16 @@ fn wire_open_palette(ctx: &Ctx) {
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let (labels, focused) = {
+                let (labels, saved, focused) = {
                     let mut st = state.borrow_mut();
                     st.palette_mode = PaletteMode::Normal;
                     let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
+                    let saved = ordered_palette_connections(
+                        st.conn_tree.groups(),
+                        st.conn_tree.connections(),
+                    );
                     let focused = sessions::focused_session_kind(&st);
-                    (labels, focused)
+                    (labels, saved, focused)
                 };
                 let tabs: Vec<(usize, String)> = (0..tab_model_op.row_count())
                     .filter_map(|i| tab_model_op.row_data(i).map(|t| (i, t.title.to_string())))
@@ -126,7 +131,15 @@ fn wire_open_palette(ctx: &Ctx) {
                 ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
                 ui.set_palette_hint(SharedString::default());
                 ui.set_palette_query(q.clone());
-                rebuild_palette_model_for(&pal_model, &pal_payloads, &q, &labels, &tabs, focused);
+                rebuild_palette_model_for(
+                    &pal_model,
+                    &pal_payloads,
+                    &q,
+                    &labels,
+                    &tabs,
+                    &saved,
+                    focused,
+                );
                 ui.set_session_actions_open(false);
                 ui.set_palette_selected(0);
                 ui.set_palette_open(true);
@@ -224,12 +237,16 @@ fn wire_palette_edited(ctx: &Ctx) {
             let mode = state.borrow().palette_mode;
             match mode {
                 PaletteMode::Normal => {
-                    let (labels, focused) = {
+                    let (labels, saved, focused) = {
                         let st = state.borrow();
                         let labels: Vec<String> =
                             st.detached.iter().map(|d| d.label.clone()).collect();
+                        let saved = ordered_palette_connections(
+                            st.conn_tree.groups(),
+                            st.conn_tree.connections(),
+                        );
                         let focused = sessions::focused_session_kind(&st);
-                        (labels, focused)
+                        (labels, saved, focused)
                     };
                     let tabs: Vec<(usize, String)> = (0..tab_model_pe.row_count())
                         .filter_map(|i| tab_model_pe.row_data(i).map(|t| (i, t.title.to_string())))
@@ -240,6 +257,7 @@ fn wire_palette_edited(ctx: &Ctx) {
                         &query,
                         &labels,
                         &tabs,
+                        &saved,
                         focused,
                     );
                 }
@@ -328,6 +346,7 @@ fn rebuild_palette_model(
         query,
         detached_labels,
         tab_entries,
+        &[],
         sessions::FocusedSessionKind::None,
     );
 }
@@ -338,10 +357,16 @@ fn rebuild_palette_model_for(
     query: &SharedString,
     detached_labels: &[String],
     tab_entries: &[(usize, String)],
+    saved_connections: &[SavedConnectionEntry],
     focused: sessions::FocusedSessionKind,
 ) {
-    let filtered =
-        filter_palette_entries_for(query.as_str(), detached_labels, tab_entries, focused);
+    let filtered = filter_palette_entries_for(
+        query.as_str(),
+        detached_labels,
+        tab_entries,
+        saved_connections,
+        focused,
+    );
     apply_palette_entries(pal_model, pal_payloads, filtered);
 }
 
@@ -532,6 +557,35 @@ pub(super) fn dispatch_palette_action(
                 state,
                 crate::input::rdp_release_all_modifiers_sequence(),
             )
+        }
+        // ── CONNECTIONS (dynamic, by exact connection id) ─────────────────────
+        PalettePayload::ConnectSaved(conn_id) => {
+            let launch = {
+                let st = state.borrow();
+                st.conn_tree.conn_by_id(conn_id.get()).cloned().map(|conn| {
+                    (
+                        conn,
+                        st.hk_pending.clone(),
+                        st.kbd_pending.clone(),
+                        st.cert_pending.clone(),
+                        st.io.secrets.clone(),
+                    )
+                })
+            };
+            if let Some((conn, hk_pending, kbd_pending, cert_pending, secrets)) = launch {
+                let weak = ui.as_weak();
+                sessions::launch_saved_connection(
+                    state,
+                    tab_model,
+                    ui,
+                    &weak,
+                    &hk_pending,
+                    &kbd_pending,
+                    &cert_pending,
+                    &secrets,
+                    &conn,
+                );
+            }
         }
         // ── TABS (dynamic, by exact tab index) ────────────────────────────────
         PalettePayload::SelectTab(tab_idx) => {
@@ -987,7 +1041,7 @@ fn filter_palette_actions_for(
     tab_entries: &[(usize, String)],
     focused: sessions::FocusedSessionKind,
 ) -> Vec<PaletteAction> {
-    filter_palette_entries_for(query, detached_labels, tab_entries, focused)
+    filter_palette_entries_for(query, detached_labels, tab_entries, &[], focused)
         .into_iter()
         .map(|(action, _)| action)
         .collect()
@@ -1084,11 +1138,37 @@ fn filter_palette_entries_for(
     query: &str,
     detached_labels: &[String],
     tab_entries: &[(usize, String)],
+    saved_connections: &[SavedConnectionEntry],
     focused: sessions::FocusedSessionKind,
 ) -> Vec<(PaletteAction, PalettePayload)> {
-    // Build the full list: static actions + SESSION + TABS + SESSIONS.
+    // Build the full list: static actions + SESSION + CONNECTIONS + TABS + SESSIONS.
     let mut all = initial_palette_candidates();
     all.extend(session_palette_candidates(focused));
+    // One "Connect: <name>" entry per saved connection.
+    for (i, conn) in saved_connections.iter().enumerate() {
+        let detail = match (conn.group_path.is_empty(), conn.host.is_empty()) {
+            (false, false) => format!("{} \u{00B7} {}", conn.group_path, conn.host),
+            (false, true) => conn.group_path.clone(),
+            (true, false) => conn.host.clone(),
+            (true, true) => String::new(),
+        };
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("CONNECTIONS"),
+                first_in_group: i == 0,
+                label: SharedString::from(format!("Connect: {}", conn.name).as_str()),
+                detail: SharedString::from(detail.as_str()),
+                kind: SharedString::from(conn.kind),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from(conn.glyph),
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::ConnectSaved(conn.id),
+            keywords: &[],
+            extra_search: vec![conn.group_path.clone(), conn.host.clone()],
+        });
+    }
     // One "Switch to: <title>" entry per open tab.
     for (i, (tab_idx, title)) in tab_entries.iter().enumerate() {
         all.push(PaletteCandidate {
@@ -1498,8 +1578,13 @@ mod tests {
     fn palette_payload_disambiguates_duplicate_tab_and_detached_titles() {
         let tabs = vec![(0usize, "shell".to_owned()), (1usize, "shell".to_owned())];
         let detached = vec!["prod [pane 1]".to_owned(), "prod [pane 1]".to_owned()];
-        let entries =
-            filter_palette_entries_for("", &detached, &tabs, sessions::FocusedSessionKind::None);
+        let entries = filter_palette_entries_for(
+            "",
+            &detached,
+            &tabs,
+            &[],
+            sessions::FocusedSessionKind::None,
+        );
         let tab_payloads: Vec<PalettePayload> = entries
             .iter()
             .filter(|(a, _)| a.label.as_str() == "Switch to: shell")
@@ -1635,6 +1720,84 @@ mod tests {
         assert_eq!(
             connection_group_path(Some(GroupId::new(1)), &cyclic),
             "B / A"
+        );
+    }
+
+    #[test]
+    fn normal_palette_connections_group_filters_by_name_group_host_and_keeps_ids() {
+        let groups = vec![
+            test_group(1, None, "Prod", 0),
+            test_group(2, Some(1), "EU", 0),
+            test_group(3, None, "Staging", 1),
+        ];
+        let conns = vec![
+            Connection::new(
+                ConnectionId::new(11),
+                Some(GroupId::new(2)),
+                "api".to_owned(),
+                cm_core::ConnectionKind::Ssh,
+                ConnectionSettings::Ssh(cm_core::SshSettings {
+                    host: "10.42.0.10".to_owned(),
+                    port: 22,
+                    username: "ops".to_owned(),
+                    auth_method: cm_core::SshAuthMethod::Agent,
+                }),
+                None,
+                0,
+                0,
+                0,
+            )
+            .unwrap(),
+            Connection::new(
+                ConnectionId::new(22),
+                Some(GroupId::new(3)),
+                "api".to_owned(),
+                cm_core::ConnectionKind::Telnet,
+                ConnectionSettings::Telnet(cm_core::TelnetSettings {
+                    host: "10.99.0.20".to_owned(),
+                    port: 23,
+                }),
+                Some(cm_core::CredentialSource::Prompt),
+                0,
+                0,
+                0,
+            )
+            .unwrap(),
+        ];
+        let saved = ordered_palette_connections(&groups, &conns);
+
+        // Name query surfaces both duplicate-named entries with distinct ConnectionIds.
+        let by_name =
+            filter_palette_entries_for("api", &[], &[], &saved, sessions::FocusedSessionKind::None);
+        assert_eq!(by_name.len(), 2);
+        assert_eq!(by_name[0].0.category.as_str(), "CONNECTIONS");
+        assert_eq!(by_name[0].0.label.as_str(), "Connect: api");
+        assert_eq!(by_name[0].0.kind.as_str(), "SSH");
+        assert!(by_name[0].0.first_in_group);
+        assert_eq!(
+            by_name[0].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(11))
+        );
+        assert_eq!(by_name[1].0.label.as_str(), "Connect: api");
+        assert_eq!(by_name[1].0.kind.as_str(), "TELNET");
+        assert!(!by_name[1].0.first_in_group);
+        assert_eq!(
+            by_name[1].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(22))
+        );
+
+        // Multi-token group + host query narrows to the exact match.
+        let by_group_host = filter_palette_entries_for(
+            "prod 10.42.0.10",
+            &[],
+            &[],
+            &saved,
+            sessions::FocusedSessionKind::None,
+        );
+        assert_eq!(by_group_host.len(), 1);
+        assert_eq!(
+            by_group_host[0].1,
+            PalettePayload::ConnectSaved(ConnectionId::new(11))
         );
     }
 }

@@ -17,6 +17,7 @@ fn command_palette_keeps_groups_and_selection_visible() {
     groups_and_selection_stay_visible();
     split_keywords_multi_token_and_duplicate_tab_payload_dispatch();
     split_picker_dispatches_duplicate_named_connections_by_id();
+    connections_group_filters_by_name_group_host_and_dispatches_by_id();
 }
 
 fn groups_and_selection_stay_visible() {
@@ -231,6 +232,121 @@ fn split_picker_dispatches_duplicate_named_connections_by_id() {
     );
 }
 
+fn connections_group_filters_by_name_group_host_and_dispatches_by_id() {
+    let (h, repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    // Create two groups ("Prod" and "Staging") via the real group-save callback.
+    h.ui.invoke_new_group("".into());
+    let mut prod_group = h.ui.get_group_form();
+    prod_group.name = "Prod".into();
+    h.ui.set_group_form(prod_group);
+    h.ui.invoke_group_save();
+
+    h.ui.invoke_new_group("".into());
+    let mut staging_group = h.ui.get_group_form();
+    staging_group.name = "Staging".into();
+    h.ui.set_group_form(staging_group);
+    h.ui.invoke_group_save();
+
+    let groups = repo.list_groups().expect("list groups");
+    let prod_id = groups
+        .iter()
+        .find(|g| g.name == "Prod")
+        .expect("Prod group")
+        .id
+        .get()
+        .to_string();
+    let staging_id = groups
+        .iter()
+        .find(|g| g.name == "Staging")
+        .expect("Staging group")
+        .id
+        .get()
+        .to_string();
+
+    // Seed two connections with the same name "api-01" (SSH in Prod, Telnet in Staging)
+    // plus a distinct "db-01" in Staging.
+    h.ui.invoke_new_connection(prod_id.into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "api-01".into();
+    ssh_form.kind = 0; // SSH
+    ssh_form.host = "10.42.0.10".into();
+    ssh_form.username = "ops".into();
+    ssh_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+
+    h.ui.invoke_new_connection(staging_id.clone().into());
+    let mut telnet_form = h.ui.get_profile_form();
+    telnet_form.name = "api-01".into();
+    telnet_form.kind = 2; // Telnet
+    telnet_form.host = "10.99.0.20".into();
+    telnet_form.port = "23".into();
+    h.ui.set_profile_form(telnet_form);
+    h.ui.invoke_profile_save();
+
+    h.ui.invoke_new_connection(staging_id.into());
+    let mut db_form = h.ui.get_profile_form();
+    db_form.name = "db-01".into();
+    db_form.kind = 0; // SSH
+    db_form.host = "10.50.0.5".into();
+    db_form.username = "dba".into();
+    db_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(db_form);
+    h.ui.invoke_profile_save();
+
+    // 1. Multi-token group + host query narrows to the exact Prod SSH connection.
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("prod 10.42.0.10");
+    let prod_matches = h.ui.get_palette_actions();
+    assert_eq!(prod_matches.row_count(), 1);
+    let prod_row = prod_matches.row_data(0).expect("prod match");
+    assert_eq!(prod_row.category.as_str(), "CONNECTIONS");
+    assert_eq!(prod_row.label.as_str(), "Connect: api-01");
+    assert_eq!(prod_row.kind.as_str(), "SSH");
+
+    // 2. Multi-token group + host query for Staging db-01.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("staging 10.50.0.5");
+    let db_matches = h.ui.get_palette_actions();
+    assert_eq!(db_matches.row_count(), 1);
+    assert_eq!(
+        db_matches.row_data(0).expect("db match").label.as_str(),
+        "Connect: db-01"
+    );
+
+    // 3. Name query "api-01" surfaces both duplicate-named entries; activating
+    // row 1 dispatches Telnet by ConnectionId via launch_saved_connection.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("api-01");
+    let dup_matches = h.ui.get_palette_actions();
+    assert_eq!(dup_matches.row_count(), 2);
+    assert_eq!(
+        dup_matches.row_data(0).unwrap().label.as_str(),
+        "Connect: api-01"
+    );
+    assert_eq!(dup_matches.row_data(0).unwrap().kind.as_str(), "SSH");
+    assert_eq!(
+        dup_matches.row_data(1).unwrap().label.as_str(),
+        "Connect: api-01"
+    );
+    assert_eq!(dup_matches.row_data(1).unwrap().kind.as_str(), "TELNET");
+
+    nth_by_id(&h.ui, "CommandPalette::action-row", 1).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(
+        provider.telnet_connect_count(),
+        1,
+        "CONNECTIONS row 1 must launch the Telnet connection by id"
+    );
+    assert_eq!(
+        provider.ssh_connect_count(),
+        0,
+        "CONNECTIONS row 1 must not launch the first same-named SSH connection"
+    );
+}
+
 fn dispatch_text(ui: &cm_ui::AppWindow, text: &str) {
     for character in text.chars() {
         let text = character.to_string();
@@ -256,6 +372,7 @@ fn visible_group_headings(ui: &cm_ui::AppWindow) -> Vec<&str> {
             "PANELS" => Some("PANELS"),
             "DATA" => Some("DATA"),
             "PANES" => Some("PANES"),
+            "CONNECTIONS" => Some("CONNECTIONS"),
             "TABS" => Some("TABS"),
             "SESSIONS" => Some("SESSIONS"),
             _ => None,
