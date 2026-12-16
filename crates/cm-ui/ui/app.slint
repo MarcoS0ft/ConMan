@@ -1037,11 +1037,13 @@ component SessionActionsMenu inherits Rectangle {
     property <bool> has-pane-separator: root.session-action-count > 0 && root.pane-action-count > 0;
     property <int> visible-action-count: root.session-action-count + root.pane-action-count;
     property <int> layout-child-count: root.visible-action-count + (root.has-pane-separator ? 1 : 0);
-    width: 270px;
-    height: Theme.space-2 * 2
+    property <length> natural-height: Theme.space-2 * 2
         + root.visible-action-count * 26px
         + (root.has-pane-separator ? 9px : 0px)
         + max(0, root.layout-child-count - 1) * 1px;
+    max-height: root.natural-height;
+    width: 270px;
+    height: min(root.natural-height, root.max-height);
     background: Theme.color-overlay;
     border-radius: Theme.radius-md;
     border-width: 1px;
@@ -1051,121 +1053,143 @@ component SessionActionsMenu inherits Rectangle {
 
     TouchArea {}
 
-    VerticalLayout {
-        padding: Theme.space-2;
-        spacing: 1px;
-        if root.terminal : SessionActionItem {
-            label: "Copy Selection";
-            shortcut: "Ctrl+Shift+C";
-            enabled: root.has-selection;
-            activated => { root.copy-selection(); }
-        }
-        if root.terminal : SessionActionItem {
-            label: "Copy Visible Screen";
-            activated => { root.copy-visible(); }
-        }
-        if root.terminal && root.terminal-copy-all-available : SessionActionItem {
-            label: "Copy All Scrollback";
-            activated => { root.copy-all(); }
-        }
-        if root.terminal && root.terminal-paste-available : SessionActionItem {
-            label: "Paste";
-            shortcut: "Ctrl+Shift+V";
-            activated => { root.paste(); }
-        }
-        if root.terminal : SessionActionItem {
-            label: "Find";
-            shortcut: "Ctrl+Shift+F";
-            activated => { root.find(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Send Ctrl+Alt+Delete";
-            activated => { root.rdp-ctrl-alt-delete(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Send Windows/Super";
-            activated => { root.rdp-windows-key(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Send Alt+Tab";
-            activated => { root.rdp-alt-tab(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Release Modifiers";
-            activated => { root.rdp-release-modifiers(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Paste text";
-            enabled: root.rdp-clipboard-paste-available;
-            activated => { root.rdp-clipboard-paste(); }
-        }
-        if root.rdp : SessionActionItem {
-            label: "Copy offered text";
-            enabled: root.rdp-clipboard-copy-available;
-            activated => { root.rdp-clipboard-copy(); }
-        }
-        if (root.terminal || root.rdp) && root.rdp-clipboard-status != "" : Text {
-            text: root.rdp-clipboard-status;
-            color: Theme.color-text-secondary;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-            width: parent.width - Theme.space-2 * 2;
-            vertical-alignment: center;
-        }
-        if root.has-pane-separator : Rectangle {
-            height: 9px;
-            Rectangle {
-                x: Theme.space-2;
-                y: 4px;
-                width: parent.width - Theme.space-2 * 2;
-                height: 1px;
-                background: Theme.color-stroke;
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        border-radius: Theme.radius-md;
+        clip: true;
+
+        Flickable {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewport-width: parent.width;
+            viewport-height: root.natural-height;
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                height: root.natural-height;
+                padding: Theme.space-2;
+                spacing: 1px;
+            if root.terminal : SessionActionItem {
+                label: "Copy Selection";
+                shortcut: "Ctrl+Shift+C";
+                enabled: root.has-selection;
+                activated => { root.copy-selection(); }
             }
-        }
-        if root.pane-split-available : SessionActionItem {
-            label: "Split right";
-            shortcut: "Ctrl+Shift+\\";
-            enabled: root.can-split;
-            activated => { root.split-right(); }
-        }
-        if root.pane-split-available : SessionActionItem {
-            label: "Split down";
-            shortcut: "Ctrl+Shift+-";
-            enabled: root.can-split;
-            activated => { root.split-down(); }
-        }
-        if root.pane-split-available : SessionActionItem {
-            label: "Split right with…";
-            enabled: root.can-split;
-            activated => { root.split-right-with(); }
-        }
-        if root.pane-split-available : SessionActionItem {
-            label: "Split down with…";
-            enabled: root.can-split;
-            activated => { root.split-down-with(); }
-        }
-        if root.pane-move-available && root.has-multiple-panes : SessionActionItem {
-            label: "Move pane to new tab";
-            activated => { root.move-pane-to-new-tab(); }
-        }
-        if root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs : SessionActionItem {
-            label: "Move pane to tab…";
-            activated => { root.move-pane-to-tab(); }
-        }
-        if root.has-multiple-panes : SessionActionItem {
-            label: "Close pane";
-            shortcut: "Ctrl+Shift+W";
-            activated => { root.close-pane(); }
-        }
-        if root.pane-detach-available : SessionActionItem {
-            label: "Detach session";
-            shortcut: "Ctrl+Shift+D";
-            activated => { root.detach-session(); }
-        }
-        if root.pane-broadcast-available : SessionActionItem {
-            label: root.broadcast-active ? "Stop broadcast" : "Broadcast input";
-            shortcut: "Ctrl+Shift+B";
-            activated => { root.toggle-broadcast(); }
+            if root.terminal : SessionActionItem {
+                label: "Copy Visible Screen";
+                activated => { root.copy-visible(); }
+            }
+            if root.terminal && root.terminal-copy-all-available : SessionActionItem {
+                label: "Copy All Scrollback";
+                activated => { root.copy-all(); }
+            }
+            if root.terminal && root.terminal-paste-available : SessionActionItem {
+                label: "Paste";
+                shortcut: "Ctrl+Shift+V";
+                activated => { root.paste(); }
+            }
+            if root.terminal : SessionActionItem {
+                label: "Find";
+                shortcut: "Ctrl+Shift+F";
+                activated => { root.find(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Send Ctrl+Alt+Delete";
+                activated => { root.rdp-ctrl-alt-delete(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Send Windows/Super";
+                activated => { root.rdp-windows-key(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Send Alt+Tab";
+                activated => { root.rdp-alt-tab(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Release Modifiers";
+                activated => { root.rdp-release-modifiers(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Paste text";
+                enabled: root.rdp-clipboard-paste-available;
+                activated => { root.rdp-clipboard-paste(); }
+            }
+            if root.rdp : SessionActionItem {
+                label: "Copy offered text";
+                enabled: root.rdp-clipboard-copy-available;
+                activated => { root.rdp-clipboard-copy(); }
+            }
+            if (root.terminal || root.rdp) && root.rdp-clipboard-status != "" : Text {
+                text: root.rdp-clipboard-status;
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+                width: parent.width - Theme.space-2 * 2;
+                vertical-alignment: center;
+            }
+            if root.has-pane-separator : Rectangle {
+                height: 9px;
+                Rectangle {
+                    x: Theme.space-2;
+                    y: 4px;
+                    width: parent.width - Theme.space-2 * 2;
+                    height: 1px;
+                    background: Theme.color-stroke;
+                }
+            }
+            if root.pane-split-available : SessionActionItem {
+                label: "Split right";
+                shortcut: "Ctrl+Shift+\\";
+                enabled: root.can-split;
+                activated => { root.split-right(); }
+            }
+            if root.pane-split-available : SessionActionItem {
+                label: "Split down";
+                shortcut: "Ctrl+Shift+-";
+                enabled: root.can-split;
+                activated => { root.split-down(); }
+            }
+            if root.pane-split-available : SessionActionItem {
+                label: "Split right with…";
+                enabled: root.can-split;
+                activated => { root.split-right-with(); }
+            }
+            if root.pane-split-available : SessionActionItem {
+                label: "Split down with…";
+                enabled: root.can-split;
+                activated => { root.split-down-with(); }
+            }
+            if root.pane-move-available && root.has-multiple-panes : SessionActionItem {
+                label: "Move pane to new tab";
+                activated => { root.move-pane-to-new-tab(); }
+            }
+            if root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs : SessionActionItem {
+                label: "Move pane to tab…";
+                activated => { root.move-pane-to-tab(); }
+            }
+            if root.has-multiple-panes : SessionActionItem {
+                label: "Close pane";
+                shortcut: "Ctrl+Shift+W";
+                activated => { root.close-pane(); }
+            }
+            if root.pane-detach-available : SessionActionItem {
+                label: "Detach session";
+                shortcut: "Ctrl+Shift+D";
+                activated => { root.detach-session(); }
+            }
+            if root.pane-broadcast-available : SessionActionItem {
+                label: root.broadcast-active ? "Stop broadcast" : "Broadcast input";
+                shortcut: "Ctrl+Shift+B";
+                activated => { root.toggle-broadcast(); }
+            }
+            }
         }
     }
 }
@@ -4668,10 +4692,9 @@ export component AppWindow inherits Window {
         }
         session-actions-menu := SessionActionsMenu {
             width: min(270px, max(0px, parent.width - Theme.space-3 * 2));
+            max-height: max(120px, parent.height - (40px + Theme.space-1) - Theme.space-3);
             x: max(Theme.space-3, parent.width - self.width - Theme.space-3);
-            y: min(
-                40px + Theme.space-1,
-                max(0px, parent.height - self.height - Theme.space-3));
+            y: 40px + Theme.space-1;
             terminal: root.session-actions-terminal;
             rdp: root.session-actions-rdp;
             has-selection: root.session-actions-has-selection;

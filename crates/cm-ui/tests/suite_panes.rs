@@ -60,6 +60,7 @@ fn panes_suite() {
     reattach_into_split_and_broadcast_disarm_on_move();
     moved_saved_and_quick_connect_panes_preserve_reconnect_and_drop_auth_on_close();
     mixed_rdp_and_terminal_join_separate_preserves_session_and_triggers_single_resize();
+    background_join_closes_unrelated_active_search_and_clears_incumbent_selection();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2977,5 +2978,129 @@ fn mixed_rdp_and_terminal_join_separate_preserves_session_and_triggers_single_re
         rdp_resizes_before + 2,
         "separating an RDP pane back to a new tab must emit exactly one ResizePixels update, got {:?}",
         &rdp_resizes_after_separate[rdp_resizes_before..]
+    );
+}
+
+/// P14.6 Finding #3 regression:
+/// (a) Joining two background tabs while an unrelated active tab has
+///     `SearchOverlay` open closes `SearchOverlay` cleanly on switch.
+/// (b) `dst_tab`'s incumbent terminal selection is cleared on join while
+///     `moved_pane`'s selection survives across `pump_ticks(1)`.
+fn background_join_closes_unrelated_active_search_and_clears_incumbent_selection() {
+    let (h, _repo, provider) = harness();
+    let theme = cm_ui::TerminalTheme::dark();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(2);
+
+    // Build 3 terminal tabs: Tab 0 (dst), Tab 1 (src), Tab 2 (unrelated active tab).
+    h.ui.invoke_new_tab();
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+    assert_eq!(h.ui.get_active_tab(), 2);
+
+    provider.publish_terminal_grid(0, fixture_grid(24, 80, 10));
+    provider.publish_terminal_grid(1, fixture_grid(24, 80, 20));
+    provider.publish_terminal_grid(2, fixture_grid(24, 80, 30));
+    pump_ticks(2);
+
+    provider.script_terminal_search_matches(Some(vec![cm_core::TerminalSearchMatch {
+        absolute_line: 0,
+        start_column: 0,
+        end_column: 4,
+    }]));
+    // (a) Open SearchOverlay on active Tab 2, then join background Tab 1 into
+    //     background Tab 0 -> switching to Tab 0 must close SearchOverlay cleanly.
+    h.ui.invoke_session_find();
+    h.ui.invoke_search_edited("hit".into());
+    pump_ticks(2);
+    assert!(
+        h.ui.get_terminal_search_open(),
+        "seed: SearchOverlay must be open on unrelated active Tab 2"
+    );
+    assert_eq!(h.ui.get_terminal_search_match_count(), 1);
+
+    let tab0_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let tab1_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(tab1_id, tab0_id, 1);
+    assert!(
+        !h.ui.get_terminal_search_open(),
+        "joining two background tabs must immediately close the unrelated active tab's SearchOverlay"
+    );
+    assert_eq!(
+        h.ui.get_terminal_search_match_count(),
+        0,
+        "closing SearchOverlay on tab switch must refresh match count to 0"
+    );
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_terminal_search_open(),
+        "SearchOverlay must stay closed after tick on the newly active joined tab"
+    );
+    assert!(
+        provider
+            .terminal_search_operations_for(2)
+            .iter()
+            .any(|op| matches!(op, cm_core::TerminalSearchOperation::Cancel { .. })),
+        "unrelated active Tab 2 must have its backend search session cancelled on switch"
+    );
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // (b) Separate Tab 1 back out, then seed selections on BOTH `dst_tab` (Tab 0)
+    //     and `src_tab` (Tab 1) right before joining Tab 1 into Tab 0:
+    //     - `dst_tab`'s newly unfocused incumbent pane 0 must clear its selection.
+    //     - `moved_pane` (pane 1) must preserve its selection across `pump_ticks(1)`.
+    h.ui.invoke_pane_move_to_new_tab(1);
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
+    assert_eq!(h.ui.get_active_tab(), 1);
+
+    // Create live selection on Tab 1 (src_tab).
+    let f1 = h.ui.get_frame().size();
+    let (f1w, f1h) = (f1.width as f32, f1.height as f32);
+    h.ui.invoke_pointer(1, 1, f1w * 0.10, f1h * 0.10, 0, f1w, f1h);
+    h.ui.invoke_pointer(1, 3, f1w * 0.50, f1h * 0.10, 0, f1w, f1h);
+    h.ui.invoke_pointer(1, 2, f1w * 0.50, f1h * 0.10, 0, f1w, f1h);
+    assert!(
+        h.has_active_terminal_selection(),
+        "seed: src_tab (Tab 1) must hold a selection before join"
+    );
+
+    // Switch to Tab 0 (dst_tab) without ticking so Tab 1 retains its selection,
+    // and create a live selection on Tab 0 as well.
+    h.ui.invoke_request_tab_select(0);
+    let f0 = h.ui.get_frame().size();
+    let (f0w, f0h) = (f0.width as f32, f0.height as f32);
+    h.ui.invoke_pointer(1, 1, f0w * 0.10, f0h * 0.10, 0, f0w, f0h);
+    h.ui.invoke_pointer(1, 3, f0w * 0.50, f0h * 0.10, 0, f0w, f0h);
+    h.ui.invoke_pointer(1, 2, f0w * 0.50, f0h * 0.10, 0, f0w, f0h);
+    assert!(
+        h.has_active_terminal_selection(),
+        "seed: dst_tab (Tab 0) must hold an incumbent selection before join"
+    );
+
+    let dst_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let src_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(src_id, dst_id, 1);
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert!(
+        h.has_active_terminal_selection(),
+        "moved_pane's selection must survive join and pump_ticks(1)"
+    );
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 2);
+    assert!(
+        !frame_has_rgb(&cells.row_data(0).unwrap().frame, theme.selection_bg),
+        "dst_tab's unfocused incumbent pane 0 must clear its selection highlight on join"
+    );
+    assert!(
+        frame_has_rgb(&cells.row_data(1).unwrap().frame, theme.selection_bg),
+        "moved_pane (pane 1) must still render its preserved selection highlight"
     );
 }

@@ -921,8 +921,12 @@ pub(super) fn resize_pane_settled(
         Surface::Framebuffer(_) => {
             let pw = (w * scale).round().max(1.0) as u32;
             let ph = (h * scale).round().max(1.0) as u32;
-            if pane.last_rdp_resize_px != Some((pw, ph)) {
-                admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+            if pane.last_rdp_resize_px != Some((pw, ph))
+                && matches!(
+                    admit_session_resize_pixels(pane.session.as_ref(), pw, ph),
+                    AdmissionResult::Accepted { .. }
+                )
+            {
                 pane.last_rdp_resize_px = Some((pw, ph));
             }
         }

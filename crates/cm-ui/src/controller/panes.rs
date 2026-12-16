@@ -1219,8 +1219,12 @@ fn settle_split_incumbent(
         Surface::Framebuffer(_) => {
             let pw = (pane_w * scale).round().max(1.0) as u32;
             let ph = (pane_h * scale).round().max(1.0) as u32;
-            if pane.last_rdp_resize_px != Some((pw, ph)) {
-                admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+            if pane.last_rdp_resize_px != Some((pw, ph))
+                && matches!(
+                    admit_session_resize_pixels(pane.session.as_ref(), pw, ph),
+                    AdmissionResult::Accepted { .. }
+                )
+            {
                 pane.last_rdp_resize_px = Some((pw, ph));
             }
         }
@@ -2598,7 +2602,8 @@ fn finalize_pane_move_ui(
             ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
             ui.set_session_insecure(tab.has_insecure_transport());
         }
-        if close_search_ui && ui.get_terminal_search_open() {
+        let active_search_open = st.tabs.get(active).is_some_and(|tab| tab.search.is_open());
+        if ui.get_terminal_search_open() && (close_search_ui || !active_search_open) {
             ui.set_terminal_search_open(false);
             search::refresh_search_ui_from(ui, &st);
         }
@@ -2715,10 +2720,24 @@ pub(super) fn move_pane_to_tab(
             sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
         }
 
+        let prev_active = st.active;
         let mut search_closed = false;
-        search_closed |= close_tab_search(&mut st.tabs[src_tab]);
-        if dst_tab != src_tab {
+        if let Some(tab) = st.tabs.get_mut(prev_active) {
+            search_closed |= close_tab_search(tab);
+        }
+        if src_tab != prev_active {
+            search_closed |= close_tab_search(&mut st.tabs[src_tab]);
+        }
+        if dst_tab != prev_active && dst_tab != src_tab {
             search_closed |= close_tab_search(&mut st.tabs[dst_tab]);
+        }
+        if prev_active != src_tab
+            && prev_active != dst_tab
+            && let Some(tab) = st.tabs.get_mut(prev_active)
+        {
+            for pane in tab.panes_iter_mut() {
+                pane.sel.clear();
+            }
         }
         reset_tab_broadcast_state(&mut st.tabs[src_tab]);
         if dst_tab != src_tab {
@@ -2738,6 +2757,9 @@ pub(super) fn move_pane_to_tab(
             let closed = tab.pane_group.close(src_pane);
             debug_assert_eq!(closed, Some(src_pane));
             let moved_pane = tab.panes.remove(src_pane);
+            for pane in tab.panes_iter_mut() {
+                pane.sel.clear();
+            }
             let new_pane_idx = tab
                 .pane_group
                 .split_at(adjusted_dst, layout, side)
@@ -2775,6 +2797,9 @@ pub(super) fn move_pane_to_tab(
                 let closed = src.pane_group.close(src_pane);
                 debug_assert_eq!(closed, Some(src_pane));
                 let pane = src.panes.remove(src_pane);
+                for surviving in src.panes_iter_mut() {
+                    surviving.sel.clear();
+                }
                 src.last_focused_pane = src.pane_group.focused();
                 settle_tab_pane_sizes(
                     src,
@@ -2790,6 +2815,9 @@ pub(super) fn move_pane_to_tab(
 
             let dst = &mut st.tabs[final_dst_tab];
             debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+            for incumbent in dst.panes_iter_mut() {
+                incumbent.sel.clear();
+            }
             let new_pane_idx = dst
                 .pane_group
                 .split_at(dst_pane, layout, side)
@@ -2899,7 +2927,19 @@ pub(super) fn move_pane_to_new_tab(
             sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
         }
 
-        let search_closed = close_tab_search(&mut st.tabs[src_tab]);
+        let prev_active = st.active;
+        let mut search_closed = false;
+        if let Some(tab) = st.tabs.get_mut(prev_active) {
+            search_closed |= close_tab_search(tab);
+        }
+        if src_tab != prev_active {
+            search_closed |= close_tab_search(&mut st.tabs[src_tab]);
+            if let Some(tab) = st.tabs.get_mut(prev_active) {
+                for pane in tab.panes_iter_mut() {
+                    pane.sel.clear();
+                }
+            }
+        }
         reset_tab_broadcast_state(&mut st.tabs[src_tab]);
         st.bc_draft.clear();
 
@@ -2912,6 +2952,9 @@ pub(super) fn move_pane_to_new_tab(
             let closed = src.pane_group.close(src_pane);
             debug_assert_eq!(closed, Some(src_pane));
             let pane = src.panes.remove(src_pane);
+            for surviving in src.panes_iter_mut() {
+                surviving.sel.clear();
+            }
             src.last_focused_pane = src.pane_group.focused();
             settle_tab_pane_sizes(
                 src,
@@ -3055,12 +3098,27 @@ pub(super) fn reattach_into_split(
             kind,
         } = entry;
 
-        let search_closed = close_tab_search(&mut st.tabs[dst_tab]);
+        let prev_active = st.active;
+        let mut search_closed = false;
+        if let Some(tab) = st.tabs.get_mut(prev_active) {
+            search_closed |= close_tab_search(tab);
+        }
+        if dst_tab != prev_active {
+            search_closed |= close_tab_search(&mut st.tabs[dst_tab]);
+            if let Some(tab) = st.tabs.get_mut(prev_active) {
+                for pane in tab.panes_iter_mut() {
+                    pane.sel.clear();
+                }
+            }
+        }
         reset_tab_broadcast_state(&mut st.tabs[dst_tab]);
         st.bc_draft.clear();
 
         let dst = &mut st.tabs[dst_tab];
         debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
+        for incumbent in dst.panes_iter_mut() {
+            incumbent.sel.clear();
+        }
         let new_pane_idx = dst
             .pane_group
             .split_at(dst_pane, layout, side)
@@ -4263,5 +4321,152 @@ mod tests {
             "refused reattach must not consume the detached entry"
         );
         assert_eq!(ctx.toast_model.row_count(), 8);
+    }
+
+    #[test]
+    fn rdp_resize_cache_only_records_accepted_submissions_and_deduplicates_retries() {
+        use std::collections::VecDeque;
+
+        struct ScriptedRdpSession {
+            surface: Surface,
+            cancellation: cm_core::SessionCancelHandle,
+            outcomes: Mutex<VecDeque<AdmissionResult>>,
+            attempts: Arc<Mutex<Vec<(u32, u32)>>>,
+            accepted: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+
+        impl ScriptedRdpSession {
+            fn new(outcomes: Vec<AdmissionResult>) -> (Self, PixelResizeSink, PixelResizeSink) {
+                let (_tx, rx) = cm_core::latest::latest_channel::<
+                    cm_core::StagedArc<cm_session::FrameUpdate>,
+                >();
+                let attempts = Arc::new(Mutex::new(Vec::new()));
+                let accepted = Arc::new(Mutex::new(Vec::new()));
+                (
+                    Self {
+                        surface: Surface::Framebuffer(rx),
+                        cancellation: cm_core::SessionCancelHandle::new(|| {}),
+                        outcomes: Mutex::new(VecDeque::from(outcomes)),
+                        attempts: attempts.clone(),
+                        accepted: accepted.clone(),
+                    },
+                    attempts,
+                    accepted,
+                )
+            }
+        }
+
+        impl Session for ScriptedRdpSession {
+            fn cancel_handle(&self) -> &cm_core::SessionCancelHandle {
+                &self.cancellation
+            }
+            fn surface(&self) -> &Surface {
+                &self.surface
+            }
+            fn rdp_resize_ready(&self) -> bool {
+                false
+            }
+            fn take_rdp_resize_ready_event(&self) -> bool {
+                false
+            }
+            fn status(&self) -> SessionStatus {
+                SessionStatus::Connected
+            }
+            fn shutdown(&self) {}
+            fn try_admit(&self, command: cm_core::SessionCommand) -> AdmissionResult {
+                let res = self
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(AdmissionResult::Accepted { sequence: 99 });
+                if let cm_core::SessionCommand::ResizePixels { width, height } = command {
+                    self.attempts.lock().unwrap().push((width, height));
+                    if matches!(res, AdmissionResult::Accepted { .. }) {
+                        self.accepted.lock().unwrap().push((width, height));
+                    }
+                }
+                res
+            }
+            fn search_terminal(
+                &self,
+                operation: cm_core::TerminalSearchOperation,
+                reply: std::sync::mpsc::Sender<cm_core::TerminalSearchReply>,
+            ) {
+                let _ = reply
+                    .send(operation.rejection_reply(cm_core::TerminalSearchOutcome::NotTerminal));
+            }
+            fn request_terminal_buffer_export(
+                &self,
+                reply: std::sync::mpsc::Sender<cm_core::TerminalBufferExportReply>,
+            ) {
+                let _ = reply.send(cm_core::TerminalBufferExportReply::NotTerminal);
+            }
+        }
+
+        let (_ui, ctx, _redraw) = unit_controller_ctx();
+
+        // 1) tabs::resize_pane_settled: Unavailable + Full must NOT cache
+        //    last_rdp_resize_px; retry with Accepted caches and deduplicates.
+        let (s1, attempts1, accepted1) = ScriptedRdpSession::new(vec![
+            AdmissionResult::Unavailable {
+                command: cm_core::SessionCommandKind::ResizePixels,
+                session: cm_core::SessionKind::Rdp,
+            },
+            AdmissionResult::Full,
+            AdmissionResult::Accepted { sequence: 1 },
+            AdmissionResult::Accepted { sequence: 2 },
+        ]);
+        {
+            let mut st = ctx.state.borrow_mut();
+            let pane = st.tabs[0].primary_pane_mut();
+            pane.session = Box::new(s1);
+            pane.last_rdp_resize_px = None;
+
+            tabs::resize_pane_settled(pane, 800.0, 600.0, 1.0, 13.0);
+            assert_eq!(pane.last_rdp_resize_px, None);
+            assert!(accepted1.lock().unwrap().is_empty());
+
+            tabs::resize_pane_settled(pane, 800.0, 600.0, 1.0, 13.0);
+            assert_eq!(pane.last_rdp_resize_px, None);
+            assert!(accepted1.lock().unwrap().is_empty());
+
+            tabs::resize_pane_settled(pane, 800.0, 600.0, 1.0, 13.0);
+            assert_eq!(pane.last_rdp_resize_px, Some((800, 600)));
+            assert_eq!(accepted1.lock().unwrap().as_slice(), &[(800, 600)]);
+
+            // Subsequent identical (pw, ph) must be deduplicated without calling try_admit.
+            tabs::resize_pane_settled(pane, 800.0, 600.0, 1.0, 13.0);
+            assert_eq!(attempts1.lock().unwrap().len(), 3);
+            assert_eq!(accepted1.lock().unwrap().as_slice(), &[(800, 600)]);
+        }
+
+        // 2) panes::settle_split_incumbent: same contract.
+        let (s2, attempts2, accepted2) = ScriptedRdpSession::new(vec![
+            AdmissionResult::Unavailable {
+                command: cm_core::SessionCommandKind::ResizePixels,
+                session: cm_core::SessionKind::Rdp,
+            },
+            AdmissionResult::Accepted { sequence: 1 },
+            AdmissionResult::Accepted { sequence: 2 },
+        ]);
+        {
+            let mut st = ctx.state.borrow_mut();
+            let tab = &mut st.tabs[0];
+            tab.primary_pane_mut().session = Box::new(s2);
+            tab.primary_pane_mut().last_rdp_resize_px = None;
+
+            settle_split_incumbent(tab, 0, 640.0, 480.0, 1.0);
+            assert_eq!(tab.primary_pane().last_rdp_resize_px, None);
+            assert!(accepted2.lock().unwrap().is_empty());
+
+            settle_split_incumbent(tab, 0, 640.0, 480.0, 1.0);
+            assert_eq!(tab.primary_pane().last_rdp_resize_px, Some((640, 480)));
+            assert_eq!(accepted2.lock().unwrap().as_slice(), &[(640, 480)]);
+
+            settle_split_incumbent(tab, 0, 640.0, 480.0, 1.0);
+            assert_eq!(attempts2.lock().unwrap().len(), 2);
+            assert_eq!(accepted2.lock().unwrap().as_slice(), &[(640, 480)]);
+        }
     }
 }

@@ -20,6 +20,7 @@ fn contextual_session_actions_suite() {
     terminal_menu_and_split_targeting();
     rdp_menu_and_split_targeting();
     pane_section_gating_and_actionless_session_tab();
+    compact_viewport_clamps_split_menu_without_overlapping_tab_strip();
 }
 
 fn open_menu(ui: &cm_ui::AppWindow) -> i_slint_backend_testing::ElementHandle {
@@ -185,7 +186,7 @@ fn rdp_menu_and_split_targeting() {
     h.ui.window()
         .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(1);
-    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
+    assert_clamped_anchored_menu(&h.ui, &menu, "Send Ctrl+Alt+Delete", "Broadcast input");
 
     // RDP has separate down/up callbacks. Esc dismisses only after its key-up
     // so neither half of the local menu gesture can leak to the destination.
@@ -423,35 +424,107 @@ fn pane_section_gating_and_actionless_session_tab() {
     assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
 }
 
-fn assert_compact_anchored_menu(
+fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
+    // 1) Split Terminal tab + second target tab (all 14 actions visible):
+    //    - At normal height (900x487), keeps exact natural height with no scrolling.
+    //    - At compact 520x400, clamps below the 40px tab strip with y >= 40px,
+    //      y + height <= 400px, and all actions still reachable inside the Flickable.
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 487.0));
+    provider.publish_terminal_grid(0, terminal_snapshot());
+    h.ui.invoke_new_tab(); // creates a target tab so "Move pane to tab…" is shown
+    h.ui.invoke_request_tab_select(0);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
+
+    h.ui.set_sidebar_collapsed(true);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    assert_clamped_anchored_menu(&h.ui, &menu, "Copy Selection", "Broadcast input");
+    // Bottom actions inside the Flickable remain reachable and invocable after scrolling.
+    find_descendant_by_label(&menu, "Broadcast input").invoke_accessible_default_action();
+    assert!(!h.ui.get_session_actions_open());
+    assert!(h.ui.get_broadcast_active());
+
+    // 2) Split RDP tab + second target tab (15 actions visible, focused on RDP pane):
+    //    - At 900x487, exact natural height (430px <= 431px available) with no scrolling.
+    //    - At 520x400, clamped cleanly below tab strip (y >= 40px, y + height <= 400px).
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 487.0));
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("rdp-compact.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.rdp_connect_count(), 1);
+    // Split the RDP tab with a Local shell, then refocus RDP pane 0 (Tab 0 is the target tab).
+    h.ui.invoke_split_pane_h();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0);
+    pump_ticks(1);
+    h.ui.invoke_pane_focused(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+
+    let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Send Ctrl+Alt+Delete").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to new tab").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Move pane to tab\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
+    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
+
+    h.ui.set_sidebar_collapsed(true);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    assert_clamped_anchored_menu(&h.ui, &menu, "Send Ctrl+Alt+Delete", "Broadcast input");
+    find_descendant_by_label(&menu, "Broadcast input").invoke_accessible_default_action();
+    assert!(!h.ui.get_session_actions_open());
+    assert!(h.ui.get_broadcast_active());
+}
+
+fn assert_menu_anchored_in_viewport(
     ui: &cm_ui::AppWindow,
     menu: &ElementHandle,
-    last_action_label: &str,
+) -> (
+    slint::LogicalPosition,
+    slint::LogicalSize,
+    slint::LogicalSize,
 ) {
     let trigger = find_by_id(ui, "AppWindow::session-actions-btn");
-    let last_action = find_descendant_by_label(menu, last_action_label);
     let viewport = ui.root_element().size();
     let menu_position = menu.absolute_position();
     let menu_size = menu.size();
     let trigger_position = trigger.absolute_position();
     let trigger_size = trigger.size();
-    let last_action_position = last_action.absolute_position();
-    let last_action_size = last_action.size();
 
     let menu_right = menu_position.x + menu_size.width;
     let menu_bottom = menu_position.y + menu_size.height;
     let trigger_right = trigger_position.x + trigger_size.width;
     let trigger_bottom = trigger_position.y + trigger_size.height;
-    let last_action_bottom = last_action_position.y + last_action_size.height;
-    let bottom_padding = menu_bottom - last_action_bottom;
 
     assert!(
         menu_position.x >= -0.5
-            && menu_position.y >= -0.5
+            && menu_position.y >= 40.0 - 0.5
             && menu_right <= viewport.width + 0.5
             && menu_bottom <= viewport.height + 0.5,
-        "session menu must remain inside the viewport: menu=({menu_position:?}, {menu_size:?}), \
-         viewport={viewport:?}"
+        "session menu must stay below the 40px tab strip and inside the viewport: \
+         menu=({menu_position:?}, {menu_size:?}), viewport={viewport:?}"
     );
     assert!(
         menu_size.width <= 270.5 && menu_size.width <= viewport.width - 23.5,
@@ -470,10 +543,82 @@ fn assert_compact_anchored_menu(
         "session menu must stay anchored below the ellipsis: trigger=({trigger_position:?}, \
          {trigger_size:?}), menu=({menu_position:?}, {menu_size:?})"
     );
+    (menu_position, menu_size, viewport)
+}
+
+fn assert_compact_anchored_menu(
+    ui: &cm_ui::AppWindow,
+    menu: &ElementHandle,
+    last_action_label: &str,
+) {
+    let (menu_position, menu_size, _viewport) = assert_menu_anchored_in_viewport(ui, menu);
+    let last_action = find_descendant_by_label(menu, last_action_label);
+    let last_action_position = last_action.absolute_position();
+    let last_action_size = last_action.size();
+
+    let menu_bottom = menu_position.y + menu_size.height;
+    let last_action_bottom = last_action_position.y + last_action_size.height;
+    let bottom_padding = menu_bottom - last_action_bottom;
+
     assert!(
         (bottom_padding - 8.0).abs() <= 0.5,
         "session menu must end at the final visible row plus its 8px token padding; \
          tail={bottom_padding}, menu_bottom={menu_bottom}, last_action_bottom={last_action_bottom}"
+    );
+}
+
+fn assert_clamped_anchored_menu(
+    ui: &cm_ui::AppWindow,
+    menu: &ElementHandle,
+    first_action_label: &str,
+    last_action_label: &str,
+) {
+    let (menu_position, menu_size, viewport) = assert_menu_anchored_in_viewport(ui, menu);
+    let expected_max_height = (viewport.height - (40.0 + 4.0) - 12.0).max(120.0);
+    let menu_bottom = menu_position.y + menu_size.height;
+
+    assert!(
+        menu_position.y >= 40.0,
+        "clamped menu must never overlap the 40px tab strip: y={}",
+        menu_position.y
+    );
+    assert!(
+        menu_bottom <= viewport.height - 11.5,
+        "clamped menu must preserve bottom margin inside viewport: menu_bottom={menu_bottom}, \
+         viewport={viewport:?}"
+    );
+    assert!(
+        (menu_size.height - expected_max_height).abs() <= 0.5,
+        "overflowing menu must clamp to available viewport height: got {}, expected {expected_max_height}",
+        menu_size.height
+    );
+    let first_action = find_descendant_by_label(menu, first_action_label);
+    assert!(
+        first_action.absolute_position().y >= menu_position.y - 0.5,
+        "top action must sit inside the clamped menu bounds"
+    );
+
+    // Scroll the Flickable down to the bottom and verify the final action
+    // scrolls cleanly into the clipped menu bounds without shifting the menu.
+    let center = LogicalPosition::new(
+        menu_position.x + menu_size.width / 2.0,
+        menu_position.y + menu_size.height / 2.0,
+    );
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: center,
+        delta_x: 0.0,
+        delta_y: -300.0,
+    });
+    pump_ticks(1);
+
+    let last_action = find_descendant_by_label(menu, last_action_label);
+    let last_pos = last_action.absolute_position();
+    let last_bottom = last_pos.y + last_action.size().height;
+    assert!(
+        last_pos.y >= menu_position.y - 0.5 && last_bottom <= menu_bottom + 0.5,
+        "scrolled final action must be reachable inside clamped menu bounds: \
+         last=({last_pos:?}, bottom={last_bottom}), menu_y=[{}, {menu_bottom}]",
+        menu_position.y
     );
 }
 
