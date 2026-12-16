@@ -433,6 +433,7 @@ fn begin_update_shutdown(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     }
     st.update_restart_deadline =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    st.wake_redraw();
     ui.set_update_status("Closing active sessions before restart".into());
 }
 

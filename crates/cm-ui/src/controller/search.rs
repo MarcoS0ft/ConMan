@@ -115,6 +115,7 @@ pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             let session: &dyn Session = pane.session.as_ref();
             search.open(target, pane.endpoint_id, session, snapshot);
         }
+        st.wake_redraw();
     }
     ui.set_terminal_search_open(true);
     refresh_search_ui(ui, state);
@@ -144,6 +145,7 @@ pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         } else {
             sessions::render_active(&mut st, ui);
         }
+        st.wake_if_live();
     }
 }
 
@@ -158,6 +160,7 @@ fn retry_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         {
             search.retry(pane.session.as_ref(), snapshot);
         }
+        st.wake_redraw();
     }
     drop(st);
     refresh_search_ui(ui, state);
@@ -177,6 +180,7 @@ fn edit_search_query(ui: &AppWindow, state: &Rc<RefCell<State>>, query: String) 
                 let session: &dyn Session = pane.session.as_ref();
                 search.set_query(query, session, snapshot);
             }
+            st.wake_redraw();
         }
     }
     refresh_search_ui(ui, state);
@@ -220,6 +224,7 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
     };
     let offset = offset_to_show_line(last.scrollback_len, target_line);
     admit_session_input(pane.session.as_ref(), SessionInput::Scroll(offset));
+    st.wake_redraw();
     drop(st);
     refresh_search_ui(ui, state);
 }
@@ -324,6 +329,10 @@ impl SearchState {
 
     pub(crate) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub(crate) fn matches(&self) -> &[cm_core::TerminalSearchMatch] {

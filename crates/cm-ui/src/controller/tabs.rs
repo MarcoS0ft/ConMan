@@ -343,6 +343,7 @@ fn wire_surface_resized(ctx: &Ctx) {
                 st.surface_w = w;
                 st.surface_h = h;
                 tracing::debug!("resize event  {w:.0}x{h:.0} logical (debouncing)");
+                st.wake_if_live();
             }
             let state = state.clone();
             let weak = weak.clone();
@@ -465,6 +466,9 @@ pub(super) fn push_tab(
     });
     st.active = st.tabs.len() - 1;
     let active = st.active;
+    if !is_empty {
+        st.wake_redraw();
+    }
     drop(st);
 
     tab_model.push(TabItem {
@@ -644,6 +648,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     st.scroll_rev = st.scroll_rev.wrapping_add(1);
     sessions::render_active_structural(&mut st, ui);
     ui.set_term_scroll_rev(st.scroll_rev as i32);
+    st.wake_if_live();
     drop(st);
     panes::refresh_broadcast_label(state, ui);
     startup::persist_session_tabs(state);
@@ -874,6 +879,7 @@ pub(super) fn close_tab(
     }
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
     sessions::render_active_structural(&mut st, ui);
+    st.wake_if_live();
     drop(st);
     drop(retired_pane_frames);
     panes::refresh_broadcast_label(state, ui);
@@ -977,6 +983,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
         reconcile_tab_resize(tab, w, h, scale, font_size_px);
     }
     sessions::render_active(&mut st, ui);
+    st.wake_if_live();
 }
 
 #[cfg(test)]

@@ -143,6 +143,7 @@ pub(crate) struct PlatformClipboardHandle {
     thread: Option<JoinHandle<()>>,
     next_request_id: Option<u64>,
     terminal_outstanding: usize,
+    write_outstanding: usize,
 }
 
 impl std::fmt::Debug for PlatformClipboardHandle {
@@ -172,6 +173,7 @@ impl PlatformClipboardHandle {
             thread,
             next_request_id: Some(1),
             terminal_outstanding: 0,
+            write_outstanding: 0,
         }
     }
 
@@ -199,6 +201,9 @@ impl PlatformClipboardHandle {
             .lock()
             .ok()
             .and_then(|mut commands| commands.write.replace(request));
+        if self.thread.is_some() && replaced.is_none() {
+            self.write_outstanding += 1;
+        }
         signal.notify_one();
         replaced
     }
@@ -221,6 +226,10 @@ impl PlatformClipboardHandle {
         Some(request_id)
     }
 
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.terminal_outstanding > 0 || self.write_outstanding > 0
+    }
+
     #[cfg(any(test, feature = "ui-introspection"))]
     pub(crate) fn pending_terminal_text_requests(&self) -> usize {
         self.terminal_outstanding
@@ -239,6 +248,9 @@ impl PlatformClipboardHandle {
         self.terminal_outstanding = self
             .terminal_outstanding
             .saturating_sub(drained.terminal_reads.len());
+        self.write_outstanding = self
+            .write_outstanding
+            .saturating_sub(drained.write_results.len());
         drop(results);
         self.commands.1.notify_one();
         drained

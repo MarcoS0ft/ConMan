@@ -585,6 +585,7 @@ fn wire_copy_build_info(ctx: &Ctx) {
             if let Some(replaced) = replaced {
                 sessions::handle_replaced_clipboard_write(&mut state, &replaced);
             }
+            state.wake_redraw();
         }
     });
 }

@@ -13,7 +13,7 @@
 //!
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +27,7 @@ use cm_session::{
     CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SessionStatus, SshAuthInput,
 };
 use cm_update::{UpdateHandle, UpdateSnapshot};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::clipboard::PlatformClipboardHandle;
 use crate::keys::KeysPanel;
@@ -97,10 +97,165 @@ mod updates;
 const FONT_SIZE_PX: f32 = 15.0;
 /// Redraw cadence (~60 Hz) for coalescing snapshots.
 const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
+/// Low-frequency idle poll cadence (~8 Hz) once live sessions stay quiet for
+/// `IDLE_COOLDOWN_TICKS` consecutive ticks.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
+/// Consecutive quiet `16 ms` ticks (~512 ms) before stepping down from
+/// `Active` (`16 ms`) to `IdleWatch` (`120 ms`).
+const IDLE_COOLDOWN_TICKS: u32 = 32;
 /// Debounce window for committing a resize to the PTY/engine.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// Initial grid size before the surface reports its real dimensions.
 const INITIAL_SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedrawMode {
+    Hibernated,
+    Active,
+    IdleWatch,
+}
+
+struct RedrawSchedulerInner {
+    mode: RedrawMode,
+    idle_ticks: u32,
+    woken_in_tick: bool,
+    tick_fn: Option<Rc<dyn Fn()>>,
+}
+
+/// Adaptive UI redraw scheduler that stops the Slint timer completely
+/// (`Hibernated`, 0 wakeups/sec) when no live sessions or background polls
+/// exist, runs at 60 Hz (`Active`, `16 ms`) during activity/input/connecting,
+/// and steps down to `IdleWatch` (`120 ms`) after `IDLE_COOLDOWN_TICKS` quiet
+/// ticks with live connected sessions.
+pub(crate) struct RedrawScheduler {
+    timer: Timer,
+    inner: RefCell<RedrawSchedulerInner>,
+}
+
+impl Drop for RedrawScheduler {
+    fn drop(&mut self) {
+        self.timer.stop();
+    }
+}
+
+impl RedrawScheduler {
+    pub(super) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            timer: Timer::default(),
+            inner: RefCell::new(RedrawSchedulerInner {
+                mode: RedrawMode::Hibernated,
+                idle_ticks: 0,
+                woken_in_tick: false,
+                tick_fn: None,
+            }),
+        })
+    }
+
+    pub(super) fn bind(&self, tick_fn: Rc<dyn Fn()>, start_active: bool) {
+        self.inner.borrow_mut().tick_fn = Some(tick_fn);
+        if start_active {
+            self.wake();
+        }
+    }
+
+    /// Snap immediately to `Active` (`16 ms`) if `Hibernated` or `IdleWatch`,
+    /// or reset the idle cooldown counter if already `Active`.
+    pub(super) fn wake(&self) {
+        let restart_fn = {
+            let mut inner = self.inner.borrow_mut();
+            inner.idle_ticks = 0;
+            inner.woken_in_tick = true;
+            if inner.mode == RedrawMode::Active && self.timer.running() {
+                return;
+            }
+            inner.mode = RedrawMode::Active;
+            inner.tick_fn.clone()
+        };
+        if let Some(tick_fn) = restart_fn {
+            self.timer
+                .start(TimerMode::Repeated, REDRAW_INTERVAL, move || {
+                    tick_fn();
+                });
+        }
+    }
+
+    pub(super) fn begin_tick(&self) {
+        self.inner.borrow_mut().woken_in_tick = false;
+    }
+
+    pub(super) fn finish_tick(
+        &self,
+        had_activity: bool,
+        has_connecting: bool,
+        can_hibernate: bool,
+    ) {
+        let transition = {
+            let mut inner = self.inner.borrow_mut();
+            let woken = std::mem::replace(&mut inner.woken_in_tick, false);
+            if can_hibernate && !had_activity && !woken {
+                if inner.mode != RedrawMode::Hibernated || self.timer.running() {
+                    inner.mode = RedrawMode::Hibernated;
+                    inner.idle_ticks = 0;
+                    Some(None)
+                } else {
+                    None
+                }
+            } else if had_activity || has_connecting || woken {
+                inner.idle_ticks = 0;
+                if inner.mode != RedrawMode::Active || !self.timer.running() {
+                    inner.mode = RedrawMode::Active;
+                    Some(Some((REDRAW_INTERVAL, inner.tick_fn.clone())))
+                } else {
+                    None
+                }
+            } else {
+                match inner.mode {
+                    RedrawMode::Active => {
+                        inner.idle_ticks = inner.idle_ticks.saturating_add(1);
+                        if inner.idle_ticks >= IDLE_COOLDOWN_TICKS {
+                            inner.mode = RedrawMode::IdleWatch;
+                            Some(Some((IDLE_POLL_INTERVAL, inner.tick_fn.clone())))
+                        } else {
+                            None
+                        }
+                    }
+                    RedrawMode::IdleWatch => None,
+                    RedrawMode::Hibernated => {
+                        inner.mode = RedrawMode::Active;
+                        inner.idle_ticks = 0;
+                        Some(Some((REDRAW_INTERVAL, inner.tick_fn.clone())))
+                    }
+                }
+            }
+        };
+        match transition {
+            Some(None) => self.timer.stop(),
+            Some(Some((interval, Some(tick_fn)))) => {
+                self.timer.start(TimerMode::Repeated, interval, move || {
+                    tick_fn();
+                });
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(any(test, feature = "ui-introspection"))]
+    pub(crate) fn running(&self) -> bool {
+        self.timer.running()
+    }
+
+    #[cfg(any(test, feature = "ui-introspection"))]
+    pub(crate) fn current_interval_ms(&self) -> Option<u64> {
+        if !self.timer.running() {
+            return None;
+        }
+        match self.inner.borrow().mode {
+            RedrawMode::Hibernated => None,
+            RedrawMode::Active => Some(REDRAW_INTERVAL.as_millis() as u64),
+            RedrawMode::IdleWatch => Some(IDLE_POLL_INTERVAL.as_millis() as u64),
+        }
+    }
+}
 
 /// Submit one ordered operation to a live session and make bounded-admission
 /// failures observable in logs instead of silently dropping input or resize.
@@ -659,7 +814,12 @@ struct State {
     update: Option<UpdateHandle>,
     update_snapshot: Option<UpdateSnapshot>,
     update_auto_started: bool,
+    update_poll_pending: bool,
     update_started_at: std::time::Instant,
+    /// Weak handle to the adaptive redraw scheduler owned by `run` /
+    /// `TestHarness` (weak so dropping the harness breaks ownership cleanly
+    /// without reference cycles).
+    redraw: Weak<RedrawScheduler>,
 }
 
 impl Drop for State {
@@ -722,6 +882,75 @@ impl State {
         } else {
             None
         }
+    }
+
+    pub(super) fn wake_redraw(&self) {
+        if let Some(scheduler) = self.redraw.upgrade() {
+            scheduler.wake();
+        }
+    }
+
+    /// Wake the redraw scheduler only when live sessions or pending polls
+    /// exist, so benign actions on sessionless Home (like window resize) keep
+    /// the timer hibernated.
+    pub(super) fn wake_if_live(&self) {
+        let (_, can_hibernate) = self.redraw_idle_eligibility();
+        if !can_hibernate {
+            self.wake_redraw();
+        }
+    }
+
+    /// Returns `(has_connecting, can_hibernate)` for the adaptive redraw
+    /// scheduler.
+    pub(super) fn redraw_idle_eligibility(&self) -> (bool, bool) {
+        let mut has_live_session = false;
+        let mut has_connecting = false;
+        let mut has_pending_search = false;
+        for tab in &self.tabs {
+            if tab.is_empty {
+                continue;
+            }
+            if tab.search.has_pending() {
+                has_pending_search = true;
+            }
+            for pane in tab.panes_iter() {
+                match pane.session.status() {
+                    SessionStatus::Connecting => {
+                        has_live_session = true;
+                        has_connecting = true;
+                    }
+                    SessionStatus::Connected => {
+                        has_live_session = true;
+                    }
+                    SessionStatus::Disconnected
+                    | SessionStatus::Exited(_)
+                    | SessionStatus::Failed(_)
+                    | SessionStatus::ResourceLimit => {}
+                }
+            }
+        }
+        let update_in_flight = self.update.is_some()
+            && (!self.update_auto_started
+                || self.update_poll_pending
+                || self.update_snapshot.is_none()
+                || self.update_snapshot.as_ref().is_some_and(|snap| {
+                    matches!(
+                        snap.state,
+                        cm_update::UpdateState::Checking { .. }
+                            | cm_update::UpdateState::Downloading { .. }
+                            | cm_update::UpdateState::Preparing { .. }
+                            | cm_update::UpdateState::Installing { .. }
+                    )
+                }));
+        let can_hibernate = !has_live_session
+            && self.detached.is_empty()
+            && self.pending_terminal_buffer_copy.is_none()
+            && self.update_restart_deadline.is_none()
+            && self.clipboard_pending_remote.is_empty()
+            && !self.sys_clipboard.has_pending_work()
+            && !has_pending_search
+            && !update_in_flight;
+        (has_connecting, can_hibernate)
     }
 }
 
@@ -862,7 +1091,9 @@ pub(crate) fn rdp_frame_to_image_count() -> usize {
 /// the window should keep ticking: `Ctx` owns the resize-debounce timer and
 /// every model handle the wired callbacks close over, and a dropped Slint
 /// [`Timer`] stops firing.
-fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::PlatformError> {
+fn assemble(
+    config: AppConfig,
+) -> Result<(AppWindow, Ctx, Rc<RedrawScheduler>), slint::PlatformError> {
     let repo = config.repo;
     let import_repo = config.import_repo;
     let config_store = config.config_store;
@@ -1069,7 +1300,9 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         update,
         update_snapshot: None,
         update_auto_started: false,
+        update_poll_pending: false,
         update_started_at: std::time::Instant::now(),
+        redraw: Weak::new(),
     }));
 
     settings_ctl::apply_terminal_font_settings_to_ui(&state.borrow(), &ui);
@@ -1312,7 +1545,7 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
 /// `Result`) is deliberate: every caller is test code where an unwind is the
 /// right failure mode, and it keeps this internal seam's signature simple.
 #[cfg(any(test, feature = "ui-introspection"))]
-pub(crate) fn build_for_test(config: AppConfig) -> (AppWindow, Ctx, Timer) {
+pub(crate) fn build_for_test(config: AppConfig) -> (AppWindow, Ctx, Rc<RedrawScheduler>) {
     assemble(config).expect("cm_ui::build_for_test: AppWindow::new() failed")
 }
 

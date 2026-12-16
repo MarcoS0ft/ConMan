@@ -18,7 +18,7 @@ use cm_session::{
     HostKeyInfo, HostKeyVerifier, KbdInteractiveChallenge, KbdInteractiveHandler, PaneLayout,
     RdpAuthInput, SessionInput, SessionStatus, SshAuthInput, Surface,
 };
-use slint::{ComponentHandle, Image, Model, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, SharedString, VecModel};
 
 use crate::input;
 use crate::keys::KeysPanel;
@@ -221,6 +221,7 @@ fn wire_key_input(ctx: &Ctx) {
                         return;
                     }
                     panes::broadcast_fan_out(tab, &evs);
+                    st.wake_redraw();
                     return;
                 }
                 // Not broadcasting — send only to the focused pane.
@@ -228,6 +229,7 @@ fn wire_key_input(ctx: &Ctx) {
                     for ev in evs {
                         admit_session_input(pane.session.as_ref(), ev);
                     }
+                    st.wake_redraw();
                 }
             }
         }
@@ -475,6 +477,7 @@ fn submit_terminal_selection_copy(
     if let Some(replaced) = replaced {
         handle_replaced_clipboard_write(st, &replaced);
     }
+    st.wake_redraw();
 }
 
 /// paste the OS clipboard into the focused pane (keyboard aliases, or
@@ -495,6 +498,7 @@ fn do_paste(state: &Rc<RefCell<State>>) {
         .focused_pane()
         .map_or(tab.primary_pane().endpoint_id, |pane| pane.endpoint_id);
     let _ = st.sys_clipboard.request_terminal_text(target);
+    st.wake_redraw();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,6 +609,7 @@ pub(super) fn send_focused_rdp_action(
     };
     if focused_session_kind(&st) == FocusedSessionKind::Rdp {
         send_to_focused_pane(tab, SessionInput::Rdp(events));
+        st.wake_redraw();
     }
 }
 
@@ -679,20 +684,21 @@ pub(super) fn copy_all_scrollback(
         owner_content_revision: revision,
         reply,
     });
+    st.wake_redraw();
 }
 
 fn tick_terminal_buffer_copy(
     st: &mut State,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
-) {
+) -> bool {
     let received = match st.pending_terminal_buffer_copy.as_ref() {
         Some(pending) => pending.reply.try_recv(),
-        None => return,
+        None => return false,
     };
     let reply = match received {
         Ok(reply) => reply,
-        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Empty) => return false,
         Err(TryRecvError::Disconnected) => {
             st.pending_terminal_buffer_copy = None;
             super::push_error_toast(
@@ -700,11 +706,11 @@ fn tick_terminal_buffer_copy(
                 toast_next_id,
                 "Could not read terminal scrollback.",
             );
-            return;
+            return true;
         }
     };
     let Some(pending) = st.pending_terminal_buffer_copy.take() else {
-        return;
+        return false;
     };
     let text = match reply {
         cm_core::TerminalBufferExportReply::Complete {
@@ -718,7 +724,7 @@ fn tick_terminal_buffer_copy(
                 toast_next_id,
                 "Terminal changed before scrollback could be copied. Try again.",
             );
-            return;
+            return true;
         }
         cm_core::TerminalBufferExportReply::ResourceLimit => {
             super::push_error_toast(
@@ -726,7 +732,7 @@ fn tick_terminal_buffer_copy(
                 toast_next_id,
                 "Scrollback is too large to copy in one operation.",
             );
-            return;
+            return true;
         }
         cm_core::TerminalBufferExportReply::NotTerminal => {
             super::push_error_toast(
@@ -734,7 +740,7 @@ fn tick_terminal_buffer_copy(
                 toast_next_id,
                 "Copy All requires a terminal pane.",
             );
-            return;
+            return true;
         }
     };
     let active_surface = st.tabs.get(st.active).and_then(|tab| {
@@ -750,11 +756,12 @@ fn tick_terminal_buffer_copy(
             toast_next_id,
             "Terminal changed before scrollback could be copied. Try again.",
         );
-        return;
+        return true;
     }
     if !text.is_empty() {
         submit_ui_text_copy(st, text);
     }
+    true
 }
 
 fn snapshot_text(snapshot: &GridSnapshot) -> String {
@@ -798,6 +805,7 @@ fn submit_ui_text_copy(st: &mut State, text: String) {
     if let Some(replaced) = replaced {
         handle_replaced_clipboard_write(st, &replaced);
     }
+    st.wake_redraw();
 }
 
 /// Mouse button discriminants mirrored from `input::map_mouse`; this file
@@ -808,6 +816,7 @@ const BTN_LEFT: i32 = 1;
 const KIND_CANCEL: i32 = 0;
 const KIND_PRESS: i32 = 1;
 const KIND_RELEASE: i32 = 2;
+const KIND_MOVE: i32 = 3;
 
 fn pointer_pane_location(
     st: &State,
@@ -960,6 +969,7 @@ fn wire_scroll_scrub(ctx: &Ctx) {
                 return;
             };
             scrub_focused_by_fraction(tab, frac);
+            st.wake_if_live();
         }
     });
     ctx.ui.on_pane_scroll_scrub({
@@ -970,6 +980,7 @@ fn wire_scroll_scrub(ctx: &Ctx) {
                 return;
             };
             scrub_pane_by_fraction(tab, pane, frac);
+            st.wake_if_live();
         }
     });
 }
@@ -1002,6 +1013,7 @@ fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
         pane.session.as_ref(),
         SessionInput::Scroll(clamp_scroll(last, delta)),
     );
+    st.wake_if_live();
 }
 
 fn wire_pointer(ctx: &Ctx) {
@@ -1226,9 +1238,13 @@ fn wire_pointer(ctx: &Ctx) {
 
             if let Some(target) = paste_target {
                 let _ = st.sys_clipboard.request_terminal_text(target);
+                st.wake_redraw();
             }
             if let Some((target, selection_generation, text)) = completed_copy {
                 submit_terminal_selection_copy(&mut st, target, selection_generation, text);
+            }
+            if kind != KIND_MOVE || selection_changed {
+                st.wake_if_live();
             }
 
             // a selection change has no new `GridSnapshot` of its own
@@ -1367,6 +1383,7 @@ fn wire_scroll(ctx: &Ctx) {
                 return;
             };
             scroll_terminal_pane(tab, 0, dy);
+            st.wake_if_live();
         }
     });
 }
@@ -1380,6 +1397,7 @@ fn wire_rdp_scroll(ctx: &Ctx) {
                 return;
             };
             scroll_rdp_pane(tab, 0, x, y, dy, surface_w, surface_h);
+            st.wake_if_live();
         }
     });
 }
@@ -1941,6 +1959,7 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                     if input::is_modifier_special(special) || mods != 0 {
                         st.rdp_modifiers_held = true;
                     }
+                    st.wake_redraw();
                 }
             }
         }
@@ -1977,6 +1996,7 @@ fn wire_rdp_key_up(ctx: &Ctx) {
                 let events = input::map_rdp_key_up(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
+                    st.wake_redraw();
                 }
             }
         }
@@ -3779,6 +3799,7 @@ pub(super) fn reconnect_rdp_tab(
                     // original one (that would report a stale, way-too-long
                     // "perceived_ms" spanning the whole prior session).
                     primary.connect_started = std::time::Instant::now();
+                    st.wake_redraw();
                     retired_frame
                 } else {
                     None
@@ -3888,6 +3909,7 @@ pub(super) fn reconnect_ssh_tab(
                     // I2: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
                     primary.connect_started = std::time::Instant::now();
+                    st.wake_redraw();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -3961,6 +3983,7 @@ pub(super) fn reconnect_telnet_tab(
                     primary.kind = "TELNET".to_owned();
                     primary.insecure_transport = true;
                     primary.connect_started = std::time::Instant::now();
+                    st.wake_redraw();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4002,10 +4025,12 @@ fn tick_tab(
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
     ui: &AppWindow,
-) -> bool {
+) -> (bool, bool) {
     if st.tabs[i].is_empty {
-        return false;
+        return (false, false);
     }
+
+    let mut had_activity = false;
 
     // selection lifecycle, "clears on focus change": a pane-focus switch
     // (Ctrl+Shift+arrow, or clicking a different pane) invalidates every
@@ -4018,6 +4043,7 @@ fn tick_tab(
     let mut dirty_panes = BTreeSet::new();
     let focused_now = st.tabs[i].pane_group.focused();
     if st.tabs[i].last_focused_pane != focused_now {
+        had_activity = true;
         let old_focused = st.tabs[i].last_focused_pane;
         for pane in st.tabs[i].panes_iter_mut() {
             pane.sel.clear();
@@ -4034,6 +4060,9 @@ fn tick_tab(
     // force a render + refresh the overlay's match-count UI now (same
     // "no new GridSnapshot, but the highlight changed" situation
     // `wire_pointer`'s `selection_changed` handles for mouse selection).
+    if i == active && st.tabs[i].search.has_pending() {
+        had_activity = true;
+    }
     let search_changed = if i == active && st.tabs[i].search.is_open() {
         let tab = &mut st.tabs[i];
         let target_pane = tab.search.target_pane();
@@ -4053,6 +4082,7 @@ fn tick_tab(
         false
     };
     if search_changed {
+        had_activity = true;
         search::refresh_search_ui_from(ui, st);
         let search_pane = st.tabs[i].search.target_pane();
         if st.tabs[i].pane_group.count() <= 1 {
@@ -4077,12 +4107,14 @@ fn tick_tab(
         if let Some(cursor) = st.tabs[i]
             .pane(pane_id)
             .and_then(|pane| pane.session.take_rdp_cursor_update())
-            && i == active
         {
-            if !is_split && pane_id == 0 {
-                ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
-            } else if is_split {
-                dirty_panes.insert(pane_id);
+            had_activity = true;
+            if i == active {
+                if !is_split && pane_id == 0 {
+                    ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
+                } else if is_split {
+                    dirty_panes.insert(pane_id);
+                }
             }
         }
         let surface_update =
@@ -4094,6 +4126,7 @@ fn tick_tab(
                 });
         match surface_update {
             Some(EitherSurfaceUpdate::Grid(snap)) => {
+                had_activity = true;
                 // "Clears on new output that scrolls the region" (or a
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
@@ -4116,6 +4149,7 @@ fn tick_tab(
                 }
             }
             Some(EitherSurfaceUpdate::Frame(frame)) => {
+                had_activity = true;
                 let (width, height) = (frame.width, frame.height);
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
                     let retired = pane.last_frame.replace(PresentedRdpFrame::new_lazy(frame));
@@ -4247,11 +4281,13 @@ fn tick_tab(
                 }
             }
             if !dirty_panes.is_empty() {
+                had_activity = true;
                 panes::sync_pane_cells_in_place_for_state(st, Some(&dirty_panes));
             }
         }
     }
     if !panes_to_close.is_empty() {
+        had_activity = true;
         // Tab-strip badge update applies to ALL tabs whose pane count changed,
         // not only the active one (fix j: background tabs must sync their badge).
         if let Some(mut item) = tab_model.row_data(i) {
@@ -4341,6 +4377,7 @@ fn tick_tab(
         }
         item.status = SharedString::from(dot);
         tab_model.set_row_data(i, item);
+        had_activity = true;
 
         // #4: refresh the connection tree's live-status overlay right
         // where a tab's own status transition is ALREADY detected (this
@@ -4358,7 +4395,12 @@ fn tick_tab(
         overlays::update_overlays_from_status(ui, &st.tabs[i], &status);
     }
 
-    !st.tabs[i].primary_pane().is_remote && matches!(status, SessionStatus::Exited(_))
+    let should_close =
+        !st.tabs[i].primary_pane().is_remote && matches!(status, SessionStatus::Exited(_));
+    if should_close {
+        had_activity = true;
+    }
+    (should_close, had_activity)
 }
 
 enum EitherSurfaceUpdate {
@@ -4727,12 +4769,12 @@ fn complete_local_advertisement(
     }
 }
 
-/// Pump clipboard work and report any `(tab_idx, pane_idx)` whose terminal
-/// selection was cleared by a successful copy completion. The caller uses the
-/// signal to repaint only the affected pane(s) even when no new terminal grid
-/// snapshot arrived in this tick.
-fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
+/// Pump clipboard work and report `(cleared_panes, had_activity)` so the
+/// caller repaints any cleared selections and keeps the redraw scheduler active
+/// while clipboard traffic is occurring.
+fn tick_clipboard(st: &mut State) -> (Vec<(usize, usize)>, bool) {
     let mut cleared_panes = Vec::new();
+    let mut had_activity = false;
     let live_endpoints = st
         .tabs
         .iter()
@@ -4767,6 +4809,7 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
     }
     let owner = focused_clipboard_owner(st.clipboard_bridge_disabled, focused_rdp_owner(st));
     if owner != st.clipboard_owner {
+        had_activity = true;
         if let Some(old) = st.clipboard_owner.take() {
             let _ = send_to_endpoint(
                 st,
@@ -4776,7 +4819,7 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
         }
         let Some(generation) = st.clipboard_demand_generation.checked_add(1) else {
             disable_clipboard_bridge(st);
-            return cleared_panes;
+            return (cleared_panes, had_activity);
         };
         st.clipboard_owner = owner;
         st.clipboard_demand_generation = generation;
@@ -4795,6 +4838,9 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
     }
 
     let events = collect_rdp_clipboard_events(st);
+    if !events.is_empty() {
+        had_activity = true;
+    }
     for (endpoint, event) in events {
         match event {
             cm_core::RdpClipboardEvent::RemoteContent { revision, content }
@@ -4856,6 +4902,13 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
     }
 
     let results = st.sys_clipboard.drain_results();
+    if results.observation.is_some()
+        || !results.retired_source_roots.is_empty()
+        || !results.terminal_reads.is_empty()
+        || !results.write_results.is_empty()
+    {
+        had_activity = true;
+    }
     for path in results.retired_source_roots {
         retire_source_staging(st, &path);
     }
@@ -4933,13 +4986,13 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
             if let Some(path) = observation.source_staging_root {
                 cleanup_staging_path(st, &path);
             }
-            return cleared_panes;
+            return (cleared_panes, had_activity);
         };
         if observation.demand_generation != st.clipboard_demand_generation {
             if let Some(path) = observation.source_staging_root {
                 cleanup_staging_path(st, &path);
             }
-            return cleared_panes;
+            return (cleared_panes, had_activity);
         }
         tracing::trace!(
             sequence = observation.sequence,
@@ -4969,23 +5022,34 @@ fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
             publish_local_clipboard(st, owner, observation.snapshot);
         }
     }
-    cleared_panes
+    (cleared_panes, had_activity)
 }
 
-pub(super) fn tick(
+#[derive(Debug, Clone, Copy)]
+struct TickOutcome {
+    had_activity: bool,
+    has_connecting: bool,
+    can_hibernate: bool,
+}
+
+fn tick(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     conn_model: &Rc<VecModel<ConnRow>>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
     ui: &AppWindow,
-) {
+) -> TickOutcome {
     let mut st = state.borrow_mut();
-    super::updates::tick(&mut st, ui);
+    let mut had_activity = super::updates::tick(&mut st, ui);
+    if st.update_restart_deadline.is_some() {
+        had_activity = true;
+    }
     super::close::tick_update_completion(&mut st, ui);
     let active = st.active;
-    let cleared_selection_panes = tick_clipboard(&mut st);
-    tick_terminal_buffer_copy(&mut st, toast_model, toast_next_id);
+    let (cleared_selection_panes, clipboard_activity) = tick_clipboard(&mut st);
+    had_activity |= clipboard_activity;
+    had_activity |= tick_terminal_buffer_copy(&mut st, toast_model, toast_next_id);
     let target = st.target_px();
     let mut to_close: Vec<usize> = Vec::new();
 
@@ -4997,6 +5061,7 @@ pub(super) fn tick(
     // instead of at every `select_tab`/`row-activated` call site, so tab
     // switching stays entirely out of this lane's touched files.
     if st.last_active_tab != active {
+        had_activity = true;
         let old = st.last_active_tab;
         if let Some(tab) = st.tabs.get_mut(old) {
             for pane in tab.panes_iter_mut() {
@@ -5026,7 +5091,7 @@ pub(super) fn tick(
     }
 
     for i in 0..st.tabs.len() {
-        if tick_tab(
+        let (should_close, tab_activity) = tick_tab(
             &mut st,
             i,
             active,
@@ -5036,11 +5101,14 @@ pub(super) fn tick(
             toast_model,
             toast_next_id,
             ui,
-        ) {
+        );
+        had_activity |= tab_activity;
+        if should_close {
             to_close.push(i);
         }
     }
     if !cleared_selection_panes.is_empty() {
+        had_activity = true;
         let active_dirty: BTreeSet<usize> = cleared_selection_panes
             .into_iter()
             .filter_map(|(tab_idx, pane_idx)| (tab_idx == active).then_some(pane_idx))
@@ -5063,10 +5131,14 @@ pub(super) fn tick(
     for (di, d) in st.detached.iter().enumerate() {
         match d.session.surface() {
             Surface::TerminalGrid(rx) => {
-                drain_latest(rx); // discard
+                if drain_latest(rx).is_some() {
+                    had_activity = true;
+                }
             }
             Surface::Framebuffer(rx) => {
-                drain_latest(rx); // discard
+                if drain_latest(rx).is_some() {
+                    had_activity = true;
+                }
             }
         }
         if matches!(
@@ -5081,6 +5153,7 @@ pub(super) fn tick(
         d.session.shutdown();
     }
     if !detached_to_remove.is_empty() {
+        had_activity = true;
         ui.set_detached_count(st.detached.len() as i32);
     }
 
@@ -5095,10 +5168,15 @@ pub(super) fn tick(
         }
     }
     if !to_close.is_empty() {
+        had_activity = true;
         if st.tabs.is_empty() {
             drop(st);
             let _ = slint::quit_event_loop();
-            return;
+            return TickOutcome {
+                had_activity: false,
+                has_connecting: false,
+                can_hibernate: true,
+            };
         }
         if st.active >= st.tabs.len() {
             st.active = st.tabs.len() - 1;
@@ -5113,6 +5191,13 @@ pub(super) fn tick(
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
         render_active_structural(&mut st, ui);
+    }
+
+    let (has_connecting, can_hibernate) = st.redraw_idle_eligibility();
+    TickOutcome {
+        had_activity,
+        has_connecting,
+        can_hibernate,
     }
 }
 
@@ -5243,27 +5328,42 @@ pub(super) fn frame_to_image(frame: &FrameUpdate) -> Image {
     Image::from_rgba8(buf)
 }
 
-pub(super) fn wire_tick(ctx: &Ctx) -> Timer {
-    let redraw = Timer::default();
+pub(super) fn wire_tick(ctx: &Ctx) -> Rc<RedrawScheduler> {
+    let scheduler = RedrawScheduler::new();
+    ctx.state.borrow_mut().redraw = Rc::downgrade(&scheduler);
     let state = ctx.state.clone();
     let tab_model = ctx.tab_model.clone();
     let conn_model = ctx.conn_model.clone();
     let toast_model = ctx.toast_model.clone();
     let toast_next_id = ctx.toast_next_id.clone();
     let weak = ctx.ui.as_weak();
-    redraw.start(TimerMode::Repeated, REDRAW_INTERVAL, move || {
-        if let Some(ui) = weak.upgrade() {
-            tick(
-                &state,
-                &tab_model,
-                &conn_model,
-                &toast_model,
-                &toast_next_id,
-                &ui,
+    let sched_weak = Rc::downgrade(&scheduler);
+    let tick_fn: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if let Some(sched) = sched_weak.upgrade() {
+            sched.begin_tick();
+        }
+        let outcome = tick(
+            &state,
+            &tab_model,
+            &conn_model,
+            &toast_model,
+            &toast_next_id,
+            &ui,
+        );
+        if let Some(sched) = sched_weak.upgrade() {
+            sched.finish_tick(
+                outcome.had_activity,
+                outcome.has_connecting,
+                outcome.can_hibernate,
             );
         }
     });
-    redraw
+    let (_, can_hibernate) = ctx.state.borrow().redraw_idle_eligibility();
+    scheduler.bind(tick_fn, !can_hibernate);
+    scheduler
 }
 
 /// Convert only cursor changes (or a pane/tab presentation) to a small UI image.

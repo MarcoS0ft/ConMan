@@ -29,6 +29,7 @@ fn launchpad_suite() {
     new_tab_button_opens_a_live_shell_not_launchpad();
     empty_tab_is_titled_home_not_shell_n();
     home_hides_terminal_session_actions_and_blocks_search();
+    redraw_timer_hibernates_on_home_steps_down_at_idle_and_wakes_immediately();
 }
 
 fn home_shows_the_branded_wordmark() {
@@ -304,5 +305,145 @@ fn home_hides_terminal_session_actions_and_blocks_search() {
     assert!(
         !h.ui.get_terminal_search_open(),
         "invoking session_find on sessionless Home must leave terminal_search_open == false"
+    );
+}
+
+/// P14.15b Item 6: verify all three `RedrawScheduler` states and transitions:
+/// - `Hibernated` (`running == false`, 0 wakeups/sec) on sessionless Home and
+///   after all sessions close or reach a terminal disconnected state.
+/// - `Active` (`16 ms`) on opening/reconnecting a session, while `Connecting`,
+///   on key input, and immediately upon unsolicited output arriving.
+/// - `IdleWatch` (`120 ms`) after > 32 quiet ticks with a live connected session.
+fn redraw_timer_hibernates_on_home_steps_down_at_idle_and_wakes_immediately() {
+    let (h, _repo, provider) = harness_with(false);
+    // 1. Sessionless Home starts Hibernated (0 wakeups/sec).
+    assert!(
+        !h.redraw_running(),
+        "sessionless Home must hibernate the redraw timer immediately"
+    );
+    assert_eq!(h.redraw_interval_ms(), None);
+
+    // Benign window resize on sessionless Home must keep the timer hibernated.
+    h.ui.invoke_surface_resized(1000.0, 700.0);
+    pump_ticks(2);
+    assert!(
+        !h.redraw_running(),
+        "resizing sessionless Home must not wake the redraw timer"
+    );
+
+    // 2. Opening a live local shell wakes immediately at 16 ms.
+    h.ui.invoke_new_tab();
+    assert!(
+        h.redraw_running(),
+        "opening a live tab must wake the redraw timer immediately"
+    );
+    assert_eq!(h.redraw_interval_ms(), Some(16));
+
+    // Stays at 16 ms throughout the initial cooldown window (< 32 ticks).
+    pump_ticks(20);
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(16),
+        "live session must remain at 16 ms during IDLE_COOLDOWN_TICKS"
+    );
+
+    // After > 32 consecutive quiet ticks, steps down to IDLE_POLL_INTERVAL (120 ms).
+    pump_ticks(20);
+    assert!(h.redraw_running());
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(120),
+        "quiet live session must step down to 120 ms IdleWatch after > 32 ticks"
+    );
+
+    // 3. Key input snaps immediately back to 16 ms Active.
+    h.ui.invoke_key_input("a".into(), 0, 0);
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(16),
+        "user key input must snap IdleWatch back to 16 ms immediately"
+    );
+
+    // 4. Step back down to IdleWatch, then publish unsolicited terminal output:
+    //    the very next 120 ms poll drains it and promotes immediately back to 16 ms.
+    pump_ticks(35);
+    assert_eq!(h.redraw_interval_ms(), Some(120));
+    let snapshot = cm_core::GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        size: cm_core::TerminalSize { rows: 24, cols: 80 },
+        cells: vec![cm_core::Cell::default(); 24 * 80],
+        cursor: cm_core::CursorState {
+            row: 0,
+            col: 0,
+            visible: true,
+            shape: cm_core::CursorShape::Block,
+        },
+        scrollback_len: 0,
+        scroll_offset: 0,
+        mouse_tracking: false,
+    };
+    provider.publish_terminal_grid(0, snapshot);
+    // 8 * 16 ms = 128 ms >= 120 ms IDLE_POLL_INTERVAL -> fires one IdleWatch tick.
+    pump_ticks(8);
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(16),
+        "unsolicited terminal output must promote IdleWatch back to 16 ms immediately"
+    );
+
+    // 5. Closing the sole live tab (leaving only sessionless Home) hibernates again.
+    h.ui.invoke_close_tab(1);
+    if h.ui.get_close_confirm_open() {
+        h.ui.invoke_close_confirm_accept();
+    }
+    pump_ticks(3);
+    assert!(
+        !h.redraw_running(),
+        "closing all live sessions back to Home must hibernate the redraw timer"
+    );
+    assert_eq!(h.redraw_interval_ms(), None);
+
+    // 6. A Connecting remote session stays Active past 32 ticks, then hibernates
+    //    once it reaches terminal Disconnected state, and wakes on Reconnect.
+    let status_cell =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connecting));
+    provider.script_next_remote(status_cell.clone());
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(0); // SSH
+    h.ui.set_qc_host("idle-ssh.example".into());
+    h.ui.set_qc_username("alice".into());
+    h.ui.set_qc_secret("pw".into());
+    h.ui.invoke_qc_connect();
+    assert_eq!(h.redraw_interval_ms(), Some(16));
+
+    // Even after 40 ticks, a Connecting session must stay Active at 16 ms.
+    pump_ticks(40);
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(16),
+        "Connecting session must stay at 16 ms Active"
+    );
+
+    // Transition remote session to terminal Disconnected: after status-dot/overlay
+    // update tick + 1 quiet tick, timer hibernates to 0 wakeups/sec.
+    *status_cell.lock().expect("status lock") = cm_core::SessionStatus::Disconnected;
+    pump_ticks(3);
+    assert!(
+        !h.redraw_running(),
+        "when all non-Home sessions are Disconnected, timer must hibernate"
+    );
+
+    // Reconnecting wakes immediately to 16 ms Active.
+    let reconnect_cell =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connecting));
+    provider.script_next_remote(reconnect_cell);
+    h.ui.invoke_reconnect();
+    assert!(h.redraw_running());
+    assert_eq!(
+        h.redraw_interval_ms(),
+        Some(16),
+        "reconnecting from Hibernated must wake immediately to 16 ms"
     );
 }

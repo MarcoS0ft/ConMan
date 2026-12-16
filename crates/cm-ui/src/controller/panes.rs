@@ -797,6 +797,9 @@ fn wire_pane_focused(ctx: &Ctx) {
                         transition = Some((focused_before, focused_now));
                     }
                 }
+                if transition.is_some() {
+                    st.wake_if_live();
+                }
                 transition
             };
             // This property update can synchronously trigger focus/resize
@@ -838,6 +841,7 @@ fn wire_pane_resized(ctx: &Ctx) {
                     pane.surface_w = w;
                     pane.surface_h = h;
                     pane.scale = scale;
+                    st.wake_if_live();
                 }
             }
             let state = state.clone();
@@ -884,6 +888,7 @@ fn wire_pane_scroll(ctx: &Ctx) {
                 return;
             };
             sessions::scroll_terminal_pane(tab, pane_idx, dy);
+            st.wake_if_live();
         }
     });
 }
@@ -900,6 +905,7 @@ fn wire_pane_rdp_scroll(ctx: &Ctx) {
                 return;
             };
             sessions::scroll_rdp_pane(tab, pane_idx, x, y, dy, surface_w, surface_h);
+            st.wake_if_live();
         }
     });
 }
@@ -1197,6 +1203,7 @@ fn commit_split_pane(
             if tab.panes.len() == new_pane_idx {
                 tab.panes.push(pane);
             }
+            st.wake_redraw();
         }
     }
 
@@ -2106,6 +2113,7 @@ pub(super) fn do_close_pane(
     // Re-render and structurally rebuild the active tab's pane model once.
     let mut st = state.borrow_mut();
     sessions::render_active_structural(&mut st, ui);
+    st.wake_if_live();
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
@@ -2205,6 +2213,7 @@ pub(super) fn reattach_session(
         });
         st.active = st.tabs.len() - 1;
         let active = st.active;
+        st.wake_redraw();
         drop(st);
 
         let tab_title = format!("[r] {label}");
@@ -2931,7 +2940,7 @@ mod tests {
         }
     }
 
-    fn unit_controller_ctx() -> (AppWindow, Ctx, slint::Timer) {
+    fn unit_controller_ctx() -> (AppWindow, Ctx, Rc<super::RedrawScheduler>) {
         i_slint_backend_testing::init_no_event_loop();
         let db = Arc::new(cm_storage::SqliteRepository::open_in_memory().expect("in-memory db"));
         super::super::build_for_test(crate::AppConfig {

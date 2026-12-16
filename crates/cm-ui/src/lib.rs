@@ -253,6 +253,8 @@ pub struct TestHarness {
     terminal_paste_request_probe: Box<dyn Fn() -> usize>,
     ui_text_copy_submission_count_probe: Box<dyn Fn() -> usize>,
     active_tab_pane_render_counts_probe: Box<dyn Fn() -> Vec<u64>>,
+    redraw_running_probe: Box<dyn Fn() -> bool>,
+    redraw_interval_ms_probe: Box<dyn Fn() -> Option<u64>>,
     _keepalive: Box<dyn std::any::Any>,
 }
 
@@ -302,6 +304,20 @@ impl TestHarness {
     pub fn rdp_frame_to_image_count(&self) -> usize {
         controller::rdp_frame_to_image_count()
     }
+
+    /// Whether the adaptive redraw timer is currently running (`false` when
+    /// `Hibernated` at 0 wakeups/sec).
+    #[must_use]
+    pub fn redraw_running(&self) -> bool {
+        (self.redraw_running_probe)()
+    }
+
+    /// Active redraw timer cadence in milliseconds (`None` when `Hibernated`,
+    /// `Some(16)` when `Active`, `Some(120)` when `IdleWatch`).
+    #[must_use]
+    pub fn redraw_interval_ms(&self) -> Option<u64> {
+        (self.redraw_interval_ms_probe)()
+    }
 }
 
 /// Builds the real `AppWindow` + controller wiring
@@ -329,6 +345,18 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
     let terminal_paste_request_probe = controller::terminal_paste_request_probe(&ctx);
     let ui_text_copy_submission_count_probe = controller::ui_text_copy_submission_count_probe(&ctx);
     let active_tab_pane_render_counts_probe = controller::active_tab_pane_render_counts_probe(&ctx);
+    let redraw_weak_running = std::rc::Rc::downgrade(&redraw);
+    let redraw_running_probe: Box<dyn Fn() -> bool> = Box::new(move || {
+        redraw_weak_running
+            .upgrade()
+            .is_some_and(|scheduler| scheduler.running())
+    });
+    let redraw_weak_interval = std::rc::Rc::downgrade(&redraw);
+    let redraw_interval_ms_probe: Box<dyn Fn() -> Option<u64>> = Box::new(move || {
+        redraw_weak_interval
+            .upgrade()
+            .and_then(|scheduler| scheduler.current_interval_ms())
+    });
     TestHarness {
         ui,
         config_store,
@@ -336,6 +364,8 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
         terminal_paste_request_probe,
         ui_text_copy_submission_count_probe,
         active_tab_pane_render_counts_probe,
+        redraw_running_probe,
+        redraw_interval_ms_probe,
         _keepalive: Box::new((ctx, redraw)),
     }
 }

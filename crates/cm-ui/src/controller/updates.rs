@@ -14,19 +14,28 @@ use slint::ComponentHandle;
 use super::{Ctx, State};
 use crate::AppWindow;
 
-pub(super) fn tick(st: &mut State, ui: &AppWindow) {
+pub(super) fn tick(st: &mut State, ui: &AppWindow) -> bool {
     let Some(handle) = st.update.as_ref() else {
-        return;
+        return false;
     };
+    let mut had_activity = false;
     if !st.update_auto_started
         && st.update_started_at.elapsed() >= std::time::Duration::from_secs(1)
     {
         st.update_auto_started = true;
+        st.update_poll_pending = true;
+        had_activity = true;
         if let Err(error) = handle.try_submit(UpdateCommand::StartAutomatic) {
             tracing::debug!(%error, "automatic update check was not queued");
+            st.update_poll_pending = false;
         }
     }
-    for event in handle.drain(64) {
+    let events = handle.drain(64);
+    if !events.is_empty() {
+        had_activity = true;
+        st.update_poll_pending = false;
+    }
+    for event in events {
         match event {
             UpdateEvent::Snapshot(snapshot) => {
                 st.update_snapshot = Some(snapshot.clone());
@@ -40,6 +49,7 @@ pub(super) fn tick(st: &mut State, ui: &AppWindow) {
             }
         }
     }
+    had_activity
 }
 
 pub(super) fn wire_settings(ctx: &Ctx) {
@@ -68,17 +78,25 @@ pub(super) fn wire_settings(ctx: &Ctx) {
                 UpdateState::Ready { action, .. }
                     if action != cm_update::CompletionAction::ManagedExternally =>
                 {
-                    if let Some(handle) = state.borrow().update.as_ref()
-                        && let Err(error) = handle.try_submit(UpdateCommand::BeginCompletion)
-                    {
-                        tracing::warn!(%error, "could not queue update completion");
+                    let mut st = state.borrow_mut();
+                    if let Some(handle) = st.update.as_ref() {
+                        if let Err(error) = handle.try_submit(UpdateCommand::BeginCompletion) {
+                            tracing::warn!(%error, "could not queue update completion");
+                        } else {
+                            st.update_poll_pending = true;
+                            st.wake_redraw();
+                        }
                     }
                 }
                 UpdateState::Available { .. } => {
-                    if let Some(handle) = state.borrow().update.as_ref()
-                        && let Err(error) = handle.try_submit(UpdateCommand::DownloadAvailable)
-                    {
-                        tracing::warn!(%error, "could not queue update download");
+                    let mut st = state.borrow_mut();
+                    if let Some(handle) = st.update.as_ref() {
+                        if let Err(error) = handle.try_submit(UpdateCommand::DownloadAvailable) {
+                            tracing::warn!(%error, "could not queue update download");
+                        } else {
+                            st.update_poll_pending = true;
+                            st.wake_redraw();
+                        }
                     }
                 }
                 _ => {}
@@ -89,10 +107,14 @@ pub(super) fn wire_settings(ctx: &Ctx) {
     ctx.ui.on_settings_check_updates({
         let state = ctx.state.clone();
         move || {
-            if let Some(handle) = state.borrow().update.as_ref()
-                && let Err(error) = handle.try_check_now()
-            {
-                tracing::warn!(%error, "could not queue manual update check");
+            let mut st = state.borrow_mut();
+            if let Some(handle) = st.update.as_ref() {
+                if let Err(error) = handle.try_check_now() {
+                    tracing::warn!(%error, "could not queue manual update check");
+                } else {
+                    st.update_poll_pending = true;
+                    st.wake_redraw();
+                }
             }
         }
     });
@@ -167,10 +189,14 @@ fn submit_preferences(
         UpdatePreferenceChange::AutoDownload(value) => preferences.auto_download = value,
         UpdatePreferenceChange::Channel(value) => preferences.channel = Some(value),
     }
-    if let Some(handle) = state.borrow().update.as_ref()
-        && let Err(error) = handle.try_submit(UpdateCommand::PreferencesChanged(preferences))
-    {
-        tracing::warn!(%error, "could not queue changed update preferences");
+    let mut st = state.borrow_mut();
+    if let Some(handle) = st.update.as_ref() {
+        if let Err(error) = handle.try_submit(UpdateCommand::PreferencesChanged(preferences)) {
+            tracing::warn!(%error, "could not queue changed update preferences");
+        } else {
+            st.update_poll_pending = true;
+            st.wake_redraw();
+        }
     }
 }
 
