@@ -166,7 +166,7 @@ fn wire_key_input(ctx: &Ctx) {
                     let st = state.borrow();
                     st.tabs
                         .get(st.active)
-                        .map_or(24, |t| i64::from(t.primary.rows.max(1)))
+                        .map_or(24, |t| i64::from(t.primary_pane().rows.max(1)))
                 };
                 let delta = if special == PAGE_UP {
                     page_rows
@@ -223,17 +223,9 @@ fn wire_key_input(ctx: &Ctx) {
                     return;
                 }
                 // Not broadcasting — send only to the focused pane.
-                let focused = tab.pane_group.focused();
-                if focused == 0 {
+                if let Some(pane) = tab.focused_pane() {
                     for ev in evs {
-                        admit_session_input(tab.primary.session.as_ref(), ev);
-                    }
-                } else {
-                    let ep_idx = focused - 1;
-                    if let Some(ep) = tab.extra_panes.get(ep_idx) {
-                        for ev in evs {
-                            admit_session_input(ep.session.as_ref(), ev);
-                        }
+                        admit_session_input(pane.session.as_ref(), ev);
                     }
                 }
             }
@@ -451,26 +443,15 @@ fn do_copy(state: &Rc<RefCell<State>>) {
         let Some(tab) = st.tabs.get(active) else {
             return;
         };
-        let focused = tab.pane_group.focused();
-        if focused == 0 {
-            tab.primary.last.as_deref().and_then(|snap| {
+        tab.focused_pane().and_then(|pane| {
+            pane.last.as_deref().and_then(|snap| {
                 Some((
-                    tab.primary.endpoint_id,
-                    tab.primary.sel.selection_generation()?,
-                    tab.primary.sel.copy_text(snap)?,
+                    pane.endpoint_id,
+                    pane.sel.selection_generation()?,
+                    pane.sel.copy_text(snap)?,
                 ))
             })
-        } else {
-            tab.extra_panes.get(focused - 1).and_then(|ep| {
-                ep.last.as_deref().and_then(|snap| {
-                    Some((
-                        ep.endpoint_id,
-                        ep.sel.selection_generation()?,
-                        ep.sel.copy_text(snap)?,
-                    ))
-                })
-            })
-        }
+        })
     };
     if let Some((target, selection_generation, text)) = copy {
         submit_terminal_selection_copy(&mut st, target, selection_generation, text);
@@ -509,14 +490,9 @@ fn do_paste(state: &Rc<RefCell<State>>) {
     if tab.is_empty {
         return;
     }
-    let focused = tab.pane_group.focused();
-    let target = if focused == 0 {
-        tab.primary.endpoint_id
-    } else {
-        tab.extra_panes
-            .get(focused - 1)
-            .map_or(tab.primary.endpoint_id, |pane| pane.endpoint_id)
-    };
+    let target = tab
+        .focused_pane()
+        .map_or(tab.primary_pane().endpoint_id, |pane| pane.endpoint_id);
     let _ = st.sys_clipboard.request_terminal_text(target);
 }
 
@@ -534,18 +510,11 @@ pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
     if tab.is_empty {
         return FocusedSessionKind::None;
     }
-    let focused = tab.pane_group.focused();
-    let (surface, has_selection) = if focused == 0 {
-        (
-            tab.primary.session.surface(),
-            tab.primary.sel.selection().is_some(),
-        )
-    } else if let Some(pane) = tab.extra_panes.get(focused - 1) {
-        (pane.session.surface(), pane.sel.selection().is_some())
-    } else {
+    let Some(pane) = tab.focused_pane() else {
         return FocusedSessionKind::None;
     };
-    match surface {
+    let has_selection = pane.sel.selection().is_some();
+    match pane.session.surface() {
         Surface::TerminalGrid(_) => FocusedSessionKind::Terminal { has_selection },
         Surface::Framebuffer(_) => FocusedSessionKind::Rdp,
     }
@@ -651,18 +620,11 @@ pub(super) fn copy_visible_screen(state: &Rc<RefCell<State>>) {
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
-    let focused = tab.pane_group.focused();
-    let snapshot = if focused == 0 {
-        matches!(tab.primary.session.surface(), Surface::TerminalGrid(_))
-            .then(|| tab.primary.last.as_deref())
+    let snapshot = tab.focused_pane().and_then(|pane| {
+        matches!(pane.session.surface(), Surface::TerminalGrid(_))
+            .then(|| pane.last.as_deref())
             .flatten()
-    } else {
-        tab.extra_panes.get(focused - 1).and_then(|pane| {
-            matches!(pane.session.surface(), Surface::TerminalGrid(_))
-                .then(|| pane.last.as_deref())
-                .flatten()
-        })
-    };
+    });
     let Some(text) = snapshot.map(snapshot_text).filter(|text| !text.is_empty()) else {
         return;
     };
@@ -689,51 +651,28 @@ pub(super) fn copy_all_scrollback(
     if tab.is_empty {
         return;
     }
-    let pane = tab.pane_group.focused();
-    let (endpoint, revision, reply) = if pane == 0 {
-        if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
-            super::push_error_toast(
-                toast_model,
-                toast_next_id,
-                "Copy All requires a terminal pane.",
-            );
-            return;
-        }
-        let Some(snapshot) = tab.primary.last.as_deref() else {
-            super::push_error_toast(
-                toast_model,
-                toast_next_id,
-                "Terminal content is not available yet.",
-            );
-            return;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        tab.primary.session.request_terminal_buffer_export(tx);
-        (tab.primary.endpoint_id, snapshot.owner_content_revision, rx)
-    } else {
-        let Some(target) = tab.extra_panes.get(pane - 1) else {
-            return;
-        };
-        if !matches!(target.session.surface(), Surface::TerminalGrid(_)) {
-            super::push_error_toast(
-                toast_model,
-                toast_next_id,
-                "Copy All requires a terminal pane.",
-            );
-            return;
-        }
-        let Some(snapshot) = target.last.as_deref() else {
-            super::push_error_toast(
-                toast_model,
-                toast_next_id,
-                "Terminal content is not available yet.",
-            );
-            return;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        target.session.request_terminal_buffer_export(tx);
-        (target.endpoint_id, snapshot.owner_content_revision, rx)
+    let Some(target) = tab.focused_pane() else {
+        return;
     };
+    if !matches!(target.session.surface(), Surface::TerminalGrid(_)) {
+        super::push_error_toast(
+            toast_model,
+            toast_next_id,
+            "Copy All requires a terminal pane.",
+        );
+        return;
+    }
+    let Some(snapshot) = target.last.as_deref() else {
+        super::push_error_toast(
+            toast_model,
+            toast_next_id,
+            "Terminal content is not available yet.",
+        );
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    target.session.request_terminal_buffer_export(tx);
+    let (endpoint, revision, reply) = (target.endpoint_id, snapshot.owner_content_revision, rx);
     st.pending_terminal_buffer_copy = Some(PendingTerminalBufferCopy {
         endpoint,
         owner_content_revision: revision,
@@ -798,19 +737,11 @@ fn tick_terminal_buffer_copy(
         }
     };
     let active_surface = st.tabs.get(st.active).and_then(|tab| {
-        let focused = tab.pane_group.focused();
-        if focused == 0 {
-            tab.primary
-                .last
+        tab.focused_pane().and_then(|pane| {
+            pane.last
                 .as_deref()
-                .map(|snapshot| (tab.primary.endpoint_id, snapshot.owner_content_revision))
-        } else {
-            tab.extra_panes.get(focused - 1).and_then(|pane| {
-                pane.last
-                    .as_deref()
-                    .map(|snapshot| (pane.endpoint_id, snapshot.owner_content_revision))
-            })
-        }
+                .map(|snapshot| (pane.endpoint_id, snapshot.owner_content_revision))
+        })
     });
     if active_surface != Some((pending.endpoint, pending.owner_content_revision)) {
         super::push_error_toast(
@@ -882,13 +813,9 @@ fn pointer_pane_location(
     endpoint: cm_core::SessionEndpointId,
 ) -> Option<(usize, usize)> {
     st.tabs.iter().enumerate().find_map(|(tab_idx, tab)| {
-        if tab.primary.endpoint_id == endpoint {
-            return Some((tab_idx, 0));
-        }
-        tab.extra_panes
-            .iter()
+        tab.panes_iter()
             .position(|pane| pane.endpoint_id == endpoint)
-            .map(|extra_idx| (tab_idx, extra_idx + 1))
+            .map(|pane_idx| (tab_idx, pane_idx))
     })
 }
 
@@ -992,65 +919,35 @@ fn publish_scroll_state(snap: Option<&GridSnapshot>, ui: &AppWindow) {
 /// wheel path's historical always-primary scope, the overlay lives per-pane).
 /// No-op for RDP surfaces and before the first snapshot arrives.
 fn scrub_focused_by_fraction(tab: &Tab, frac: f32) {
-    let focused = tab.pane_group.focused();
-    let (surface, snap) = if focused == 0 {
-        (tab.primary.session.surface(), tab.primary.last.as_deref())
-    } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
-        (ep.session.surface(), ep.last.as_deref())
-    } else {
+    let Some(pane) = tab.focused_pane() else {
         return;
     };
-    if !matches!(surface, Surface::TerminalGrid(_)) {
+    if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(snap) = snap else { return };
+    let Some(snap) = pane.last.as_deref() else {
+        return;
+    };
     let offset = fraction_to_offset(snap, frac);
     // The snapshot can predate queued scrubs. Returning to its offset must
     // still enqueue a request, otherwise an earlier scrub wins instead.
-    send_to_focused_pane(tab, SessionInput::Scroll(offset));
+    admit_session_input(pane.session.as_ref(), SessionInput::Scroll(offset));
 }
 
-/// Scrub one split pane by id (`PaneCell.pane`: 0 = primary, 1+ =
-/// `extra_panes[id - 1]`). Same no-op rules as [`scrub_focused_by_fraction`].
+/// Scrub one split pane by id (`PaneCell.pane`). Same no-op rules as
+/// [`scrub_focused_by_fraction`].
 fn scrub_pane_by_fraction(tab: &Tab, pane: i32, frac: f32) {
-    let (surface, snap, target): (&Surface, Option<&GridSnapshot>, SessionTarget) = if pane == 0 {
-        (
-            tab.primary.session.surface(),
-            tab.primary.last.as_deref(),
-            SessionTarget::Primary,
-        )
-    } else if let Some(ep) = tab.extra_panes.get(pane as usize - 1) {
-        (
-            ep.session.surface(),
-            ep.last.as_deref(),
-            SessionTarget::Extra(pane as usize - 1),
-        )
-    } else {
+    let Some(pane) = usize::try_from(pane).ok().and_then(|id| tab.pane(id)) else {
         return;
     };
-    if !matches!(surface, Surface::TerminalGrid(_)) {
+    if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(snap) = snap else { return };
+    let Some(snap) = pane.last.as_deref() else {
+        return;
+    };
     let offset = fraction_to_offset(snap, frac);
-    match target {
-        SessionTarget::Primary => {
-            admit_session_input(tab.primary.session.as_ref(), SessionInput::Scroll(offset));
-        }
-        SessionTarget::Extra(idx) => {
-            if let Some(ep) = tab.extra_panes.get(idx) {
-                admit_session_input(ep.session.as_ref(), SessionInput::Scroll(offset));
-            }
-        }
-    }
-}
-
-/// Which session `scrub_pane_by_fraction` resolved `pane` to, without holding
-/// a borrow across the `send_input` call.
-#[derive(Debug, Clone, Copy)]
-enum SessionTarget {
-    Primary,
-    Extra(usize),
+    admit_session_input(pane.session.as_ref(), SessionInput::Scroll(offset));
 }
 
 fn wire_scroll_scrub(ctx: &Ctx) {
@@ -1093,14 +990,15 @@ fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
-    if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
+    let primary = tab.primary_pane();
+    if !matches!(primary.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(last) = tab.primary.last.as_deref() else {
+    let Some(last) = primary.last.as_deref() else {
         return;
     };
     admit_session_input(
-        tab.primary.session.as_ref(),
+        primary.session.as_ref(),
         SessionInput::Scroll(clamp_scroll(last, delta)),
     );
 }
@@ -1121,7 +1019,7 @@ fn wire_pointer(ctx: &Ctx) {
             let captured = st.pointer_gesture;
             let current_location = st.tabs.get(st.active).map(|tab| {
                 let focused = tab.pane_group.focused();
-                let focused = if focused == 0 || tab.extra_panes.get(focused - 1).is_some() {
+                let focused = if tab.pane(focused).is_some() {
                     focused
                 } else {
                     0
@@ -1145,21 +1043,16 @@ fn wire_pointer(ctx: &Ctx) {
             let frame_size = weak
                 .upgrade()
                 .and_then(|ui| terminal_frame_size(&ui, focused));
-            // Use the exact mounted terminal surface dimensions carried by
-            // the Slint callback. The stored resize dimensions can lag the
-            // first pointer event after a pane becomes visible.
-            if focused == 0 {
-                st.surface_w = surface_w;
-                st.surface_h = surface_h;
-            } else if let Some(pane) = st
+            // Use the exact mounted surface dimensions carried by the Slint
+            // callback for this pane without touching global `State::surface_w/h`.
+            if let Some(pane) = st
                 .tabs
                 .get_mut(active)
-                .and_then(|tab| tab.extra_panes.get_mut(focused - 1))
+                .and_then(|tab| tab.pane_mut(focused))
             {
                 pane.surface_w = surface_w;
                 pane.surface_h = surface_h;
             }
-            let base_scale = st.tabs[active].primary.scale;
             let copy_on_select = st.copy_on_select;
             let Some(tab) = st.tabs.get_mut(active) else {
                 return;
@@ -1176,314 +1069,150 @@ fn wire_pointer(ctx: &Ctx) {
             let mut next_capture = captured;
             let retain_capture = captured.is_some() || (kind == KIND_PRESS && button != 0);
 
-            if focused == 0 || tab.extra_panes.get(focused - 1).is_none() {
-                // Primary pane (or an out-of-range focus index — defensive
-                // fallback matching the earlier behavior).
-                match tab.primary.session.surface() {
-                    Surface::TerminalGrid(_) => {
-                        let mapped = if surface_w > 0.0 && surface_h > 0.0 {
-                            frame_size
-                                .filter(|(width, height)| *width > 0.0 && *height > 0.0)
-                                .and_then(|(width, height)| {
-                                    tab.primary.renderer.cell_at_contained_surface(
-                                        (x, y),
-                                        (surface_w, surface_h),
-                                        (width, height),
-                                        captured.is_some(),
-                                    )
-                                })
-                                .or_else(|| {
-                                    frame_size
-                                        .is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
-                                        .then(|| {
-                                            tab.primary
-                                                .renderer
-                                                .cell_at_surface(x, y, surface_w, surface_h)
-                                        })
-                                })
-                        } else {
-                            Some(tab.primary.renderer.cell_at(x * base_scale, y * base_scale))
-                        };
-                        let Some((row, col)) = mapped else { return };
-                        let snap = tab.primary.last.as_deref();
-                        let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
-                        match tab.primary.sel.route_pointer(
-                            mouse_tracking,
-                            mods & input::MOD_SHIFT != 0,
-                            button,
-                            kind,
-                        ) {
-                            crate::selection::PointerRoute::Terminal(
-                                routed_button,
-                                routed_kind,
-                            ) => {
-                                if let Some(ev) =
-                                    input::map_mouse(routed_button, routed_kind, row, col, mods)
-                                {
-                                    admit_session_input(
-                                        tab.primary.session.as_ref(),
-                                        SessionInput::Mouse(ev),
-                                    );
-                                }
-                                if retain_capture {
-                                    next_capture = Some(PointerGestureCapture {
-                                        endpoint: tab.primary.endpoint_id,
-                                        surface: PointerGestureSurface::Terminal {
-                                            forwarded_button: Some(routed_button),
-                                            row,
-                                            col,
-                                            mods,
-                                        },
+            let pane = if tab.pane(focused).is_some() {
+                tab.pane_mut(focused).expect("checked pane index")
+            } else {
+                tab.primary_pane_mut()
+            };
+            match pane.session.surface() {
+                Surface::TerminalGrid(_) => {
+                    let mapped = if surface_w > 0.0 && surface_h > 0.0 {
+                        frame_size
+                            .filter(|(width, height)| *width > 0.0 && *height > 0.0)
+                            .and_then(|(width, height)| {
+                                pane.renderer.cell_at_contained_surface(
+                                    (x, y),
+                                    (surface_w, surface_h),
+                                    (width, height),
+                                    captured.is_some(),
+                                )
+                            })
+                            .or_else(|| {
+                                frame_size
+                                    .is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
+                                    .then(|| {
+                                        pane.renderer.cell_at_surface(x, y, surface_w, surface_h)
+                                    })
+                            })
+                    } else {
+                        Some(pane.renderer.cell_at(x * pane.scale, y * pane.scale))
+                    };
+                    let Some((row, col)) = mapped else { return };
+                    let snap = pane.last.as_deref();
+                    let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
+                    match pane.sel.route_pointer(
+                        mouse_tracking,
+                        mods & input::MOD_SHIFT != 0,
+                        button,
+                        kind,
+                    ) {
+                        crate::selection::PointerRoute::Terminal(routed_button, routed_kind) => {
+                            if let Some(ev) =
+                                input::map_mouse(routed_button, routed_kind, row, col, mods)
+                            {
+                                admit_session_input(pane.session.as_ref(), SessionInput::Mouse(ev));
+                            }
+                            if retain_capture {
+                                next_capture = Some(PointerGestureCapture {
+                                    endpoint: pane.endpoint_id,
+                                    surface: PointerGestureSurface::Terminal {
+                                        forwarded_button: Some(routed_button),
+                                        row,
+                                        col,
+                                        mods,
+                                    },
+                                });
+                            }
+                        }
+                        crate::selection::PointerRoute::Local => {
+                            if retain_capture {
+                                next_capture = Some(PointerGestureCapture {
+                                    endpoint: pane.endpoint_id,
+                                    surface: PointerGestureSurface::Terminal {
+                                        forwarded_button: None,
+                                        row,
+                                        col,
+                                        mods,
+                                    },
+                                });
+                            }
+                            if kind == KIND_PRESS && matches!(button, BTN_RIGHT | BTN_MIDDLE) {
+                                paste_target = Some(pane.endpoint_id);
+                            } else {
+                                selection_changed =
+                                    pane.sel.on_pointer(button, kind, (row, col), snap, now);
+                                if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT {
+                                    completed_copy = pane.last.as_deref().and_then(|snapshot| {
+                                        Some((
+                                            pane.endpoint_id,
+                                            pane.sel.selection_generation()?,
+                                            pane.sel.copy_text(snapshot)?,
+                                        ))
                                     });
                                 }
                             }
-                            crate::selection::PointerRoute::Local => {
-                                if retain_capture {
-                                    next_capture = Some(PointerGestureCapture {
-                                        endpoint: tab.primary.endpoint_id,
-                                        surface: PointerGestureSurface::Terminal {
-                                            forwarded_button: None,
-                                            row,
-                                            col,
-                                            mods,
-                                        },
-                                    });
-                                }
-                                if kind == KIND_PRESS && matches!(button, BTN_RIGHT | BTN_MIDDLE) {
-                                    paste_target = Some(tab.primary.endpoint_id);
-                                } else {
-                                    selection_changed = tab.primary.sel.on_pointer(
-                                        button,
-                                        kind,
-                                        (row, col),
-                                        snap,
-                                        now,
-                                    );
-                                    if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT
-                                    {
-                                        completed_copy =
-                                            tab.primary.last.as_deref().and_then(|snapshot| {
-                                                Some((
-                                                    tab.primary.endpoint_id,
-                                                    tab.primary.sel.selection_generation()?,
-                                                    tab.primary.sel.copy_text(snapshot)?,
-                                                ))
-                                            });
-                                    }
-                                }
-                            }
-                            crate::selection::PointerRoute::Ignore => {}
                         }
-                    }
-                    Surface::Framebuffer(_) => {
-                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h, last_point) =
-                            match captured {
-                                Some(PointerGestureCapture {
-                                    endpoint,
-                                    surface:
-                                        PointerGestureSurface::Rdp {
-                                            button: gesture_button,
-                                            surface_w,
-                                            surface_h,
-                                            rdp_w,
-                                            rdp_h,
-                                            last_point,
-                                        },
-                                }) if endpoint == tab.primary.endpoint_id => (
-                                    gesture_button,
-                                    surface_w,
-                                    surface_h,
-                                    rdp_w,
-                                    rdp_h,
-                                    last_point,
-                                ),
-                                _ => (
-                                    button,
-                                    surface_w,
-                                    surface_h,
-                                    tab.primary.rdp_w,
-                                    tab.primary.rdp_h,
-                                    None,
-                                ),
-                            };
-                        let coords = input::RdpCoords {
-                            surface_w,
-                            surface_h,
-                            rdp_w,
-                            rdp_h,
-                        };
-                        let routed_kind = if kind == KIND_CANCEL {
-                            KIND_RELEASE
-                        } else {
-                            kind
-                        };
-                        let (events, last_point) = input::map_rdp_mouse_captured(
-                            gesture_button,
-                            routed_kind,
-                            x,
-                            y,
-                            &coords,
-                            last_point,
-                        );
-                        if !events.is_empty() {
-                            admit_session_input(
-                                tab.primary.session.as_ref(),
-                                SessionInput::Rdp(events),
-                            );
-                        }
-                        if retain_capture && last_point.is_some() {
-                            next_capture = Some(PointerGestureCapture {
-                                endpoint: tab.primary.endpoint_id,
-                                surface: PointerGestureSurface::Rdp {
-                                    button: gesture_button,
-                                    surface_w,
-                                    surface_h,
-                                    rdp_w,
-                                    rdp_h,
-                                    last_point,
-                                },
-                            });
-                        }
+                        crate::selection::PointerRoute::Ignore => {}
                     }
                 }
-            } else {
-                let ep_idx = focused - 1;
-                let ep = &mut tab.extra_panes[ep_idx];
-                match ep.session.surface() {
-                    Surface::TerminalGrid(_) => {
-                        let (row, col) = if ep.surface_w > 0.0 && ep.surface_h > 0.0 {
-                            ep.renderer
-                                .cell_at_surface(x, y, ep.surface_w, ep.surface_h)
-                        } else {
-                            ep.renderer.cell_at(x * ep.scale, y * ep.scale)
+                Surface::Framebuffer(_) => {
+                    let (gesture_button, surface_w, surface_h, rdp_w, rdp_h, last_point) =
+                        match captured {
+                            Some(PointerGestureCapture {
+                                endpoint,
+                                surface:
+                                    PointerGestureSurface::Rdp {
+                                        button: gesture_button,
+                                        surface_w,
+                                        surface_h,
+                                        rdp_w,
+                                        rdp_h,
+                                        last_point,
+                                    },
+                            }) if endpoint == pane.endpoint_id => (
+                                gesture_button,
+                                surface_w,
+                                surface_h,
+                                rdp_w,
+                                rdp_h,
+                                last_point,
+                            ),
+                            _ => (button, surface_w, surface_h, pane.rdp_w, pane.rdp_h, None),
                         };
-                        let snap = ep.last.as_deref();
-                        let mouse_tracking = snap.is_some_and(|snapshot| snapshot.mouse_tracking);
-                        match ep.sel.route_pointer(
-                            mouse_tracking,
-                            mods & input::MOD_SHIFT != 0,
-                            button,
-                            kind,
-                        ) {
-                            crate::selection::PointerRoute::Terminal(
-                                routed_button,
-                                routed_kind,
-                            ) => {
-                                if let Some(ev) =
-                                    input::map_mouse(routed_button, routed_kind, row, col, mods)
-                                {
-                                    admit_session_input(
-                                        ep.session.as_ref(),
-                                        SessionInput::Mouse(ev),
-                                    );
-                                }
-                                if retain_capture {
-                                    next_capture = Some(PointerGestureCapture {
-                                        endpoint: ep.endpoint_id,
-                                        surface: PointerGestureSurface::Terminal {
-                                            forwarded_button: Some(routed_button),
-                                            row,
-                                            col,
-                                            mods,
-                                        },
-                                    });
-                                }
-                            }
-                            crate::selection::PointerRoute::Local => {
-                                if retain_capture {
-                                    next_capture = Some(PointerGestureCapture {
-                                        endpoint: ep.endpoint_id,
-                                        surface: PointerGestureSurface::Terminal {
-                                            forwarded_button: None,
-                                            row,
-                                            col,
-                                            mods,
-                                        },
-                                    });
-                                }
-                                if kind == KIND_PRESS && matches!(button, BTN_RIGHT | BTN_MIDDLE) {
-                                    paste_target = Some(ep.endpoint_id);
-                                } else {
-                                    selection_changed =
-                                        ep.sel.on_pointer(button, kind, (row, col), snap, now);
-                                    if copy_on_select && kind == KIND_RELEASE && button == BTN_LEFT
-                                    {
-                                        completed_copy = ep.last.as_deref().and_then(|snapshot| {
-                                            Some((
-                                                ep.endpoint_id,
-                                                ep.sel.selection_generation()?,
-                                                ep.sel.copy_text(snapshot)?,
-                                            ))
-                                        });
-                                    }
-                                }
-                            }
-                            crate::selection::PointerRoute::Ignore => {}
-                        }
+                    let coords = input::RdpCoords {
+                        surface_w,
+                        surface_h,
+                        rdp_w,
+                        rdp_h,
+                    };
+                    let routed_kind = if kind == KIND_CANCEL {
+                        KIND_RELEASE
+                    } else {
+                        kind
+                    };
+                    let (events, last_point) = input::map_rdp_mouse_captured(
+                        gesture_button,
+                        routed_kind,
+                        x,
+                        y,
+                        &coords,
+                        last_point,
+                    );
+                    if !events.is_empty() {
+                        admit_session_input(pane.session.as_ref(), SessionInput::Rdp(events));
                     }
-                    // RDP-in-pane pointer routing (lifts 's
-                    // deferral) — same coordinate mapping `wire_pointer` uses
-                    // for a primary-pane RDP surface, scoped to this pane's
-                    // own reported size instead of the whole window's.
-                    Surface::Framebuffer(_) => {
-                        let (gesture_button, surface_w, surface_h, rdp_w, rdp_h, last_point) =
-                            match captured {
-                                Some(PointerGestureCapture {
-                                    endpoint,
-                                    surface:
-                                        PointerGestureSurface::Rdp {
-                                            button: gesture_button,
-                                            surface_w,
-                                            surface_h,
-                                            rdp_w,
-                                            rdp_h,
-                                            last_point,
-                                        },
-                                }) if endpoint == ep.endpoint_id => (
-                                    gesture_button,
-                                    surface_w,
-                                    surface_h,
-                                    rdp_w,
-                                    rdp_h,
-                                    last_point,
-                                ),
-                                _ => (button, ep.surface_w, ep.surface_h, ep.rdp_w, ep.rdp_h, None),
-                            };
-                        let coords = input::RdpCoords {
-                            surface_w,
-                            surface_h,
-                            rdp_w,
-                            rdp_h,
-                        };
-                        let routed_kind = if kind == KIND_CANCEL {
-                            KIND_RELEASE
-                        } else {
-                            kind
-                        };
-                        let (events, last_point) = input::map_rdp_mouse_captured(
-                            gesture_button,
-                            routed_kind,
-                            x,
-                            y,
-                            &coords,
-                            last_point,
-                        );
-                        if !events.is_empty() {
-                            admit_session_input(ep.session.as_ref(), SessionInput::Rdp(events));
-                        }
-                        if retain_capture && last_point.is_some() {
-                            next_capture = Some(PointerGestureCapture {
-                                endpoint: ep.endpoint_id,
-                                surface: PointerGestureSurface::Rdp {
-                                    button: gesture_button,
-                                    surface_w,
-                                    surface_h,
-                                    rdp_w,
-                                    rdp_h,
-                                    last_point,
-                                },
-                            });
-                        }
+                    if retain_capture && last_point.is_some() {
+                        next_capture = Some(PointerGestureCapture {
+                            endpoint: pane.endpoint_id,
+                            surface: PointerGestureSurface::Rdp {
+                                button: gesture_button,
+                                surface_w,
+                                surface_h,
+                                rdp_w,
+                                rdp_h,
+                                last_point,
+                            },
+                        });
                     }
                 }
             }
@@ -1542,18 +1271,10 @@ fn wire_rdp_pointer(ctx: &Ctx) {
             {
                 let mut st = state.borrow_mut();
                 let active = st.active;
-                let focused = st
-                    .tabs
-                    .get(active)
-                    .map(|tab| tab.pane_group.focused())
-                    .unwrap_or(0);
-                if focused == 0 {
-                    st.surface_w = surface_w;
-                    st.surface_h = surface_h;
-                } else if let Some(pane) = st
+                if let Some(pane) = st
                     .tabs
                     .get_mut(active)
-                    .and_then(|tab| tab.extra_panes.get_mut(focused - 1))
+                    .and_then(|tab| tab.focused_pane_mut())
                 {
                     pane.surface_w = surface_w;
                     pane.surface_h = surface_h;
@@ -1578,10 +1299,11 @@ fn wire_scroll(ctx: &Ctx) {
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
-            if !matches!(tab.primary.session.surface(), Surface::TerminalGrid(_)) {
+            let primary = tab.primary_pane();
+            if !matches!(primary.session.surface(), Surface::TerminalGrid(_)) {
                 return;
             }
-            let Some(last) = tab.primary.last.as_deref() else {
+            let Some(last) = primary.last.as_deref() else {
                 return;
             };
             if last.mouse_tracking {
@@ -1589,7 +1311,7 @@ fn wire_scroll(ctx: &Ctx) {
                 // mouse reporting on) — forward it as a wheel-button mouse
                 // event, exactly like earlier behavior.
                 if let Some(ev) = input::map_scroll(dy, 0, 0, 0) {
-                    admit_session_input(tab.primary.session.as_ref(), SessionInput::Mouse(ev));
+                    admit_session_input(primary.session.as_ref(), SessionInput::Mouse(ev));
                 }
                 return;
             }
@@ -1603,7 +1325,7 @@ fn wire_scroll(ctx: &Ctx) {
                 -i64::from(WHEEL_SCROLL_LINES)
             };
             admit_session_input(
-                tab.primary.session.as_ref(),
+                primary.session.as_ref(),
                 SessionInput::Scroll(clamp_scroll(last, delta)),
             );
         }
@@ -1618,36 +1340,20 @@ fn wire_rdp_scroll(ctx: &Ctx) {
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
-            let focused = tab.pane_group.focused();
-            let (surf, coords) = if focused == 0 {
-                (
-                    tab.primary.session.surface(),
-                    input::RdpCoords {
-                        surface_w,
-                        surface_h,
-                        rdp_w: tab.primary.rdp_w,
-                        rdp_h: tab.primary.rdp_h,
-                    },
-                )
-            } else {
-                let Some(ep) = tab.extra_panes.get(focused - 1) else {
-                    return;
-                };
-                (
-                    ep.session.surface(),
-                    input::RdpCoords {
-                        surface_w,
-                        surface_h,
-                        rdp_w: ep.rdp_w,
-                        rdp_h: ep.rdp_h,
-                    },
-                )
+            let Some(pane) = tab.focused_pane() else {
+                return;
             };
-            if matches!(surf, Surface::Framebuffer(_)) {
+            if matches!(pane.session.surface(), Surface::Framebuffer(_)) {
+                let coords = input::RdpCoords {
+                    surface_w,
+                    surface_h,
+                    rdp_w: pane.rdp_w,
+                    rdp_h: pane.rdp_h,
+                };
                 // Use actual pointer position instead of surface centre.
                 let events = input::map_rdp_scroll(dy, x, y, &coords);
                 if !events.is_empty() {
-                    send_to_focused_pane(tab, SessionInput::Rdp(events));
+                    admit_session_input(pane.session.as_ref(), SessionInput::Rdp(events));
                 }
             }
         }
@@ -2153,18 +1859,14 @@ impl KbdInteractiveHandler for UiKbdInteractiveHandler {
     }
 }
 
-/// Send transport-neutral input to whichever pane is focused in `tab` (id 0
-/// = the primary session; id 1+ = `extra_panes[id - 1]`).: RDP-in-pane
+/// Send transport-neutral input to whichever pane is focused in `tab`. RDP-in-pane
 /// means the RDP key/scroll callbacks (fired from *any* pane's `RdpSurface`,
 /// not just a whole-tab-is-RDP primary) must route by focus like the
 /// terminal key-input path already does, instead of always assuming the
 /// primary session is the RDP one.
 fn send_to_focused_pane(tab: &Tab, input: SessionInput) {
-    let focused = tab.pane_group.focused();
-    if focused == 0 {
-        admit_session_input(tab.primary.session.as_ref(), input);
-    } else if let Some(ep) = tab.extra_panes.get(focused - 1) {
-        admit_session_input(ep.session.as_ref(), input);
+    if let Some(pane) = tab.focused_pane() {
+        admit_session_input(pane.session.as_ref(), input);
     }
 }
 
@@ -2269,13 +1971,7 @@ fn wire_rdp_release_keys(ctx: &Ctx) {
             // RDP pane instead of guessing which tab used to own focus. These
             // key-ups are idempotent.
             for tab in &st.tabs {
-                if tab.primary.kind == "RDP" {
-                    admit_session_input(
-                        tab.primary.session.as_ref(),
-                        SessionInput::Rdp(input::rdp_modifier_key_ups().into()),
-                    );
-                }
-                for pane in &tab.extra_panes {
+                for pane in tab.panes_iter() {
                     if pane.kind == "RDP" {
                         admit_session_input(
                             pane.session.as_ref(),
@@ -2532,14 +2228,14 @@ fn apply_saved_profile_label(
         if st.tabs.len() != tab_count_before + 1 || st.active != tab_count_before {
             return;
         }
-        let tab = &mut st.tabs[tab_count_before];
+        let primary = st.tabs[tab_count_before].primary_pane_mut();
         // Remote paths already carry this id. Local saved profiles previously
         // went through the generic shell helper, so attach their real origin
         // here as well; this is the existing canonical provenance field used
         // by duplicate/session persistence, not compatibility title state.
-        tab.primary.origin_connection_id = origin_connection_id;
-        tab.primary.identity = label.to_owned();
-        tab.primary.title = label.to_owned();
+        primary.origin_connection_id = origin_connection_id;
+        primary.identity = label.to_owned();
+        primary.title = label.to_owned();
         tab_count_before
     };
 
@@ -2582,8 +2278,8 @@ fn reconnect_display_label(
     let st = state.borrow();
     st.tabs
         .get(tab_idx)
-        .filter(|tab| tab.primary.origin_connection_id.is_some())
-        .map(|tab| tab.primary.identity.clone())
+        .filter(|tab| tab.primary_pane().origin_connection_id.is_some())
+        .map(|tab| tab.primary_pane().identity.clone())
         .unwrap_or(generated)
 }
 
@@ -2740,7 +2436,7 @@ pub(super) fn reconnect_tab(
         let st = state.borrow();
         st.tabs
             .get(tab_idx)
-            .and_then(|t| t.primary.connect_info.as_ref())
+            .and_then(|t| t.primary_pane().connect_info.as_ref())
             .map(|ci| match ci {
                 ConnectInfo::Ssh(ssh_ci) => {
                     let (settings, provenance, auth_result) = resolve_ssh_reconnect_with_handler(
@@ -2776,7 +2472,7 @@ pub(super) fn reconnect_tab(
     {
         let st = state.borrow();
         if let Some(tab) = st.tabs.get(tab_idx) {
-            tab.primary.session.shutdown();
+            tab.primary_pane().session.shutdown();
         }
     }
     match plan {
@@ -2831,9 +2527,8 @@ pub(super) fn disconnect_tab(
         if tab.is_empty {
             return;
         }
-        tab.primary.session.shutdown();
-        for ep in &tab.extra_panes {
-            ep.session.shutdown();
+        for pane in tab.panes_iter() {
+            pane.session.shutdown();
         }
     }
     fail_reconnect_in_place(state, tab_model, ui, tab_idx, "Disconnected".to_string());
@@ -3007,24 +2702,34 @@ impl CertVerifier for UiCertVerifier {
     }
 }
 
+pub(super) fn render_pane_frame(
+    tab: &mut Tab,
+    pane_id: usize,
+    snap: &GridSnapshot,
+    target: Option<(u32, u32)>,
+    focused: bool,
+) -> Option<Image> {
+    let (matches, current) = if tab.search.applies_to(pane_id) {
+        visible_search_highlights(&tab.search, snap)
+    } else {
+        (Vec::new(), None)
+    };
+    let pane = tab.pane_mut(pane_id)?;
+    let sel = pane.sel.selection().copied();
+    let (w, h) = target.unwrap_or_else(|| pane.renderer.pixel_size(snap.size));
+    let buf = pane
+        .renderer
+        .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
+    Some(Image::from_rgba8(buf))
+}
+
 pub(super) fn render_frame(
     tab: &mut Tab,
     snap: &GridSnapshot,
     target: Option<(u32, u32)>,
     focused: bool,
 ) -> Image {
-    let sel = tab.primary.sel.selection().copied();
-    let (matches, current) = if tab.search.applies_to(0) {
-        visible_search_highlights(&tab.search, snap)
-    } else {
-        (Vec::new(), None)
-    };
-    let (w, h) = target.unwrap_or_else(|| tab.primary.renderer.pixel_size(snap.size));
-    let buf =
-        tab.primary
-            .renderer
-            .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
-    Image::from_rgba8(buf)
+    render_pane_frame(tab, 0, snap, target, focused).unwrap_or_default()
 }
 
 /// the active tab's search matches that fall within `snap`'s currently
@@ -3566,8 +3271,9 @@ fn fail_reconnect_in_place(
     {
         let mut st = state.borrow_mut();
         if let Some(tab) = st.tabs.get_mut(tab_idx) {
-            tab.primary.session = Box::new(FailedSession::new(reason.clone()));
-            tab.primary.last = None;
+            let primary = tab.primary_pane_mut();
+            primary.session = Box::new(FailedSession::new(reason.clone()));
+            primary.last = None;
         }
     }
     if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4014,21 +3720,22 @@ pub(super) fn reconnect_rdp_tab(
             let retired_frame = {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.primary.endpoint_id = endpoint_id;
-                    tab.primary.session = new_session;
-                    tab.primary.connect_info = Some(ConnectInfo::Rdp(ci));
-                    let retired_frame = tab.primary.last_frame.take();
+                    let primary = tab.primary_pane_mut();
+                    primary.endpoint_id = endpoint_id;
+                    primary.session = new_session;
+                    primary.connect_info = Some(ConnectInfo::Rdp(ci));
+                    let retired_frame = primary.last_frame.take();
                     // #3: keep the cached identity/kind (select_tab
                     // re-pushes these on every switch) in step with a
                     // reconnect, same as the fresh-connect path.
-                    tab.primary.identity = display_label.clone();
-                    tab.primary.kind = "RDP".to_owned();
-                    tab.primary.insecure_transport = false;
+                    primary.identity = display_label.clone();
+                    primary.kind = "RDP".to_owned();
+                    primary.insecure_transport = false;
                     // I2: this reconnect's own connecting -> connected
                     // transition needs its own start time, not the tab's
                     // original one (that would report a stale, way-too-long
                     // "perceived_ms" spanning the whole prior session).
-                    tab.primary.connect_started = std::time::Instant::now();
+                    primary.connect_started = std::time::Instant::now();
                     retired_frame
                 } else {
                     None
@@ -4126,17 +3833,18 @@ pub(super) fn reconnect_ssh_tab(
             {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.primary.session = new_session;
-                    tab.primary.connect_info = Some(ConnectInfo::Ssh(ci));
-                    tab.primary.last = None;
+                    let primary = tab.primary_pane_mut();
+                    primary.session = new_session;
+                    primary.connect_info = Some(ConnectInfo::Ssh(ci));
+                    primary.last = None;
                     // #3: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
-                    tab.primary.identity = display_label.clone();
-                    tab.primary.kind = "SSH".to_owned();
-                    tab.primary.insecure_transport = false;
+                    primary.identity = display_label.clone();
+                    primary.kind = "SSH".to_owned();
+                    primary.insecure_transport = false;
                     // I2: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
-                    tab.primary.connect_started = std::time::Instant::now();
+                    primary.connect_started = std::time::Instant::now();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4202,13 +3910,14 @@ pub(super) fn reconnect_telnet_tab(
             {
                 let mut st = state.borrow_mut();
                 if let Some(tab) = st.tabs.get_mut(tab_idx) {
-                    tab.primary.session = new_session;
-                    tab.primary.connect_info = Some(ConnectInfo::Telnet(settings));
-                    tab.primary.last = None;
-                    tab.primary.identity = display_label.clone();
-                    tab.primary.kind = "TELNET".to_owned();
-                    tab.primary.insecure_transport = true;
-                    tab.primary.connect_started = std::time::Instant::now();
+                    let primary = tab.primary_pane_mut();
+                    primary.session = new_session;
+                    primary.connect_info = Some(ConnectInfo::Telnet(settings));
+                    primary.last = None;
+                    primary.identity = display_label.clone();
+                    primary.kind = "TELNET".to_owned();
+                    primary.insecure_transport = true;
+                    primary.connect_started = std::time::Instant::now();
                 }
             }
             if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -4265,9 +3974,8 @@ fn tick_tab(
     // focus-changing call sites.
     let focused_now = st.tabs[i].pane_group.focused();
     if st.tabs[i].last_focused_pane != focused_now {
-        st.tabs[i].primary.sel.clear();
-        for ep in &mut st.tabs[i].extra_panes {
-            ep.sel.clear();
+        for pane in st.tabs[i].panes_iter_mut() {
+            pane.sel.clear();
         }
         st.tabs[i].last_focused_pane = focused_now;
     }
@@ -4285,21 +3993,14 @@ fn tick_tab(
     let search_changed = if i == active && st.tabs[i].search.is_open() {
         let tab = &mut st.tabs[i];
         let target_pane = tab.search.target_pane();
-        if target_pane == 0 && tab.search.targets_endpoint(tab.primary.endpoint_id) {
-            let invalidated = tab.primary.last.as_deref().is_some_and(|snapshot| {
-                tab.search
-                    .surface_changed(tab.primary.session.as_ref(), snapshot)
-            });
-            let completed = tab.search.poll(tab.primary.session.as_ref());
-            invalidated || completed
-        } else if target_pane > 0
-            && let Some(pane) = tab.extra_panes.get(target_pane - 1)
-            && tab.search.targets_endpoint(pane.endpoint_id)
+        if let Some((search, pane)) = tab.search_and_pane_mut(target_pane)
+            && search.targets_endpoint(pane.endpoint_id)
         {
-            let invalidated = pane.last.as_deref().is_some_and(|snapshot| {
-                tab.search.surface_changed(pane.session.as_ref(), snapshot)
-            });
-            let completed = tab.search.poll(pane.session.as_ref());
+            let invalidated = pane
+                .last
+                .as_deref()
+                .is_some_and(|snapshot| search.surface_changed(pane.session.as_ref(), snapshot));
+            let completed = search.poll(pane.session.as_ref());
             invalidated || completed
         } else {
             false
@@ -4310,182 +4011,159 @@ fn tick_tab(
     if search_changed {
         search::refresh_search_ui_from(ui, st);
         if st.tabs[i].search.target_pane() == 0 {
-            if let Some(snap) = st.tabs[i].primary.last.clone() {
+            if let Some(snap) = st.tabs[i].primary_pane().last.clone() {
                 let focused =
                     st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
-                let img = render_frame(&mut st.tabs[i], &snap, target, focused);
-                ui.set_frame(img);
+                if let Some(img) = render_pane_frame(&mut st.tabs[i], 0, &snap, target, focused) {
+                    ui.set_frame(img);
+                }
             }
         } else {
             panes_updated = true;
         }
     }
 
-    if let Some(cursor) = st.tabs[i].primary.session.take_rdp_cursor_update()
-        && i == active
-    {
-        ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
-        panes_updated = true;
-    }
-
     let mut retired_pane_frames = Vec::new();
-    // Drain the latest update for this tab's primary surface.
-    match st.tabs[i].primary.session.surface() {
-        Surface::TerminalGrid(rx) => {
-            if let Some(snap) = drain_latest(rx) {
+    // Drain surfaces for every pane in this tab (0..pane_count).
+    // Collect non-primary panes that have Exited/Failed for auto-collapse.
+    let mut panes_to_close: Vec<usize> = Vec::new();
+    let pane_count = st.tabs[i].pane_count();
+    for pane_id in 0..pane_count {
+        if let Some(cursor) = st.tabs[i]
+            .pane(pane_id)
+            .and_then(|pane| pane.session.take_rdp_cursor_update())
+            && i == active
+        {
+            if pane_id == 0 {
+                ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
+            }
+            panes_updated = true;
+        }
+        let surface_update =
+            st.tabs[i]
+                .pane(pane_id)
+                .and_then(|pane| match pane.session.surface() {
+                    Surface::TerminalGrid(rx) => drain_latest(rx).map(EitherSurfaceUpdate::Grid),
+                    Surface::Framebuffer(rx) => drain_latest(rx).map(EitherSurfaceUpdate::Frame),
+                });
+        match surface_update {
+            Some(EitherSurfaceUpdate::Grid(snap)) => {
                 // "Clears on new output that scrolls the region" (or a
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
-                st.tabs[i].primary.sel.invalidate_if_stale(&snap);
+                if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
+                    pane.sel.invalidate_if_stale(&snap);
+                }
                 if i == active {
-                    let focused =
-                        st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
-                    let img = render_frame(&mut st.tabs[i], &snap, target, focused);
-                    ui.set_frame(img);
-                    // Publish the same snapshot we just rendered. `last` is
-                    // still the previous frame until the assignment below.
-                    publish_scroll_state(Some(&snap), ui);
+                    if pane_id == 0 {
+                        let focused = st.tabs[i].pane_group.count() <= 1
+                            || st.tabs[i].pane_group.focused() == 0;
+                        if let Some(img) =
+                            render_pane_frame(&mut st.tabs[i], 0, &snap, target, focused)
+                        {
+                            ui.set_frame(img);
+                        }
+                        // Publish the same snapshot we just rendered. `last` is
+                        // still the previous frame until the assignment below.
+                        publish_scroll_state(Some(&snap), ui);
+                    }
                     panes_updated = true;
                 }
-                st.tabs[i].primary.last = Some(snap);
+                if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
+                    pane.last = Some(snap);
+                }
             }
-        }
-        Surface::Framebuffer(rx) => {
-            if let Some(frame) = drain_latest(rx) {
+            Some(EitherSurfaceUpdate::Frame(frame)) => {
                 let img = frame_to_image(&frame);
                 let (width, height) = (frame.width, frame.height);
                 if i == active {
-                    ui.set_rdp_frame(img.clone());
+                    if pane_id == 0 {
+                        ui.set_rdp_frame(img.clone());
+                    }
                     panes_updated = true;
                 }
-                let retired = st.tabs[i].primary.last_frame.replace(PresentedRdpFrame {
-                    image: img,
-                    _source: frame,
-                });
-                if i == active
-                    && let Some(retired) = retired
-                {
-                    retired_pane_frames.push(retired);
-                }
-                st.tabs[i].primary.rdp_w = width;
-                st.tabs[i].primary.rdp_h = height;
-            }
-        }
-    }
-
-    // Drain extra pane surfaces (pane 1+;, generalized to N in).
-    // (f): collect extra panes that have Exited/Failed for collapse.
-    let mut extra_panes_to_close: Vec<usize> = Vec::new();
-    for ep_idx in 0..st.tabs[i].extra_panes.len() {
-        if st.tabs[i].extra_panes[ep_idx]
-            .session
-            .take_rdp_cursor_update()
-            .is_some()
-            && i == active
-        {
-            panes_updated = true;
-        }
-        match st.tabs[i].extra_panes[ep_idx].session.surface() {
-            Surface::TerminalGrid(rx) => {
-                if let Some(snap) = drain_latest(rx) {
-                    st.tabs[i].extra_panes[ep_idx]
-                        .sel
-                        .invalidate_if_stale(&snap);
-                    st.tabs[i].extra_panes[ep_idx].last = Some(snap);
-                    if i == active {
-                        panes_updated = true;
-                    }
-                }
-            }
-            // RDP-in-pane (lifts 's deferral) — decode into this
-            // pane's own `last_frame`/`rdp_w`/`rdp_h`, mirroring the primary
-            // pane's `Surface::Framebuffer` arm above.
-            Surface::Framebuffer(rx) => {
-                if let Some(frame) = drain_latest(rx) {
-                    let img = frame_to_image(&frame);
-                    let (width, height) = (frame.width, frame.height);
-                    let retired =
-                        st.tabs[i].extra_panes[ep_idx]
-                            .last_frame
-                            .replace(PresentedRdpFrame {
-                                image: img,
-                                _source: frame,
-                            });
+                if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
+                    let retired = pane.last_frame.replace(PresentedRdpFrame {
+                        image: img,
+                        _source: frame,
+                    });
                     if i == active
                         && let Some(retired) = retired
                     {
                         retired_pane_frames.push(retired);
                     }
-                    st.tabs[i].extra_panes[ep_idx].rdp_w = width;
-                    st.tabs[i].extra_panes[ep_idx].rdp_h = height;
-                    if i == active {
-                        panes_updated = true;
-                    }
+                    pane.rdp_w = width;
+                    pane.rdp_h = height;
                 }
             }
+            None => {}
         }
-        // Auto-collapse extra pane when its session exits/fails (fix f).
-        // A split pane has no ErrorOverlay of its own, so surface an
-        // asynchronous failure before removing the pane; otherwise the
-        // reason disappears with the session in this same tick.
-        let ep_status = st.tabs[i].extra_panes[ep_idx].session.status();
-        match ep_status {
-            SessionStatus::Failed(reason) => {
-                let title = &st.tabs[i].extra_panes[ep_idx].title;
-                let id = {
-                    let mut n = toast_next_id.borrow_mut();
-                    let id = *n;
-                    *n += 1;
-                    id
-                };
-                toast_model.push(ToastEntry {
-                    id,
-                    message: SharedString::from(format!("{title}: connection failed – {reason}")),
-                    kind: 3,
-                });
-                extra_panes_to_close.push(ep_idx);
+        if pane_id > 0
+            && let Some(pane) = st.tabs[i].pane(pane_id)
+        {
+            // Auto-collapse extra pane when its session exits/fails (fix f).
+            // A split pane has no ErrorOverlay of its own, so surface an
+            // asynchronous failure before removing the pane; otherwise the
+            // reason disappears with the session in this same tick.
+            match pane.session.status() {
+                SessionStatus::Failed(reason) => {
+                    let title = &pane.title;
+                    let id = {
+                        let mut n = toast_next_id.borrow_mut();
+                        let id = *n;
+                        *n += 1;
+                        id
+                    };
+                    toast_model.push(ToastEntry {
+                        id,
+                        message: SharedString::from(format!(
+                            "{title}: connection failed – {reason}"
+                        )),
+                        kind: 3,
+                    });
+                    panes_to_close.push(pane_id);
+                }
+                SessionStatus::ResourceLimit => {
+                    let title = &pane.title;
+                    let id = {
+                        let mut n = toast_next_id.borrow_mut();
+                        let id = *n;
+                        *n += 1;
+                        id
+                    };
+                    toast_model.push(ToastEntry {
+                        id,
+                        message: SharedString::from(format!(
+                            "{title}: Terminal resource limit exceeded"
+                        )),
+                        kind: 3,
+                    });
+                    panes_to_close.push(pane_id);
+                }
+                SessionStatus::Exited(_) => panes_to_close.push(pane_id),
+                _ => {}
             }
-            SessionStatus::ResourceLimit => {
-                let title = &st.tabs[i].extra_panes[ep_idx].title;
-                let id = {
-                    let mut n = toast_next_id.borrow_mut();
-                    let id = *n;
-                    *n += 1;
-                    id
-                };
-                toast_model.push(ToastEntry {
-                    id,
-                    message: SharedString::from(format!(
-                        "{title}: Terminal resource limit exceeded"
-                    )),
-                    kind: 3,
-                });
-                extra_panes_to_close.push(ep_idx);
-            }
-            SessionStatus::Exited(_) => extra_panes_to_close.push(ep_idx),
-            _ => {}
         }
     }
-    // Collapse exited extra panes (process in reverse order to keep indices valid).
-    for &ep_idx in extra_panes_to_close.iter().rev() {
-        let ep = st.tabs[i].extra_panes.remove(ep_idx);
-        if let Some(frame) = ep.last_frame.clone() {
-            retired_pane_frames.push(frame);
+    // Collapse exited non-primary panes (process in reverse order to keep indices valid).
+    for &pane_id in panes_to_close.iter().rev() {
+        if let Some(pane) = st.tabs[i].remove_pane(pane_id) {
+            if let Some(frame) = pane.last_frame.clone() {
+                retired_pane_frames.push(frame);
+            }
+            pane.session.shutdown();
+            // PaneGroup::close_focused requires us to focus the pane first.
+            st.tabs[i].pane_group.set_focused(pane_id);
+            st.tabs[i].pane_group.close_focused();
+            panes_updated = true;
         }
-        ep.session.shutdown();
-        // Close the corresponding pane slot in the group tracker.
-        // pane index = ep_idx + 1 (extra_panes are panes 1+).
-        // PaneGroup::close_focused requires us to focus the pane first.
-        st.tabs[i].pane_group.set_focused(ep_idx + 1);
-        st.tabs[i].pane_group.close_focused();
-        panes_updated = true;
     }
     if i == active
         && panes_updated
-        && (st.tabs[i].pane_group.count() > 1 || !extra_panes_to_close.is_empty())
+        && (st.tabs[i].pane_group.count() > 1 || !panes_to_close.is_empty())
     {
         panes::rebuild_pane_cells_for_state(st);
     }
-    if !extra_panes_to_close.is_empty() {
+    if !panes_to_close.is_empty() {
         // Tab-strip badge update applies to ALL tabs whose pane count changed,
         // not only the active one (fix j: background tabs must sync their badge).
         if let Some(mut item) = tab_model.row_data(i) {
@@ -4500,20 +4178,14 @@ fn tick_tab(
             let new_focused = st.tabs[i].pane_group.focused();
             ui.set_pane_layout(panes::layout_to_int(new_layout));
             ui.set_active_pane(new_focused as i32);
-            ui.set_session_insecure(
-                st.tabs[i].primary.insecure_transport
-                    || st.tabs[i]
-                        .extra_panes
-                        .iter()
-                        .any(|ep| ep.insecure_transport),
-            );
+            ui.set_session_insecure(st.tabs[i].has_insecure_transport());
         }
     }
     // Keep each removed source credit until the pane model no longer
     // references its copied Slint image.
     drop(retired_pane_frames);
 
-    let status = st.tabs[i].primary.session.status();
+    let status = st.tabs[i].primary_pane().session.status();
     let dot = super::session_status_dot(&status);
     if let Some(mut item) = tab_model.row_data(i)
         && item.status.as_str() != dot
@@ -4524,16 +4196,17 @@ fn tick_tab(
         // reconnect-retry-loop edge, since those all still pass through
         // exactly one "connecting" -> "connected" pair here too).
         if item.status.as_str() == "connecting" && dot == "connected" {
+            let primary = st.tabs[i].primary_pane();
             tracing::info!(
                 title = %item.title,
-                kind = %st.tabs[i].primary.kind,
-                perceived_ms = st.tabs[i].primary.connect_started.elapsed().as_millis(),
+                kind = %primary.kind,
+                perceived_ms = primary.connect_started.elapsed().as_millis(),
                 "connection established (user-perceived)"
             );
         }
         // emit a toast when a background tab disconnects/fails.
         if i != active
-            && st.tabs[i].primary.is_remote
+            && st.tabs[i].primary_pane().is_remote
             && matches!(
                 status,
                 SessionStatus::Disconnected
@@ -4580,7 +4253,7 @@ fn tick_tab(
         // shell, or a quick-connect with nothing stored to point back to)
         // has no tree row to update, so skip the (otherwise harmless but
         // pointless) whole-tree walk for those.
-        if st.tabs[i].primary.origin_connection_id.is_some() {
+        if st.tabs[i].primary_pane().origin_connection_id.is_some() {
             tree_ctl::refresh_conn_model(st, conn_model);
         }
     }
@@ -4589,19 +4262,17 @@ fn tick_tab(
         overlays::update_overlays_from_status(ui, &st.tabs[i], &status);
     }
 
-    !st.tabs[i].primary.is_remote && matches!(status, SessionStatus::Exited(_))
+    !st.tabs[i].primary_pane().is_remote && matches!(status, SessionStatus::Exited(_))
+}
+
+enum EitherSurfaceUpdate {
+    Grid(StagedArc<GridSnapshot>),
+    Frame(StagedArc<FrameUpdate>),
 }
 
 fn focused_rdp_owner(st: &State) -> Option<cm_core::SessionEndpointId> {
-    let tab = st.tabs.get(st.active)?;
-    let focused = tab.pane_group.focused();
-    if focused == 0 {
-        matches!(tab.primary.session.surface(), Surface::Framebuffer(_))
-            .then_some(tab.primary.endpoint_id)
-    } else {
-        let pane = tab.extra_panes.get(focused - 1)?;
-        matches!(pane.session.surface(), Surface::Framebuffer(_)).then_some(pane.endpoint_id)
-    }
+    let pane = st.tabs.get(st.active)?.focused_pane()?;
+    matches!(pane.session.surface(), Surface::Framebuffer(_)).then_some(pane.endpoint_id)
 }
 
 fn focused_pane_is_terminal(st: &State) -> bool {
@@ -4611,28 +4282,15 @@ fn focused_pane_is_terminal(st: &State) -> bool {
     if tab.is_empty {
         return false;
     }
-    let focused = tab.pane_group.focused();
-    if focused == 0 {
-        matches!(tab.primary.session.surface(), Surface::TerminalGrid(_))
-    } else {
-        tab.extra_panes
-            .get(focused - 1)
-            .is_some_and(|pane| matches!(pane.session.surface(), Surface::TerminalGrid(_)))
-    }
+    tab.focused_pane()
+        .is_some_and(|pane| matches!(pane.session.surface(), Surface::TerminalGrid(_)))
 }
 
 fn focused_pane_has_selection(st: &State) -> bool {
-    let Some(tab) = st.tabs.get(st.active) else {
-        return false;
-    };
-    let focused = tab.pane_group.focused();
-    if focused == 0 {
-        tab.primary.sel.selection().is_some()
-    } else {
-        tab.extra_panes
-            .get(focused - 1)
-            .is_some_and(|pane| pane.sel.selection().is_some())
-    }
+    st.tabs
+        .get(st.active)
+        .and_then(|tab| tab.focused_pane())
+        .is_some_and(|pane| pane.sel.selection().is_some())
 }
 
 /// Resolve a completed terminal copy by stable endpoint, then clear only the
@@ -4644,14 +4302,7 @@ fn clear_terminal_selection_if_generation(
     selection_generation: u64,
 ) -> bool {
     for tab in &mut st.tabs {
-        if tab.primary.endpoint_id == target {
-            return tab.primary.sel.clear_if_generation(selection_generation);
-        }
-        if let Some(pane) = tab
-            .extra_panes
-            .iter_mut()
-            .find(|pane| pane.endpoint_id == target)
-        {
+        if let Some(pane) = tab.panes_iter_mut().find(|pane| pane.endpoint_id == target) {
             return pane.sel.clear_if_generation(selection_generation);
         }
     }
@@ -4660,15 +4311,9 @@ fn clear_terminal_selection_if_generation(
 
 fn send_to_endpoint(st: &State, endpoint: cm_core::SessionEndpointId, input: SessionInput) -> bool {
     for tab in &st.tabs {
-        if tab.primary.endpoint_id == endpoint {
-            admit_session_input(tab.primary.session.as_ref(), input);
+        if let Some(pane) = tab.panes_iter().find(|pane| pane.endpoint_id == endpoint) {
+            admit_session_input(pane.session.as_ref(), input);
             return true;
-        }
-        for pane in &tab.extra_panes {
-            if pane.endpoint_id == endpoint {
-                admit_session_input(pane.session.as_ref(), input);
-                return true;
-            }
         }
     }
     for detached in &st.detached {
@@ -4685,14 +4330,7 @@ fn collect_rdp_clipboard_events(
 ) -> Vec<(cm_core::SessionEndpointId, cm_core::RdpClipboardEvent)> {
     let mut events = Vec::new();
     for tab in &st.tabs {
-        events.extend(
-            tab.primary
-                .session
-                .drain_rdp_clipboard_events()
-                .into_iter()
-                .map(|event| (tab.primary.endpoint_id, event)),
-        );
-        for pane in &tab.extra_panes {
+        for pane in tab.panes_iter() {
             events.extend(
                 pane.session
                     .drain_rdp_clipboard_events()
@@ -4994,10 +4632,7 @@ fn tick_clipboard(st: &mut State) -> bool {
     let live_endpoints = st
         .tabs
         .iter()
-        .flat_map(|tab| {
-            std::iter::once(tab.primary.endpoint_id)
-                .chain(tab.extra_panes.iter().map(|pane| pane.endpoint_id))
-        })
+        .flat_map(|tab| tab.panes_iter().map(|pane| pane.endpoint_id))
         .chain(st.detached.iter().map(|entry| entry.endpoint_id))
         .collect::<std::collections::BTreeSet<_>>();
     let stale_sync = st
@@ -5257,15 +4892,13 @@ pub(super) fn tick(
     if st.last_active_tab != active {
         let old = st.last_active_tab;
         if let Some(tab) = st.tabs.get_mut(old) {
-            tab.primary.sel.clear();
-            for ep in &mut tab.extra_panes {
-                ep.sel.clear();
+            for pane in tab.panes_iter_mut() {
+                pane.sel.clear();
             }
         }
         if let Some(tab) = st.tabs.get_mut(active) {
-            tab.primary.sel.clear();
-            for ep in &mut tab.extra_panes {
-                ep.sel.clear();
+            for pane in tab.panes_iter_mut() {
+                pane.sel.clear();
             }
         }
         // the search overlay is a single global `terminal-search-open`
@@ -5277,10 +4910,8 @@ pub(super) fn tick(
             ui.set_terminal_search_open(false);
             if let Some(tab) = st.tabs.get_mut(old) {
                 let target = tab.search.target_pane();
-                if target == 0 {
-                    tab.search.close(tab.primary.session.as_ref());
-                } else if let Some(pane) = tab.extra_panes.get(target - 1) {
-                    tab.search.close(pane.session.as_ref());
+                if let Some((search, pane)) = tab.search_and_pane_mut(target) {
+                    search.close(pane.session.as_ref());
                 }
             }
         }
@@ -5334,9 +4965,8 @@ pub(super) fn tick(
 
     for &i in to_close.iter().rev() {
         let tab = st.tabs.remove(i);
-        tab.primary.session.shutdown();
-        for ep in tab.extra_panes {
-            ep.session.shutdown();
+        for pane in tab.into_panes() {
+            pane.session.shutdown();
         }
         tab_model.remove(i);
         if i <= st.active && st.active > 0 {
@@ -5354,15 +4984,15 @@ pub(super) fn tick(
         }
         let active = st.active;
         ui.set_active_tab(active as i32);
-        let status = st.tabs[active].primary.session.status();
+        let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
         render_active(&mut st, ui);
     }
 }
 
-/// Re-push the application terminal palette to every open renderer (primary and
-/// extra panes across all tabs). The palette is currently fixed dark and is
-/// deliberately independent of the surrounding application-shell theme.
+/// Re-push the application terminal palette to every open renderer across all
+/// panes of all tabs. The palette is currently fixed dark and is deliberately
+/// independent of the surrounding application-shell theme.
 ///
 /// Every renderer's `theme` field is updated so a *background* tab picks up the
 /// right palette the next time it renders (tab switch, new output); only the
@@ -5371,9 +5001,8 @@ pub(super) fn apply_terminal_theme_to_all(state: &Rc<RefCell<State>>, ui: &AppWi
     let theme = util::terminal_theme_for(ui);
     let mut st = state.borrow_mut();
     for tab in &mut st.tabs {
-        tab.primary.renderer.set_theme(theme.clone());
-        for ep in &mut tab.extra_panes {
-            ep.renderer.set_theme(theme.clone());
+        for pane in tab.panes_iter_mut() {
+            pane.renderer.set_theme(theme.clone());
         }
     }
     render_active(&mut st, ui);
@@ -5383,48 +5012,50 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
     let active = st.active;
     let target = st.target_px();
     if let Some(tab) = st.tabs.get_mut(active) {
-        match &tab.primary.session.surface() {
-            Surface::TerminalGrid(_) => {
-                //.99 GPU verify Bug B: `root.frame`/`root.rdp-frame` are
-                // single AppWindow-level properties shared by whatever tab
-                // is active (app.slint's TerminalSurface/RdpSurface both
-                // read `root.frame`/`root.rdp-frame`, never a per-tab
-                // value) - they only get overwritten when a snapshot/frame
-                // actually exists to render. Skipping the setter entirely
-                // when there isn't one yet (a brand-new tab, or one whose
-                // `last`/`last_frame` a reconnect just cleared) used to
-                // leave whatever the PREVIOUSLY active tab last rendered
-                // still bound - the "another tab's content bleeds through"
-                // half of the bug report. Always write it, falling back to
-                // a blank `Image` (same convention `panes.rs` already uses
-                // via `unwrap_or_default` for a pane with no frame yet).
-                let img = match tab.primary.last.clone() {
-                    Some(snap) => {
-                        let focused = tab.pane_group.count() <= 1 || tab.pane_group.focused() == 0;
-                        render_frame(tab, &snap, target, focused)
-                    }
-                    None => Image::default(),
-                };
-                ui.set_frame(img);
-                ui.set_rdp_active(false);
-                ui.set_rdp_frame(Image::default());
-                publish_scroll_state(tab.primary.last.as_deref(), ui);
-            }
-            Surface::Framebuffer(_) => {
-                ui.set_rdp_frame(
-                    tab.primary
-                        .last_frame
-                        .as_ref()
-                        .map(|frame| frame.image.clone())
-                        .unwrap_or_default(),
-                );
-                ui.set_rdp_cursor(cursor_to_ui(tab.primary.session.rdp_cursor()));
-                ui.set_rdp_active(true);
-                // RDP has no scrollback viewport — hide the terminal overlay.
-                ui.set_term_scrollback_len(0);
-                ui.set_term_scroll_offset(0);
-                ui.set_term_view_rows(0);
-            }
+        let is_terminal = matches!(
+            tab.primary_pane().session.surface(),
+            Surface::TerminalGrid(_)
+        );
+        if is_terminal {
+            //.99 GPU verify Bug B: `root.frame`/`root.rdp-frame` are
+            // single AppWindow-level properties shared by whatever tab
+            // is active (app.slint's TerminalSurface/RdpSurface both
+            // read `root.frame`/`root.rdp-frame`, never a per-tab
+            // value) - they only get overwritten when a snapshot/frame
+            // actually exists to render. Skipping the setter entirely
+            // when there isn't one yet (a brand-new tab, or one whose
+            // `last`/`last_frame` a reconnect just cleared) used to
+            // leave whatever the PREVIOUSLY active tab last rendered
+            // still bound - the "another tab's content bleeds through"
+            // half of the bug report. Always write it, falling back to
+            // a blank `Image` (same convention `panes.rs` already uses
+            // via `unwrap_or_default` for a pane with no frame yet).
+            let img = match tab.primary_pane().last.clone() {
+                Some(snap) => {
+                    let focused = tab.pane_group.count() <= 1 || tab.pane_group.focused() == 0;
+                    render_pane_frame(tab, 0, &snap, target, focused).unwrap_or_default()
+                }
+                None => Image::default(),
+            };
+            ui.set_frame(img);
+            ui.set_rdp_active(false);
+            ui.set_rdp_frame(Image::default());
+            publish_scroll_state(tab.primary_pane().last.as_deref(), ui);
+        } else {
+            let primary = tab.primary_pane();
+            ui.set_rdp_frame(
+                primary
+                    .last_frame
+                    .as_ref()
+                    .map(|frame| frame.image.clone())
+                    .unwrap_or_default(),
+            );
+            ui.set_rdp_cursor(cursor_to_ui(primary.session.rdp_cursor()));
+            ui.set_rdp_active(true);
+            // RDP has no scrollback viewport — hide the terminal overlay.
+            ui.set_term_scrollback_len(0);
+            ui.set_term_scroll_offset(0);
+            ui.set_term_view_rows(0);
         }
     }
     // N-way pane repeater — rebuilds `pane-cells` (geometry + every

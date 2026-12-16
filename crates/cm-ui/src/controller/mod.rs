@@ -397,6 +397,14 @@ impl Tab {
         std::iter::once(self.primary).chain(self.extra_panes)
     }
 
+    fn remove_pane(&mut self, id: usize) -> Option<PaneState> {
+        if id > 0 && id - 1 < self.extra_panes.len() {
+            Some(self.extra_panes.remove(id - 1))
+        } else {
+            None
+        }
+    }
+
     fn pane_count(&self) -> usize {
         1 + self.extra_panes.len()
     }
