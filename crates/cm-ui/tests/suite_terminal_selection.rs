@@ -324,6 +324,11 @@ fn split_focus_switch_after_hover_routes_the_current_rdp_pane() {
     let (h, _repo, provider) = harness();
     quick_connect_rdp(&h, &provider);
     h.ui.invoke_split_pane_h();
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting an RDP pane opens the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // Local shell
     pump_ticks(1);
     provider.publish_terminal_grid(1, terminal_snapshot(true));
     pump_ticks(1);

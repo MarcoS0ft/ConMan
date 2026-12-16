@@ -189,6 +189,11 @@ fn closing_remote_tab_terminates_instead_of_detaching() {
     let cell = connect_ssh_via_quick_connect(&h, &provider, "close-me");
     *cell.lock().expect("status lock poisoned") = SessionStatus::Connected;
     h.ui.invoke_split_pane_h();
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting a quick-connect SSH pane opens the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // Local shell
     let remote_idx = h.ui.get_active_tab() as usize;
     let shutdowns_before = provider.shutdown_count();
 
@@ -313,6 +318,11 @@ fn close_confirmation_wording_distinguishes_shells_and_remote_panes() {
     let cell = connect_ssh_via_quick_connect(&h, &provider, "prod-ssh");
     *cell.lock().expect("status lock poisoned") = SessionStatus::Connected;
     h.ui.invoke_split_pane_h();
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting a quick-connect SSH pane opens the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // Local shell
     pump_ticks(1);
     let remote_idx = h.ui.get_active_tab();
     let remote_label =

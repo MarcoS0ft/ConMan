@@ -35,6 +35,8 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_toggle_broadcast(ctx);
     wire_split_pane_h(ctx);
     wire_split_pane_v(ctx);
+    wire_split_pane_h_with(ctx);
+    wire_split_pane_v_with(ctx);
     wire_close_pane(ctx);
     wire_detach_session(ctx);
     wire_pane_disconnect(ctx);
@@ -687,6 +689,40 @@ fn wire_split_pane_v(ctx: &Ctx) {
     });
 }
 
+fn wire_split_pane_h_with(ctx: &Ctx) {
+    ctx.ui.on_split_pane_h_with({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                palette::open_split_picker(
+                    &state,
+                    &ui,
+                    PaneLayout::HSplit,
+                    SplitPickerReason::Explicit,
+                );
+            }
+        }
+    });
+}
+
+fn wire_split_pane_v_with(ctx: &Ctx) {
+    ctx.ui.on_split_pane_v_with({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                palette::open_split_picker(
+                    &state,
+                    &ui,
+                    PaneLayout::VSplit,
+                    SplitPickerReason::Explicit,
+                );
+            }
+        }
+    });
+}
+
 /// The active tab's currently-focused pane id - every "close/detach
 /// whatever I'm looking at" caller of the now-generalized [`do_close_pane`]
 /// (the keyboard shortcuts here, the command palette, `wire_key_input`'s own
@@ -972,19 +1008,28 @@ fn reserve_split_slot(state: &Rc<RefCell<State>>, layout: PaneLayout) -> Option<
     match outcome {
         ReserveOutcome::Reserved(slot) => Some(slot),
         ReserveOutcome::AtLimit(toast_model, toast_next_id) => {
-            push_toast_with_kind(
-                &toast_model,
-                &toast_next_id,
-                format!(
-                    "This tab already has the maximum of {} panes.",
-                    cm_session::MAX_PANES
-                ),
-                2, // warning
-            );
+            push_pane_limit_toast(&toast_model, &toast_next_id);
             None
         }
         ReserveOutcome::Unavailable => None,
     }
+}
+
+/// Emit the single pane-limit warning toast when the active tab is already at
+/// `cm_session::MAX_PANES`.
+pub(super) fn push_pane_limit_toast(
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) {
+    push_toast_with_kind(
+        toast_model,
+        toast_next_id,
+        format!(
+            "This tab already has the maximum of {} panes.",
+            cm_session::MAX_PANES
+        ),
+        2, // warning
+    );
 }
 
 /// Undo a `reserve_split_slot` reservation after the session for it failed to
@@ -1211,23 +1256,192 @@ fn commit_split_pane(
     tabs::defer_focus_active_session(ui);
 }
 
-/// Split the active tab's pane group, spawning a new local terminal in the
-/// newly created pane.
+/// Focused-pane provenance facts used to decide what `Split right` / `Split down`
+/// should open. Kept independent from Slint/controller wiring so the decision
+/// table is directly unit-testable without a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FocusedPaneFacts {
+    pub(super) origin_connection_id: Option<cm_core::ConnectionId>,
+    /// Saved connection kind when `origin_connection_id` still resolves in the
+    /// connection tree; `None` if unsaved or deleted since the pane opened.
+    pub(super) saved_connection_kind: Option<cm_core::ConnectionKind>,
+    pub(super) is_remote: bool,
+    pub(super) is_rdp: bool,
+}
+
+/// Why the split picker was opened instead of spawning directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitPickerReason {
+    Explicit,
+    Rdp,
+    QuickConnect,
+    DeletedConnection,
+}
+
+impl SplitPickerReason {
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::Explicit => "",
+            Self::Rdp => "RDP sessions are not duplicated automatically — choose what to open.",
+            Self::QuickConnect => {
+                "This session was opened with Quick connect — choose what to open."
+            }
+            Self::DeletedConnection => "The original connection was deleted — choose what to open.",
+        }
+    }
+}
+
+/// Pure outcome of `Split right` / `Split down` for the active tab's focused pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitDecision {
+    SameConnection(cm_core::ConnectionId),
+    LocalShell,
+    Picker(SplitPickerReason),
+}
+
+/// Classify what a default split opens for the focused pane.
+///
+/// Security & UX invariants:
+/// - RDP panes (saved or quick-connect) always open the picker so a second
+///   logon of the same user never silently evicts the first session.
+/// - Quick-connect SSH/Telnet panes have no saved connection id and never copy
+///   resolved `Direct` auth material into an extra pane; they open the picker
+///   with a hint instead.
+/// - Saved Local/SSH/Telnet panes whose profile still exists open another
+///   session of the same connection via `connect_in_split`.
+/// - Deleted saved profiles fall back to the picker; unsaved local shells open
+///   a local shell.
+pub(super) fn classify_split_action(facts: FocusedPaneFacts) -> SplitDecision {
+    if facts.is_rdp || facts.saved_connection_kind == Some(cm_core::ConnectionKind::Rdp) {
+        return SplitDecision::Picker(SplitPickerReason::Rdp);
+    }
+    match (facts.origin_connection_id, facts.saved_connection_kind) {
+        (Some(conn_id), Some(_)) => SplitDecision::SameConnection(conn_id),
+        (Some(_), None) => SplitDecision::Picker(SplitPickerReason::DeletedConnection),
+        (None, _) if facts.is_remote => SplitDecision::Picker(SplitPickerReason::QuickConnect),
+        (None, _) => SplitDecision::LocalShell,
+    }
+}
+
+fn focused_pane_facts(st: &State) -> Option<FocusedPaneFacts> {
+    let tab = st.tabs.get(st.active)?;
+    if tab.is_empty {
+        return None;
+    }
+    let focused = tab.pane_group.focused();
+    let (origin_connection_id, is_remote, is_rdp) = if focused == 0 {
+        let is_rdp = matches!(tab.session.surface(), Surface::Framebuffer(_))
+            || tab.kind.eq_ignore_ascii_case("RDP")
+            || matches!(tab.connect_info, Some(ConnectInfo::Rdp(_)));
+        (tab.origin_connection_id, tab.is_remote, is_rdp)
+    } else {
+        let ep = tab.extra_panes.get(focused - 1)?;
+        let is_rdp = matches!(ep.session.surface(), Surface::Framebuffer(_))
+            || ep.kind.eq_ignore_ascii_case("RDP")
+            || matches!(ep.connect_info, Some(ConnectInfo::Rdp(_)));
+        (ep.origin_connection_id, ep.is_remote, is_rdp)
+    };
+    let saved_connection_kind = origin_connection_id
+        .and_then(|id| st.conn_tree.conn_by_id(id.get()))
+        .map(|conn| conn.kind);
+    Some(FocusedPaneFacts {
+        origin_connection_id,
+        saved_connection_kind,
+        is_remote,
+        is_rdp,
+    })
+}
+
+/// Split the active tab's focused pane according to [`classify_split_action`]:
+/// opens another session of the same saved Local/SSH/Telnet connection, a local
+/// shell for unsaved local panes, or the split-mode command palette picker for
+/// RDP, quick-connect remote, or deleted-profile panes.
 pub(super) fn do_split(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
     layout: PaneLayout,
 ) {
-    do_local_split(state, tab_model, ui, layout, None);
+    enum SplitCheck {
+        Unavailable,
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Ready(SplitDecision),
+    }
+
+    let check = {
+        let st = state.borrow();
+        match st.tabs.get(st.active) {
+            None => SplitCheck::Unavailable,
+            Some(tab) if tab.is_empty => SplitCheck::Unavailable,
+            Some(tab) if tab.pane_group.count() >= cm_session::MAX_PANES => {
+                SplitCheck::AtLimit(st.io.toast_model.clone(), st.io.toast_next_id.clone())
+            }
+            Some(_) => match focused_pane_facts(&st) {
+                Some(facts) => SplitCheck::Ready(classify_split_action(facts)),
+                None => SplitCheck::Unavailable,
+            },
+        }
+    };
+
+    match check {
+        SplitCheck::Unavailable => {}
+        SplitCheck::AtLimit(toast_model, toast_next_id) => {
+            push_pane_limit_toast(&toast_model, &toast_next_id);
+        }
+        SplitCheck::Ready(SplitDecision::LocalShell) => {
+            do_local_split(state, tab_model, ui, layout, None, None);
+        }
+        SplitCheck::Ready(SplitDecision::SameConnection(conn_id)) => {
+            connect_in_split_from_state(state, tab_model, ui, conn_id.get(), layout);
+        }
+        SplitCheck::Ready(SplitDecision::Picker(reason)) => {
+            palette::open_split_picker(state, ui, layout, reason);
+        }
+    }
 }
 
-fn do_local_split(
+pub(super) fn connect_in_split_from_state(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    conn_id: i64,
+    layout: PaneLayout,
+) {
+    let (hk_pending, kbd_pending, cert_pending, secrets, toast_model, toast_next_id) = {
+        let st = state.borrow();
+        (
+            st.hk_pending.clone(),
+            st.kbd_pending.clone(),
+            st.cert_pending.clone(),
+            st.io.secrets.clone(),
+            st.io.toast_model.clone(),
+            st.io.toast_next_id.clone(),
+        )
+    };
+    let weak = ui.as_weak();
+    connect_in_split(
+        state,
+        tab_model,
+        ui,
+        &weak,
+        &hk_pending,
+        &kbd_pending,
+        &cert_pending,
+        &secrets,
+        &toast_model,
+        &toast_next_id,
+        conn_id,
+        layout,
+    );
+}
+
+pub(super) fn do_local_split(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
     layout: PaneLayout,
     saved_name: Option<&str>,
+    saved_origin: Option<cm_core::ConnectionId>,
 ) {
     let Some(slot) = reserve_split_slot(state, layout) else {
         return;
@@ -1292,7 +1506,7 @@ fn do_local_split(
             endpoint_id,
             connect_info: None,
             is_remote: false,
-            origin_connection_id: None,
+            origin_connection_id: saved_origin,
             identity: saved_name.unwrap_or("local shell").to_owned(),
             title: saved_name.unwrap_or("Local shell").to_owned(),
             insecure_transport: false,
@@ -1341,7 +1555,14 @@ pub(super) fn connect_in_split(
 
     match &conn.settings {
         cm_core::ConnectionSettings::Local(_) => {
-            do_local_split(state, tab_model, ui, layout, Some(&conn.name));
+            do_local_split(
+                state,
+                tab_model,
+                ui,
+                layout,
+                Some(&conn.name),
+                Some(conn.id),
+            );
         }
         cm_core::ConnectionSettings::Telnet(settings) => {
             let Some(slot) = reserve_split_slot(state, layout) else {
@@ -2507,6 +2728,106 @@ mod tests {
         assert!(
             rolled_back,
             "allocation failure must release the already-reserved split slot"
+        );
+    }
+
+    #[test]
+    fn classify_split_action_covers_full_decision_table() {
+        let id = cm_core::ConnectionId::new(42);
+
+        // Saved Local, SSH, and Telnet profiles that still exist open the same connection.
+        for (kind, is_remote) in [
+            (cm_core::ConnectionKind::LocalTerminal, false),
+            (cm_core::ConnectionKind::Ssh, true),
+            (cm_core::ConnectionKind::Telnet, true),
+        ] {
+            assert_eq!(
+                classify_split_action(FocusedPaneFacts {
+                    origin_connection_id: Some(id),
+                    saved_connection_kind: Some(kind),
+                    is_remote,
+                    is_rdp: false,
+                }),
+                SplitDecision::SameConnection(id),
+                "saved {kind:?} must split into SameConnection"
+            );
+        }
+
+        // Unsaved local shell opens a local shell.
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: None,
+                saved_connection_kind: None,
+                is_remote: false,
+                is_rdp: false,
+            }),
+            SplitDecision::LocalShell
+        );
+
+        // Saved RDP and quick-connect RDP always open the picker (never silent duplicate).
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: Some(id),
+                saved_connection_kind: Some(cm_core::ConnectionKind::Rdp),
+                is_remote: true,
+                is_rdp: true,
+            }),
+            SplitDecision::Picker(SplitPickerReason::Rdp)
+        );
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: None,
+                saved_connection_kind: None,
+                is_remote: true,
+                is_rdp: true,
+            }),
+            SplitDecision::Picker(SplitPickerReason::Rdp)
+        );
+        // Even if a saved profile was mutated to RDP since opening, never silently duplicate.
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: Some(id),
+                saved_connection_kind: Some(cm_core::ConnectionKind::Rdp),
+                is_remote: true,
+                is_rdp: false,
+            }),
+            SplitDecision::Picker(SplitPickerReason::Rdp)
+        );
+
+        // Quick-connect SSH/Telnet opens the picker with the spec's hint line.
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: None,
+                saved_connection_kind: None,
+                is_remote: true,
+                is_rdp: false,
+            }),
+            SplitDecision::Picker(SplitPickerReason::QuickConnect)
+        );
+        assert_eq!(
+            SplitPickerReason::QuickConnect.hint(),
+            "This session was opened with Quick connect — choose what to open."
+        );
+        assert_eq!(SplitPickerReason::Explicit.hint(), "");
+
+        // Deleted saved profile (SSH/Telnet/Local) opens the picker.
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: Some(id),
+                saved_connection_kind: None,
+                is_remote: true,
+                is_rdp: false,
+            }),
+            SplitDecision::Picker(SplitPickerReason::DeletedConnection)
+        );
+        assert_eq!(
+            classify_split_action(FocusedPaneFacts {
+                origin_connection_id: Some(id),
+                saved_connection_kind: None,
+                is_remote: false,
+                is_rdp: false,
+            }),
+            SplitDecision::Picker(SplitPickerReason::DeletedConnection)
         );
     }
 }

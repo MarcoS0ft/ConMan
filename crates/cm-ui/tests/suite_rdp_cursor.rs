@@ -103,6 +103,11 @@ fn rdp_cursor_suite() {
     provider.publish_rdp_cursor(0, bitmap());
     pump_ticks(1);
     h.ui.invoke_split_pane_h();
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting an RDP pane opens the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // Local shell
     pump_ticks(1);
     let cells = h.ui.get_pane_cells();
     assert_eq!(cells.row_count(), 2);

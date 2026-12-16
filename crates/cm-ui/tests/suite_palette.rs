@@ -16,6 +16,7 @@ fn command_palette_keeps_groups_and_selection_visible() {
 
     groups_and_selection_stay_visible();
     split_keywords_multi_token_and_duplicate_tab_payload_dispatch();
+    split_picker_dispatches_duplicate_named_connections_by_id();
 }
 
 fn groups_and_selection_stay_visible() {
@@ -113,11 +114,22 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
         out
     };
 
-    assert_eq!(labels_for("split"), vec!["Split right", "Split down"]);
+    assert_eq!(
+        labels_for("split"),
+        vec![
+            "Split right",
+            "Split down",
+            "Split right with\u{2026}",
+            "Split down with\u{2026}",
+        ]
+    );
     assert_eq!(labels_for("horizontal"), vec!["Split right"]);
     assert_eq!(labels_for("vertical"), vec!["Split down"]);
     assert_eq!(labels_for("split horiz"), vec!["Split right"]);
     assert_eq!(labels_for("pane detach"), vec!["Detach session"]);
+    assert_eq!(labels_for("duplicate"), vec!["Split right", "Split down"]);
+    assert_eq!(labels_for("clone"), vec!["Split right", "Split down"]);
+    assert_eq!(labels_for("same host"), vec!["Split right", "Split down"]);
 
     // Two tabs sharing the exact same title must dispatch unambiguously by
     // index via `PalettePayload::SelectTab`.
@@ -153,6 +165,69 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
         h.ui.get_active_tab(),
         1,
         "PalettePayload::SelectTab must select the second identically titled tab"
+    );
+}
+
+fn split_picker_dispatches_duplicate_named_connections_by_id() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    // Seed two connections with the EXACT same display name ("shared-host"):
+    // first is SSH, second is Telnet.
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "shared-host".into();
+    ssh_form.kind = 0; // SSH
+    ssh_form.host = "ssh-one.example".into();
+    ssh_form.username = "ops".into();
+    ssh_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+
+    h.ui.invoke_new_connection("".into());
+    let mut telnet_form = h.ui.get_profile_form();
+    telnet_form.name = "shared-host".into();
+    telnet_form.kind = 2; // Telnet
+    telnet_form.host = "telnet-two.example".into();
+    telnet_form.port = "23".into();
+    h.ui.set_profile_form(telnet_form);
+    h.ui.invoke_profile_save();
+
+    // Open "Split right with…" via the command palette itself to also prove
+    // immediate reopen from inside the palette keeps focus on the input.
+    h.ui.invoke_open_palette();
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("split right with");
+    nth_by_id(&h.ui, "CommandPalette::action-row", 0).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Open in split\u{2026}"
+    );
+
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("shared-host");
+    let actions = h.ui.get_palette_actions();
+    assert_eq!(actions.row_count(), 2);
+    assert_eq!(actions.row_data(0).unwrap().label.as_str(), "shared-host");
+    assert_eq!(actions.row_data(0).unwrap().kind.as_str(), "SSH");
+    assert_eq!(actions.row_data(1).unwrap().label.as_str(), "shared-host");
+    assert_eq!(actions.row_data(1).unwrap().kind.as_str(), "TELNET");
+
+    // Activate row 1 (second duplicate-named connection) -> MUST dial Telnet,
+    // NEVER the first same-named SSH profile.
+    nth_by_id(&h.ui, "CommandPalette::action-row", 1).invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(
+        provider.telnet_connect_count(),
+        1,
+        "split-mode row 1 must dispatch Telnet by ConnectionId"
+    );
+    assert_eq!(
+        provider.ssh_connect_count(),
+        0,
+        "split-mode row 1 must not dispatch the first same-named SSH connection"
     );
 }
 

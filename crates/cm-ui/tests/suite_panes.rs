@@ -41,6 +41,10 @@ fn panes_suite() {
     pane_header_actions_focuses_pane_and_menu_close_pane_removes_it();
     clicking_chrome_body_on_already_active_pane_reclaims_keyboard_focus();
     inactive_pane_scrim_follows_terminal_dark_independently_of_shell_theme();
+    split_of_saved_ssh_and_telnet_opens_same_connection_and_preserves_metadata();
+    split_from_rdp_quick_connect_and_deleted_profile_opens_picker();
+    split_picker_selection_opens_with_requested_layout_right_vs_down();
+    execute_gate_refuses_default_remote_split_and_picker_selection();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -610,7 +614,9 @@ fn pane_cells_carry_title_and_kind_across_split_and_promotion() {
         .get();
 
     h.ui.invoke_connect_in_split_row(telnet_id.to_string().into());
-    h.ui.invoke_split_pane_v();
+    h.ui.invoke_split_pane_v_with();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell
     pump_ticks(1);
 
     let cells = h.ui.get_pane_cells();
@@ -846,4 +852,397 @@ fn inactive_pane_scrim_follows_terminal_dark_independently_of_shell_theme() {
     theme.set_terminal_dark(false);
     let light_light = theme.get_color_pane_inactive_scrim().to_argb_u8();
     assert_eq!(light_light, dark_light);
+}
+
+fn split_of_saved_ssh_and_telnet_opens_same_connection_and_preserves_metadata() {
+    let (h, repo, provider) = harness();
+
+    // Seed saved SSH (Agent auth) and saved Telnet connections.
+    h.ui.invoke_new_connection("".into());
+    let mut ssh_form = h.ui.get_profile_form();
+    ssh_form.name = "Prod SSH".into();
+    ssh_form.host = "prod-ssh.example".into();
+    ssh_form.username = "ops".into();
+    ssh_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(ssh_form);
+    h.ui.invoke_profile_save();
+
+    h.ui.invoke_new_connection("".into());
+    let mut telnet_form = h.ui.get_profile_form();
+    telnet_form.name = "Lab Telnet".into();
+    telnet_form.kind = 2;
+    telnet_form.host = "lab-telnet.example".into();
+    telnet_form.port = "23".into();
+    h.ui.set_profile_form(telnet_form);
+    h.ui.invoke_profile_save();
+
+    let conns = repo.list_connections().expect("list connections");
+    let ssh_row = conns
+        .iter()
+        .position(|c| c.name == "Prod SSH")
+        .expect("Prod SSH row");
+    let telnet_row = conns
+        .iter()
+        .position(|c| c.name == "Lab Telnet")
+        .expect("Lab Telnet row");
+
+    // 1. Saved SSH tab: splitting right twice yields 3 SSH sessions on the same host.
+    h.ui.invoke_row_activated(ssh_row as i32);
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(
+        provider.ssh_connect_count(),
+        2,
+        "splitting a saved SSH pane must dial another SSH session"
+    );
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let cells = h.ui.get_pane_cells();
+    assert_eq!(cells.row_count(), 2);
+    assert_eq!(cells.row_data(0).unwrap().title.as_str(), "Prod SSH");
+    assert_eq!(cells.row_data(0).unwrap().kind.as_str(), "SSH");
+    assert_eq!(cells.row_data(1).unwrap().title.as_str(), "Prod SSH");
+    assert_eq!(cells.row_data(1).unwrap().kind.as_str(), "SSH");
+
+    // Focused pane is now pane 1 (the extra pane); splitting again must ALSO
+    // open the same SSH connection (proves origin_connection_id carried over).
+    assert_eq!(h.ui.get_active_pane(), 1);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 3);
+    assert_eq!(active_tab_pane_count(&h), 3);
+    let cells3 = h.ui.get_pane_cells();
+    assert_eq!(cells3.row_count(), 3);
+    assert_eq!(cells3.row_data(2).unwrap().title.as_str(), "Prod SSH");
+    assert_eq!(cells3.row_data(2).unwrap().kind.as_str(), "SSH");
+
+    // 2. Saved Telnet tab: splitting opens another Telnet session and preserves insecure flag.
+    h.ui.invoke_row_activated(telnet_row as i32);
+    pump_ticks(1);
+    assert_eq!(provider.telnet_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(
+        provider.telnet_connect_count(),
+        2,
+        "splitting a saved Telnet pane must dial another Telnet session"
+    );
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert!(h.ui.get_session_insecure());
+    let telnet_cells = h.ui.get_pane_cells();
+    assert_eq!(
+        telnet_cells.row_data(0).unwrap().title.as_str(),
+        "Lab Telnet"
+    );
+    assert_eq!(telnet_cells.row_data(0).unwrap().kind.as_str(), "TELNET");
+    assert_eq!(
+        telnet_cells.row_data(1).unwrap().title.as_str(),
+        "Lab Telnet"
+    );
+    assert_eq!(telnet_cells.row_data(1).unwrap().kind.as_str(), "TELNET");
+
+    // 3. Unsaved local shell tab: splitting opens a local shell directly (no picker).
+    h.ui.invoke_select_tab(0);
+    pump_ticks(1);
+    let ssh_before = provider.ssh_connect_count();
+    let telnet_before = provider.telnet_connect_count();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(provider.ssh_connect_count(), ssh_before);
+    assert_eq!(provider.telnet_connect_count(), telnet_before);
+    let local_cells = h.ui.get_pane_cells();
+    assert_eq!(local_cells.row_data(1).unwrap().kind.as_str(), "LOCAL");
+}
+
+fn split_from_rdp_quick_connect_and_deleted_profile_opens_picker() {
+    let (h, repo, provider) = harness();
+
+    // 1. Saved RDP connection -> splitting opens picker, does not duplicate RDP.
+    h.ui.invoke_new_connection("".into());
+    let mut rdp_form = h.ui.get_profile_form();
+    rdp_form.name = "Corp RDP".into();
+    rdp_form.kind = 1;
+    rdp_form.host = "corp-rdp.example".into();
+    rdp_form.port = "3389".into();
+    rdp_form.username = "admin".into();
+    rdp_form.cred_mode = 2; // None / inline-less for mock provider
+    h.ui.set_profile_form(rdp_form);
+    h.ui.invoke_profile_save();
+
+    // Quick-connect RDP tab -> splitting opens picker; Escape cancels cleanly.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("qc-rdp.example".into());
+    h.ui.set_qc_username("user".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.rdp_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting an RDP pane must open the split picker"
+    );
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Open in split\u{2026}"
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(
+        provider.rdp_connect_count(),
+        1,
+        "RDP split must never silently dial a second logon"
+    );
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased {
+            text: slint::platform::Key::Escape.into(),
+        });
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(
+        active_tab_pane_count(&h),
+        1,
+        "Escape must cancel the split picker without changing pane count"
+    );
+
+    // 2. Quick-connect SSH tab -> opens picker with exact quick-connect hint;
+    // never reuses the cached Direct secret.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(0);
+    h.ui.set_qc_host("qc-ssh.example".into());
+    h.ui.set_qc_username("ops".into());
+    h.ui.set_qc_auth_method(1); // Password
+    h.ui.set_qc_secret("do-not-copy-into-pane".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    h.ui.invoke_split_pane_v();
+    pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting a quick-connect SSH pane must open the split picker"
+    );
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Open in split\u{2026}"
+    );
+    assert_eq!(
+        h.ui.get_palette_hint().as_str(),
+        "This session was opened with Quick connect — choose what to open."
+    );
+    assert_eq!(
+        find_by_id(&h.ui, "CommandPalette::palette-hint")
+            .accessible_label()
+            .as_deref(),
+        Some("This session was opened with Quick connect — choose what to open.")
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    h.ui.invoke_close_palette();
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    // 3. Saved SSH profile deleted since opening -> falls back to picker.
+    h.ui.invoke_new_connection("".into());
+    let mut temp_form = h.ui.get_profile_form();
+    temp_form.name = "Ephemeral SSH".into();
+    temp_form.host = "ephemeral.example".into();
+    temp_form.username = "ops".into();
+    temp_form.auth_method = 2; // Agent
+    h.ui.set_profile_form(temp_form);
+    h.ui.invoke_profile_save();
+    let saved = repo.list_connections().expect("list connections");
+    let eph = saved
+        .iter()
+        .find(|c| c.name == "Ephemeral SSH")
+        .expect("saved Ephemeral SSH");
+    let eph_id = eph.id;
+    let eph_row = saved
+        .iter()
+        .position(|c| c.id == eph_id)
+        .expect("Ephemeral SSH row");
+    h.ui.invoke_row_activated(eph_row as i32);
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 2);
+
+    // Delete the saved connection through the real tree delete callback.
+    h.ui.invoke_delete_conn_row(eph_id.get().to_string().into(), false);
+    if h.ui.get_delete_confirm_open() {
+        h.ui.invoke_delete_confirm_accept();
+    }
+    pump_ticks(1);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting a pane whose saved connection was deleted must open the picker"
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    assert_eq!(provider.ssh_connect_count(), 2);
+}
+
+fn split_picker_selection_opens_with_requested_layout_right_vs_down() {
+    let (h, _repo, provider) = harness();
+
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "Pick Target".into();
+    form.host = "pick-target.example".into();
+    form.username = "ops".into();
+    form.auth_method = 2; // Agent
+    h.ui.set_profile_form(form);
+    h.ui.invoke_profile_save();
+
+    // 1. Split right with… -> HSplit layout (side-by-side rects).
+    h.ui.invoke_split_pane_h_with();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Open in split\u{2026}"
+    );
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("Pick Target");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(&palette, "Pick Target").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(provider.ssh_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(
+        h.ui.get_pane_layout(),
+        1,
+        "Split right with… must produce HSplit"
+    );
+    let right_cells = h.ui.get_pane_cells();
+    let p0 = right_cells.row_data(0).unwrap();
+    let p1 = right_cells.row_data(1).unwrap();
+    assert!(
+        p0.x < p1.x,
+        "HSplit panes must be side-by-side (p0.x < p1.x)"
+    );
+    assert!((p0.y - p1.y).abs() < 0.001, "HSplit panes must share y");
+    assert_eq!(p1.title.as_str(), "Pick Target");
+    assert_eq!(p1.kind.as_str(), "SSH");
+
+    // 2. Fresh tab + Split down with… -> VSplit layout (stacked rects).
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    h.ui.invoke_split_pane_v_with();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("Pick Target");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(&palette, "Pick Target").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert!(!h.ui.get_palette_open());
+    assert_eq!(provider.ssh_connect_count(), 2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(
+        h.ui.get_pane_layout(),
+        2,
+        "Split down with… must produce VSplit"
+    );
+    let down_cells = h.ui.get_pane_cells();
+    let q0 = down_cells.row_data(0).unwrap();
+    let q1 = down_cells.row_data(1).unwrap();
+    assert!(q0.y < q1.y, "VSplit panes must be stacked (q0.y < q1.y)");
+    assert!((q0.x - q1.x).abs() < 0.001, "VSplit panes must share x");
+    assert_eq!(q1.title.as_str(), "Pick Target");
+}
+
+fn execute_gate_refuses_default_remote_split_and_picker_selection() {
+    let agent_mode = support::agent_mode_fixture(0, true, true, false);
+    let interaction_count = agent_mode.mcp_interaction_count.clone();
+    let (h, repo, provider) = support::harness_with_agent_mode(true, Some(agent_mode));
+
+    h.ui.invoke_new_connection("".into());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Gated SSH".into();
+        form.host = "gated-ssh.example".into();
+        form.username = "ops".into();
+        form.auth_method = 2; // Agent
+        h.ui.set_profile_form(form);
+    }
+    h.ui.invoke_profile_save();
+    let ssh_row = repo
+        .list_connections()
+        .expect("list connections")
+        .iter()
+        .position(|c| c.name == "Gated SSH")
+        .expect("saved Gated SSH row");
+
+    // Human opens the saved SSH tab while no agent write-tool call is active.
+    h.ui.invoke_row_activated(ssh_row as i32);
+    pump_ticks(1);
+    assert_eq!(provider.ssh_connect_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 1);
+
+    // Now an agent write-tool call lands without execute scope.
+    interaction_count.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    // 1. Default split of the remote pane must be refused with the gate toast.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        1,
+        "default split of remote pane must not dial without execute scope"
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    let toasts_after_default = h.ui.get_toasts();
+    assert_eq!(toasts_after_default.row_count(), 1);
+    assert!(
+        toasts_after_default
+            .row_data(0)
+            .expect("default split toast")
+            .message
+            .contains("execute scope not granted")
+    );
+
+    // 2. Selecting the saved SSH connection in the split picker must also be refused.
+    h.ui.invoke_split_pane_v_with();
+    pump_ticks(1);
+    assert!(h.ui.get_palette_open());
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("Gated SSH");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(&palette, "Gated SSH").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        provider.ssh_connect_count(),
+        1,
+        "split-picker selection must not dial without execute scope"
+    );
+    assert_eq!(active_tab_pane_count(&h), 1);
+    let toasts_after_picker = h.ui.get_toasts();
+    assert_eq!(toasts_after_picker.row_count(), 2);
+    assert!(
+        toasts_after_picker
+            .row_data(1)
+            .expect("picker toast")
+            .message
+            .contains("execute scope not granted")
+    );
 }

@@ -233,9 +233,15 @@ fn rdp_menu_and_split_targeting() {
         "physical Ctrl+Alt+End must not replay already-held modifiers"
     );
 
-    // Splitting creates and focuses a local pane. RDP-only callbacks must not
-    // leak into the background RDP session until pane 0 is focused again.
+    // Splitting an RDP pane opens the split picker; choosing "Local shell"
+    // creates and focuses a local pane. RDP-only callbacks must not leak into
+    // the background RDP session until pane 0 is focused again.
     h.ui.invoke_split_pane_h();
+    assert!(
+        h.ui.get_palette_open(),
+        "splitting an RDP pane must open the split picker"
+    );
+    h.ui.invoke_palette_activated(0); // Local shell
     pump_ticks(1);
     assert_eq!(h.ui.get_active_pane(), 1);
     let before = provider.rdp_keyboard_events_for(1).len();
@@ -332,11 +338,14 @@ fn pane_section_gating_and_actionless_session_tab() {
     h.ui.window()
         .set_size(slint::LogicalSize::new(900.0, 600.0));
 
-    // Single-pane native session tab: Split right, Split down, Detach session,
-    // Broadcast input are present; Close pane is absent until split.
+    // Single-pane native session tab: Split right, Split down, Split right with…,
+    // Split down with…, Detach session, Broadcast input are present; Close pane
+    // is absent until split.
     let menu = open_menu(&h.ui);
     assert!(find_descendant_by_label_opt(&menu, "Split right").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());
@@ -367,6 +376,8 @@ fn pane_section_gating_and_actionless_session_tab() {
     pump_ticks(1);
     assert!(find_descendant_by_label_opt(&menu, "Split right").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_none());
+    assert!(find_descendant_by_label_opt(&menu, "Split down with\u{2026}").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Detach session").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Close pane").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Broadcast input").is_some());

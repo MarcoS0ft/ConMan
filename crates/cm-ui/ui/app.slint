@@ -723,6 +723,8 @@ component Tab inherits Rectangle {
     callback duplicate-clicked();
     callback split-right-clicked();
     callback split-down-clicked();
+    callback split-right-with-clicked();
+    callback split-down-with-clicked();
     callback reordered(int);
     callback drag-began();
     callback drag-preview(int);
@@ -896,6 +898,16 @@ component Tab inherits Rectangle {
                 enabled: root.can-split;
                 activated => { root.split-down-clicked(); }
             }
+            if !root.is-home && root.pane-split-available : MenuItem {
+                title: "Split right with…";
+                enabled: root.can-split;
+                activated => { root.split-right-with-clicked(); }
+            }
+            if !root.is-home && root.pane-split-available : MenuItem {
+                title: "Split down with…";
+                enabled: root.can-split;
+                activated => { root.split-down-with-clicked(); }
+            }
             if !root.is-home : MenuSeparator {}
             MenuItem {
                 title: "Close";
@@ -921,7 +933,7 @@ component SessionActionItem inherits Rectangle {
     accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.activated(); } }
-    height: 28px;
+    height: 26px;
     border-radius: Theme.radius-sm;
     background: root.enabled && touch.has-hover ? Theme.color-hover : transparent;
 
@@ -979,6 +991,8 @@ component SessionActionsMenu inherits Rectangle {
     callback rdp-clipboard-copy();
     callback split-right();
     callback split-down();
+    callback split-right-with();
+    callback split-down-with();
     callback close-pane();
     callback detach-session();
     callback toggle-broadcast();
@@ -990,7 +1004,7 @@ component SessionActionsMenu inherits Rectangle {
             + (root.terminal-paste-available ? 1 : 0)
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
-    property <int> pane-action-count: (root.pane-split-available ? 2 : 0)
+    property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
         + (root.has-multiple-panes ? 1 : 0)
         + (root.pane-detach-available ? 1 : 0)
         + (root.pane-broadcast-available ? 1 : 0);
@@ -999,7 +1013,7 @@ component SessionActionsMenu inherits Rectangle {
     property <int> layout-child-count: root.visible-action-count + (root.has-pane-separator ? 1 : 0);
     width: 270px;
     height: Theme.space-2 * 2
-        + root.visible-action-count * 28px
+        + root.visible-action-count * 26px
         + (root.has-pane-separator ? 9px : 0px)
         + max(0, root.layout-child-count - 1) * 1px;
     background: Theme.color-overlay;
@@ -1093,6 +1107,16 @@ component SessionActionsMenu inherits Rectangle {
             shortcut: "Ctrl+Shift+-";
             enabled: root.can-split;
             activated => { root.split-down(); }
+        }
+        if root.pane-split-available : SessionActionItem {
+            label: "Split right with…";
+            enabled: root.can-split;
+            activated => { root.split-right-with(); }
+        }
+        if root.pane-split-available : SessionActionItem {
+            label: "Split down with…";
+            enabled: root.can-split;
+            activated => { root.split-down-with(); }
         }
         if root.has-multiple-panes : SessionActionItem {
             label: "Close pane";
@@ -2287,6 +2311,8 @@ export component AppWindow inherits Window {
     // Callbacks: split/close/focus/resize.
     callback split-pane-h();
     callback split-pane-v();
+    callback split-pane-h-with();
+    callback split-pane-v-with();
     callback close-pane();
     callback detach-session();
     callback pane-focused(int);
@@ -2325,8 +2351,12 @@ export component AppWindow inherits Window {
     // ── Command palette ───────────────────────────────────────────────
     in-out property <bool>           palette-open: false;
     in-out property <string>         palette-query: "";
+    in-out property <string>         palette-placeholder: "Type a host, action, or setting…";
+    in-out property <string>         palette-hint: "";
+    in-out property <int>            palette-open-revision: 0;
     in property <[PaletteAction]>    palette-actions;
     in-out property <int>            palette-selected: 0;
+    callback palette-closed();
 
     // One contextual menu for the active tab's focused pane. The controller
     in-out property <bool> session-actions-open: false;
@@ -2562,6 +2592,9 @@ export component AppWindow inherits Window {
         root.palette-open = false;
         root.palette-query = "";
         root.palette-selected = 0;
+        root.palette-placeholder = "Type a host, action, or setting…";
+        root.palette-hint = "";
+        root.palette-closed();
         global-shortcuts.focus();
     }
     // 0 = Don't ask again, 1 = Cancel, 2 = destructive action. The modal
@@ -4275,6 +4308,14 @@ export component AppWindow inherits Window {
                                     root.request-tab-select(idx);
                                     root.split-pane-v();
                                 }
+                                split-right-with-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-h-with();
+                                }
+                                split-down-with-clicked => {
+                                    root.request-tab-select(idx);
+                                    root.split-pane-v-with();
+                                }
                             }
                         }
                     }
@@ -4624,6 +4665,8 @@ export component AppWindow inherits Window {
             }
             split-right => { root.session-actions-open = false; root.split-pane-h(); }
             split-down => { root.session-actions-open = false; root.split-pane-v(); }
+            split-right-with => { root.session-actions-open = false; root.split-pane-h-with(); }
+            split-down-with => { root.session-actions-open = false; root.split-pane-v-with(); }
             close-pane => {
                 root.session-actions-open = false;
                 root.pane-disconnect(root.active-pane);
@@ -4639,6 +4682,9 @@ export component AppWindow inherits Window {
         command-palette-dialog := CommandPalette {
             open: root.palette-open;
             query <=> root.palette-query;
+            placeholder: root.palette-placeholder;
+            hint: root.palette-hint;
+            open-revision: root.palette-open-revision;
             actions: root.palette-actions;
             selected-index <=> root.palette-selected;
             edited(q) => { root.palette-edited(q); }

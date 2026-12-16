@@ -7,17 +7,18 @@
 // import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 
 import { Theme } from "../theme.slint";
-import { StatusDot } from "../components.slint";
+import { KindTag, StatusDot } from "../components.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 // One row. `category` is a group header shown when it differs from the previous row's
 // (Rust sets `first-in-group` to avoid repeats). `glyph` is an optional icon;
-// `status`/`kind` decorate CONNECT-TO rows.
+// `status`/`kind` decorate connection rows.
 export struct PaletteAction {
     category: string,        // "CONNECT TO" | "ACTIONS" | "TABS" | "SETTINGS"
     first-in-group: bool,
     label: string,
     detail: string,          // secondary text, e.g. "ops@10.0.4.11"
+    kind: string,            // protocol chip ("" → none), e.g. "SSH", "RDP", "TELNET", "LOCAL"
     shortcut: string,        // e.g. "Ctrl ⇧ \"
     glyph: string,           // Nerd Font codepoint ("" → none)
     status: string,          // StatusDot state ("" → none)
@@ -27,6 +28,12 @@ export struct PaletteAction {
 export component CommandPalette inherits Rectangle {
     in property <bool>                open: false;
     in-out property <string>          query;
+    in property <string>              placeholder: "Type a host, action, or setting…";
+    in property <string>              hint: "";
+    // Bumped by the controller whenever the palette opens or switches mode so
+    // an immediate reopen (e.g. "Split right with…" from inside the palette)
+    // still resets scroll/selection and reclaims focus onto `input`.
+    in property <int>                 open-revision: 0;
     in property <[PaletteAction]>     actions;
     // Keyboard-selection index (0 = first item). Owned by the palette's
     // FocusScope and reset on open and on each query change.
@@ -49,6 +56,14 @@ export component CommandPalette inherits Rectangle {
     forward-focus: input;
 
     changed open => {
+        if (root.open) {
+            root.selected-index = 0;
+            results.viewport-y = 0px;
+            input.focus();
+        }
+    }
+
+    changed open-revision => {
         if (root.open) {
             root.selected-index = 0;
             results.viewport-y = 0px;
@@ -109,7 +124,7 @@ export component CommandPalette inherits Rectangle {
                     font-size: Theme.icon-md;
                     color: Theme.color-text-secondary; vertical-alignment: center; }   // Search
                 input := LineEdit {
-                    placeholder-text: "Type a host, action, or setting…";
+                    placeholder-text: root.placeholder;
                     text <=> root.query;
                     font-size: Theme.font-lg;
                     accessible-label: "Command palette search";
@@ -125,6 +140,25 @@ export component CommandPalette inherits Rectangle {
         }
         // Hairline divider.
         Rectangle { height: 1px; background: Theme.color-stroke; }
+
+        // Optional contextual hint (e.g. quick-connect split picker).
+        if root.hint != "" : palette-hint-bar := Rectangle {
+            background: Theme.color-elevated;
+            HorizontalLayout {
+                padding-left: Theme.space-4;
+                padding-right: Theme.space-4;
+                padding-top: Theme.space-2;
+                padding-bottom: Theme.space-2;
+                palette-hint := Text {
+                    text: root.hint;
+                    color: Theme.color-text-secondary;
+                    font-size: Theme.font-sm;
+                    font-family: Theme.font-family;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if root.hint != "" : Rectangle { height: 1px; background: Theme.color-stroke; }
 
         // Results.
         results := ScrollView {
@@ -208,6 +242,8 @@ export component CommandPalette inherits Rectangle {
                         if act.detail != "" : VerticalLayout { alignment: center;
                             Text { text: act.detail; color: Theme.color-text-secondary;
                                 font-size: Theme.font-sm; font-family: Theme.font-family-mono; } }
+                        if act.kind != "" : VerticalLayout { alignment: center;
+                            KindTag { text: act.kind; } }
                         // Shortcut badge — font-size uses Theme.font-xs token (was 10px).
                         if act.shortcut != "" : VerticalLayout { alignment: center;
                             Text { text: act.shortcut; color: Theme.color-text-secondary;

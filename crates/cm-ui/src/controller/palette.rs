@@ -1,16 +1,32 @@
 //! Command palette: open/filter/navigate/dispatch, and the static action list.
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
+use cm_core::{Connection, ConnectionId, ConnectionSettings, Group, GroupId};
 use cm_session::PaneLayout;
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
-use crate::tree::cred_name_idx;
+use crate::tree::{conn_host_kind, cred_name_idx};
 use crate::{AppWindow, PaletteAction, TabItem};
 
 use crate::generated_ui::ConnProfile;
 
 use super::*;
+
+pub(super) const DEFAULT_PALETTE_PLACEHOLDER: &str = "Type a host, action, or setting\u{2026}";
+pub(super) const SPLIT_PALETTE_PLACEHOLDER: &str = "Open in split\u{2026}";
+const MAX_GROUP_PATH_DEPTH: usize = 64;
+
+/// Active command-palette mode: normal command launcher vs split-pane target picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PaletteMode {
+    #[default]
+    Normal,
+    SplitPicker {
+        layout: PaneLayout,
+    },
+}
 
 /// Typed command identifier for static and contextual command-palette entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +45,8 @@ pub(super) enum PaletteCommand {
     ImportConnections,
     SplitRight,
     SplitDown,
+    SplitRightWith,
+    SplitDownWith,
     ClosePane,
     DetachSession,
     ToggleBroadcast,
@@ -46,22 +64,41 @@ pub(super) enum PaletteCommand {
 
 /// Typed Rust-side dispatch payload stored parallel to the filtered
 /// `VecModel<PaletteAction>`, eliminating fragile label-string matching and
-/// disambiguating tabs or detached sessions that share a title.
+/// disambiguating tabs, saved connections, or detached sessions that share a
+/// title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PalettePayload {
     Command(PaletteCommand),
     SelectTab(usize),
     ReattachDetached(usize),
+    SplitWithSaved {
+        conn_id: ConnectionId,
+        layout: PaneLayout,
+    },
+    SplitWithLocal(PaneLayout),
+}
+
+/// Lightweight snapshot of a saved connection for palette listing and filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedConnectionEntry {
+    pub(super) id: ConnectionId,
+    pub(super) name: String,
+    pub(super) group_path: String,
+    pub(super) host: String,
+    pub(super) kind: &'static str,
+    pub(super) glyph: &'static str,
 }
 
 struct PaletteCandidate {
     action: PaletteAction,
     payload: PalettePayload,
     keywords: &'static [&'static str],
+    extra_search: Vec<String>,
 }
 
 pub(super) fn wire_palette(ctx: &Ctx) {
     wire_open_palette(ctx);
+    wire_palette_closed(ctx);
     wire_palette_edited(ctx);
     wire_palette_activated(ctx);
 }
@@ -75,31 +112,105 @@ fn wire_open_palette(ctx: &Ctx) {
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let labels: Vec<String> = state
-                    .borrow()
-                    .detached
-                    .iter()
-                    .map(|d| d.label.clone())
-                    .collect();
+                let (labels, focused) = {
+                    let mut st = state.borrow_mut();
+                    st.palette_mode = PaletteMode::Normal;
+                    let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
+                    let focused = sessions::focused_session_kind(&st);
+                    (labels, focused)
+                };
                 let tabs: Vec<(usize, String)> = (0..tab_model_op.row_count())
                     .filter_map(|i| tab_model_op.row_data(i).map(|t| (i, t.title.to_string())))
                     .collect();
                 let q = SharedString::default();
+                ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+                ui.set_palette_hint(SharedString::default());
                 ui.set_palette_query(q.clone());
-                rebuild_palette_model_for(
-                    &pal_model,
-                    &pal_payloads,
-                    &q,
-                    &labels,
-                    &tabs,
-                    sessions::focused_session_kind(&state.borrow()),
-                );
+                rebuild_palette_model_for(&pal_model, &pal_payloads, &q, &labels, &tabs, focused);
                 ui.set_session_actions_open(false);
                 ui.set_palette_selected(0);
                 ui.set_palette_open(true);
+                ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
             }
         }
     });
+}
+
+fn wire_palette_closed(ctx: &Ctx) {
+    ctx.ui.on_palette_closed({
+        let state = ctx.state.clone();
+        move || {
+            state.borrow_mut().palette_mode = PaletteMode::Normal;
+        }
+    });
+}
+
+/// Reopen the command palette in split-picker mode ("Open in split…") for the
+/// given layout and optional hint. Rejects Home and emits the pane-limit toast
+/// when the active tab is already at `cm_session::MAX_PANES`.
+pub(super) fn open_split_picker(
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    layout: PaneLayout,
+    reason: panes::SplitPickerReason,
+) {
+    enum PickerGuard {
+        Unavailable,
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Ready {
+            pal_model: Rc<VecModel<PaletteAction>>,
+            pal_payloads: Rc<RefCell<Vec<PalettePayload>>>,
+            saved: Vec<SavedConnectionEntry>,
+        },
+    }
+
+    let guard = {
+        let mut st = state.borrow_mut();
+        match st.tabs.get(st.active) {
+            None => PickerGuard::Unavailable,
+            Some(tab) if tab.is_empty => PickerGuard::Unavailable,
+            Some(tab) if tab.pane_group.count() >= cm_session::MAX_PANES => {
+                PickerGuard::AtLimit(st.io.toast_model.clone(), st.io.toast_next_id.clone())
+            }
+            Some(_) => {
+                st.palette_mode = PaletteMode::SplitPicker { layout };
+                let saved =
+                    ordered_palette_connections(st.conn_tree.groups(), st.conn_tree.connections());
+                PickerGuard::Ready {
+                    pal_model: st.palette_model.clone(),
+                    pal_payloads: st.palette_payloads.clone(),
+                    saved,
+                }
+            }
+        }
+    };
+
+    match guard {
+        PickerGuard::Unavailable => {}
+        PickerGuard::AtLimit(toast_model, toast_next_id) => {
+            panes::push_pane_limit_toast(&toast_model, &toast_next_id);
+        }
+        PickerGuard::Ready {
+            pal_model,
+            pal_payloads,
+            saved,
+        } => {
+            let q = SharedString::default();
+            let local_available = ui.get_local_terminal_available();
+            apply_palette_entries(
+                &pal_model,
+                &pal_payloads,
+                filter_split_picker_entries(q.as_str(), layout, local_available, &saved),
+            );
+            ui.set_session_actions_open(false);
+            ui.set_palette_placeholder(SharedString::from(SPLIT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::from(reason.hint()));
+            ui.set_palette_query(q);
+            ui.set_palette_selected(0);
+            ui.set_palette_open(true);
+            ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+        }
+    }
 }
 
 fn wire_palette_edited(ctx: &Ctx) {
@@ -110,23 +221,51 @@ fn wire_palette_edited(ctx: &Ctx) {
         let tab_model_pe = ctx.tab_model.clone();
         let state = ctx.state.clone();
         move |query| {
-            let labels: Vec<String> = state
-                .borrow()
-                .detached
-                .iter()
-                .map(|d| d.label.clone())
-                .collect();
-            let tabs: Vec<(usize, String)> = (0..tab_model_pe.row_count())
-                .filter_map(|i| tab_model_pe.row_data(i).map(|t| (i, t.title.to_string())))
-                .collect();
-            rebuild_palette_model_for(
-                &pal_model,
-                &pal_payloads,
-                &query,
-                &labels,
-                &tabs,
-                sessions::focused_session_kind(&state.borrow()),
-            );
+            let mode = state.borrow().palette_mode;
+            match mode {
+                PaletteMode::Normal => {
+                    let (labels, focused) = {
+                        let st = state.borrow();
+                        let labels: Vec<String> =
+                            st.detached.iter().map(|d| d.label.clone()).collect();
+                        let focused = sessions::focused_session_kind(&st);
+                        (labels, focused)
+                    };
+                    let tabs: Vec<(usize, String)> = (0..tab_model_pe.row_count())
+                        .filter_map(|i| tab_model_pe.row_data(i).map(|t| (i, t.title.to_string())))
+                        .collect();
+                    rebuild_palette_model_for(
+                        &pal_model,
+                        &pal_payloads,
+                        &query,
+                        &labels,
+                        &tabs,
+                        focused,
+                    );
+                }
+                PaletteMode::SplitPicker { layout } => {
+                    let saved = {
+                        let st = state.borrow();
+                        ordered_palette_connections(
+                            st.conn_tree.groups(),
+                            st.conn_tree.connections(),
+                        )
+                    };
+                    let local_available = weak
+                        .upgrade()
+                        .is_none_or(|ui| ui.get_local_terminal_available());
+                    apply_palette_entries(
+                        &pal_model,
+                        &pal_payloads,
+                        filter_split_picker_entries(
+                            query.as_str(),
+                            layout,
+                            local_available,
+                            &saved,
+                        ),
+                    );
+                }
+            }
             if let Some(ui) = weak.upgrade() {
                 ui.set_palette_query(query);
                 ui.set_palette_selected(0);
@@ -159,6 +298,22 @@ fn wire_palette_activated(ctx: &Ctx) {
     });
 }
 
+fn apply_palette_entries(
+    pal_model: &Rc<VecModel<PaletteAction>>,
+    pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
+    filtered: Vec<(PaletteAction, PalettePayload)>,
+) {
+    let mut payloads = Vec::with_capacity(filtered.len());
+    while pal_model.row_count() > 0 {
+        pal_model.remove(0);
+    }
+    for (action, payload) in filtered {
+        pal_model.push(action);
+        payloads.push(payload);
+    }
+    *pal_payloads.borrow_mut() = payloads;
+}
+
 #[cfg(test)]
 fn rebuild_palette_model(
     pal_model: &Rc<VecModel<PaletteAction>>,
@@ -187,15 +342,7 @@ fn rebuild_palette_model_for(
 ) {
     let filtered =
         filter_palette_entries_for(query.as_str(), detached_labels, tab_entries, focused);
-    let mut payloads = Vec::with_capacity(filtered.len());
-    while pal_model.row_count() > 0 {
-        pal_model.remove(0);
-    }
-    for (action, payload) in filtered {
-        pal_model.push(action);
-        payloads.push(payload);
-    }
-    *pal_payloads.borrow_mut() = payloads;
+    apply_palette_entries(pal_model, pal_payloads, filtered);
 }
 
 pub(super) fn dispatch_palette_action(
@@ -333,6 +480,18 @@ pub(super) fn dispatch_palette_action(
         PalettePayload::Command(PaletteCommand::SplitDown) => {
             panes::do_split(state, tab_model, ui, PaneLayout::VSplit)
         }
+        PalettePayload::Command(PaletteCommand::SplitRightWith) => open_split_picker(
+            state,
+            ui,
+            PaneLayout::HSplit,
+            panes::SplitPickerReason::Explicit,
+        ),
+        PalettePayload::Command(PaletteCommand::SplitDownWith) => open_split_picker(
+            state,
+            ui,
+            PaneLayout::VSplit,
+            panes::SplitPickerReason::Explicit,
+        ),
         PalettePayload::Command(PaletteCommand::ClosePane) => {
             if let Some(pane_id) = panes::focused_pane_id(state) {
                 close::request_pane_close(state, tab_model, ui, pane_id);
@@ -396,6 +555,23 @@ pub(super) fn dispatch_palette_action(
                 panes::reattach_session(state, tab_model, ui, d);
             }
         }
+        // ── SPLIT PICKER (dynamic, by exact connection id or local shell) ────
+        PalettePayload::SplitWithLocal(layout) => {
+            state.borrow_mut().palette_mode = PaletteMode::Normal;
+            ui.set_palette_open(false);
+            ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::default());
+            if ui.get_local_terminal_available() {
+                panes::do_local_split(state, tab_model, ui, layout, None, None);
+            }
+        }
+        PalettePayload::SplitWithSaved { conn_id, layout } => {
+            state.borrow_mut().palette_mode = PaletteMode::Normal;
+            ui.set_palette_open(false);
+            ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::default());
+            panes::connect_in_split_from_state(state, tab_model, ui, conn_id.get(), layout);
+        }
     }
 }
 
@@ -412,267 +588,382 @@ fn initial_palette_actions() -> Vec<PaletteAction> {
 }
 
 fn initial_palette_candidates() -> Vec<PaletteCandidate> {
+    let entry = |category: &'static str,
+                 first_in_group: bool,
+                 label: &'static str,
+                 detail: &'static str,
+                 shortcut: &'static str,
+                 glyph: &'static str,
+                 cmd: PaletteCommand,
+                 keywords: &'static [&'static str]| PaletteCandidate {
+        action: PaletteAction {
+            category: SharedString::from(category),
+            first_in_group,
+            label: SharedString::from(label),
+            detail: SharedString::from(detail),
+            kind: SharedString::from(""),
+            shortcut: SharedString::from(shortcut),
+            glyph: SharedString::from(glyph),
+            status: SharedString::from(""),
+            selected: false,
+        },
+        payload: PalettePayload::Command(cmd),
+        keywords,
+        extra_search: Vec::new(),
+    };
     vec![
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: true,
-                label: SharedString::from("Quick connect\u{2026}"),
-                detail: SharedString::from("SSH, RDP, Telnet, or local"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EB2D}"), // cod-plug
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::QuickConnect),
-            keywords: &["connect"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("New local tab"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EA60}"), // cod-add
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::NewLocalTab),
-            keywords: &["shell", "terminal"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("New SSH connection"),
-                detail: SharedString::from("Save a new SSH profile"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{F0317}"), // md-lan
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::NewSshConnection),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("New RDP connection"),
-                detail: SharedString::from("Save a new RDP profile"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EA7A}"), // cod-vm
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::NewRdpConnection),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("New Telnet connection"),
-                detail: SharedString::from("Save a new TELNET profile"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{F0317}"),
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::NewTelnetConnection),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("Close current tab"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EA76}"), // cod-close
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::CloseCurrentTab),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("ACTIONS"),
-                first_in_group: false,
-                label: SharedString::from("Toggle sidebar"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EB6A}"), // cod-three_bars
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::ToggleSidebar),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANELS"),
-                first_in_group: true,
-                label: SharedString::from("Focus Connections"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{F0317}"), // md-lan
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::FocusConnections),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANELS"),
-                first_in_group: false,
-                label: SharedString::from("Focus Keys"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EB11}"), // cod-key
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::FocusKeys),
-            keywords: &["credentials"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANELS"),
-                first_in_group: false,
-                label: SharedString::from("Open Settings"),
-                detail: SharedString::from(""),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{F0493}"), // md-cog
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::OpenSettings),
-            keywords: &["preferences"],
-        },
+        entry(
+            "ACTIONS",
+            true,
+            "Quick connect\u{2026}",
+            "SSH, RDP, Telnet, or local",
+            "",
+            "\u{EB2D}", // cod-plug
+            PaletteCommand::QuickConnect,
+            &["connect"],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "New local tab",
+            "",
+            "",
+            "\u{EA60}", // cod-add
+            PaletteCommand::NewLocalTab,
+            &["shell", "terminal"],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "New SSH connection",
+            "Save a new SSH profile",
+            "",
+            "\u{F0317}", // md-lan
+            PaletteCommand::NewSshConnection,
+            &[],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "New RDP connection",
+            "Save a new RDP profile",
+            "",
+            "\u{EA7A}", // cod-vm
+            PaletteCommand::NewRdpConnection,
+            &[],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "New Telnet connection",
+            "Save a new TELNET profile",
+            "",
+            "\u{F0317}",
+            PaletteCommand::NewTelnetConnection,
+            &[],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "Close current tab",
+            "",
+            "",
+            "\u{EA76}", // cod-close
+            PaletteCommand::CloseCurrentTab,
+            &[],
+        ),
+        entry(
+            "ACTIONS",
+            false,
+            "Toggle sidebar",
+            "",
+            "",
+            "\u{EB6A}", // cod-three_bars
+            PaletteCommand::ToggleSidebar,
+            &[],
+        ),
+        entry(
+            "PANELS",
+            true,
+            "Focus Connections",
+            "",
+            "",
+            "\u{F0317}", // md-lan
+            PaletteCommand::FocusConnections,
+            &[],
+        ),
+        entry(
+            "PANELS",
+            false,
+            "Focus Keys",
+            "",
+            "",
+            "\u{EB11}", // cod-key
+            PaletteCommand::FocusKeys,
+            &["credentials"],
+        ),
+        entry(
+            "PANELS",
+            false,
+            "Open Settings",
+            "",
+            "",
+            "\u{F0493}", // md-cog
+            PaletteCommand::OpenSettings,
+            &["preferences"],
+        ),
         // export/import the full connection tree as versioned JSON
         // (secrets excluded by default; native save/open dialogs via `rfd`).
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("DATA"),
-                first_in_group: true,
-                label: SharedString::from("Export connections\u{2026}"),
-                detail: SharedString::from("Save groups, connections & credential refs as JSON"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EBAC}"), // cod-export
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::ExportConnections),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("DATA"),
-                first_in_group: false,
-                label: SharedString::from("Import connections\u{2026}"),
-                detail: SharedString::from("Load groups, connections & credential refs from JSON"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{F02FA}"), // md-import
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::ImportConnections),
-            keywords: &[],
-        },
+        entry(
+            "DATA",
+            true,
+            "Export connections\u{2026}",
+            "Save groups, connections & credential refs as JSON",
+            "",
+            "\u{EBAC}", // cod-export
+            PaletteCommand::ExportConnections,
+            &[],
+        ),
+        entry(
+            "DATA",
+            false,
+            "Import connections\u{2026}",
+            "Load groups, connections & credential refs from JSON",
+            "",
+            "\u{F02FA}", // md-import
+            PaletteCommand::ImportConnections,
+            &[],
+        ),
         // Split-pane + broadcast actions.
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: true,
-                label: SharedString::from("Split right"),
-                detail: SharedString::from("Side-by-side panes"),
-                shortcut: SharedString::from("Ctrl+Shift+\\"),
-                glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::SplitRight),
-            keywords: &["horizontal", "side", "column"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: false,
-                label: SharedString::from("Split down"),
-                detail: SharedString::from("Stacked panes"),
-                shortcut: SharedString::from("Ctrl+Shift+-"),
-                glyph: SharedString::from("\u{EB57}"), // cod-split_vertical
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::SplitDown),
-            keywords: &["vertical", "stack", "row"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: false,
-                label: SharedString::from("Close pane"),
-                detail: SharedString::from("Close pane and shut down session"),
-                shortcut: SharedString::from("Ctrl+Shift+W"),
-                glyph: SharedString::from("\u{EA76}"), // cod-close
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::ClosePane),
-            keywords: &["disconnect"],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: false,
-                label: SharedString::from("Detach session"),
-                detail: SharedString::from("Close pane, keep session running"),
-                shortcut: SharedString::from("Ctrl+Shift+D"),
-                glyph: SharedString::from("\u{EAD0}"), // cod-debug_disconnect
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::DetachSession),
-            keywords: &[],
-        },
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: false,
-                label: SharedString::from("Toggle broadcast"),
-                detail: SharedString::from("Fan input to the current broadcast target"),
-                shortcut: SharedString::from("Ctrl+Shift+B"),
-                glyph: SharedString::from("\u{EAAD}"), // cod-broadcast
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::ToggleBroadcast),
-            keywords: &[],
-        },
+        entry(
+            "PANES",
+            true,
+            "Split right",
+            "Side-by-side panes",
+            "Ctrl+Shift+\\",
+            "\u{EB56}", // cod-split_horizontal
+            PaletteCommand::SplitRight,
+            &[
+                "horizontal",
+                "side",
+                "column",
+                "duplicate",
+                "clone",
+                "same host",
+            ],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Split down",
+            "Stacked panes",
+            "Ctrl+Shift+-",
+            "\u{EB57}", // cod-split_vertical
+            PaletteCommand::SplitDown,
+            &[
+                "vertical",
+                "stack",
+                "row",
+                "duplicate",
+                "clone",
+                "same host",
+            ],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Split right with\u{2026}",
+            "Choose a connection for the right pane",
+            "",
+            "\u{EB56}", // cod-split_horizontal
+            PaletteCommand::SplitRightWith,
+            &["picker", "choose", "open"],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Split down with\u{2026}",
+            "Choose a connection for the bottom pane",
+            "",
+            "\u{EB57}", // cod-split_vertical
+            PaletteCommand::SplitDownWith,
+            &["picker", "choose", "open"],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Close pane",
+            "Close pane and shut down session",
+            "Ctrl+Shift+W",
+            "\u{EA76}", // cod-close
+            PaletteCommand::ClosePane,
+            &["disconnect"],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Detach session",
+            "Close pane, keep session running",
+            "Ctrl+Shift+D",
+            "\u{EAD0}", // cod-debug_disconnect
+            PaletteCommand::DetachSession,
+            &[],
+        ),
+        entry(
+            "PANES",
+            false,
+            "Toggle broadcast",
+            "Fan input to the current broadcast target",
+            "Ctrl+Shift+B",
+            "\u{EAAD}", // cod-broadcast
+            PaletteCommand::ToggleBroadcast,
+            &[],
+        ),
         // keyboard-reachable entry point for the targeting
         // menu (which is otherwise a click-only popup off the broadcast
         // affordance) - also gives the QA harness / xvfb-only test runs a
         // way to open it without real X11 pointer injection.
-        PaletteCandidate {
-            action: PaletteAction {
-                category: SharedString::from("PANES"),
-                first_in_group: false,
-                label: SharedString::from("Broadcast target\u{2026}"),
-                detail: SharedString::from("Choose which panes receive broadcast input"),
-                shortcut: SharedString::from(""),
-                glyph: SharedString::from("\u{EAAD}"), // cod-broadcast (same family as "Toggle broadcast")
-                status: SharedString::from(""),
-                selected: false,
-            },
-            payload: PalettePayload::Command(PaletteCommand::BroadcastTarget),
-            keywords: &[],
-        },
+        entry(
+            "PANES",
+            false,
+            "Broadcast target\u{2026}",
+            "Choose which panes receive broadcast input",
+            "",
+            "\u{EAAD}", // cod-broadcast (same family as "Toggle broadcast")
+            PaletteCommand::BroadcastTarget,
+            &[],
+        ),
     ]
+}
+
+/// Build the cycle-safe `"Parent / Child"` group path for a connection, or an
+/// empty string for root-level connections.
+pub(super) fn connection_group_path(group_id: Option<GroupId>, groups: &[Group]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut visited: HashSet<i64> = HashSet::new();
+    let mut current = group_id;
+    for _ in 0..MAX_GROUP_PATH_DEPTH {
+        let Some(gid) = current else { break };
+        if !visited.insert(gid.get()) {
+            break;
+        }
+        let Some(group) = groups.iter().find(|g| g.id == gid) else {
+            break;
+        };
+        parts.push(group.name.as_str());
+        current = group.parent_id;
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
+fn connection_glyph(settings: &ConnectionSettings) -> &'static str {
+    match settings {
+        ConnectionSettings::Ssh(_) | ConnectionSettings::Telnet(_) => "\u{F0317}", // md-lan
+        ConnectionSettings::Rdp(_) => "\u{EA7A}",                                  // cod-vm
+        ConnectionSettings::Local(_) => "\u{EA60}",                                // cod-add
+    }
+}
+
+fn make_saved_entry(conn: &Connection, groups: &[Group]) -> SavedConnectionEntry {
+    let (host, kind) = conn_host_kind(&conn.settings);
+    SavedConnectionEntry {
+        id: conn.id,
+        name: conn.name.clone(),
+        group_path: connection_group_path(conn.group_id, groups),
+        host,
+        kind,
+        glyph: connection_glyph(&conn.settings),
+    }
+}
+
+/// Flatten all saved connections in deterministic tree order (ignoring
+/// sidebar collapse state) so both the split picker and normal palette expose
+/// every saved profile.
+pub(super) fn ordered_palette_connections(
+    groups: &[Group],
+    connections: &[Connection],
+) -> Vec<SavedConnectionEntry> {
+    fn visit_group(
+        group: &Group,
+        depth: usize,
+        groups: &[Group],
+        connections: &[Connection],
+        visited_groups: &mut HashSet<i64>,
+        emitted_conns: &mut HashSet<i64>,
+        out: &mut Vec<SavedConnectionEntry>,
+    ) {
+        if depth >= MAX_GROUP_PATH_DEPTH || !visited_groups.insert(group.id.get()) {
+            return;
+        }
+        let mut sub_groups: Vec<&Group> = groups
+            .iter()
+            .filter(|g| g.parent_id == Some(group.id))
+            .collect();
+        sub_groups.sort_by_key(|g| (g.sort, g.id.get()));
+        for sg in sub_groups {
+            visit_group(
+                sg,
+                depth + 1,
+                groups,
+                connections,
+                visited_groups,
+                emitted_conns,
+                out,
+            );
+        }
+        let mut group_conns: Vec<&Connection> = connections
+            .iter()
+            .filter(|c| c.group_id == Some(group.id))
+            .collect();
+        group_conns.sort_by_key(|c| (c.sort, c.id.get()));
+        for conn in group_conns {
+            if emitted_conns.insert(conn.id.get()) {
+                out.push(make_saved_entry(conn, groups));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(connections.len());
+    let mut visited_groups = HashSet::new();
+    let mut emitted_conns = HashSet::new();
+
+    let mut root_groups: Vec<&Group> = groups.iter().filter(|g| g.parent_id.is_none()).collect();
+    root_groups.sort_by_key(|g| (g.sort, g.id.get()));
+    for group in root_groups {
+        visit_group(
+            group,
+            0,
+            groups,
+            connections,
+            &mut visited_groups,
+            &mut emitted_conns,
+            &mut out,
+        );
+    }
+
+    let mut root_conns: Vec<&Connection> = connections
+        .iter()
+        .filter(|c| c.group_id.is_none())
+        .collect();
+    root_conns.sort_by_key(|c| (c.sort, c.id.get()));
+    for conn in root_conns {
+        if emitted_conns.insert(conn.id.get()) {
+            out.push(make_saved_entry(conn, groups));
+        }
+    }
+
+    // Defensive fallback: include any connections referencing cyclic/missing groups.
+    let mut remaining: Vec<&Connection> = connections
+        .iter()
+        .filter(|c| !emitted_conns.contains(&c.id.get()))
+        .collect();
+    remaining.sort_by_key(|c| (c.sort, c.id.get()));
+    for conn in remaining {
+        out.push(make_saved_entry(conn, groups));
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -706,15 +997,87 @@ fn candidate_matches_tokens(candidate: &PaletteCandidate, tokens: &[String]) -> 
     let label = candidate.action.label.to_lowercase();
     let detail = candidate.action.detail.to_lowercase();
     let category = candidate.action.category.to_lowercase();
+    let kind = candidate.action.kind.to_lowercase();
     tokens.iter().all(|token| {
         label.contains(token)
             || detail.contains(token)
             || category.contains(token)
+            || kind.contains(token)
             || candidate
                 .keywords
                 .iter()
                 .any(|kw| kw.to_lowercase().contains(token))
+            || candidate
+                .extra_search
+                .iter()
+                .any(|term| term.to_lowercase().contains(token))
     })
+}
+
+fn finalize_palette_candidates(
+    all: Vec<PaletteCandidate>,
+    query: &str,
+) -> Vec<(PaletteAction, PalettePayload)> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut prev_category: Option<SharedString> = None;
+    all.into_iter()
+        .filter(|c| tokens.is_empty() || candidate_matches_tokens(c, &tokens))
+        .map(|mut c| {
+            c.action.first_in_group = prev_category.as_ref() != Some(&c.action.category);
+            prev_category = Some(c.action.category.clone());
+            (c.action, c.payload)
+        })
+        .collect()
+}
+
+pub(super) fn filter_split_picker_entries(
+    query: &str,
+    layout: PaneLayout,
+    local_terminal_available: bool,
+    saved_connections: &[SavedConnectionEntry],
+) -> Vec<(PaletteAction, PalettePayload)> {
+    let mut all =
+        Vec::with_capacity(saved_connections.len() + usize::from(local_terminal_available));
+    if local_terminal_available {
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("OPEN IN SPLIT"),
+                first_in_group: true,
+                label: SharedString::from("Local shell"),
+                detail: SharedString::from(""),
+                kind: SharedString::from("LOCAL"),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from("\u{EA60}"), // cod-add
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::SplitWithLocal(layout),
+            keywords: &["shell", "terminal", "local"],
+            extra_search: Vec::new(),
+        });
+    }
+    for (i, conn) in saved_connections.iter().enumerate() {
+        all.push(PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("CONNECTIONS"),
+                first_in_group: i == 0,
+                label: SharedString::from(conn.name.as_str()),
+                detail: SharedString::from(conn.group_path.as_str()),
+                kind: SharedString::from(conn.kind),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from(conn.glyph),
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::SplitWithSaved {
+                conn_id: conn.id,
+                layout,
+            },
+            keywords: &[],
+            extra_search: vec![conn.host.clone()],
+        });
+    }
+    finalize_palette_candidates(all, query)
 }
 
 fn filter_palette_entries_for(
@@ -734,6 +1097,7 @@ fn filter_palette_entries_for(
                 first_in_group: i == 0,
                 label: SharedString::from(format!("Switch to: {title}").as_str()),
                 detail: SharedString::from(format!("tab {}", tab_idx + 1).as_str()),
+                kind: SharedString::from(""),
                 shortcut: SharedString::from(""),
                 glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
                 status: SharedString::from(""),
@@ -741,6 +1105,7 @@ fn filter_palette_entries_for(
             },
             payload: PalettePayload::SelectTab(*tab_idx),
             keywords: &[],
+            extra_search: Vec::new(),
         });
     }
     // One "Reattach: <label>" per detached session.
@@ -751,6 +1116,7 @@ fn filter_palette_entries_for(
                 first_in_group: i == 0,
                 label: SharedString::from(format!("Reattach: {label}").as_str()),
                 detail: SharedString::from("Restore detached session to a new tab"),
+                kind: SharedString::from(""),
                 shortcut: SharedString::from(""),
                 glyph: SharedString::from("\u{EB3A}"), // cod-remote
                 status: SharedString::from(""),
@@ -758,21 +1124,10 @@ fn filter_palette_entries_for(
             },
             payload: PalettePayload::ReattachDetached(i),
             keywords: &[],
+            extra_search: Vec::new(),
         });
     }
-    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if tokens.is_empty() {
-        return all.into_iter().map(|c| (c.action, c.payload)).collect();
-    }
-    let mut prev_category: Option<SharedString> = None;
-    all.into_iter()
-        .filter(|c| candidate_matches_tokens(c, &tokens))
-        .map(|mut c| {
-            c.action.first_in_group = prev_category.as_ref() != Some(&c.action.category);
-            prev_category = Some(c.action.category.clone());
-            (c.action, c.payload)
-        })
-        .collect()
+    finalize_palette_candidates(all, query)
 }
 
 fn session_palette_candidates(focused: sessions::FocusedSessionKind) -> Vec<PaletteCandidate> {
@@ -785,6 +1140,7 @@ fn session_palette_candidates(focused: sessions::FocusedSessionKind) -> Vec<Pale
             first_in_group: false,
             label: SharedString::from(label),
             detail: SharedString::from(detail),
+            kind: SharedString::from(""),
             shortcut: SharedString::from(shortcut),
             glyph: SharedString::from("\u{EB6A}"),
             status: SharedString::from(""),
@@ -792,6 +1148,7 @@ fn session_palette_candidates(focused: sessions::FocusedSessionKind) -> Vec<Pale
         },
         payload: PalettePayload::Command(cmd),
         keywords: &[],
+        extra_search: Vec::new(),
     };
     let mut actions = match focused {
         sessions::FocusedSessionKind::None => return Vec::new(),
@@ -1079,7 +1436,27 @@ mod tests {
             .into_iter()
             .map(|a| a.label.to_string())
             .collect();
-        assert_eq!(split_labels, vec!["Split right", "Split down"]);
+        assert_eq!(
+            split_labels,
+            vec![
+                "Split right",
+                "Split down",
+                "Split right with\u{2026}",
+                "Split down with\u{2026}",
+            ]
+        );
+
+        for query in ["duplicate", "clone", "same host"] {
+            let labels: Vec<String> = filter_palette_actions(query, &[], &[])
+                .into_iter()
+                .map(|a| a.label.to_string())
+                .collect();
+            assert_eq!(
+                labels,
+                vec!["Split right", "Split down"],
+                "query {query:?} must surface Split right / Split down"
+            );
+        }
 
         let horiz = filter_palette_actions("horizontal", &[], &[]);
         assert_eq!(horiz.len(), 1);
@@ -1143,6 +1520,121 @@ mod tests {
                 PalettePayload::ReattachDetached(0),
                 PalettePayload::ReattachDetached(1),
             ]
+        );
+    }
+
+    fn test_group(id: i64, parent_id: Option<i64>, name: &str, sort: i64) -> Group {
+        Group {
+            id: GroupId::new(id),
+            parent_id: parent_id.map(GroupId::new),
+            name: name.to_owned(),
+            sort,
+            default_credential: None,
+        }
+    }
+
+    #[test]
+    fn split_picker_lists_local_and_saved_connections_by_id_with_multi_token_filter() {
+        let groups = vec![
+            test_group(1, None, "Prod", 0),
+            test_group(2, Some(1), "EU", 0),
+            test_group(3, None, "Staging", 1),
+        ];
+        let conns = vec![
+            Connection::new(
+                ConnectionId::new(10),
+                Some(GroupId::new(2)),
+                "bastion".to_owned(),
+                cm_core::ConnectionKind::Ssh,
+                ConnectionSettings::Ssh(cm_core::SshSettings {
+                    host: "10.0.4.11".to_owned(),
+                    port: 22,
+                    username: "ops".to_owned(),
+                    auth_method: cm_core::SshAuthMethod::Agent,
+                }),
+                None,
+                0,
+                0,
+                0,
+            )
+            .unwrap(),
+            Connection::new(
+                ConnectionId::new(20),
+                Some(GroupId::new(3)),
+                "bastion".to_owned(),
+                cm_core::ConnectionKind::Telnet,
+                ConnectionSettings::Telnet(cm_core::TelnetSettings {
+                    host: "10.0.9.55".to_owned(),
+                    port: 23,
+                }),
+                Some(cm_core::CredentialSource::Prompt),
+                0,
+                0,
+                0,
+            )
+            .unwrap(),
+        ];
+        let saved = ordered_palette_connections(&groups, &conns);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].group_path, "Prod / EU");
+        assert_eq!(saved[1].group_path, "Staging");
+
+        let entries = filter_split_picker_entries("", PaneLayout::VSplit, true, &saved);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0.label.as_str(), "Local shell");
+        assert_eq!(entries[0].0.kind.as_str(), "LOCAL");
+        assert_eq!(
+            entries[0].1,
+            PalettePayload::SplitWithLocal(PaneLayout::VSplit)
+        );
+        assert_eq!(entries[1].0.label.as_str(), "bastion");
+        assert_eq!(entries[1].0.detail.as_str(), "Prod / EU");
+        assert_eq!(entries[1].0.kind.as_str(), "SSH");
+        assert_eq!(
+            entries[1].1,
+            PalettePayload::SplitWithSaved {
+                conn_id: ConnectionId::new(10),
+                layout: PaneLayout::VSplit,
+            }
+        );
+        assert_eq!(entries[2].0.label.as_str(), "bastion");
+        assert_eq!(entries[2].0.detail.as_str(), "Staging");
+        assert_eq!(entries[2].0.kind.as_str(), "TELNET");
+        assert_eq!(
+            entries[2].1,
+            PalettePayload::SplitWithSaved {
+                conn_id: ConnectionId::new(20),
+                layout: PaneLayout::VSplit,
+            }
+        );
+
+        // Multi-token filter matches group path + host even when host is not in detail.
+        let filtered =
+            filter_split_picker_entries("prod 10.0.4.11", PaneLayout::HSplit, true, &saved);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered[0].1,
+            PalettePayload::SplitWithSaved {
+                conn_id: ConnectionId::new(10),
+                layout: PaneLayout::HSplit,
+            }
+        );
+
+        // Local shell omitted when local_terminal_available is false.
+        let no_local = filter_split_picker_entries("", PaneLayout::HSplit, false, &saved);
+        assert_eq!(no_local.len(), 2);
+        assert!(no_local[0].0.first_in_group);
+    }
+
+    #[test]
+    fn connection_group_path_terminates_on_cycle() {
+        let cyclic = vec![
+            test_group(1, Some(2), "A", 0),
+            test_group(2, Some(1), "B", 0),
+        ];
+        assert_eq!(
+            connection_group_path(Some(GroupId::new(1)), &cyclic),
+            "B / A"
         );
     }
 }

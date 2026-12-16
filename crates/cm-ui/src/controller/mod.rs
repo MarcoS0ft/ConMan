@@ -538,6 +538,16 @@ struct State {
     pane_model: Rc<VecModel<crate::PaneCell>>,
     /// Slint overlays for the draggable boundaries in `pane_model`.
     pane_divider_model: Rc<VecModel<crate::PaneDivider>>,
+    /// Shared dialog reply queues and command-palette handles so `panes::do_split`
+    /// and `palette::dispatch_palette_action` can open saved connections or
+    /// reopen the command palette in split-picker mode without widening every
+    /// shortcut/callback signature.
+    hk_pending: HkQueue,
+    cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>>,
+    kbd_pending: KbdQueue,
+    palette_model: Rc<VecModel<PaletteAction>>,
+    palette_payloads: Rc<RefCell<Vec<palette::PalettePayload>>>,
+    palette_mode: palette::PaletteMode,
     /// `Some(_)` only when the composition root actually started the
     /// agent-mode proxy this session - see [`crate::AgentModeConfig`]'s doc
     /// comment. Lives on `State` (like `session_provider` above) so every
@@ -866,6 +876,11 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         }
     };
 
+    let hk_pending: HkQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>> = Arc::new(Mutex::new(None));
+    let kbd_pending: KbdQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let resize_debounce = Rc::new(Timer::default());
+
     let fonts = TerminalFontSystem::shared_fast_startup();
     let font_family = fonts.resolve_family(&stored_settings.font_family);
     let state = Rc::new(RefCell::new(State {
@@ -941,6 +956,12 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         // see the field doc comment.
         pane_model: pane_model.clone(),
         pane_divider_model: pane_divider_model.clone(),
+        hk_pending: hk_pending.clone(),
+        cert_pending: cert_pending.clone(),
+        kbd_pending: kbd_pending.clone(),
+        palette_model: palette_model.clone(),
+        palette_payloads: palette_payloads.clone(),
+        palette_mode: palette::PaletteMode::Normal,
         // see the field doc comment.
         agent_mode,
         update,
@@ -958,11 +979,6 @@ fn assemble(config: AppConfig) -> Result<(AppWindow, Ctx, Timer), slint::Platfor
         keys_ctl::refresh_cred_name_list(&st, &ui);
         tree_ctl::refresh_group_name_list(&st, &ui);
     }
-
-    let hk_pending: HkQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>> = Arc::new(Mutex::new(None));
-    let kbd_pending: KbdQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let resize_debounce = Rc::new(Timer::default());
 
     // Initial tab(s) (empty/launchpad home + restore) -
     // The very first-ever launch always opens a plain local shell (nothing to

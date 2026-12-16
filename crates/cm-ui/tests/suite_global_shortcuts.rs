@@ -202,21 +202,46 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     let rdp_events_before = provider.rdp_keyboard_events().len();
 
     // 1. Direct RDP key path for Ctrl+Shift+\ (MOD_CTRL=1 | MOD_SHIFT=4):
-    // must grow pane count 1 -> 2, forward zero keys to RDP, and transfer
-    // Slint FocusScope ownership to the new terminal pane (session_id = 2).
+    // on an RDP pane this opens the split picker without forwarding any key to
+    // RDP; pressing Return picks "Local shell", grows pane count 1 -> 2, and
+    // transfers Slint FocusScope ownership to the new terminal pane (session_id = 2).
     h.ui.invoke_rdp_key_down("\\".into(), 0, 1 | 4);
     h.ui.invoke_rdp_key_up("\\".into(), 0, 1 | 4);
     pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "Ctrl+Shift+\\ on an RDP pane must open the split picker"
+    );
+    assert_eq!(
+        h.ui.get_palette_placeholder().as_str(),
+        "Open in split\u{2026}"
+    );
+    assert_eq!(
+        h.ui.get_tabs().row_data(rdp_tab_idx).unwrap().pane_count,
+        1,
+        "opening the split picker must not change the pane count yet"
+    );
+    assert!(
+        provider.rdp_keyboard_events()[rdp_events_before..]
+            .iter()
+            .all(|ev| matches!(ev, cm_core::RdpInputEvent::KeyUp { .. })),
+        "consumed Ctrl+Shift+\\ must not press any key on the RDP session (only modifier release on focus loss)"
+    );
+
+    let rdp_before_picker_confirm = provider.rdp_keyboard_events().len();
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
     assert_eq!(
         h.ui.get_tabs().row_data(rdp_tab_idx).unwrap().pane_count,
         2,
-        "Ctrl+Shift+\\ through RDP key path must split the pane"
+        "choosing Local shell from the split picker must grow pane count to 2"
     );
     assert_eq!(h.ui.get_active_pane(), 1);
     assert_eq!(
         provider.rdp_keyboard_events().len(),
-        rdp_events_before,
-        "consumed Ctrl+Shift+\\ must forward no key to the RDP session"
+        rdp_before_picker_confirm,
+        "split-picker confirmation must forward no key to the RDP session"
     );
 
     // Without clicking, WindowEvent typing must land in the new terminal pane (session 2).
@@ -326,10 +351,22 @@ fn rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys() {
     });
     pump_ticks(1);
 
+    assert!(
+        h.ui.get_palette_open(),
+        "Ctrl+Shift+- via WindowEvent on focused RDP pane must open the split picker"
+    );
+    assert_eq!(
+        h.ui.get_tabs().row_data(rdp_tab_idx).unwrap().pane_count,
+        2,
+        "opening the split picker must not change the pane count yet"
+    );
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(!h.ui.get_palette_open());
     assert_eq!(
         h.ui.get_tabs().row_data(rdp_tab_idx).unwrap().pane_count,
         3,
-        "Ctrl+Shift+- via WindowEvent on focused RDP pane must split the pane"
+        "choosing Local shell from the split picker must grow pane count to 3"
     );
     assert_eq!(h.ui.get_active_pane(), 2);
     let physical_events = &provider.rdp_keyboard_events()[before_physical..];
