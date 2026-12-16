@@ -55,6 +55,7 @@ fn panes_suite() {
     split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_focus();
     hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane();
     lazy_rdp_conversion_and_lazy_background_tab_resize();
+    split_search_retarget_clear_and_advance_repaint_highlights_immediately();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2370,5 +2371,177 @@ fn lazy_rdp_conversion_and_lazy_background_tab_resize() {
         provider.resize_cells_for(0).len(),
         tab0_resizes_before + 1,
         "activating resized background terminal tab must apply deferred ResizeCells once"
+    );
+}
+
+fn frame_has_rgb(img: &slint::Image, rgb: cm_ui::Rgb) -> bool {
+    let Some(buf) = img.to_rgba8() else {
+        return false;
+    };
+    buf.as_bytes()
+        .chunks_exact(4)
+        .any(|px| (px[0], px[1], px[2]) == rgb)
+}
+
+fn frame_has_search_highlight(img: &slint::Image) -> bool {
+    let theme = cm_ui::TerminalTheme::dark();
+    frame_has_rgb(img, theme.search_bg) || frame_has_rgb(img, theme.search_current_bg)
+}
+
+fn first_y_with_rgb(img: &slint::Image, rgb: cm_ui::Rgb) -> Option<u32> {
+    let buf = img.to_rgba8()?;
+    let width = buf.width();
+    let height = buf.height();
+    let bytes = buf.as_bytes();
+    for y in 0..height {
+        let row = &bytes[(y * width * 4) as usize..((y + 1) * width * 4) as usize];
+        if row.chunks_exact(4).any(|px| (px[0], px[1], px[2]) == rgb) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// P14.15b Finding #3 regression:
+/// - Retargeting Find from pane 0 to pane 1 in a split tab synchronously clears
+///   pane 0's cached highlight pixels and repaints pane 1 once matches arrive.
+/// - `advance_search` synchronously repaints the active pane so the current
+///   match highlight moves immediately without waiting for a new snapshot.
+/// - Clearing the search query to `""` synchronously clears highlight pixels on
+///   both split and single-pane tabs.
+fn split_search_retarget_clear_and_advance_repaint_highlights_immediately() {
+    let (h, _repo, provider) = harness();
+    let theme = cm_ui::TerminalTheme::dark();
+    provider.script_terminal_search_matches(Some(vec![
+        cm_core::TerminalSearchMatch {
+            absolute_line: 0,
+            start_column: 0,
+            end_column: 4,
+        },
+        cm_core::TerminalSearchMatch {
+            absolute_line: 1,
+            start_column: 0,
+            end_column: 4,
+        },
+    ]));
+
+    // Build a 2-pane split tab and seed visible snapshots on both panes.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let grid = fixture_grid(24, 80, 0);
+    provider.publish_terminal_grid(0, grid.clone());
+    provider.publish_terminal_grid(1, grid.clone());
+    pump_ticks(2);
+
+    // 1. Open Find on pane 0 and run a query: pane 0 gets highlights, pane 1 does not.
+    h.ui.invoke_pane_focused(0);
+    pump_ticks(1);
+    h.ui.invoke_session_find();
+    h.ui.invoke_search_edited("hit".into());
+    pump_ticks(2);
+    assert!(h.ui.get_terminal_search_open());
+    assert_eq!(h.ui.get_terminal_search_match_count(), 2);
+
+    let pane0_frame =
+        h.ui.get_pane_cells()
+            .row_data(0)
+            .expect("pane 0 cell")
+            .frame;
+    let pane1_frame =
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .expect("pane 1 cell")
+            .frame;
+    assert!(
+        frame_has_rgb(&pane0_frame, theme.search_current_bg)
+            && frame_has_rgb(&pane0_frame, theme.search_bg),
+        "pane 0 must display current and secondary search highlight pixels"
+    );
+    assert!(
+        !frame_has_search_highlight(&pane1_frame),
+        "pane 1 must not have search highlights while Find targets pane 0"
+    );
+
+    // 2. Focus pane 1 and retarget Find onto pane 1 while Find is still open:
+    //    pane 0's cached highlight pixels must clear SYNCHRONOUSLY before any tick!
+    h.ui.invoke_pane_focused(1);
+    h.ui.invoke_session_find();
+    let pane0_after_retarget =
+        h.ui.get_pane_cells()
+            .row_data(0)
+            .expect("pane 0 cell")
+            .frame;
+    assert!(
+        !frame_has_search_highlight(&pane0_after_retarget),
+        "retargeting Find from pane 0 to pane 1 must immediately clear pane 0's highlight pixels"
+    );
+
+    // Let pane 1's search reply arrive: pane 1 now displays highlights and pane 0 stays clean.
+    pump_ticks(2);
+    let pane0_settled =
+        h.ui.get_pane_cells()
+            .row_data(0)
+            .expect("pane 0 cell")
+            .frame;
+    let pane1_settled =
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .expect("pane 1 cell")
+            .frame;
+    assert!(!frame_has_search_highlight(&pane0_settled));
+    assert!(
+        frame_has_rgb(&pane1_settled, theme.search_current_bg)
+            && frame_has_rgb(&pane1_settled, theme.search_bg),
+        "pane 1 must display search highlight pixels after Find retarget"
+    );
+
+    // 3. `advance_search` must synchronously move the brighter current-match
+    //    highlight down from line 0 to line 1 without waiting for a new snapshot.
+    let current_y_before = first_y_with_rgb(&pane1_settled, theme.search_current_bg)
+        .expect("pane 1 current match highlight before advance");
+    h.ui.invoke_search_next();
+    let pane1_after_next =
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .expect("pane 1 cell")
+            .frame;
+    let current_y_after = first_y_with_rgb(&pane1_after_next, theme.search_current_bg)
+        .expect("pane 1 current match highlight after advance");
+    assert!(
+        current_y_after > current_y_before,
+        "advance_search must synchronously repaint current-match highlight onto line 1 \
+         (before y={current_y_before}, after y={current_y_after})"
+    );
+
+    // 4. Clearing search query to "" must synchronously clear highlight pixels
+    //    on pane 1 before any tick.
+    h.ui.invoke_search_edited("".into());
+    let pane1_after_clear =
+        h.ui.get_pane_cells()
+            .row_data(1)
+            .expect("pane 1 cell")
+            .frame;
+    assert!(
+        !frame_has_search_highlight(&pane1_after_clear),
+        "clearing search query to empty string must immediately clear highlight pixels on split pane"
+    );
+
+    // 5. Verify the single-pane path too: clearing query to "" repaints `ui.frame` synchronously.
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    provider.publish_terminal_grid(2, grid);
+    pump_ticks(2);
+    h.ui.invoke_session_find();
+    h.ui.invoke_search_edited("hit".into());
+    pump_ticks(2);
+    assert!(
+        frame_has_search_highlight(&h.ui.get_frame()),
+        "single-pane tab must display search highlight pixels"
+    );
+    h.ui.invoke_search_edited("".into());
+    assert!(
+        !frame_has_search_highlight(&h.ui.get_frame()),
+        "clearing search query to empty string must immediately clear highlight pixels on single-pane tab"
     );
 }

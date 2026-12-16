@@ -149,6 +149,16 @@ pub(crate) fn harness_with_update(
     harness_with_services(true, None, Some(update))
 }
 
+pub(crate) fn harness_with_update_on_home(
+    update: cm_update::UpdateHandle,
+) -> (
+    TestHarness,
+    Arc<dyn ConnectionRepository>,
+    Arc<MockSessionProvider>,
+) {
+    harness_with_services(false, None, Some(update))
+}
+
 fn harness_with_services(
     first_launch: bool,
     agent_mode: Option<cm_ui::AgentModeConfig>,

@@ -19,21 +19,10 @@ pub(super) fn tick(st: &mut State, ui: &AppWindow) -> bool {
         return false;
     };
     let mut had_activity = false;
-    if !st.update_auto_started
-        && st.update_started_at.elapsed() >= std::time::Duration::from_secs(1)
-    {
-        st.update_auto_started = true;
-        st.update_poll_pending = true;
-        had_activity = true;
-        if let Err(error) = handle.try_submit(UpdateCommand::StartAutomatic) {
-            tracing::debug!(%error, "automatic update check was not queued");
-            st.update_poll_pending = false;
-        }
-    }
     let events = handle.drain(64);
     if !events.is_empty() {
         had_activity = true;
-        st.update_poll_pending = false;
+        st.update_poll_until = None;
     }
     for event in events {
         match event {
@@ -48,6 +37,25 @@ pub(super) fn tick(st: &mut State, ui: &AppWindow) -> bool {
                 ui.set_update_status("Restarting to complete update".into());
             }
         }
+    }
+    if !st.update_auto_started
+        && st.update_started_at.elapsed() >= std::time::Duration::from_secs(1)
+    {
+        st.update_auto_started = true;
+        had_activity = true;
+        if let Some(handle) = st.update.as_ref() {
+            if let Err(error) = handle.try_submit(UpdateCommand::StartAutomatic) {
+                tracing::debug!(%error, "automatic update check was not queued");
+            } else {
+                st.arm_update_poll(super::UPDATE_POLL_WINDOW);
+            }
+        }
+    }
+    if st
+        .update_poll_until
+        .is_some_and(|until| std::time::Instant::now() >= until)
+    {
+        st.update_poll_until = None;
     }
     had_activity
 }
@@ -83,7 +91,7 @@ pub(super) fn wire_settings(ctx: &Ctx) {
                         if let Err(error) = handle.try_submit(UpdateCommand::BeginCompletion) {
                             tracing::warn!(%error, "could not queue update completion");
                         } else {
-                            st.update_poll_pending = true;
+                            st.arm_update_poll(super::UPDATE_COMPLETION_POLL_WINDOW);
                             st.wake_redraw();
                         }
                     }
@@ -94,7 +102,7 @@ pub(super) fn wire_settings(ctx: &Ctx) {
                         if let Err(error) = handle.try_submit(UpdateCommand::DownloadAvailable) {
                             tracing::warn!(%error, "could not queue update download");
                         } else {
-                            st.update_poll_pending = true;
+                            st.arm_update_poll(super::UPDATE_POLL_WINDOW);
                             st.wake_redraw();
                         }
                     }
@@ -112,7 +120,7 @@ pub(super) fn wire_settings(ctx: &Ctx) {
                 if let Err(error) = handle.try_check_now() {
                     tracing::warn!(%error, "could not queue manual update check");
                 } else {
-                    st.update_poll_pending = true;
+                    st.arm_update_poll(super::UPDATE_POLL_WINDOW);
                     st.wake_redraw();
                 }
             }
@@ -194,7 +202,7 @@ fn submit_preferences(
         if let Err(error) = handle.try_submit(UpdateCommand::PreferencesChanged(preferences)) {
             tracing::warn!(%error, "could not queue changed update preferences");
         } else {
-            st.update_poll_pending = true;
+            st.arm_update_poll(super::UPDATE_POLL_WINDOW);
             st.wake_redraw();
         }
     }

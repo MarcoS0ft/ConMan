@@ -103,6 +103,14 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 /// Consecutive quiet `16 ms` ticks (~512 ms) before stepping down from
 /// `Active` (`16 ms`) to `IdleWatch` (`120 ms`).
 const IDLE_COOLDOWN_TICKS: u32 = 32;
+/// Bounded wake window after submitting an update command (`StartAutomatic`,
+/// `PreferencesChanged`, manual check, etc.) so quiet commands that emit zero
+/// events still let `RedrawScheduler` hibernate once the window elapses.
+pub(super) const UPDATE_POLL_WINDOW: Duration = Duration::from_millis(500);
+/// Bounded wake window after submitting `UpdateCommand::BeginCompletion` so
+/// `RedrawScheduler` stays awake across the `cm-update` worker round-trip once
+/// all sessions have finished draining.
+pub(super) const UPDATE_COMPLETION_POLL_WINDOW: Duration = Duration::from_secs(2);
 /// Debounce window for committing a resize to the PTY/engine.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// Initial grid size before the surface reports its real dimensions.
@@ -814,7 +822,7 @@ struct State {
     update: Option<UpdateHandle>,
     update_snapshot: Option<UpdateSnapshot>,
     update_auto_started: bool,
-    update_poll_pending: bool,
+    update_poll_until: Option<std::time::Instant>,
     update_started_at: std::time::Instant,
     /// Weak handle to the adaptive redraw scheduler owned by `run` /
     /// `TestHarness` (weak so dropping the harness breaks ownership cleanly
@@ -884,6 +892,14 @@ impl State {
         }
     }
 
+    pub(super) fn arm_update_poll(&mut self, duration: Duration) {
+        let deadline = std::time::Instant::now() + duration;
+        self.update_poll_until = Some(match self.update_poll_until {
+            Some(existing) if existing > deadline => existing,
+            _ => deadline,
+        });
+    }
+
     pub(super) fn wake_redraw(&self) {
         if let Some(scheduler) = self.redraw.upgrade() {
             scheduler.wake();
@@ -929,9 +945,10 @@ impl State {
                 }
             }
         }
+        let now = std::time::Instant::now();
         let update_in_flight = self.update.is_some()
             && (!self.update_auto_started
-                || self.update_poll_pending
+                || self.update_poll_until.is_some_and(|until| now < until)
                 || self.update_snapshot.is_none()
                 || self.update_snapshot.as_ref().is_some_and(|snap| {
                     matches!(
@@ -1300,7 +1317,7 @@ fn assemble(
         update,
         update_snapshot: None,
         update_auto_started: false,
-        update_poll_pending: false,
+        update_poll_until: None,
         update_started_at: std::time::Instant::now(),
         redraw: Weak::new(),
     }));

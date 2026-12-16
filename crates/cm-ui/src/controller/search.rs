@@ -93,6 +93,32 @@ fn wire_search_close(ctx: &Ctx) {
     });
 }
 
+fn repaint_search_panes(st: &mut State, ui: &AppWindow, panes: &[usize]) {
+    let active = st.active;
+    let dirty: BTreeSet<usize> = panes.iter().copied().collect();
+    if dirty.is_empty() {
+        return;
+    }
+    let Some(pane_count) = st.tabs.get(active).map(|tab| tab.pane_group.count()) else {
+        return;
+    };
+    if pane_count > 1 {
+        panes::sync_pane_cells_in_place_for_state(st, Some(&dirty));
+    } else if dirty.contains(&0) {
+        let target = st.target_px();
+        if let Some(tab) = st.tabs.get_mut(active)
+            && matches!(
+                tab.primary_pane().session.surface(),
+                cm_session::Surface::TerminalGrid(_)
+            )
+            && let Some(snap) = tab.primary_pane().last.clone()
+            && let Some(img) = sessions::render_pane_frame(tab, 0, &snap, target, true)
+        {
+            ui.set_frame(img);
+        }
+    }
+}
+
 /// Open the search overlay for the pane that was focused at invocation.
 pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     {
@@ -105,17 +131,35 @@ pub(super) fn open_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             return;
         }
         let target = tab.pane_group.focused();
-        let Some((search, pane)) = tab.search_and_pane_mut(target) else {
-            return;
-        };
-        if !matches!(pane.session.surface(), cm_session::Surface::TerminalGrid(_)) {
+        let was_open = tab.search.is_open();
+        let old_target = tab.search.target_pane();
+        let is_terminal = tab.pane(target).is_some_and(|pane| {
+            matches!(pane.session.surface(), cm_session::Surface::TerminalGrid(_))
+        });
+        if !is_terminal {
             return;
         }
-        if let Some(snapshot) = pane.last.as_deref() {
-            let session: &dyn Session = pane.session.as_ref();
-            search.open(target, pane.endpoint_id, session, snapshot);
+        let has_snapshot = tab.pane(target).is_some_and(|pane| pane.last.is_some());
+        if has_snapshot {
+            if was_open
+                && old_target != target
+                && let Some((search, old_pane)) = tab.search_and_pane_mut(old_target)
+            {
+                search.cancel(old_pane.session.as_ref());
+            }
+            if let Some((search, pane)) = tab.search_and_pane_mut(target)
+                && let Some(snapshot) = pane.last.as_deref()
+            {
+                let session: &dyn Session = pane.session.as_ref();
+                search.open(target, pane.endpoint_id, session, snapshot);
+            }
+            if was_open && old_target != target {
+                repaint_search_panes(&mut st, ui, &[old_target, target]);
+            } else {
+                repaint_search_panes(&mut st, ui, &[target]);
+            }
         }
-        st.wake_redraw();
+        st.wake_if_live();
     }
     ui.set_terminal_search_open(true);
     refresh_search_ui(ui, state);
@@ -134,17 +178,7 @@ pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
         }
     }
     if let Some(pane_id) = repaint_pane {
-        if st
-            .tabs
-            .get(active)
-            .is_some_and(|tab| tab.pane_group.count() > 1)
-        {
-            let mut dirty = BTreeSet::new();
-            dirty.insert(pane_id);
-            panes::sync_pane_cells_in_place_for_state(&mut st, Some(&dirty));
-        } else {
-            sessions::render_active(&mut st, ui);
-        }
+        repaint_search_panes(&mut st, ui, &[pane_id]);
         st.wake_if_live();
     }
 }
@@ -152,6 +186,7 @@ pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
 fn retry_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let mut st = state.borrow_mut();
     let active = st.active;
+    let mut repaint_pane = None;
     if let Some(tab) = st.tabs.get_mut(active) {
         let target = tab.search.target_pane();
         if let Some((search, pane)) = tab.search_and_pane_mut(target)
@@ -159,8 +194,12 @@ fn retry_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             && let Some(snapshot) = pane.last.as_deref()
         {
             search.retry(pane.session.as_ref(), snapshot);
+            repaint_pane = Some(target);
         }
-        st.wake_redraw();
+    }
+    if let Some(pane_id) = repaint_pane {
+        repaint_search_panes(&mut st, ui, &[pane_id]);
+        st.wake_if_live();
     }
     drop(st);
     refresh_search_ui(ui, state);
@@ -171,6 +210,7 @@ fn edit_search_query(ui: &AppWindow, state: &Rc<RefCell<State>>, query: String) 
     {
         let mut st = state.borrow_mut();
         let active = st.active;
+        let mut repaint_pane = None;
         if let Some(tab) = st.tabs.get_mut(active) {
             let target = tab.search.target_pane();
             if let Some((search, pane)) = tab.search_and_pane_mut(target)
@@ -179,8 +219,12 @@ fn edit_search_query(ui: &AppWindow, state: &Rc<RefCell<State>>, query: String) 
             {
                 let session: &dyn Session = pane.session.as_ref();
                 search.set_query(query, session, snapshot);
+                repaint_pane = Some(target);
             }
-            st.wake_redraw();
+        }
+        if let Some(pane_id) = repaint_pane {
+            repaint_search_panes(&mut st, ui, &[pane_id]);
+            st.wake_if_live();
         }
     }
     refresh_search_ui(ui, state);
@@ -204,10 +248,14 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
         .and_then(|pane| pane.last.as_deref())
         .map(|snapshot| snapshot.owner_content_revision);
     if snapshot_revision.is_some() && snapshot_revision != tab.search.owner_revision() {
+        let mut changed = false;
         if let Some((search, pane)) = tab.search_and_pane_mut(target)
             && let Some(snapshot) = pane.last.as_deref()
         {
-            search.surface_changed(pane.session.as_ref(), snapshot);
+            changed = search.surface_changed(pane.session.as_ref(), snapshot);
+        }
+        if changed {
+            repaint_search_panes(&mut st, ui, &[target]);
         }
         drop(st);
         refresh_search_ui(ui, state);
@@ -224,7 +272,8 @@ fn advance_search(ui: &AppWindow, state: &Rc<RefCell<State>>, forward: bool) {
     };
     let offset = offset_to_show_line(last.scrollback_len, target_line);
     admit_session_input(pane.session.as_ref(), SessionInput::Scroll(offset));
-    st.wake_redraw();
+    repaint_search_panes(&mut st, ui, &[target]);
+    st.wake_if_live();
     drop(st);
     refresh_search_ui(ui, state);
 }

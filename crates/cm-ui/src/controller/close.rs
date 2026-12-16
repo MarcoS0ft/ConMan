@@ -454,6 +454,9 @@ pub(super) fn tick_update_completion(st: &mut State, ui: &AppWindow) {
     if let Err(error) = handle.try_submit(cm_update::UpdateCommand::BeginCompletion) {
         tracing::warn!(%error, "could not begin update completion after session drain");
         ui.set_update_status("Could not restart to complete update".into());
+    } else {
+        st.arm_update_poll(super::UPDATE_COMPLETION_POLL_WINDOW);
+        st.wake_redraw();
     }
 }
 
@@ -684,5 +687,178 @@ mod tests {
         };
         assert_eq!(intent.tab_num, Some(42));
         assert_eq!(intent.endpoint_id, Some(cm_core::SessionEndpointId(7)));
+    }
+
+    struct StubConfigStore;
+    impl cm_core::AppConfigStore for StubConfigStore {
+        fn get_value(&self, _key: &str) -> Result<Option<String>, cm_core::AppConfigError> {
+            Ok(None)
+        }
+        fn set_value(&self, _key: &str, _value: &str) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+        fn set_values(&self, _values: &[(&str, &str)]) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+        fn document_text(&self) -> Result<String, cm_core::AppConfigError> {
+            Ok(String::new())
+        }
+        fn replace_document(&self, _document: &str) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+    }
+
+    struct StubSecrets;
+    impl cm_core::CredentialStore for StubSecrets {
+        fn store(
+            &self,
+            _id: &cm_core::CredentialRef,
+            _secret: &cm_core::Secret,
+        ) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+        fn get(
+            &self,
+            _id: &cm_core::CredentialRef,
+        ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            Ok(None)
+        }
+        fn delete(&self, _id: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+    }
+
+    struct StubProvider;
+    impl cm_core::SessionProvider for StubProvider {
+        fn spawn_local(
+            &self,
+            _settings: &cm_core::LocalSettings,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+        fn connect_ssh(
+            &self,
+            _settings: &cm_core::SshSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::ssh::SshAuthInput,
+            _verifier: Arc<dyn cm_core::ssh::HostKeyVerifier>,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+        fn connect_rdp(
+            &self,
+            _settings: &cm_core::RdpSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::rdp::RdpAuthInput,
+            _verifier: Arc<dyn cm_core::rdp::CertVerifier>,
+            _endpoint_id: cm_core::SessionEndpointId,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+        fn connect_telnet(
+            &self,
+            _settings: &cm_core::TelnetSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _size: TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+    }
+
+    struct StubUpdateBackend;
+    impl cm_update::UpdateBackend for StubUpdateBackend {
+        fn capabilities(&self) -> cm_update::BackendCapabilities {
+            cm_update::BackendCapabilities {
+                can_download: true,
+                can_install: true,
+                completion: cm_update::CompletionAction::RestartToApply,
+            }
+        }
+        fn submit(
+            &mut self,
+            _command: cm_update::BackendCommand,
+        ) -> Result<(), cm_update::UpdateError> {
+            Ok(())
+        }
+        fn drain_events(&mut self) -> Vec<cm_update::BackendEvent> {
+            Vec::new()
+        }
+        fn shutdown(&mut self, _deadline: std::time::Instant) {}
+    }
+
+    #[test]
+    fn tick_update_completion_arms_update_poll_window_and_wakes_redraw() {
+        i_slint_backend_testing::init_no_event_loop();
+        let controller = cm_update::UpdateController::new(
+            StubUpdateBackend,
+            cm_update::CurrentBuild {
+                version: "0.1.0".parse().expect("semver"),
+                commit: Some([1; 20]),
+                revision: Some(1),
+                dirty: false,
+                platform: cm_update::Platform::Linux,
+                architecture: cm_update::Architecture::X86_64,
+                install: cm_update::InstallContext::Package,
+            },
+            "0.1.0".parse().expect("semver"),
+            cm_update::UpdatePreferences {
+                auto_check: false,
+                auto_download: false,
+                channel: Some(cm_core::UpdateChannel::Stable),
+            },
+        );
+        let ready_snapshot = controller.snapshot();
+        let (handle, _worker) = cm_update::UpdateWorker::spawn(controller);
+        let db = Arc::new(cm_storage::SqliteRepository::open_in_memory().expect("in-memory db"));
+        let (ui, ctx, redraw) = super::super::build_for_test(crate::AppConfig {
+            repo: db.clone(),
+            import_repo: db.clone(),
+            config_store: Arc::new(StubConfigStore),
+            config_path: std::path::PathBuf::from("test-conman.ini"),
+            app_state: db,
+            build_identity: crate::BuildIdentity::default(),
+            secrets: Arc::new(StubSecrets),
+            session_provider: Arc::new(StubProvider),
+            secure_clipboard_root: None,
+            activation_rx: None,
+            first_launch: false,
+            agent_mode: None,
+            update: Some(handle),
+        });
+
+        let mut st = ctx.state.borrow_mut();
+        st.update_auto_started = true;
+        st.update_snapshot = Some(ready_snapshot);
+        st.update_poll_until = None;
+        // Baseline: with no live sessions and no restart deadline, Home is hibernatable.
+        assert_eq!(st.redraw_idle_eligibility(), (false, true));
+
+        // Arm the drain deadline and let `tick_update_completion` submit `BeginCompletion`.
+        st.update_restart_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        tick_update_completion(&mut st, &ui);
+
+        assert!(
+            st.update_restart_deadline.is_none(),
+            "drain deadline must clear once all sessions have drained"
+        );
+        assert!(
+            st.update_poll_until.is_some(),
+            "BeginCompletion submission must arm update_poll_until"
+        );
+        assert_eq!(
+            st.redraw_idle_eligibility(),
+            (false, false),
+            "update_in_flight must stay armed after BeginCompletion submission"
+        );
+        assert!(
+            redraw.running(),
+            "BeginCompletion submission must wake RedrawScheduler"
+        );
     }
 }
