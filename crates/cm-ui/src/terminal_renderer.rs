@@ -339,6 +339,11 @@ pub struct TerminalRenderer {
     cache: [HashMap<String, Arc<RasterizedCluster>>; 4],
     // Size of the most recently rendered snapshot, for `cell_at` clamping.
     last_size: TerminalSize,
+    // Monotonic revision bumped on theme/scale/font-family changes so callers
+    // caching rendered frames can validate style identity in O(1).
+    style_rev: u64,
+    #[cfg(any(test, feature = "ui-introspection"))]
+    render_count: u64,
 }
 
 impl std::fmt::Debug for TerminalRenderer {
@@ -408,6 +413,9 @@ impl TerminalRenderer {
             theme,
             cache: std::array::from_fn(|_| HashMap::new()),
             last_size: TerminalSize { rows: 0, cols: 0 },
+            style_rev: 0,
+            #[cfg(any(test, feature = "ui-introspection"))]
+            render_count: 0,
         }
     }
 
@@ -539,6 +547,7 @@ impl TerminalRenderer {
     /// `render`/`render_to` call paints with the new palette.
     pub fn set_theme(&mut self, theme: TerminalTheme) {
         self.theme = theme;
+        self.style_rev = self.style_rev.wrapping_add(1);
     }
 
     /// Re-set the logical font size / scale factor and re-rasterize the atlas (the glyph
@@ -551,6 +560,7 @@ impl TerminalRenderer {
             Self::physical_px(font_size_px, scale_factor),
         );
         self.clear_cache();
+        self.style_rev = self.style_rev.wrapping_add(1);
     }
 
     /// Switch the preferred primary family live. Missing/unusable requests resolve to the
@@ -563,7 +573,22 @@ impl TerminalRenderer {
             Self::physical_px(self.font_size_px, self.scale_factor),
         );
         self.clear_cache();
+        self.style_rev = self.style_rev.wrapping_add(1);
         &self.effective_family
+    }
+
+    /// Monotonic revision incremented whenever theme, font size/scale, or
+    /// preferred font family changes.
+    #[must_use]
+    pub fn style_revision(&self) -> u64 {
+        self.style_rev
+    }
+
+    /// Number of full rasterization passes performed by this renderer.
+    #[cfg(any(test, feature = "ui-introspection"))]
+    #[must_use]
+    pub fn render_count(&self) -> u64 {
+        self.render_count
     }
 
     /// The canonical family actually used as this renderer's primary.
@@ -690,6 +715,10 @@ impl TerminalRenderer {
         focused: bool,
     ) -> SharedPixelBuffer<Rgba8Pixel> {
         self.last_size = snap.size;
+        #[cfg(any(test, feature = "ui-introspection"))]
+        {
+            self.render_count = self.render_count.wrapping_add(1);
+        }
         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(target_w.max(1), target_h.max(1));
         let w = buf.width();
         let h = buf.height();

@@ -124,10 +124,25 @@ pub(super) fn close_search(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     ui.set_terminal_search_open(false);
     let mut st = state.borrow_mut();
     let active = st.active;
+    let mut repaint_pane = None;
     if let Some(tab) = st.tabs.get_mut(active) {
         let target = tab.search.target_pane();
         if let Some((search, pane)) = tab.search_and_pane_mut(target) {
             search.close(pane.session.as_ref());
+            repaint_pane = Some(target);
+        }
+    }
+    if let Some(pane_id) = repaint_pane {
+        if st
+            .tabs
+            .get(active)
+            .is_some_and(|tab| tab.pane_group.count() > 1)
+        {
+            let mut dirty = BTreeSet::new();
+            dirty.insert(pane_id);
+            panes::sync_pane_cells_in_place_for_state(&mut st, Some(&dirty));
+        } else {
+            sessions::render_active(&mut st, ui);
         }
     }
 }
@@ -292,9 +307,21 @@ pub(crate) struct SearchState {
     started: Option<Instant>,
     status: String,
     retry_enabled: bool,
+    /// Monotonic revision bumped whenever visible search highlight state
+    /// (open/closed, target pane/endpoint, matches, current index, owner
+    /// revision) changes.
+    revision: u64,
 }
 
 impl SearchState {
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
@@ -335,6 +362,7 @@ impl SearchState {
         self.target_pane = target_pane;
         self.target_endpoint = Some(target_endpoint);
         self.start(session, snapshot);
+        self.bump_revision();
     }
 
     /// Close the overlay. Deliberately keeps `query`/`matches` (reopening
@@ -344,6 +372,7 @@ impl SearchState {
         self.open = false;
         self.cancel(session);
         self.pending = None;
+        self.bump_revision();
     }
 
     /// Synchronize search state when a pane at dense index `closed_id` is
@@ -367,6 +396,7 @@ impl SearchState {
             true
         } else if closed_id < self.target_pane {
             self.target_pane -= 1;
+            self.bump_revision();
             false
         } else {
             false
@@ -404,6 +434,7 @@ impl SearchState {
         self.retry_enabled = false;
         self.status.clear();
         self.owner_revision = Some(snapshot.owner_content_revision);
+        self.bump_revision();
         if self.query.is_empty() {
             self.search_id = None;
             return;
@@ -460,11 +491,13 @@ impl SearchState {
                 self.next_cursor = None;
                 self.status = "Partial results — search time limit reached".into();
                 self.retry_enabled = true;
+                self.bump_revision();
                 return true;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.fail("Search response unavailable — retry search");
+                self.bump_revision();
                 return true;
             }
         };
@@ -562,6 +595,7 @@ impl SearchState {
                 self.fail("Search response expired or no longer matches — retry search");
             }
         }
+        self.bump_revision();
         true
     }
 
@@ -596,6 +630,7 @@ impl SearchState {
         self.current = None;
         self.status = "Terminal changed — retry search".into();
         self.retry_enabled = true;
+        self.bump_revision();
         true
     }
 
@@ -616,6 +651,7 @@ impl SearchState {
             Some(i) if forward => (i + 1) % n,
             Some(i) => (i + n - 1) % n,
         });
+        self.bump_revision();
         self.current_match().map(|m| m.absolute_line)
     }
 }

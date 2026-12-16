@@ -434,6 +434,9 @@ pub(super) fn push_tab(
             session,
             renderer,
             last: None,
+            snapshot_gen: 0,
+            cached_terminal_image: None,
+            cached_terminal_key: None,
             cols: size.cols,
             rows: size.rows,
             scale,
@@ -635,7 +638,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     // carry the new `rev`; the single-pane `rev` prop is set after (values
     // first, then `rev`) so `TerminalScrollbar` evaluates against fresh values.
     st.scroll_rev = st.scroll_rev.wrapping_add(1);
-    sessions::render_active(&mut st, ui);
+    sessions::render_active_structural(&mut st, ui);
     ui.set_term_scroll_rev(st.scroll_rev as i32);
     drop(st);
     panes::refresh_broadcast_label(state, ui);
@@ -862,7 +865,7 @@ pub(super) fn close_tab(
     ui.set_session_identity(SharedString::from(primary.identity.as_str()));
     ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
-    sessions::render_active(&mut st, ui);
+    sessions::render_active_structural(&mut st, ui);
     drop(st);
     drop(retired_pane_frames);
     panes::refresh_broadcast_label(state, ui);

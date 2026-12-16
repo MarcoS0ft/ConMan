@@ -252,6 +252,7 @@ pub struct TestHarness {
     terminal_selection_probe: Box<dyn Fn() -> bool>,
     terminal_paste_request_probe: Box<dyn Fn() -> usize>,
     ui_text_copy_submission_count_probe: Box<dyn Fn() -> usize>,
+    active_tab_pane_render_counts_probe: Box<dyn Fn() -> Vec<u64>>,
     _keepalive: Box<dyn std::any::Any>,
 }
 
@@ -288,6 +289,13 @@ impl TestHarness {
     pub fn ui_text_copy_submission_count(&self) -> usize {
         (self.ui_text_copy_submission_count_probe)()
     }
+
+    /// Cumulative `TerminalRenderer::render_to_full` call count for each pane
+    /// in the active tab, in pane-id order.
+    #[must_use]
+    pub fn active_tab_pane_render_counts(&self) -> Vec<u64> {
+        (self.active_tab_pane_render_counts_probe)()
+    }
 }
 
 /// Builds the real `AppWindow` + controller wiring
@@ -314,12 +322,14 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
     let terminal_selection_probe = controller::terminal_selection_probe(&ctx);
     let terminal_paste_request_probe = controller::terminal_paste_request_probe(&ctx);
     let ui_text_copy_submission_count_probe = controller::ui_text_copy_submission_count_probe(&ctx);
+    let active_tab_pane_render_counts_probe = controller::active_tab_pane_render_counts_probe(&ctx);
     TestHarness {
         ui,
         config_store,
         terminal_selection_probe,
         terminal_paste_request_probe,
         ui_text_copy_submission_count_probe,
+        active_tab_pane_render_counts_probe,
         _keepalive: Box::new((ctx, redraw)),
     }
 }

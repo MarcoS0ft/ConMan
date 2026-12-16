@@ -367,9 +367,10 @@ pub(super) fn rebuild_pane_cells(state: &Rc<RefCell<State>>) {
     rebuild_pane_cells_for_state(&mut st);
 }
 
-/// Same as [`rebuild_pane_cells`], for call sites (`render_active`,
-/// `tick_tab`) that already hold a live `&mut State` borrow and would
-/// otherwise double-borrow the `RefCell` by going through the `Rc` wrapper.
+/// Same as [`rebuild_pane_cells`], for call sites (`render_active_structural`,
+/// structural split/close/tab-switch transitions) that already hold a live
+/// `&mut State` borrow and would otherwise double-borrow the `RefCell` by going
+/// through the `Rc` wrapper.
 pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
     let pane_model = st.pane_model.clone();
@@ -400,6 +401,68 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
             .collect::<Vec<_>>(),
     );
     pane_model.set_vec(build_pane_cells(tab, st.scroll_rev));
+}
+
+/// Update live `pane-cells` rows in place via `set_row_data` without tearing
+/// down `PaneSlot` instances. Falls back to [`rebuild_pane_cells_for_state`]
+/// only when split topology or normalized rect geometry no longer matches the
+/// live model.
+///
+/// When `dirty_panes` is `Some(set)`, only rows whose `rect.pane` is in `set`
+/// are rebuilt and updated; untouched sibling panes keep their live `PaneSlot`
+/// hover/drag/focus state and cached terminal `Image`.
+pub(super) fn sync_pane_cells_in_place_for_state(
+    st: &mut State,
+    dirty_panes: Option<&BTreeSet<usize>>,
+) {
+    let active = st.active;
+    let pane_model = st.pane_model.clone();
+    let divider_model = st.pane_divider_model.clone();
+    let Some(tab) = st.tabs.get_mut(active) else {
+        if pane_model.row_count() > 0 {
+            pane_model.set_vec(Vec::new());
+        }
+        if divider_model.row_count() > 0 {
+            divider_model.set_vec(Vec::new());
+        }
+        return;
+    };
+    if tab.pane_group.count() <= 1 {
+        if pane_model.row_count() > 0 {
+            pane_model.set_vec(Vec::new());
+        }
+        if divider_model.row_count() > 0 {
+            divider_model.set_vec(Vec::new());
+        }
+        return;
+    }
+    let rects = tab.pane_group.rects();
+    let geometry_matches = pane_model.row_count() == rects.len()
+        && rects.iter().enumerate().all(|(row, rect)| {
+            pane_model.row_data(row).is_some_and(|cell| {
+                cell.pane == rect.pane as i32
+                    && cell.x == rect.x
+                    && cell.y == rect.y
+                    && cell.w == rect.w
+                    && cell.h == rect.h
+            })
+        });
+    if !geometry_matches {
+        rebuild_pane_cells_for_state(st);
+        return;
+    }
+    let focused_pane = tab.pane_group.focused();
+    let fallback_scroll_rev = st.scroll_rev as i32;
+    for (row, rect) in rects.into_iter().enumerate() {
+        if dirty_panes.is_some_and(|dirty| !dirty.contains(&rect.pane)) {
+            continue;
+        }
+        let cell_scroll_rev = pane_model
+            .row_data(row)
+            .map_or(fallback_scroll_rev, |cell| cell.scroll_rev);
+        let updated = build_pane_cell(tab, rect, focused_pane, cell_scroll_rev);
+        pane_model.set_row_data(row, updated);
+    }
 }
 
 fn pane_kind_tag(kind: &str, is_remote: bool) -> &str {
@@ -476,90 +539,100 @@ pub(super) fn refresh_pane_frames_for_focus_change(
     }
 }
 
+fn build_pane_cell(
+    tab: &mut Tab,
+    rect: cm_session::PaneRect,
+    focused_pane: usize,
+    scroll_rev: i32,
+) -> crate::PaneCell {
+    let pane_focused = rect.pane == focused_pane;
+    let render_plan = tab
+        .pane(rect.pane)
+        .map(|pane| match pane.session.surface() {
+            Surface::TerminalGrid(_) => {
+                (false, pane.last.clone(), pane.target_px(), Image::default())
+            }
+            Surface::Framebuffer(_) => (
+                true,
+                None,
+                None,
+                pane.last_frame
+                    .as_ref()
+                    .map(|frame| frame.image.clone())
+                    .unwrap_or_default(),
+            ),
+        });
+    let (frame, is_rdp) = match render_plan {
+        Some((false, Some(snap), target, _)) => (
+            sessions::render_pane_frame(tab, rect.pane, &snap, target, pane_focused)
+                .unwrap_or_default(),
+            false,
+        ),
+        Some((false, None, _, _)) => (Image::default(), false),
+        Some((true, _, _, img)) => (img, true),
+        None => (Image::default(), false),
+    };
+    // Latest scrollback viewport for this pane's overlay scrollbar
+    // (`None` before the first snapshot / for RDP panes → zeros hide it).
+    let (scrollback_len, scroll_offset, view_rows) = tab
+        .pane(rect.pane)
+        .and_then(|pane| pane.last.as_deref())
+        .map_or((0, 0, 0), |snap| {
+            (
+                snap.scrollback_len as i32,
+                snap.scroll_offset as i32,
+                snap.size.rows as i32,
+            )
+        });
+    let cursor = sessions::cursor_to_ui(
+        tab.pane(rect.pane)
+            .and_then(|pane| pane.session.rdp_cursor()),
+    );
+    let (title, kind, status) = match tab.pane(rect.pane) {
+        Some(pane) => {
+            let title = if !pane.title.is_empty() {
+                pane.title.as_str()
+            } else if !pane.identity.is_empty() {
+                pane.identity.as_str()
+            } else {
+                "Local shell"
+            };
+            (
+                title,
+                pane_kind_tag(&pane.kind, pane.is_remote),
+                super::session_status_dot(&pane.session.status()),
+            )
+        }
+        None => ("", "", "disconnected"),
+    };
+    crate::PaneCell {
+        pane: rect.pane as i32,
+        session_id: String::new().into(),
+        session_generation: String::new().into(),
+        title: title.into(),
+        kind: kind.into(),
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        frame,
+        is_rdp,
+        status: status.into(),
+        cursor,
+        scrollback_len,
+        scroll_offset,
+        view_rows,
+        scroll_rev,
+    }
+}
+
 fn build_pane_cells(tab: &mut Tab, scroll_rev: u64) -> Vec<crate::PaneCell> {
     let rects = tab.pane_group.rects();
     let focused_pane = tab.pane_group.focused();
+    let scroll_rev = scroll_rev as i32;
     let mut out = Vec::with_capacity(rects.len());
     for rect in rects {
-        let pane_focused = rect.pane == focused_pane;
-        let render_plan = tab
-            .pane(rect.pane)
-            .map(|pane| match pane.session.surface() {
-                Surface::TerminalGrid(_) => {
-                    (false, pane.last.clone(), pane.target_px(), Image::default())
-                }
-                Surface::Framebuffer(_) => (
-                    true,
-                    None,
-                    None,
-                    pane.last_frame
-                        .as_ref()
-                        .map(|frame| frame.image.clone())
-                        .unwrap_or_default(),
-                ),
-            });
-        let (frame, is_rdp) = match render_plan {
-            Some((false, Some(snap), target, _)) => (
-                sessions::render_pane_frame(tab, rect.pane, &snap, target, pane_focused)
-                    .unwrap_or_default(),
-                false,
-            ),
-            Some((false, None, _, _)) => (Image::default(), false),
-            Some((true, _, _, img)) => (img, true),
-            None => (Image::default(), false),
-        };
-        // Latest scrollback viewport for this pane's overlay scrollbar
-        // (`None` before the first snapshot / for RDP panes → zeros hide it).
-        let (scrollback_len, scroll_offset, view_rows) = tab
-            .pane(rect.pane)
-            .and_then(|pane| pane.last.as_deref())
-            .map_or((0, 0, 0), |snap| {
-                (
-                    snap.scrollback_len as i32,
-                    snap.scroll_offset as i32,
-                    snap.size.rows as i32,
-                )
-            });
-        let cursor = sessions::cursor_to_ui(
-            tab.pane(rect.pane)
-                .and_then(|pane| pane.session.rdp_cursor()),
-        );
-        let (title, kind, status) = match tab.pane(rect.pane) {
-            Some(pane) => {
-                let title = if !pane.title.is_empty() {
-                    pane.title.as_str()
-                } else if !pane.identity.is_empty() {
-                    pane.identity.as_str()
-                } else {
-                    "Local shell"
-                };
-                (
-                    title,
-                    pane_kind_tag(&pane.kind, pane.is_remote),
-                    super::session_status_dot(&pane.session.status()),
-                )
-            }
-            None => ("", "", "disconnected"),
-        };
-        out.push(crate::PaneCell {
-            pane: rect.pane as i32,
-            session_id: String::new().into(),
-            session_generation: String::new().into(),
-            title: title.into(),
-            kind: kind.into(),
-            x: rect.x,
-            y: rect.y,
-            w: rect.w,
-            h: rect.h,
-            frame,
-            is_rdp,
-            status: status.into(),
-            cursor,
-            scrollback_len,
-            scroll_offset,
-            view_rows,
-            scroll_rev: scroll_rev as i32,
-        });
+        out.push(build_pane_cell(tab, rect, focused_pane, scroll_rev));
     }
     out
 }
@@ -1063,6 +1136,9 @@ fn commit_split_pane(
                 session,
                 renderer,
                 last: None,
+                snapshot_gen: 0,
+                cached_terminal_image: None,
+                cached_terminal_key: None,
                 cols: size.cols,
                 rows: size.rows,
                 scale,
@@ -1989,14 +2065,13 @@ pub(super) fn do_close_pane(
         ui.set_terminal_search_open(false);
         search::refresh_search_ui_from(ui, &state.borrow());
     }
-    rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
     if ui.get_broadcast_target_open() {
         refresh_broadcast_menu_models_for_state(&state.borrow());
     }
-    // Re-render the newly focused pane.
+    // Re-render and structurally rebuild the active tab's pane model once.
     let mut st = state.borrow_mut();
-    sessions::render_active(&mut st, ui);
+    sessions::render_active_structural(&mut st, ui);
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
@@ -2053,6 +2128,9 @@ pub(super) fn reattach_session(
                 session,
                 renderer,
                 last: None,
+                snapshot_gen: 0,
+                cached_terminal_image: None,
+                cached_terminal_key: None,
                 cols: INITIAL_SIZE.cols,
                 rows: INITIAL_SIZE.rows,
                 scale,
@@ -2283,6 +2361,9 @@ mod tests {
                 session: Box::new(session),
                 renderer: mk_renderer(),
                 last: None,
+                snapshot_gen: 0,
+                cached_terminal_image: None,
+                cached_terminal_key: None,
                 cols: 80,
                 rows: 24,
                 scale: 1.0,

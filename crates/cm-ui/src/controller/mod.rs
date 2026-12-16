@@ -190,6 +190,27 @@ enum ConnectInfo {
     Telnet(TelnetSettings),
 }
 
+/// Exact inputs that determine a terminal pane's rasterized `Image`.
+///
+/// Any change to snapshot identity/content/scrollback/grid size, target pixel
+/// dimensions, live selection, applicable search highlights, focus state
+/// (solid vs hollow block cursor), or renderer style (theme/font/scale)
+/// produces a different key and forces a fresh raster pass; clean sibling panes
+/// reuse their cached `Image` without calling `render_to_full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalFrameKey {
+    snapshot_gen: u64,
+    owner_revision: cm_core::TerminalContentRevision,
+    scroll_offset: u32,
+    scrollback_len: u32,
+    grid_size: TerminalSize,
+    target_px: (u32, u32),
+    selection: Option<crate::terminal_renderer::Selection>,
+    search_rev: Option<u64>,
+    focused: bool,
+    style_rev: u64,
+}
+
 /// Per-pane session, rendering, geometry, selection, and reconnect state.
 ///
 /// Every pane in a tab — pane 0 and every split pane — shares this uniform
@@ -200,6 +221,12 @@ struct PaneState {
     session: Box<dyn Session>,
     renderer: TerminalRenderer,
     last: Option<StagedArc<GridSnapshot>>,
+    /// Monotonic counter bumped whenever `last` is replaced or cleared.
+    snapshot_gen: u64,
+    /// Last rasterized terminal frame for this pane and the exact key it was
+    /// rendered with, so clean panes skip `render_to_full` on sibling updates.
+    cached_terminal_image: Option<Image>,
+    cached_terminal_key: Option<TerminalFrameKey>,
     cols: u16,
     rows: u16,
     scale: f32,
@@ -230,6 +257,19 @@ struct PaneState {
 }
 
 impl PaneState {
+    fn set_last_snapshot(&mut self, snap: StagedArc<GridSnapshot>) {
+        self.last = Some(snap);
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.cached_terminal_key = None;
+    }
+
+    fn clear_last_snapshot(&mut self) {
+        self.last = None;
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.cached_terminal_image = None;
+        self.cached_terminal_key = None;
+    }
+
     fn target_px(&self) -> Option<(u32, u32)> {
         if self.surface_w > 0.0 && self.surface_h > 0.0 {
             Some((
@@ -760,6 +800,20 @@ pub(crate) fn terminal_paste_request_probe(ctx: &Ctx) -> Box<dyn Fn() -> usize> 
 pub(crate) fn ui_text_copy_submission_count_probe(ctx: &Ctx) -> Box<dyn Fn() -> usize> {
     let state = ctx.state.clone();
     Box::new(move || state.borrow().ui_text_copy_submission_count)
+}
+
+#[cfg(any(test, feature = "ui-introspection"))]
+pub(crate) fn active_tab_pane_render_counts_probe(ctx: &Ctx) -> Box<dyn Fn() -> Vec<u64>> {
+    let state = ctx.state.clone();
+    Box::new(move || {
+        let st = state.borrow();
+        let Some(tab) = st.tabs.get(st.active) else {
+            return Vec::new();
+        };
+        tab.panes_iter()
+            .map(|pane| pane.renderer.render_count())
+            .collect()
+    })
 }
 
 /// Shared assembly behind [`run`] (production) and [`build_for_test`] ('s

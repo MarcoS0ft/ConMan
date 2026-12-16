@@ -1239,7 +1239,17 @@ fn wire_pointer(ctx: &Ctx) {
             // hover-only move (no selection, no forwarded mouse event) no
             // longer pays for a render it doesn't need.
             if selection_changed && let Some(ui) = weak.upgrade() {
-                render_active(&mut st, &ui);
+                if st
+                    .tabs
+                    .get(st.active)
+                    .is_some_and(|tab| tab.pane_group.count() > 1)
+                {
+                    let mut dirty = BTreeSet::new();
+                    dirty.insert(focused);
+                    panes::sync_pane_cells_in_place_for_state(&mut st, Some(&dirty));
+                } else {
+                    render_active(&mut st, &ui);
+                }
             }
         }
     });
@@ -2710,19 +2720,45 @@ pub(super) fn render_pane_frame(
     focused: bool,
 ) -> Option<Image> {
     let endpoint_id = tab.pane(pane_id)?.endpoint_id;
-    let (matches, current) =
-        if tab.search.applies_to(pane_id) && tab.search.targets_endpoint(endpoint_id) {
-            visible_search_highlights(&tab.search, snap)
-        } else {
-            (Vec::new(), None)
-        };
+    let search_applies = tab.search.applies_to(pane_id) && tab.search.targets_endpoint(endpoint_id);
+    let search_rev = search_applies.then(|| tab.search.revision());
+    let key = {
+        let pane = tab.pane(pane_id)?;
+        let target_px = target.unwrap_or_else(|| pane.renderer.pixel_size(snap.size));
+        TerminalFrameKey {
+            snapshot_gen: pane.snapshot_gen,
+            owner_revision: snap.owner_content_revision,
+            scroll_offset: snap.scroll_offset,
+            scrollback_len: snap.scrollback_len,
+            grid_size: snap.size,
+            target_px,
+            selection: pane.sel.selection().copied(),
+            search_rev,
+            focused,
+            style_rev: pane.renderer.style_revision(),
+        }
+    };
+    if let Some(pane) = tab.pane(pane_id)
+        && pane.cached_terminal_key == Some(key)
+        && let Some(cached) = pane.cached_terminal_image.as_ref()
+    {
+        return Some(cached.clone());
+    }
+    let (matches, current) = if search_applies {
+        visible_search_highlights(&tab.search, snap)
+    } else {
+        (Vec::new(), None)
+    };
     let pane = tab.pane_mut(pane_id)?;
     let sel = pane.sel.selection().copied();
-    let (w, h) = target.unwrap_or_else(|| pane.renderer.pixel_size(snap.size));
+    let (w, h) = key.target_px;
     let buf = pane
         .renderer
         .render_to_full(snap, w, h, sel.as_ref(), &matches, current, focused);
-    Some(Image::from_rgba8(buf))
+    let image = Image::from_rgba8(buf);
+    pane.cached_terminal_image = Some(image.clone());
+    pane.cached_terminal_key = Some(key);
+    Some(image)
 }
 
 /// the active tab's search matches that fall within `snap`'s currently
@@ -3266,7 +3302,7 @@ fn fail_reconnect_in_place(
         if let Some(tab) = st.tabs.get_mut(tab_idx) {
             let primary = tab.primary_pane_mut();
             primary.session = Box::new(FailedSession::new(reason.clone()));
-            primary.last = None;
+            primary.clear_last_snapshot();
         }
     }
     if let Some(mut item) = tab_model.row_data(tab_idx) {
@@ -3829,7 +3865,7 @@ pub(super) fn reconnect_ssh_tab(
                     let primary = tab.primary_pane_mut();
                     primary.session = new_session;
                     primary.connect_info = Some(ConnectInfo::Ssh(ci));
-                    primary.last = None;
+                    primary.clear_last_snapshot();
                     // #3: see the RDP counterpart's identical comment
                     // (reconnect_rdp_tab, above).
                     primary.identity = display_label.clone();
@@ -3906,7 +3942,7 @@ pub(super) fn reconnect_telnet_tab(
                     let primary = tab.primary_pane_mut();
                     primary.session = new_session;
                     primary.connect_info = Some(ConnectInfo::Telnet(settings));
-                    primary.last = None;
+                    primary.clear_last_snapshot();
                     primary.identity = display_label.clone();
                     primary.kind = "TELNET".to_owned();
                     primary.insecure_transport = true;
@@ -3965,18 +4001,19 @@ fn tick_tab(
     // `panes::wire_pane_focused` so the same gesture's new selection survives;
     // this tick check remains a defensive fallback for keyboard/programmatic
     // focus-changing call sites.
+    let mut dirty_panes = BTreeSet::new();
     let focused_now = st.tabs[i].pane_group.focused();
     if st.tabs[i].last_focused_pane != focused_now {
+        let old_focused = st.tabs[i].last_focused_pane;
         for pane in st.tabs[i].panes_iter_mut() {
             pane.sel.clear();
         }
         st.tabs[i].last_focused_pane = focused_now;
+        if i == active {
+            dirty_panes.insert(old_focused);
+            dirty_panes.insert(focused_now);
+        }
     }
-
-    // whether anything this tab's currently-visible panes render
-    // changed this tick — gates the (only-when-split) `pane-cells` rebuild
-    // below so a single-pane tab (the common case) never pays for it.
-    let mut panes_updated = false;
 
     // Poll the focused-pane search request every tick while it's open. A poll that
     // (re)computes matches has no snapshot of its own to ride along with, so
@@ -4003,19 +4040,16 @@ fn tick_tab(
     };
     if search_changed {
         search::refresh_search_ui_from(ui, st);
-        if st.tabs[i].search.target_pane() == 0 {
-            if let Some(snap) = st.tabs[i].primary_pane().last.clone() {
-                let focused =
-                    st.tabs[i].pane_group.count() <= 1 || st.tabs[i].pane_group.focused() == 0;
-                if let Some(img) = render_pane_frame(&mut st.tabs[i], 0, &snap, target, focused) {
-                    ui.set_frame(img);
-                }
-            }
-            if st.tabs[i].pane_group.count() > 1 {
-                panes_updated = true;
+        let search_pane = st.tabs[i].search.target_pane();
+        if st.tabs[i].pane_group.count() <= 1 {
+            if search_pane == 0
+                && let Some(snap) = st.tabs[i].primary_pane().last.clone()
+                && let Some(img) = render_pane_frame(&mut st.tabs[i], 0, &snap, target, true)
+            {
+                ui.set_frame(img);
             }
         } else {
-            panes_updated = true;
+            dirty_panes.insert(search_pane);
         }
     }
 
@@ -4024,16 +4058,18 @@ fn tick_tab(
     // Collect non-primary panes that have Exited/Failed for auto-collapse.
     let mut panes_to_close: Vec<usize> = Vec::new();
     let pane_count = st.tabs[i].pane_count();
+    let is_split = st.tabs[i].pane_group.count() > 1;
     for pane_id in 0..pane_count {
         if let Some(cursor) = st.tabs[i]
             .pane(pane_id)
             .and_then(|pane| pane.session.take_rdp_cursor_update())
             && i == active
         {
-            if pane_id == 0 {
+            if !is_split && pane_id == 0 {
                 ui.set_rdp_cursor(cursor_to_ui(Some(cursor)));
+            } else if is_split {
+                dirty_panes.insert(pane_id);
             }
-            panes_updated = true;
         }
         let surface_update =
             st.tabs[i]
@@ -4048,34 +4084,32 @@ fn tick_tab(
                 // resize) — see `PaneSelectionState::invalidate_if_stale`.
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
                     pane.sel.invalidate_if_stale(&snap);
+                    pane.set_last_snapshot(snap);
                 }
                 if i == active {
-                    if pane_id == 0 {
-                        let focused = st.tabs[i].pane_group.count() <= 1
-                            || st.tabs[i].pane_group.focused() == 0;
-                        if let Some(img) =
-                            render_pane_frame(&mut st.tabs[i], 0, &snap, target, focused)
-                        {
-                            ui.set_frame(img);
+                    if !is_split && pane_id == 0 {
+                        if let Some(snap) = st.tabs[i].primary_pane().last.clone() {
+                            if let Some(img) =
+                                render_pane_frame(&mut st.tabs[i], 0, &snap, target, true)
+                            {
+                                ui.set_frame(img);
+                            }
+                            publish_scroll_state(Some(&snap), ui);
                         }
-                        // Publish the same snapshot we just rendered. `last` is
-                        // still the previous frame until the assignment below.
-                        publish_scroll_state(Some(&snap), ui);
+                    } else if is_split {
+                        dirty_panes.insert(pane_id);
                     }
-                    panes_updated = true;
-                }
-                if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
-                    pane.last = Some(snap);
                 }
             }
             Some(EitherSurfaceUpdate::Frame(frame)) => {
                 let img = frame_to_image(&frame);
                 let (width, height) = (frame.width, frame.height);
                 if i == active {
-                    if pane_id == 0 {
+                    if !is_split && pane_id == 0 {
                         ui.set_rdp_frame(img.clone());
+                    } else if is_split {
+                        dirty_panes.insert(pane_id);
                     }
-                    panes_updated = true;
                 }
                 if let Some(pane) = st.tabs[i].pane_mut(pane_id) {
                     let retired = pane.last_frame.replace(PresentedRdpFrame {
@@ -4172,17 +4206,36 @@ fn tick_tab(
             if i == active {
                 panes::remap_pane_set_after_removal(&mut st.bc_draft, pane_id);
             }
-            panes_updated = true;
         }
     }
     if !panes_to_close.is_empty() && st.tabs[i].pane_group.count() == 1 {
         tabs::restore_single_pane_surface_size(st, i);
     }
-    if i == active
-        && panes_updated
-        && (st.tabs[i].pane_group.count() > 1 || !panes_to_close.is_empty())
-    {
-        panes::rebuild_pane_cells_for_state(st);
+    if i == active {
+        if !panes_to_close.is_empty() {
+            if st.tabs[i].pane_group.count() <= 1 {
+                render_active_structural(st, ui);
+            } else {
+                panes::rebuild_pane_cells_for_state(st);
+            }
+        } else if st.tabs[i].pane_group.count() > 1 {
+            // Detect status-dot transitions on split panes so header dots stay
+            // live via in-place `set_row_data` without re-rasterizing clean panes.
+            for row in 0..st.pane_model.row_count() {
+                if let Some(cell) = st.pane_model.row_data(row)
+                    && let Ok(pane_id) = usize::try_from(cell.pane)
+                    && let Some(pane) = st.tabs[i].pane(pane_id)
+                {
+                    let dot = super::session_status_dot(&pane.session.status());
+                    if cell.status.as_str() != dot {
+                        dirty_panes.insert(pane_id);
+                    }
+                }
+            }
+            if !dirty_panes.is_empty() {
+                panes::sync_pane_cells_in_place_for_state(st, Some(&dirty_panes));
+            }
+        }
     }
     if !panes_to_close.is_empty() {
         // Tab-strip badge update applies to ALL tabs whose pane count changed,
@@ -4323,19 +4376,26 @@ fn focused_pane_has_selection(st: &State) -> bool {
 }
 
 /// Resolve a completed terminal copy by stable endpoint, then clear only the
-/// selection generation captured by that request. Returns whether a visible
-/// selection changed and therefore needs a fresh render.
+/// selection generation captured by that request. Returns `(tab_idx, pane_idx)`
+/// when a visible selection changed and therefore needs a fresh render.
 fn clear_terminal_selection_if_generation(
     st: &mut State,
     target: cm_core::SessionEndpointId,
     selection_generation: u64,
-) -> bool {
-    for tab in &mut st.tabs {
-        if let Some(pane) = tab.panes_iter_mut().find(|pane| pane.endpoint_id == target) {
-            return pane.sel.clear_if_generation(selection_generation);
+) -> Option<(usize, usize)> {
+    for (tab_idx, tab) in st.tabs.iter_mut().enumerate() {
+        if let Some((pane_idx, pane)) = tab
+            .panes_iter_mut()
+            .enumerate()
+            .find(|(_, pane)| pane.endpoint_id == target)
+        {
+            return pane
+                .sel
+                .clear_if_generation(selection_generation)
+                .then_some((tab_idx, pane_idx));
         }
     }
-    false
+    None
 }
 
 fn send_to_endpoint(st: &State, endpoint: cm_core::SessionEndpointId, input: SessionInput) -> bool {
@@ -4653,11 +4713,12 @@ fn complete_local_advertisement(
     }
 }
 
-/// Pump clipboard work and report whether a terminal selection was cleared by
-/// a successful copy completion. The caller uses the signal to repaint even
-/// when no new terminal grid snapshot arrived in this tick.
-fn tick_clipboard(st: &mut State) -> bool {
-    let mut terminal_selection_cleared = false;
+/// Pump clipboard work and report any `(tab_idx, pane_idx)` whose terminal
+/// selection was cleared by a successful copy completion. The caller uses the
+/// signal to repaint only the affected pane(s) even when no new terminal grid
+/// snapshot arrived in this tick.
+fn tick_clipboard(st: &mut State) -> Vec<(usize, usize)> {
+    let mut cleared_panes = Vec::new();
     let live_endpoints = st
         .tabs
         .iter()
@@ -4701,7 +4762,7 @@ fn tick_clipboard(st: &mut State) -> bool {
         }
         let Some(generation) = st.clipboard_demand_generation.checked_add(1) else {
             disable_clipboard_bridge(st);
-            return terminal_selection_cleared;
+            return cleared_panes;
         };
         st.clipboard_owner = owner;
         st.clipboard_demand_generation = generation;
@@ -4831,8 +4892,11 @@ fn tick_clipboard(st: &mut State) -> bool {
                 target,
                 selection_generation,
             } if result.outcome == crate::clipboard::ClipboardWriteOutcome::Written => {
-                terminal_selection_cleared |=
-                    clear_terminal_selection_if_generation(st, target, selection_generation);
+                if let Some(cleared) =
+                    clear_terminal_selection_if_generation(st, target, selection_generation)
+                {
+                    cleared_panes.push(cleared);
+                }
                 st.clipboard_remote_origin = None;
                 if let Some((_, path)) = st.clipboard_staged_lease.take() {
                     cleanup_staging_path(st, &path);
@@ -4855,13 +4919,13 @@ fn tick_clipboard(st: &mut State) -> bool {
             if let Some(path) = observation.source_staging_root {
                 cleanup_staging_path(st, &path);
             }
-            return terminal_selection_cleared;
+            return cleared_panes;
         };
         if observation.demand_generation != st.clipboard_demand_generation {
             if let Some(path) = observation.source_staging_root {
                 cleanup_staging_path(st, &path);
             }
-            return terminal_selection_cleared;
+            return cleared_panes;
         }
         tracing::trace!(
             sequence = observation.sequence,
@@ -4891,7 +4955,7 @@ fn tick_clipboard(st: &mut State) -> bool {
             publish_local_clipboard(st, owner, observation.snapshot);
         }
     }
-    terminal_selection_cleared
+    cleared_panes
 }
 
 pub(super) fn tick(
@@ -4906,7 +4970,7 @@ pub(super) fn tick(
     super::updates::tick(&mut st, ui);
     super::close::tick_update_completion(&mut st, ui);
     let active = st.active;
-    let terminal_selection_cleared = tick_clipboard(&mut st);
+    let cleared_selection_panes = tick_clipboard(&mut st);
     tick_terminal_buffer_copy(&mut st, toast_model, toast_next_id);
     let target = st.target_px();
     let mut to_close: Vec<usize> = Vec::new();
@@ -4962,8 +5026,22 @@ pub(super) fn tick(
             to_close.push(i);
         }
     }
-    if terminal_selection_cleared {
-        render_active(&mut st, ui);
+    if !cleared_selection_panes.is_empty() {
+        let active_dirty: BTreeSet<usize> = cleared_selection_panes
+            .into_iter()
+            .filter_map(|(tab_idx, pane_idx)| (tab_idx == active).then_some(pane_idx))
+            .collect();
+        if !active_dirty.is_empty() {
+            if st
+                .tabs
+                .get(active)
+                .is_some_and(|tab| tab.pane_group.count() > 1)
+            {
+                panes::sync_pane_cells_in_place_for_state(&mut st, Some(&active_dirty));
+            } else {
+                render_active(&mut st, ui);
+            }
+        }
     }
 
     // Drain detached sessions to prevent channel saturation.
@@ -5015,7 +5093,7 @@ pub(super) fn tick(
         ui.set_active_tab(active as i32);
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
-        render_active(&mut st, ui);
+        render_active_structural(&mut st, ui);
     }
 }
 
@@ -5037,7 +5115,7 @@ pub(super) fn apply_terminal_theme_to_all(state: &Rc<RefCell<State>>, ui: &AppWi
     render_active(&mut st, ui);
 }
 
-pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
+fn render_active_surface(st: &mut State, ui: &AppWindow) {
     let active = st.active;
     let target = st.target_px();
     if let Some(tab) = st.tabs.get_mut(active) {
@@ -5045,6 +5123,13 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
             tab.primary_pane().session.surface(),
             Surface::TerminalGrid(_)
         );
+        if tab.pane_group.count() > 1 {
+            // Multi-pane tabs paint strictly through `pane-cells`; skip
+            // rasterizing pane 0 at full-window `target` for the hidden
+            // single-pane surface.
+            ui.set_rdp_active(!is_terminal);
+            return;
+        }
         if is_terminal {
             //.99 GPU verify Bug B: `root.frame`/`root.rdp-frame` are
             // single AppWindow-level properties shared by whatever tab
@@ -5060,10 +5145,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
             // a blank `Image` (same convention `panes.rs` already uses
             // via `unwrap_or_default` for a pane with no frame yet).
             let img = match tab.primary_pane().last.clone() {
-                Some(snap) => {
-                    let focused = tab.pane_group.count() <= 1 || tab.pane_group.focused() == 0;
-                    render_pane_frame(tab, 0, &snap, target, focused).unwrap_or_default()
-                }
+                Some(snap) => render_pane_frame(tab, 0, &snap, target, true).unwrap_or_default(),
                 None => Image::default(),
             };
             ui.set_frame(img);
@@ -5087,10 +5169,21 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
             ui.set_term_view_rows(0);
         }
     }
-    // N-way pane repeater — rebuilds `pane-cells` (geometry + every
-    // pane's current frame) when the active tab has more than one pane; a
-    // no-op (clears the model) otherwise, so single-pane tabs never pay for
-    // this beyond the `count` check.
+}
+
+/// Update the active tab's surface and refresh split `pane-cells` **in place**
+/// via `set_row_data` (preserving live `PaneSlot` instances, hover state, drag
+/// selection, and keyboard focus).
+pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
+    render_active_surface(st, ui);
+    panes::sync_pane_cells_in_place_for_state(st, None);
+}
+
+/// Update the active tab's surface and structurally rebuild `pane-cells` /
+/// `pane-dividers` via `set_vec`. Reserved for tab switches and pane topology
+/// changes.
+pub(super) fn render_active_structural(st: &mut State, ui: &AppWindow) {
+    render_active_surface(st, ui);
     panes::rebuild_pane_cells_for_state(st);
 }
 

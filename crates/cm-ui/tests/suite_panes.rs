@@ -52,6 +52,7 @@ fn panes_suite() {
     closing_pane_remaps_broadcast_custom_target_and_picker_without_leaking_input();
     closing_pane_shifts_or_closes_terminal_search_cleanly();
     out_of_range_pane_disconnect_is_safe_noop();
+    split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_focus();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2006,4 +2007,107 @@ fn out_of_range_pane_disconnect_is_safe_noop() {
     assert_eq!(active_tab_pane_count(&h), 2);
     assert_eq!(h.ui.get_active_pane(), 1);
     assert_eq!(h.ui.get_detached_count(), 0);
+}
+
+/// P14.15b Item 1: in a 3-pane split, publishing a new `GridSnapshot` to pane 1
+/// updates pane 1 via `set_row_data` without re-rendering clean panes 0 and 2
+/// and without tearing down the focused `PaneSlot`'s live keyboard focus.
+/// Focus flips invalidate only the outgoing & incoming panes; theme and font
+/// size changes invalidate every pane's cached frame.
+fn split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_focus() {
+    let (h, _repo, provider) = harness();
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    // Publish initial grids to all 3 panes so each has a cached frame.
+    let grid0 = fixture_grid(24, 80, 10);
+    provider.publish_terminal_grid(0, grid0.clone());
+    provider.publish_terminal_grid(1, grid0.clone());
+    provider.publish_terminal_grid(2, grid0);
+    pump_ticks(2);
+
+    // Focus pane 0 and verify keyboard focus lives on pane 0's `PaneSlot`.
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_focus_active_session();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    let counts_before = h.active_tab_pane_render_counts();
+    assert_eq!(counts_before.len(), 3);
+    assert!(
+        counts_before.iter().all(|&c| c > 0),
+        "all 3 panes must have rendered their initial snapshot: {counts_before:?}"
+    );
+
+    // Publish a new snapshot ONLY to pane 1: only pane 1 may call
+    // `TerminalRenderer::render_to_full`; panes 0 and 2 reuse their cache.
+    let mut grid1 = fixture_grid(24, 80, 10);
+    grid1.owner_content_revision =
+        cm_core::TerminalContentRevision::new(std::num::NonZeroU64::new(2).unwrap());
+    provider.publish_terminal_grid(1, grid1);
+    pump_ticks(2);
+
+    let counts_after_p1 = h.active_tab_pane_render_counts();
+    assert_eq!(
+        counts_after_p1[0], counts_before[0],
+        "clean pane 0 must not re-rasterize when pane 1 outputs"
+    );
+    assert_eq!(
+        counts_after_p1[1],
+        counts_before[1] + 1,
+        "dirty pane 1 must rasterize exactly once"
+    );
+    assert_eq!(
+        counts_after_p1[2], counts_before[2],
+        "clean pane 2 must not re-rasterize when pane 1 outputs"
+    );
+
+    // Focused pane 0 must still hold live keyboard focus (proving `set_row_data`
+    // updated pane 1 in place instead of `set_vec` tearing down `PaneSlot`s).
+    let keys_before = provider.terminal_key_events_for(0).len();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "z".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "z".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        keys_before + 1,
+        "focused pane 0 must retain keyboard focus across sibling output ticks"
+    );
+
+    // Flipping focus from pane 0 -> pane 2 must re-render ONLY panes 0 and 2
+    // (hollow/solid cursor toggle) while clean pane 1 stays cached.
+    h.ui.invoke_pane_focused(2);
+    pump_ticks(1);
+    let counts_after_focus = h.active_tab_pane_render_counts();
+    assert_eq!(counts_after_focus[0], counts_after_p1[0] + 1);
+    assert_eq!(
+        counts_after_focus[1], counts_after_p1[1],
+        "unrelated pane 1 must not re-render on 0 -> 2 focus flip"
+    );
+    assert_eq!(counts_after_focus[2], counts_after_p1[2] + 1);
+
+    // Theme change must invalidate every pane's cached frame (no stale theme).
+    h.ui.invoke_settings_terminal_theme_changed(1);
+    pump_ticks(1);
+    let counts_after_theme = h.active_tab_pane_render_counts();
+    assert!(
+        counts_after_theme[0] > counts_after_focus[0]
+            && counts_after_theme[1] > counts_after_focus[1]
+            && counts_after_theme[2] > counts_after_focus[2],
+        "theme change must invalidate all 3 cached frames: before={counts_after_focus:?}, after={counts_after_theme:?}"
+    );
+
+    // Font size change must also invalidate every pane's cached frame.
+    h.ui.invoke_settings_font_size_changed(16);
+    pump_ticks(1);
+    let counts_after_font = h.active_tab_pane_render_counts();
+    assert!(
+        counts_after_font[0] > counts_after_theme[0]
+            && counts_after_font[1] > counts_after_theme[1]
+            && counts_after_font[2] > counts_after_theme[2],
+        "font size change must invalidate all 3 cached frames: before={counts_after_theme:?}, after={counts_after_font:?}"
+    );
 }
