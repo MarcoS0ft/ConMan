@@ -105,6 +105,7 @@ semver = "1"
 winreg = "0.55"
 windows-sys = { version = "0.60.2", features = [
     "Win32_Foundation",
+    "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

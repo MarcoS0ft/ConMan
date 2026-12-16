@@ -112,8 +112,16 @@ impl OpenGLContext {
             })?
             .map(|h| h.as_raw());
 
-        let requested_opengl_version =
-            requested_opengl_version.unwrap_or(RequestedOpenGLVersion::OpenGLES(Some((2, 0))));
+        // Windows WGL drivers almost never expose `WGL_EXT_create_context_es2_profile`,
+        // so attempting OpenGL ES 2.0 first wastes ~5–33 ms on a guaranteed-to-fail
+        // context creation before falling back. Prefer desktop OpenGL on Windows while
+        // preserving the fallback path below.
+        let default_opengl_version = if cfg!(target_os = "windows") {
+            RequestedOpenGLVersion::OpenGL(None)
+        } else {
+            RequestedOpenGLVersion::OpenGLES(Some((2, 0)))
+        };
+        let requested_opengl_version = requested_opengl_version.unwrap_or(default_opengl_version);
         let preferred_context_attributes = match requested_opengl_version {
             RequestedOpenGLVersion::OpenGL(version) => {
                 let version =

@@ -38,10 +38,13 @@
 //! carried across that call as a [`RendererDecision`] and only logged
 //! afterward, by [`log_decision`].
 
+use std::cell::Cell;
+use std::ffi::{CStr, c_char, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -73,7 +76,366 @@ const PROBE_CACHE_DIR_NAME: &str = "conman";
 const PROBE_CACHE_FILE_NAME: &str = "renderer-probe-v1.txt";
 
 /// Schema version required in the machine-local renderer probe cache file.
-const PROBE_CACHE_SCHEMA: &str = "1";
+///
+/// Bumped from `"1"` to `"2"` when `RendererBackend::Auto` began requiring a
+/// genuine hardware GPU (DXGI hardware-adapter preflight on Windows +
+/// `GL_RENDERER` software-rasterizer rejection in the probe child), so prior
+/// `v1` files that cached `accelerated` under `llvmpipe` automatically
+/// re-evaluate once.
+const PROBE_CACHE_SCHEMA: &str = "2";
+
+/// PCI vendor ID assigned to Microsoft's software render adapters (for
+/// example, `Microsoft Basic Render Driver` / WARP: `0x1414:0x008c`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+
+/// `DXGI_ADAPTER_FLAG_SOFTWARE` bit from `DXGI_ADAPTER_DESC1::Flags`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const DXGI_ADAPTER_FLAG_SOFTWARE_BIT: u32 = 2;
+
+/// OpenGL `GL_RENDERER` enum passed to `glGetString(GL_RENDERER)`.
+const GL_RENDERER_ENUM: u32 = 0x1F01;
+
+/// Case-insensitive `GL_RENDERER` substrings identifying CPU software OpenGL
+/// rasterizers that `RendererBackend::Auto` must reject in favor of Slint's
+/// native CPU software renderer.
+const SOFTWARE_GL_RENDERER_TOKENS: &[&str] = &[
+    "llvmpipe",
+    "softpipe",
+    "swr",
+    "software",
+    "gdi generic",
+    "microsoft basic render",
+    "swiftshader",
+    "lavapipe",
+];
+
+/// Returns `true` when a DXGI adapter descriptor represents a genuine hardware
+/// GPU rather than a Microsoft/WARP software rasterizer.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_hardware_dxgi_adapter(vendor_id: u32, flags: u32) -> bool {
+    vendor_id != MICROSOFT_VENDOR_ID && (flags & DXGI_ADAPTER_FLAG_SOFTWARE_BIT) == 0
+}
+
+/// Returns `true` when a `GL_RENDERER` string identifies a known CPU software
+/// OpenGL rasterizer. Empty/unknown strings return `false` so inconclusive
+/// queries do not falsely downgrade hardware GPUs.
+fn is_software_gl_renderer(renderer: &str) -> bool {
+    let trimmed = renderer.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    SOFTWARE_GL_RENDERER_TOKENS
+        .iter()
+        .any(|token| lower.contains(token))
+}
+
+/// Queries `GL_RENDERER` from the current OpenGL context via Slint's
+/// `get_proc_address` hook. Returns `None` if `glGetString` cannot be resolved
+/// or returns a null pointer.
+fn query_gl_renderer(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Option<String> {
+    type GlGetStringFn = unsafe extern "system" fn(u32) -> *const c_char;
+
+    let proc_ptr = get_proc_address(c"glGetString");
+    if proc_ptr.is_null() {
+        return None;
+    }
+
+    #[allow(unsafe_code)]
+    // SAFETY: Called only from Slint's `RenderingState::RenderingSetup`
+    // callback while the OpenGL context is current. A non-null pointer from
+    // `get_proc_address(c"glGetString")` is the platform `glGetString` entry
+    // point matching `unsafe extern "system" fn(GLenum) -> *const GLubyte`.
+    // `glGetString(GL_RENDERER)` returns either NULL or a static NUL-terminated
+    // string valid for the lifetime of the GL context.
+    unsafe {
+        let gl_get_string: GlGetStringFn = std::mem::transmute(proc_ptr);
+        let raw = gl_get_string(GL_RENDERER_ENUM);
+        if raw.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(raw).to_string_lossy().into_owned())
+    }
+}
+
+/// Outcome of the Windows in-process DXGI hardware-adapter preflight.
+#[cfg(target_os = "windows")]
+enum HardwareGpuPreflight {
+    /// At least one non-software hardware DXGI adapter is present; proceed to
+    /// the OpenGL subprocess probe.
+    HardwarePresent,
+    /// DXGI enumerated adapters cleanly and found zero hardware GPUs; skip the
+    /// probe subprocess and force the software backend immediately.
+    SoftwareOnly(String),
+    /// DXGI could not be loaded or returned an unexpected error (e.g. Wine or
+    /// a stripped OS); fail open to the subprocess probe rather than falsely
+    /// downgrading.
+    Unavailable,
+}
+
+#[cfg(target_os = "windows")]
+mod windows_dxgi {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl};
+
+    use super::{HardwareGpuPreflight, is_hardware_dxgi_adapter};
+
+    /// Upper bound on DXGI adapter enumeration so a misbehaving driver cannot
+    /// spin forever during startup.
+    const MAX_DXGI_ADAPTERS: u32 = 64;
+
+    /// `DXGI_ERROR_NOT_FOUND` (`0x887A0002`), signaling end of adapter list.
+    const DXGI_ERROR_NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
+
+    /// Interface ID of `IDXGIFactory1` (`770aae78-f26f-4dba-a829-253c83d1b387`).
+    const IID_IDXGIFACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+
+    /// C-ABI layout matching `DXGI_ADAPTER_DESC1` (`dxgi.h`).
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: LUID,
+        flags: u32,
+    }
+
+    impl Default for DxgiAdapterDesc1 {
+        fn default() -> Self {
+            Self {
+                description: [0; 128],
+                vendor_id: 0,
+                device_id: 0,
+                sub_sys_id: 0,
+                revision: 0,
+                dedicated_video_memory: 0,
+                dedicated_system_memory: 0,
+                shared_system_memory: 0,
+                adapter_luid: LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                },
+                flags: 0,
+            }
+        }
+    }
+
+    /// Audited COM vtable prefix for `IDXGIObject` (`IUnknown` + 4 methods).
+    #[repr(C)]
+    struct DxgiObjectVtbl {
+        base: IUnknown_Vtbl,
+        _set_private_data: *const c_void,
+        _set_private_data_interface: *const c_void,
+        _get_private_data: *const c_void,
+        _get_parent: *const c_void,
+    }
+
+    /// Audited COM vtable prefix for `IDXGIFactory` (`IDXGIObject` + 5 methods).
+    #[repr(C)]
+    struct DxgiFactoryVtbl {
+        base: DxgiObjectVtbl,
+        _enum_adapters: *const c_void,
+        _make_window_association: *const c_void,
+        _get_window_association: *const c_void,
+        _create_swap_chain: *const c_void,
+        _create_software_adapter: *const c_void,
+    }
+
+    /// Audited COM vtable for `IDXGIFactory1` (`IDXGIFactory` + `EnumAdapters1`, `IsCurrent`).
+    #[repr(C)]
+    struct DxgiFactory1Vtbl {
+        base: DxgiFactoryVtbl,
+        enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+        _is_current: unsafe extern "system" fn(*mut c_void) -> BOOL,
+    }
+
+    /// Audited COM vtable prefix for `IDXGIAdapter` (`IDXGIObject` + 3 methods).
+    #[repr(C)]
+    struct DxgiAdapterVtbl {
+        base: DxgiObjectVtbl,
+        _enum_outputs: *const c_void,
+        _get_desc: *const c_void,
+        _check_interface_support: *const c_void,
+    }
+
+    /// Audited COM vtable for `IDXGIAdapter1` (`IDXGIAdapter` + `GetDesc1`).
+    #[repr(C)]
+    struct DxgiAdapter1Vtbl {
+        base: DxgiAdapterVtbl,
+        get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> HRESULT,
+    }
+
+    /// RAII guard for a dynamically loaded `HMODULE`.
+    struct LibraryGuard(HMODULE);
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                #[allow(unsafe_code)]
+                // SAFETY: `self.0` was returned by `LoadLibraryExW` and is freed
+                // exactly once here after all COM pointers obtained from it
+                // have already been released (reverse declaration drop order).
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for an owned COM interface pointer (`IUnknown`-derived).
+    struct ComPtr(*mut c_void);
+
+    impl ComPtr {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                #[allow(unsafe_code)]
+                // SAFETY: `self.0` is an owned non-null `IUnknown`-derived COM
+                // interface pointer whose first word points to an
+                // `IUnknown_Vtbl`. Calling `Release` balances ownership once.
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IUnknown_Vtbl);
+                    if !vtbl.is_null() {
+                        ((*vtbl).Release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn decode_utf16_nul(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+    }
+
+    /// Fast, single-threaded, zero-thread-spawn DXGI hardware-adapter check.
+    ///
+    /// Runs before `logging::init` and `force_software_backend` so GPU-less
+    /// Windows VMs (exposing only `Microsoft Basic Render Driver`) skip
+    /// spawning the OpenGL probe subprocess altogether.
+    pub(super) fn preflight_hardware_gpu() -> HardwareGpuPreflight {
+        type CreateDxgiFactory1Fn =
+            unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+
+        #[allow(unsafe_code)]
+        // SAFETY: `windows_sys::w!("dxgi.dll")` is a static NUL-terminated
+        // UTF-16 string and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts loading
+        // to the Windows system directory.
+        let module = unsafe {
+            LoadLibraryExW(
+                windows_sys::w!("dxgi.dll"),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return HardwareGpuPreflight::Unavailable;
+        }
+        // Declared first so `_dxgi_lib` drops LAST (after `factory` and every
+        // `adapter` have called `IUnknown::Release`).
+        let _dxgi_lib = LibraryGuard(module);
+
+        #[allow(unsafe_code)]
+        // SAFETY: `module` is a live `HMODULE` and `c"CreateDXGIFactory1"` is
+        // a valid NUL-terminated ASCII symbol name.
+        let Some(raw_proc) =
+            (unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) })
+        else {
+            return HardwareGpuPreflight::Unavailable;
+        };
+
+        #[allow(unsafe_code)]
+        // SAFETY: `CreateDXGIFactory1` in `dxgi.dll` has the exact C-ABI
+        // signature `HRESULT WINAPI CreateDXGIFactory1(REFIID, void**)`.
+        let create_factory: CreateDxgiFactory1Fn = unsafe { std::mem::transmute(raw_proc) };
+
+        let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+        #[allow(unsafe_code)]
+        // SAFETY: Both pointers are valid and properly aligned for the call;
+        // on success (`hr >= 0`) `factory_ptr` holds an owned `IDXGIFactory1`.
+        let hr = unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory_ptr) };
+        if hr < 0 || factory_ptr.is_null() {
+            return HardwareGpuPreflight::Unavailable;
+        }
+        let factory = ComPtr(factory_ptr);
+
+        let mut software_adapters: Vec<String> = Vec::new();
+        for index in 0..MAX_DXGI_ADAPTERS {
+            let mut adapter_ptr: *mut c_void = std::ptr::null_mut();
+            #[allow(unsafe_code)]
+            // SAFETY: `factory` is a live `IDXGIFactory1` pointer whose vtable
+            // matches `DxgiFactory1Vtbl`. `EnumAdapters1` writes an owned
+            // `IDXGIAdapter1` into `adapter_ptr` on `hr >= 0`.
+            let enum_hr = unsafe {
+                let vtbl = *(factory.as_ptr() as *const *const DxgiFactory1Vtbl);
+                if vtbl.is_null() {
+                    return HardwareGpuPreflight::Unavailable;
+                }
+                ((*vtbl).enum_adapters1)(factory.as_ptr(), index, &mut adapter_ptr)
+            };
+
+            if enum_hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            if enum_hr < 0 || adapter_ptr.is_null() {
+                return HardwareGpuPreflight::Unavailable;
+            }
+            let adapter = ComPtr(adapter_ptr);
+
+            let mut desc = DxgiAdapterDesc1::default();
+            #[allow(unsafe_code)]
+            // SAFETY: `adapter` is a live `IDXGIAdapter1` pointer whose vtable
+            // matches `DxgiAdapter1Vtbl`, and `desc` is a valid writable
+            // `DXGI_ADAPTER_DESC1`.
+            let desc_hr = unsafe {
+                let vtbl = *(adapter.as_ptr() as *const *const DxgiAdapter1Vtbl);
+                if vtbl.is_null() {
+                    return HardwareGpuPreflight::Unavailable;
+                }
+                ((*vtbl).get_desc1)(adapter.as_ptr(), &mut desc)
+            };
+            if desc_hr < 0 {
+                return HardwareGpuPreflight::Unavailable;
+            }
+
+            if is_hardware_dxgi_adapter(desc.vendor_id, desc.flags) {
+                return HardwareGpuPreflight::HardwarePresent;
+            }
+
+            let name = decode_utf16_nul(&desc.description);
+            software_adapters.push(format!(
+                "{name} (vendor=0x{:04x}, flags=0x{:x})",
+                desc.vendor_id, desc.flags
+            ));
+        }
+
+        let detail = if software_adapters.is_empty() {
+            "DXGI preflight found no graphics adapters".to_owned()
+        } else {
+            format!(
+                "DXGI preflight found only software adapters: {}",
+                software_adapters.join(", ")
+            )
+        };
+        HardwareGpuPreflight::SoftwareOnly(detail)
+    }
+}
 
 /// Maximum cache file size accepted when parsing. Prevents a corrupted or
 /// hostile file from triggering unbounded allocation on startup.
@@ -305,20 +667,46 @@ slint::slint! {
 /// Entry point for the disposable probe child. `main` dispatches here, before
 /// anything else, when [`PROBE_ENV_VAR`] is set - no logging subscriber, no
 /// single-instance guard, no storage, no keyring: this process exists only to
-/// answer "does the accelerated renderer come up here?" via its exit status.
+/// answer "does a real hardware-accelerated renderer come up here?" via its
+/// exit status.
 pub(crate) fn run_probe_child() -> ExitCode {
     let Ok(window) = ProbeWindow::new() else {
         return ExitCode::FAILURE;
     };
+
+    let rejected = Rc::new(Cell::new(false));
+    let rejected_for_notifier = Rc::clone(&rejected);
+    // Attach before `window.run()`. If a non-OpenGL backend does not support
+    // rendering notifiers, ignore `Unsupported` and let the fallback timer
+    // quit cleanly.
+    let _ = window
+        .window()
+        .set_rendering_notifier(move |state, graphics_api| {
+            if !matches!(state, slint::RenderingState::RenderingSetup) {
+                return;
+            }
+            if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = graphics_api
+                && let Some(renderer) = query_gl_renderer(get_proc_address)
+                && is_software_gl_renderer(&renderer)
+            {
+                rejected_for_notifier.set(true);
+            }
+            // `RenderingSetup` runs after the GL context is current and
+            // FemtoVG's shaders have compiled & linked, so any GL init crash
+            // has already been exercised. Quit immediately instead of waiting
+            // out the fallback timer.
+            let _ = slint::quit_event_loop();
+        });
+
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::SingleShot, PROBE_WINDOW_LIFETIME, || {
-        // Best-effort: if the loop already stopped for some other reason
-        // there's nothing left to quit.
+        // Fallback safety net if a future/non-OpenGL backend never fires
+        // `RenderingSetup`.
         let _ = slint::quit_event_loop();
     });
     match window.run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Ok(()) if !rejected.get() => ExitCode::SUCCESS,
+        Ok(()) | Err(_) => ExitCode::FAILURE,
     }
 }
 
@@ -465,6 +853,15 @@ pub(crate) fn resolve(
             }
             // Anything else (None / "auto" / unknown) falls through to a probe.
             _ => {}
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    match windows_dxgi::preflight_hardware_gpu() {
+        HardwareGpuPreflight::HardwarePresent | HardwareGpuPreflight::Unavailable => {}
+        HardwareGpuPreflight::SoftwareOnly(reason) => {
+            force_software_backend();
+            return RendererDecision::FallbackForced(reason);
         }
     }
 
@@ -777,6 +1174,9 @@ mod tests {
             !matches!(reprobed, RendererDecision::Cached(_)),
             "reprobe must ignore the machine-local cache and take the probe path"
         );
+        // Clear SLINT_BACKEND in case the first reprobe forced software (e.g.
+        // on a GPU-less Windows host where DXGI preflight forces software).
+        set_env("SLINT_BACKEND", None);
         let reprobed_sw = resolve(RendererBackend::Auto, Some(RendererBackend::Software));
         assert!(
             !matches!(reprobed_sw, RendererDecision::Cached(_)),
@@ -969,12 +1369,13 @@ mod tests {
         let bad_payloads = [
             "",
             "not key value",
-            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
-            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = auto\n",
-            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = vulkan\n",
-            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\n",
-            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\nextra = nope\n",
-            "schema = 1\nschema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = auto\n",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = vulkan\n",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\n",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\nextra = nope\n",
+            "schema = 2\nschema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
         ];
 
         for payload in bad_payloads {
@@ -1103,5 +1504,83 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn local_cache_rejects_v1_schema_file_so_llvmpipe_verdicts_reevaluate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROBE_CACHE_FILE_NAME);
+        let fp = test_fingerprint();
+        let v1_payload = format!(
+            "schema = 1\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = accelerated\n",
+            fp.version, fp.git_sha, fp.target
+        );
+        fs::write(&path, v1_payload).expect("write v1 payload");
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            None,
+            "schema v1 cache entries must miss after bumping to schema v2"
+        );
+    }
+
+    #[test]
+    fn dxgi_hardware_adapter_classifier_accepts_hardware_and_rejects_software() {
+        // Real hardware GPUs (and 3D-enabled paravirtual adapters with no software flag).
+        assert!(is_hardware_dxgi_adapter(0x10DE, 0)); // NVIDIA
+        assert!(is_hardware_dxgi_adapter(0x8086, 0)); // Intel
+        assert!(is_hardware_dxgi_adapter(0x1002, 0)); // AMD
+        assert!(is_hardware_dxgi_adapter(0x15AD, 0)); // VMware SVGA 3D
+
+        // Microsoft Basic Render Driver / WARP (vendor 0x1414) and any software-flagged adapter.
+        assert!(!is_hardware_dxgi_adapter(MICROSOFT_VENDOR_ID, 0));
+        assert!(!is_hardware_dxgi_adapter(
+            MICROSOFT_VENDOR_ID,
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT
+        ));
+        assert!(!is_hardware_dxgi_adapter(
+            0x10DE,
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT
+        ));
+        assert!(!is_hardware_dxgi_adapter(
+            0x8086,
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT | 1
+        ));
+    }
+
+    #[test]
+    fn software_gl_renderer_classifier_rejects_cpu_rasterizers_and_accepts_hardware() {
+        let software_renderers = [
+            "llvmpipe (LLVM 13.0.1, 256 bits)",
+            "Gallium 0.4 on LLVMPipe",
+            "softpipe",
+            "SWR (LLVM 15.0, 256 bits)",
+            "Mesa Software Rasterizer",
+            "GDI Generic",
+            "Microsoft Basic Render Driver",
+            "Google SwiftShader",
+            "lavapipe",
+        ];
+        for renderer in software_renderers {
+            assert!(
+                is_software_gl_renderer(renderer),
+                "expected software GL renderer to be rejected: {renderer:?}"
+            );
+        }
+
+        let hardware_renderers = [
+            "NVIDIA GeForce RTX 4080/PCIe/SSE2",
+            "Intel(R) Iris(R) Xe Graphics",
+            "AMD Radeon RX 7900 XTX",
+            "SVGA3D; build: RELEASE; LLVM;",
+            "Apple M3 Max",
+            "",
+            "   ",
+        ];
+        for renderer in hardware_renderers {
+            assert!(
+                !is_software_gl_renderer(renderer),
+                "expected hardware/inconclusive GL renderer to be accepted: {renderer:?}"
+            );
+        }
     }
 }
