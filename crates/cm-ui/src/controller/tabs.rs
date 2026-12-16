@@ -292,10 +292,10 @@ fn wire_tab_duplicate(ctx: &Ctx) {
             let idx = idx as usize;
             let target = {
                 let st = state.borrow();
-                st.tabs
-                    .get(idx)
-                    .filter(|t| !t.is_empty)
-                    .map(|t| (t.primary.origin_connection_id, t.primary.is_remote))
+                st.tabs.get(idx).filter(|t| !t.is_empty).map(|t| {
+                    let primary = t.primary_pane();
+                    (primary.origin_connection_id, primary.is_remote)
+                })
             };
             let Some((origin_connection_id, is_remote)) = target else {
                 return;
@@ -616,22 +616,21 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     let pane_layout = st.tabs[idx].pane_group.layout();
     ui.set_pane_layout(panes::layout_to_int(pane_layout));
     ui.set_active_pane(st.tabs[idx].pane_group.focused() as i32);
-    let status = st.tabs[idx].primary.session.status();
+    let status = st.tabs[idx].primary_pane().session.status();
     let tab = &st.tabs[idx];
+    let primary = tab.primary_pane();
     overlays::update_overlays_from_status(ui, tab, &status);
-    // #3: re-push THIS tab's own cached identity/kind (Tab::identity /
-    // Tab::kind) - these two are the only overlay-relevant properties
+    // #3: re-push THIS tab's own cached identity/kind (PaneState::identity /
+    // PaneState::kind) - these two are the only overlay-relevant properties
     // `update_overlays_from_status` doesn't already refresh from live status
     // (it derives `overlay_connecting`/`overlay_error`/`error_reason`/
     // `error_detail` fresh every call), so without this a switch to a tab
     // that's also Connecting/Failed kept showing whichever OTHER tab last
     // called `set_session_identity`/`set_connecting_kind` - the tab-content
     // bleed the user reported.
-    ui.set_session_identity(SharedString::from(tab.primary.identity.as_str()));
-    ui.set_connecting_kind(SharedString::from(tab.primary.kind.as_str()));
-    ui.set_session_insecure(
-        tab.primary.insecure_transport || tab.extra_panes.iter().any(|ep| ep.insecure_transport),
-    );
+    ui.set_session_identity(SharedString::from(primary.identity.as_str()));
+    ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+    ui.set_session_insecure(tab.has_insecure_transport());
     // Flash the overlay scrollbar when switching into a scrolled-back
     // viewport. Bump first so the split cells stamped inside `render_active`
     // carry the new `rev`; the single-pane `rev` prop is set after (values
@@ -809,30 +808,26 @@ pub(super) fn close_tab(
     if idx >= st.tabs.len() {
         return;
     }
-    let closing_endpoints: Vec<_> = std::iter::once(st.tabs[idx].primary.endpoint_id)
-        .chain(st.tabs[idx].extra_panes.iter().map(|pane| pane.endpoint_id))
+    let closing_endpoints: Vec<_> = st.tabs[idx]
+        .panes_iter()
+        .map(|pane| pane.endpoint_id)
         .collect();
     for endpoint in closing_endpoints {
         sessions::release_pointer_capture_for_endpoint(&mut st, endpoint);
     }
     let tab = st.tabs.remove(idx);
     let retired_pane_frames = tab
-        .extra_panes
-        .iter()
+        .panes_iter()
         .filter_map(|pane| pane.last_frame.clone())
         .collect::<Vec<_>>();
     // Closing a tab terminates every session in it. Keeping a session alive
     // is an explicit action handled by the separate Detach command. A session
     // still `Connecting` is torn down off the UI thread because its driver
     // may be inside a blocking connect/handshake (see `abort_connecting`).
-    match disposition(tab.primary.session.as_ref()) {
-        Disposition::Shutdown => tab.primary.session.shutdown(),
-        Disposition::AbortConnecting => abort_connecting(tab.primary.session),
-    }
-    for ep in tab.extra_panes {
-        match disposition(ep.session.as_ref()) {
-            Disposition::Shutdown => ep.session.shutdown(),
-            Disposition::AbortConnecting => abort_connecting(ep.session),
+    for pane in tab.into_panes() {
+        match disposition(pane.session.as_ref()) {
+            Disposition::Shutdown => pane.session.shutdown(),
+            Disposition::AbortConnecting => abort_connecting(pane.session),
         }
     }
     tab_model.remove(idx);
@@ -862,19 +857,12 @@ pub(super) fn close_tab(
     let pane_layout = st.tabs[active].pane_group.layout();
     ui.set_pane_layout(panes::layout_to_int(pane_layout));
     ui.set_active_pane(st.tabs[active].pane_group.focused() as i32);
-    let status = st.tabs[active].primary.session.status();
+    let status = st.tabs[active].primary_pane().session.status();
     overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
-    ui.set_session_identity(SharedString::from(
-        st.tabs[active].primary.identity.as_str(),
-    ));
-    ui.set_connecting_kind(SharedString::from(st.tabs[active].primary.kind.as_str()));
-    ui.set_session_insecure(
-        st.tabs[active].primary.insecure_transport
-            || st.tabs[active]
-                .extra_panes
-                .iter()
-                .any(|ep| ep.insecure_transport),
-    );
+    let primary = st.tabs[active].primary_pane();
+    ui.set_session_identity(SharedString::from(primary.identity.as_str()));
+    ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
+    ui.set_session_insecure(st.tabs[active].has_insecure_transport());
     sessions::render_active(&mut st, ui);
     drop(st);
     drop(retired_pane_frames);
@@ -882,67 +870,61 @@ pub(super) fn close_tab(
     startup::persist_session_tabs(state);
 }
 
+fn resize_pane_settled(pane: &mut PaneState, w: f32, h: f32, scale: f32, font_size_px: f32) {
+    if (pane.scale - scale).abs() > f32::EPSILON {
+        pane.renderer.set_scale(font_size_px, scale);
+        pane.scale = scale;
+    }
+    match pane.session.surface() {
+        Surface::TerminalGrid(_) => {
+            let size = util::grid_for(&pane.renderer, w, h, scale);
+            if size.cols != pane.cols || size.rows != pane.rows {
+                admit_session_resize_cells(pane.session.as_ref(), size.cols, size.rows);
+                pane.cols = size.cols;
+                pane.rows = size.rows;
+                tracing::debug!(
+                    "resize commit -> {}x{} cells (settled)",
+                    size.cols,
+                    size.rows
+                );
+            }
+        }
+        Surface::Framebuffer(_) => {
+            let pw = (w * scale).round().max(1.0) as u32;
+            let ph = (h * scale).round().max(1.0) as u32;
+            admit_session_resize_pixels(pane.session.as_ref(), pw, ph);
+        }
+    }
+}
+
 pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let mut st = state.borrow_mut();
     let scale = st.scale;
     let font_size_px = st.font_size_px;
     let (w, h) = (st.surface_w, st.surface_h);
-    if w <= 0.0 || h <= 0.0 {
+    let has_split_tab = st.tabs.iter().any(|tab| tab.pane_group.count() > 1);
+    if (w <= 0.0 || h <= 0.0) && !has_split_tab {
         return;
     }
     for tab in &mut st.tabs {
         if tab.is_empty {
             continue;
         }
-        if (tab.primary.scale - scale).abs() > f32::EPSILON {
-            tab.primary.renderer.set_scale(font_size_px, scale);
-            tab.primary.scale = scale;
-        }
-        match tab.primary.session.surface() {
-            Surface::TerminalGrid(_) => {
-                let size = util::grid_for(&tab.primary.renderer, w, h, scale);
-                if size.cols != tab.primary.cols || size.rows != tab.primary.rows {
-                    admit_session_resize_cells(tab.primary.session.as_ref(), size.cols, size.rows);
-                    tab.primary.cols = size.cols;
-                    tab.primary.rows = size.rows;
-                    tracing::debug!(
-                        "resize commit -> {}x{} cells (settled)",
-                        size.cols,
-                        size.rows
-                    );
-                }
-            }
-            Surface::Framebuffer(_) => {
-                let pw = (w * scale).round().max(1.0) as u32;
-                let ph = (h * scale).round().max(1.0) as u32;
-                admit_session_resize_pixels(tab.primary.session.as_ref(), pw, ph);
-            }
-        }
-        // Resize extra panes using their own reported dimensions.
-        for ep in &mut tab.extra_panes {
-            if ep.surface_w <= 0.0 || ep.surface_h <= 0.0 {
+        if tab.pane_group.count() <= 1 {
+            if w <= 0.0 || h <= 0.0 {
                 continue;
             }
-            if (ep.scale - scale).abs() > f32::EPSILON {
-                ep.renderer.set_scale(font_size_px, scale);
-                ep.scale = scale;
-            }
-            match ep.session.surface() {
-                Surface::TerminalGrid(_) => {
-                    let ep_size = util::grid_for(&ep.renderer, ep.surface_w, ep.surface_h, scale);
-                    if ep_size.cols != ep.cols || ep_size.rows != ep.rows {
-                        admit_session_resize_cells(ep.session.as_ref(), ep_size.cols, ep_size.rows);
-                        ep.cols = ep_size.cols;
-                        ep.rows = ep_size.rows;
-                    }
+            let pane = tab.primary_pane_mut();
+            pane.surface_w = w;
+            pane.surface_h = h;
+            resize_pane_settled(pane, w, h, scale, font_size_px);
+        } else {
+            for pane in tab.panes_iter_mut() {
+                if pane.surface_w <= 0.0 || pane.surface_h <= 0.0 {
+                    continue;
                 }
-                // RDP-in-pane resize reactivation, mirroring the
-                // primary pane's `Framebuffer` arm above.
-                Surface::Framebuffer(_) => {
-                    let pw = (ep.surface_w * scale).round().max(1.0) as u32;
-                    let ph = (ep.surface_h * scale).round().max(1.0) as u32;
-                    admit_session_resize_pixels(ep.session.as_ref(), pw, ph);
-                }
+                let (pw, ph) = (pane.surface_w, pane.surface_h);
+                resize_pane_settled(pane, pw, ph, scale, font_size_px);
             }
         }
     }

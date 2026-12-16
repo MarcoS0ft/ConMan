@@ -393,6 +393,10 @@ impl Tab {
         std::iter::once(&mut self.primary).chain(self.extra_panes.iter_mut())
     }
 
+    fn into_panes(self) -> impl Iterator<Item = PaneState> {
+        std::iter::once(self.primary).chain(self.extra_panes)
+    }
+
     fn pane_count(&self) -> usize {
         1 + self.extra_panes.len()
     }
