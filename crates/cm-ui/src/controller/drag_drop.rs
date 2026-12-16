@@ -23,6 +23,8 @@ pub(crate) const HINT_DRAG_ACTIVE_TAB: &str = "Drag a background tab onto this s
 pub(crate) const HINT_MULTI_PANE_SOURCE: &str = "Only single-pane tabs can be docked into a split";
 /// Status-bar hint shown when the active tab is Home (empty launchpad).
 pub(crate) const HINT_HOME_DESTINATION: &str = "Open a session first to split into it";
+/// Status-bar hint shown when agent mode blocks launching a connection into a split.
+pub(crate) const HINT_EXECUTE_SCOPE_BLOCKED: &str = "agent mode: execute scope not granted";
 
 /// Status-bar hint shown when the active destination tab is already at
 /// `cm_session::MAX_PANES`.
@@ -242,6 +244,25 @@ pub(super) fn check_tab_dock_eligibility(
     }
     if src_pane_count != 1 {
         return TabDockEligibility::Ineligible(Cow::Borrowed(HINT_MULTI_PANE_SOURCE));
+    }
+    if dst_pane_count >= cm_session::MAX_PANES {
+        return TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()));
+    }
+    TabDockEligibility::Eligible
+}
+
+/// Check whether a saved connection dragged from the connection tree can split
+/// into the active session tab, returning the status-bar hint when ineligible.
+pub(super) fn check_tree_session_drop_eligibility(
+    dst_is_empty: bool,
+    dst_pane_count: usize,
+    execute_blocked: bool,
+) -> TabDockEligibility {
+    if execute_blocked {
+        return TabDockEligibility::Ineligible(Cow::Borrowed(HINT_EXECUTE_SCOPE_BLOCKED));
+    }
+    if dst_is_empty {
+        return TabDockEligibility::Ineligible(Cow::Borrowed(HINT_HOME_DESTINATION));
     }
     if dst_pane_count >= cm_session::MAX_PANES {
         return TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()));
@@ -662,6 +683,23 @@ mod tests {
         );
         assert_eq!(
             check_tab_dock_eligibility(0, false, 1, 1, false, cm_session::MAX_PANES - 1),
+            TabDockEligibility::Eligible
+        );
+
+        assert_eq!(
+            check_tree_session_drop_eligibility(false, 1, true),
+            TabDockEligibility::Ineligible(Cow::Borrowed(HINT_EXECUTE_SCOPE_BLOCKED))
+        );
+        assert_eq!(
+            check_tree_session_drop_eligibility(true, 1, false),
+            TabDockEligibility::Ineligible(Cow::Borrowed(HINT_HOME_DESTINATION))
+        );
+        assert_eq!(
+            check_tree_session_drop_eligibility(false, cm_session::MAX_PANES, false),
+            TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()))
+        );
+        assert_eq!(
+            check_tree_session_drop_eligibility(false, 1, false),
             TabDockEligibility::Eligible
         );
     }

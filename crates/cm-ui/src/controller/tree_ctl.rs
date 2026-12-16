@@ -25,6 +25,7 @@ use crate::generated_ui::{ConnProfile, GroupForm};
 use super::*;
 
 pub(super) fn wire_tree_ctl(ctx: &Ctx) {
+    ctx.ui.set_tree_drag_available(true);
     wire_conn_filter_changed(ctx);
     wire_toggle_conn_row(ctx);
     wire_select_conn_row(ctx);
@@ -39,6 +40,7 @@ pub(super) fn wire_tree_ctl(ctx: &Ctx) {
     wire_group_save(ctx);
     wire_reorder_conn_row(ctx);
     wire_reorder_group_row(ctx);
+    wire_tree_drag(ctx);
 }
 
 fn wire_conn_filter_changed(ctx: &Ctx) {
@@ -721,13 +723,13 @@ fn wire_profile_save(ctx: &Ctx) {
             };
             let sort = {
                 let st = state.borrow();
-                if form_id == ConnectionId::UNSAVED {
-                    st.conn_tree.next_sort_in_group(group_id)
-                } else {
-                    st.conn_tree
-                        .conn_by_id(form_id.get())
-                        .map(|c| c.sort)
-                        .unwrap_or(0)
+                match st.conn_tree.conn_by_id(form_id.get()) {
+                    Some(existing)
+                        if form_id != ConnectionId::UNSAVED && existing.group_id == group_id =>
+                    {
+                        existing.sort
+                    }
+                    _ => st.conn_tree.next_sort_in_group(group_id),
                 }
             };
             let settings = settings_from_form(&form);
@@ -901,13 +903,13 @@ fn wire_group_save(ctx: &Ctx) {
             };
             let sort = {
                 let st = state.borrow();
-                if form_id == GroupId::UNSAVED {
-                    st.conn_tree.next_group_sort_in_parent(parent_id)
-                } else {
-                    st.conn_tree
-                        .group_by_id(form_id.get())
-                        .map(|g| g.sort)
-                        .unwrap_or(0)
+                match st.conn_tree.group_by_id(form_id.get()) {
+                    Some(existing)
+                        if form_id != GroupId::UNSAVED && existing.parent_id == parent_id =>
+                    {
+                        existing.sort
+                    }
+                    _ => st.conn_tree.next_group_sort_in_parent(parent_id),
                 }
             };
             let group = Group {
@@ -1075,6 +1077,148 @@ fn wire_reorder_group_row(ctx: &Ctx) {
             refresh_conn_model(&st, &conn_model);
             if let Some(ui) = weak_rgr.upgrade() {
                 refresh_group_name_list(&st, &ui);
+            }
+        }
+    });
+}
+
+fn apply_tree_drop_indicator(ui: &AppWindow, ind: crate::tree_drag::TreeDropIndicator) {
+    if ui.get_tree_drop_line_visible() != ind.line_visible {
+        ui.set_tree_drop_line_visible(ind.line_visible);
+    }
+    if ind.line_visible && (ui.get_tree_drop_line_y() - ind.line_y).abs() > 0.25 {
+        ui.set_tree_drop_line_y(ind.line_y);
+    }
+    if ui.get_tree_drop_group_index() != ind.group_index {
+        ui.set_tree_drop_group_index(ind.group_index);
+    }
+}
+
+fn wire_tree_drag(ctx: &Ctx) {
+    ctx.ui.on_tree_drag_move({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |source_idx, content_y, row_height| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+                apply_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+                return;
+            }
+            let ind = {
+                let st = state.borrow();
+                if !st.conn_filter.is_empty() {
+                    crate::tree_drag::TreeDropIndicator::none()
+                } else if let Ok(src) = usize::try_from(source_idx) {
+                    let flat = st.conn_tree.flat();
+                    crate::tree_drag::resolve_tree_drop_target(
+                        &flat,
+                        st.conn_tree.groups(),
+                        st.conn_tree.connections(),
+                        src,
+                        content_y,
+                        row_height,
+                    )
+                } else {
+                    crate::tree_drag::TreeDropIndicator::none()
+                }
+            };
+            apply_tree_drop_indicator(&ui, ind);
+        }
+    });
+
+    ctx.ui.on_tree_drag_drop({
+        let state = ctx.state.clone();
+        let conn_model = ctx.conn_model.clone();
+        let repo_td = ctx.repo.clone();
+        let weak = ctx.ui.as_weak();
+        move |source_idx, content_y, row_height| {
+            let Some(ui) = weak.upgrade() else { return };
+            apply_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+            panes::clear_drop_overlay(&state, &ui);
+            if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+                return;
+            }
+            let Ok(src) = usize::try_from(source_idx) else {
+                return;
+            };
+            let mut st = state.borrow_mut();
+            if !st.conn_filter.is_empty() {
+                return;
+            }
+            let flat = st.conn_tree.flat();
+            let ind = crate::tree_drag::resolve_tree_drop_target(
+                &flat,
+                st.conn_tree.groups(),
+                st.conn_tree.connections(),
+                src,
+                content_y,
+                row_height,
+            );
+            let Some(target) = ind.target else { return };
+            let Some(plan) = crate::tree_drag::plan_tree_drop(
+                &flat,
+                st.conn_tree.groups(),
+                st.conn_tree.connections(),
+                src,
+                target,
+            ) else {
+                return;
+            };
+
+            let now = crate::tree::now_secs();
+            let mut group_changed = false;
+            match plan {
+                crate::tree_drag::TreeMovePlan::Connections(moves) => {
+                    for m in moves {
+                        let Some(mut conn) = st.conn_tree.conn_by_id(m.id.get()).cloned() else {
+                            continue;
+                        };
+                        conn.group_id = m.group_id;
+                        conn.sort = m.sort;
+                        conn.updated_at = now;
+                        if let Err(e) = repo_td.upsert_connection(&conn) {
+                            tracing::warn!("tree drag connection move failed: {e}");
+                            return;
+                        }
+                    }
+                }
+                crate::tree_drag::TreeMovePlan::Groups(moves) => {
+                    group_changed = true;
+                    for m in moves {
+                        let Some(mut grp) = st.conn_tree.group_by_id(m.id.get()).cloned() else {
+                            continue;
+                        };
+                        grp.parent_id = m.parent_id;
+                        grp.sort = m.sort;
+                        if let Err(e) = repo_td.upsert_group(&grp) {
+                            tracing::warn!("tree drag group move failed: {e}");
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if let Err(e) = st.conn_tree.reload(repo_td.as_ref()) {
+                tracing::warn!("reload after tree drag failed: {e}");
+            }
+            refresh_conn_model(&st, &conn_model);
+            if group_changed {
+                let groups_snapshot = st.conn_tree.groups().to_vec();
+                drop(st);
+                let list = build_group_name_list(&groups_snapshot);
+                let model: Rc<VecModel<SharedString>> = Rc::new(VecModel::from(list));
+                ui.set_group_name_list(ModelRc::from(model));
+            }
+        }
+    });
+
+    ctx.ui.on_tree_drag_cancel({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                apply_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+                panes::clear_drop_overlay(&state, &ui);
             }
         }
     });
@@ -1258,20 +1402,7 @@ pub(super) fn is_ancestor_or_self(
     candidate_parent: GroupId,
     groups: &[Group],
 ) -> bool {
-    let mut current = Some(candidate_parent);
-    let mut depth = 0usize;
-    while let Some(id) = current {
-        if id == target {
-            return true;
-        }
-        depth += 1;
-        if depth > 64 {
-            // Cycle already exists in the DB; stop to avoid an infinite loop.
-            break;
-        }
-        current = groups.iter().find(|g| g.id == id).and_then(|g| g.parent_id);
-    }
-    false
+    crate::tree_drag::is_group_self_or_descendant(groups, target, candidate_parent)
 }
 
 /// Returns `(kind, host, port, username, auth_method, rdp_domain, rdp_resolution)`.

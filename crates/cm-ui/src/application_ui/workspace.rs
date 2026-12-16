@@ -8,7 +8,7 @@ use cm_core::{
     CredentialFolderId, CredentialId, CredentialKind, CredentialSource, Group, GroupId,
     RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -104,6 +104,7 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
     wire_save_credential_folder(ui, shared);
     wire_reorder_conn_group(ui, shared);
     wire_reorder_credential_folder(ui, shared);
+    wire_tree_drag(ui, shared);
 }
 
 fn wire_request_workspace_control(ui: &crate::AppWindow, shared: &SharedUiState) {
@@ -1425,6 +1426,138 @@ fn wire_reorder_conn_group(ui: &crate::AppWindow, shared: &SharedUiState) {
             }
         }
         begin_order_plan(&ui, &state, super::state::OrderKind::Groups, changes);
+    });
+}
+
+fn apply_browser_tree_drop_indicator(
+    ui: &crate::AppWindow,
+    ind: crate::tree_drag::TreeDropIndicator,
+) {
+    if ui.get_tree_drop_line_visible() != ind.line_visible {
+        ui.set_tree_drop_line_visible(ind.line_visible);
+    }
+    if ind.line_visible && (ui.get_tree_drop_line_y() - ind.line_y).abs() > 0.25 {
+        ui.set_tree_drop_line_y(ind.line_y);
+    }
+    if ui.get_tree_drop_group_index() != ind.group_index {
+        ui.set_tree_drop_group_index(ind.group_index);
+    }
+}
+
+fn wire_tree_drag(ui: &crate::AppWindow, shared: &SharedUiState) {
+    ui.set_tree_drag_available(true);
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_tree_drag_move(move |source_idx, content_y, row_height| {
+        let Some(ui) = weak.upgrade() else { return };
+        if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+            apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+            return;
+        }
+        let Some(src) = usize::try_from(source_idx).ok() else {
+            apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+            return;
+        };
+        let workspace = {
+            let current = state.borrow();
+            if current.refresh_required || current.ordering_plan.is_some() {
+                None
+            } else {
+                current.workspace.clone()
+            }
+        };
+        let Some(workspace) = workspace else {
+            apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+            return;
+        };
+        let model = ui.get_connections();
+        let rows: Vec<crate::ConnRow> = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .collect();
+        let ind = crate::tree_drag::resolve_tree_drop_target(
+            &rows,
+            &workspace.groups,
+            &workspace.connections,
+            src,
+            content_y,
+            row_height,
+        );
+        apply_browser_tree_drop_indicator(&ui, ind);
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_tree_drag_drop(move |source_idx, content_y, row_height| {
+        let Some(ui) = weak.upgrade() else { return };
+        apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+        if !ui.get_workspace_writable() || !ui.get_conn_filter().is_empty() {
+            return;
+        }
+        let Ok(src) = usize::try_from(source_idx) else {
+            return;
+        };
+        let workspace = {
+            let current = state.borrow();
+            if current.refresh_required || current.ordering_plan.is_some() {
+                return;
+            }
+            current.workspace.clone()
+        };
+        let Some(workspace) = workspace else { return };
+        let model = ui.get_connections();
+        let rows: Vec<crate::ConnRow> = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .collect();
+        let ind = crate::tree_drag::resolve_tree_drop_target(
+            &rows,
+            &workspace.groups,
+            &workspace.connections,
+            src,
+            content_y,
+            row_height,
+        );
+        let Some(target) = ind.target else { return };
+        let Some(plan) = crate::tree_drag::plan_tree_drop(
+            &rows,
+            &workspace.groups,
+            &workspace.connections,
+            src,
+            target,
+        ) else {
+            return;
+        };
+        match plan {
+            crate::tree_drag::TreeMovePlan::Connections(moves) => {
+                let changes: Vec<_> = moves
+                    .into_iter()
+                    .map(|m| super::state::OrderedMove::Connection {
+                        id: m.id,
+                        group_id: m.group_id,
+                        sort: m.sort,
+                    })
+                    .collect();
+                begin_order_plan(&ui, &state, super::state::OrderKind::Connections, changes);
+            }
+            crate::tree_drag::TreeMovePlan::Groups(moves) => {
+                let changes: Vec<_> = moves
+                    .into_iter()
+                    .map(|m| super::state::OrderedMove::Group {
+                        id: m.id,
+                        parent_id: m.parent_id,
+                        sort: m.sort,
+                    })
+                    .collect();
+                begin_order_plan(&ui, &state, super::state::OrderKind::Groups, changes);
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_tree_drag_cancel(move || {
+        if let Some(ui) = weak.upgrade() {
+            apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+        }
     });
 }
 
@@ -2833,5 +2966,164 @@ mod tests {
         assert_eq!(value.id, id);
         assert!(matches!(secret_intent.password, SecretChange::Replace(_)));
         assert!(ui.get_cred_form().secret.is_empty());
+    }
+
+    #[test]
+    fn browser_tree_drag_submits_move_connection_and_move_group_and_respects_guards() {
+        use cm_core::application::{ApplicationControl, WorkspaceMutation, WorkspaceRevision};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow::new");
+        let controller = super::super::attach_application_ui(
+            &ui,
+            super::super::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    super::super::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("bootstrap is accepted");
+        let _bootstrap = application.0.borrow_mut().take_command();
+
+        let g1 = Group {
+            id: GroupId::new(1),
+            parent_id: None,
+            name: "G1".into(),
+            sort: 0,
+            default_credential: None,
+        };
+        let g2 = Group {
+            id: GroupId::new(2),
+            parent_id: None,
+            name: "G2".into(),
+            sort: 1,
+            default_credential: None,
+        };
+        let c1 = Connection::new(
+            ConnectionId::new(10),
+            Some(GroupId::new(1)),
+            "in-g1".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings {
+                host: "h1.example".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::Password,
+            }),
+            None,
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+        let c2 = Connection::new(
+            ConnectionId::new(11),
+            None,
+            "root-c".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings {
+                host: "h2.example".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::Password,
+            }),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let ws = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: WorkspaceRevision(3),
+            connections: vec![c1, c2],
+            groups: vec![g1, g2],
+            credentials: vec![],
+            credential_folders: vec![],
+        };
+        install_workspace_models(&ui, &ws);
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(WorkspaceRevision(3));
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+            state.workspace = Some(ws);
+        }
+        assert!(ui.get_tree_drag_available());
+        // Flat rows: 0=G1, 1=in-g1, 2=G2, 3=root-c
+
+        // 1) Read-only guard suppresses browser drag.
+        ui.set_workspace_writable(false);
+        ui.invoke_tree_drag_drop(3, 13.0, 26.0);
+        assert!(application.0.borrow_mut().take_command().is_none());
+
+        // 2) Filter guard suppresses browser drag.
+        ui.set_workspace_writable(true);
+        ui.set_conn_filter("root".into());
+        ui.invoke_tree_drag_drop(3, 13.0, 26.0);
+        assert!(application.0.borrow_mut().take_command().is_none());
+        ui.set_conn_filter("".into());
+
+        // 3) Move root-c (idx 3) into G1 (idx 0) -> MoveConnection { id: 11, group_id: Some(1), sort: 5 }.
+        ui.invoke_tree_drag_move(3, 13.0, 26.0);
+        assert_eq!(ui.get_tree_drop_group_index(), 0);
+        ui.invoke_tree_drag_drop(3, 13.0, 26.0);
+        let (_, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("MoveConnection submitted");
+        match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::MoveConnection { id, group_id, sort },
+                ..
+            } => {
+                assert_eq!(id, ConnectionId::new(11));
+                assert_eq!(group_id, Some(GroupId::new(1)));
+                assert_eq!(sort, 5);
+            }
+            other => panic!("expected MoveConnection, got {other:?}"),
+        }
+
+        // Clear the ordering plan to test MoveGroup next.
+        controller.state.borrow_mut().ordering_plan = None;
+
+        // 4) Dropping G1 (idx 0) onto itself -> rejected, zero commands.
+        ui.invoke_tree_drag_drop(0, 13.0, 26.0);
+        assert!(application.0.borrow_mut().take_command().is_none());
+
+        // 5) Move G1 (idx 0) into G2 (idx 2, middle 50%) -> MoveGroup { id: 1, parent_id: Some(2), sort: 0 }.
+        ui.invoke_tree_drag_drop(0, 2.0 * 26.0 + 13.0, 26.0);
+        let (_, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("MoveGroup submitted");
+        match cmd {
+            AppCommand::Mutate {
+                operation:
+                    WorkspaceMutation::MoveGroup {
+                        id,
+                        parent_id,
+                        sort,
+                    },
+                ..
+            } => {
+                assert_eq!(id, GroupId::new(1));
+                assert_eq!(parent_id, Some(GroupId::new(2)));
+                assert_eq!(sort, 0);
+            }
+            other => panic!("expected MoveGroup, got {other:?}"),
+        }
     }
 }

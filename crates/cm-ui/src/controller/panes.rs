@@ -58,6 +58,7 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_broadcast_target(ctx);
     wire_tab_dock_drag(ctx);
     wire_pane_chrome_drag(ctx);
+    wire_tree_session_drag(ctx);
 }
 
 // broadcast targeting
@@ -1681,6 +1682,7 @@ pub(super) fn layout_to_int(layout: PaneLayout) -> i32 {
 /// Everything a caller needs, once a pane slot has been reserved, to size and
 /// spawn whatever session goes into it.
 struct SplitSlot {
+    prev_focused: usize,
     incumbent_pane_idx: usize,
     incumbent_has_chrome: bool,
     new_pane_idx: usize,
@@ -1713,10 +1715,12 @@ struct SplitPaneMetadata {
 /// funnel for every split entry point (tab-strip buttons, pane-header buttons,
 /// menus, command palette, keyboard shortcuts, and connect-in-split). Emits
 /// one pane-limit toast when the tab is already at `cm_session::MAX_PANES`.
-fn reserve_split_slot(
+fn reserve_split_slot_at(
     state: &Rc<RefCell<State>>,
     ui: &AppWindow,
+    target_pane: Option<usize>,
     layout: PaneLayout,
+    side: Side,
 ) -> Option<SplitSlot> {
     // Spec P14.7 Item 4: splitting while zoomed restores the layout first so
     // the incumbent pane reports its true split dimensions before halving.
@@ -1746,7 +1750,12 @@ fn reserve_split_slot(
             None => Err(false),
             Some(tab) if tab.is_empty => Err(false),
             Some(tab) => {
-                let incumbent_pane_idx = tab.pane_group.focused();
+                let prev_focused = tab.pane_group.focused();
+                let incumbent_pane_idx = match target_pane {
+                    Some(tp) if tp < tab.pane_group.count() => tp,
+                    Some(_) => return None,
+                    None => prev_focused,
+                };
                 let incumbent_has_chrome = tab.pane_group.count() > 1;
                 let dims = if !incumbent_has_chrome {
                     Some(primary_surface)
@@ -1756,34 +1765,43 @@ fn reserve_split_slot(
                 };
                 match dims {
                     None => Err(false),
-                    Some((surface_w, surface_h)) => match tab.pane_group.split(layout) {
-                        Some(new_pane_idx) => Ok((
-                            incumbent_pane_idx,
-                            incumbent_has_chrome,
-                            surface_w,
-                            surface_h,
-                            new_pane_idx,
-                        )),
-                        None => Err(true),
-                    },
+                    Some((surface_w, surface_h)) => {
+                        match tab.pane_group.split_at(incumbent_pane_idx, layout, side) {
+                            Some(new_pane_idx) => Ok((
+                                prev_focused,
+                                incumbent_pane_idx,
+                                incumbent_has_chrome,
+                                surface_w,
+                                surface_h,
+                                new_pane_idx,
+                            )),
+                            None => Err(true),
+                        }
+                    }
                 }
             }
         };
         match split_info {
-            Ok((incumbent_pane_idx, incumbent_has_chrome, surface_w, surface_h, new_pane_idx)) => {
-                ReserveOutcome::Reserved(SplitSlot {
-                    incumbent_pane_idx,
-                    incumbent_has_chrome,
-                    new_pane_idx,
-                    scale: st.scale,
-                    surface_w,
-                    surface_h,
-                    fonts: st.fonts.clone(),
-                    font_family: st.font_family.clone(),
-                    font_size_px: st.font_size_px,
-                    local_settings: st.local_settings.clone(),
-                })
-            }
+            Ok((
+                prev_focused,
+                incumbent_pane_idx,
+                incumbent_has_chrome,
+                surface_w,
+                surface_h,
+                new_pane_idx,
+            )) => ReserveOutcome::Reserved(SplitSlot {
+                prev_focused,
+                incumbent_pane_idx,
+                incumbent_has_chrome,
+                new_pane_idx,
+                scale: st.scale,
+                surface_w,
+                surface_h,
+                fonts: st.fonts.clone(),
+                font_family: st.font_family.clone(),
+                font_size_px: st.font_size_px,
+                local_settings: st.local_settings.clone(),
+            }),
             Err(true) => ReserveOutcome::AtLimit(toast_model, toast_next_id),
             Err(false) => ReserveOutcome::Unavailable,
         }
@@ -1817,11 +1835,14 @@ pub(super) fn push_pane_limit_toast(
 
 /// Undo a `reserve_split_slot` reservation after the session for it failed to
 /// spawn/connect — mirrors the pane-group state to before the split.
-fn rollback_split_slot(state: &Rc<RefCell<State>>) {
+fn rollback_split_slot(state: &Rc<RefCell<State>>, prev_focused: usize) {
     let mut st = state.borrow_mut();
     let active = st.active;
     if let Some(tab) = st.tabs.get_mut(active) {
         let _ = tab.pane_group.close_focused();
+        if prev_focused < tab.pane_group.count() {
+            tab.pane_group.set_focused(prev_focused);
+        }
     }
 }
 
@@ -2221,7 +2242,30 @@ pub(super) fn do_local_split(
     saved_name: Option<&str>,
     saved_origin: Option<cm_core::ConnectionId>,
 ) {
-    let Some(slot) = reserve_split_slot(state, ui, layout) else {
+    do_local_split_at(
+        state,
+        tab_model,
+        ui,
+        None,
+        layout,
+        Side::After,
+        saved_name,
+        saved_origin,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn do_local_split_at(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    target_pane: Option<usize>,
+    layout: PaneLayout,
+    side: Side,
+    saved_name: Option<&str>,
+    saved_origin: Option<cm_core::ConnectionId>,
+) {
+    let Some(slot) = reserve_split_slot_at(state, ui, target_pane, layout, side) else {
         return;
     };
 
@@ -2251,7 +2295,7 @@ pub(super) fn do_local_split(
 
     let Some(endpoint_id) = state.borrow_mut().allocate_endpoint_id() else {
         tracing::error!("session endpoint ID space exhausted");
-        rollback_split_slot(state);
+        rollback_split_slot(state, slot.prev_focused);
         return;
     };
     let provider = state.borrow().session_provider.clone();
@@ -2262,7 +2306,7 @@ pub(super) fn do_local_split(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("split pane spawn failed: {e}");
-            rollback_split_slot(state);
+            rollback_split_slot(state, slot.prev_focused);
             return;
         }
     };
@@ -2325,6 +2369,41 @@ pub(super) fn connect_in_split(
     conn_id: i64,
     layout: PaneLayout,
 ) {
+    connect_in_split_at(
+        state,
+        tab_model,
+        ui,
+        weak,
+        hk_pending,
+        kbd_pending,
+        cert_pending,
+        secrets,
+        toast_model,
+        toast_next_id,
+        conn_id,
+        None,
+        layout,
+        Side::After,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connect_in_split_at(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+    weak: &slint::Weak<AppWindow>,
+    hk_pending: &HkQueue,
+    kbd_pending: &KbdQueue,
+    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    secrets: &Arc<dyn cm_core::CredentialStore>,
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+    conn_id: i64,
+    target_pane: Option<usize>,
+    layout: PaneLayout,
+    side: Side,
+) {
     let conn = {
         let st = state.borrow();
         st.conn_tree.conn_by_id(conn_id).cloned()
@@ -2333,17 +2412,19 @@ pub(super) fn connect_in_split(
 
     match &conn.settings {
         cm_core::ConnectionSettings::Local(_) => {
-            do_local_split(
+            do_local_split_at(
                 state,
                 tab_model,
                 ui,
+                target_pane,
                 layout,
+                side,
                 Some(&conn.name),
                 Some(conn.id),
             );
         }
         cm_core::ConnectionSettings::Telnet(settings) => {
-            let Some(slot) = reserve_split_slot(state, ui, layout) else {
+            let Some(slot) = reserve_split_slot_at(state, ui, target_pane, layout, side) else {
                 return;
             };
             let renderer = TerminalRenderer::with_font_system(
@@ -2373,7 +2454,7 @@ pub(super) fn connect_in_split(
                     conn = %conn.name,
                     "agent mode: Telnet connect-in-split blocked while automation is active without execute scope"
                 );
-                rollback_split_slot(state);
+                rollback_split_slot(state, slot.prev_focused);
                 push_toast(
                     toast_model,
                     toast_next_id,
@@ -2384,7 +2465,7 @@ pub(super) fn connect_in_split(
 
             let Some(endpoint_id) = state.borrow_mut().allocate_endpoint_id() else {
                 tracing::error!("session endpoint ID space exhausted");
-                rollback_split_slot(state);
+                rollback_split_slot(state, slot.prev_focused);
                 return;
             };
             let provider = state.borrow().session_provider.clone();
@@ -2400,7 +2481,7 @@ pub(super) fn connect_in_split(
                 Ok(session) => session,
                 Err(e) => {
                     tracing::warn!("connect-in-split Telnet connect failed: {e}");
-                    rollback_split_slot(state);
+                    rollback_split_slot(state, slot.prev_focused);
                     push_toast(toast_model, toast_next_id, format!("{}: {e}", conn.name));
                     return;
                 }
@@ -2475,7 +2556,7 @@ pub(super) fn connect_in_split(
                 );
             }
 
-            let Some(slot) = reserve_split_slot(state, ui, layout) else {
+            let Some(slot) = reserve_split_slot_at(state, ui, target_pane, layout, side) else {
                 return;
             };
 
@@ -2516,7 +2597,7 @@ pub(super) fn connect_in_split(
                     conn = %conn.name,
                     "agent mode: connect-in-split blocked while automation is active without execute scope"
                 );
-                rollback_split_slot(state);
+                rollback_split_slot(state, slot.prev_focused);
                 push_toast(
                     toast_model,
                     toast_next_id,
@@ -2527,7 +2608,7 @@ pub(super) fn connect_in_split(
 
             let Some(endpoint_id) = state.borrow_mut().allocate_endpoint_id() else {
                 tracing::error!("session endpoint ID space exhausted");
-                rollback_split_slot(state);
+                rollback_split_slot(state, slot.prev_focused);
                 return;
             };
             let provider = state.borrow().session_provider.clone();
@@ -2545,7 +2626,7 @@ pub(super) fn connect_in_split(
                 Ok(sess) => sess,
                 Err(e) => {
                     tracing::warn!("connect-in-split SSH connect failed: {e}");
-                    rollback_split_slot(state);
+                    rollback_split_slot(state, slot.prev_focused);
                     push_toast(toast_model, toast_next_id, format!("{}: {e}", conn.name));
                     return;
                 }
@@ -2610,7 +2691,7 @@ pub(super) fn connect_in_split(
                 );
             }
 
-            let Some(slot) = reserve_split_slot(state, ui, layout) else {
+            let Some(slot) = reserve_split_slot_at(state, ui, target_pane, layout, side) else {
                 return;
             };
 
@@ -2662,7 +2743,7 @@ pub(super) fn connect_in_split(
                     conn = %conn.name,
                     "agent mode: connect-in-split blocked while automation is active without execute scope"
                 );
-                rollback_split_slot(state);
+                rollback_split_slot(state, slot.prev_focused);
                 push_toast(
                     toast_model,
                     toast_next_id,
@@ -2673,9 +2754,9 @@ pub(super) fn connect_in_split(
 
             let provider = state.borrow().session_provider.clone();
             let endpoint_id = state.borrow_mut().allocate_endpoint_id();
-            let Some(endpoint_id) =
-                endpoint_or_rollback(endpoint_id, || rollback_split_slot(state))
-            else {
+            let Some(endpoint_id) = endpoint_or_rollback(endpoint_id, || {
+                rollback_split_slot(state, slot.prev_focused)
+            }) else {
                 tracing::error!("session endpoint ID space exhausted");
                 return;
             };
@@ -2689,7 +2770,7 @@ pub(super) fn connect_in_split(
                 Ok(sess) => sess,
                 Err(e) => {
                     tracing::warn!("connect-in-split RDP connect failed: {e}");
-                    rollback_split_slot(state);
+                    rollback_split_slot(state, slot.prev_focused);
                     push_toast(toast_model, toast_next_id, format!("{}: {e}", conn.name));
                     return;
                 }
@@ -4016,7 +4097,7 @@ fn drop_overlay_ui_matches(ui: &AppWindow, next: &DropOverlayCache) -> bool {
                 && (ui.get_drop_zone_h() - next.h).abs() <= 0.25))
 }
 
-fn clear_drop_overlay(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+pub(super) fn clear_drop_overlay(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let cleared = DropOverlayCache::default();
     if let Ok(mut st) = state.try_borrow_mut() {
         st.drop_overlay = cleared.clone();
@@ -4352,6 +4433,227 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
         move || {
             if let Some(ui) = weak.upgrade() {
                 clear_drop_overlay(&state, &ui);
+            }
+        }
+    });
+}
+
+fn evaluate_tree_session_hit(
+    st: &State,
+    pointer_x: f32,
+    pointer_y: f32,
+    area_w: f32,
+    area_h: f32,
+    split_gutter: f32,
+) -> (
+    DropOverlayCache,
+    Option<(usize, usize, drag_drop::DropZone)>,
+) {
+    let active_tab = st.active;
+    let Some(dst) = st.tabs.get(active_tab) else {
+        return (DropOverlayCache::default(), None);
+    };
+    let execute_blocked = sessions::agent_mode_execute_blocked(&st.agent_mode);
+    match drag_drop::check_tree_session_drop_eligibility(
+        dst.is_empty,
+        dst.pane_group.count(),
+        execute_blocked,
+    ) {
+        drag_drop::TabDockEligibility::Ineligible(hint) => (
+            DropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: hint.into_owned(),
+            },
+            None,
+        ),
+        drag_drop::TabDockEligibility::Eligible => {
+            let (w, h) = resolve_drop_area_dims(area_w, area_h, st);
+            let gutter = if dst.pane_group.count() > 1 {
+                split_gutter
+            } else {
+                0.0
+            };
+            let rects = drag_drop::scaled_pane_rects(&effective_pane_rects(dst), w, h, gutter);
+            let hit = drag_drop::hit_test_drop_zone(
+                drag_drop::HitMode::EdgeOnly,
+                pointer_x,
+                pointer_y,
+                &rects,
+                None,
+            );
+            if let Some((target_pane, zone)) = hit
+                && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+            {
+                let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
+                (
+                    DropOverlayCache {
+                        active: true,
+                        visible: true,
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                        hint: String::new(),
+                    },
+                    Some((active_tab, target_pane, zone)),
+                )
+            } else {
+                (
+                    DropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: String::new(),
+                    },
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn wire_tree_session_drag(ctx: &Ctx) {
+    ctx.ui.on_tree_session_drag_move({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(conn_id_str.as_str()) else {
+                clear_drop_overlay(&state, &ui);
+                return;
+            };
+            let (_, split_gutter) = split_pane_metrics(&ui);
+            let next = {
+                let mut st = state.borrow_mut();
+                if st.conn_tree.conn_by_id(conn_id.get()).is_none() {
+                    let cleared = DropOverlayCache::default();
+                    st.drop_overlay = cleared.clone();
+                    Some(cleared)
+                } else {
+                    let (next, _) = evaluate_tree_session_hit(
+                        &st,
+                        pointer_x,
+                        pointer_y,
+                        area_w,
+                        area_h,
+                        split_gutter,
+                    );
+                    if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
+                        None
+                    } else {
+                        st.drop_overlay = next.clone();
+                        Some(next)
+                    }
+                }
+            };
+            if let Some(next) = next {
+                apply_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ctx.ui.on_tree_session_drag_drop({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
+        let cert_pending = ctx.cert_pending.clone();
+        let secrets = ctx.secrets.clone();
+        let toast_model = ctx.toast_model.clone();
+        let toast_next_id = ctx.toast_next_id.clone();
+        let weak = ctx.ui.as_weak();
+        move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, split_gutter) = split_pane_metrics(&ui);
+            enum DropOutcome {
+                None,
+                ExecuteBlocked(String),
+                Split {
+                    conn_id: i64,
+                    target_pane: usize,
+                    layout: PaneLayout,
+                    side: Side,
+                },
+            }
+            let outcome = {
+                let mut st = state.borrow_mut();
+                st.drop_overlay = DropOverlayCache::default();
+                if let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(conn_id_str.as_str())
+                    && let Some(conn) = st.conn_tree.conn_by_id(conn_id.get())
+                {
+                    let conn_name = conn.name.clone();
+                    if sessions::agent_mode_execute_blocked(&st.agent_mode) {
+                        DropOutcome::ExecuteBlocked(conn_name)
+                    } else {
+                        let (_, hit) = evaluate_tree_session_hit(
+                            &st,
+                            pointer_x,
+                            pointer_y,
+                            area_w,
+                            area_h,
+                            split_gutter,
+                        );
+                        match hit.and_then(|(_, target_pane, zone)| {
+                            zone.to_split().map(|(layout, side)| DropOutcome::Split {
+                                conn_id: conn_id.get(),
+                                target_pane,
+                                layout,
+                                side,
+                            })
+                        }) {
+                            Some(split) => split,
+                            None => DropOutcome::None,
+                        }
+                    }
+                } else {
+                    DropOutcome::None
+                }
+            };
+            apply_drop_overlay_ui(&ui, &DropOverlayCache::default());
+            match outcome {
+                DropOutcome::None => {}
+                DropOutcome::ExecuteBlocked(conn_name) => {
+                    tracing::warn!(
+                        conn = %conn_name,
+                        "agent mode: tree-to-session split drop blocked while automation is active without execute scope"
+                    );
+                    push_toast(
+                        &toast_model,
+                        &toast_next_id,
+                        format!("{conn_name}: agent mode: execute scope not granted"),
+                    );
+                }
+                DropOutcome::Split {
+                    conn_id,
+                    target_pane,
+                    layout,
+                    side,
+                } => {
+                    connect_in_split_at(
+                        &state,
+                        &tab_model,
+                        &ui,
+                        &weak,
+                        &hk_pending,
+                        &kbd_pending,
+                        &cert_pending,
+                        &secrets,
+                        &toast_model,
+                        &toast_next_id,
+                        conn_id,
+                        Some(target_pane),
+                        layout,
+                        side,
+                    );
+                }
             }
         }
     });

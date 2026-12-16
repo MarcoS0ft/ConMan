@@ -6,7 +6,7 @@ import {
     KindTag, StatusDot, StatusPill, IconButton, ActivityBarButton,
     PrimaryButton, SecondaryButton, EmptyState, Toast, EditableFocus
 } from "components.slint";
-import { CheckBox, ListView, Palette, LineEdit } from "std-widgets.slint";
+import { CheckBox, ListView, Palette, LineEdit, ScrollView } from "std-widgets.slint";
 import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialog, KbdPromptRow, ImportPasswordDialog, BrowserImportExportDialog, DeleteConfirmationDialog } from "screens/dialogs.slint";
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 import { SettingsPanel } from "screens/settings_panel.slint";
@@ -1281,6 +1281,11 @@ component ConnectionRow inherits Rectangle {
     // position within the flattened tree, supplied by the `for` loop.
     in property <int> row-index: 0;
     in property <int> row-count: 0;
+    in property <bool> drag-enabled: false;
+    in property <bool> tree-drag-in-progress: false;
+    in property <bool> drag-source: false;
+    in property <bool> drop-targeted: false;
+    in property <int> drag-cancel-rev: 0;
     // single click on a leaf row selects/highlights (`selected`);
     // double click launches (`activated`). Groups aren't affected - a
     // single click still expands/collapses (`toggled`), which was never the
@@ -1299,6 +1304,9 @@ component ConnectionRow inherits Rectangle {
     callback delete-clicked();
     callback move-up();         // reorder: move one step up within same parent
     callback move-down();       // reorder: move one step down within same parent
+    callback drag-moved(length, length);
+    callback drag-dropped(length, length);
+    callback drag-cancelled();
 
     // a flattened tree row rendered inside a ListView — `list-item` is
     // the closest role Slint 1.17 offers (no distinct tree-item role); label
@@ -1331,11 +1339,24 @@ component ConnectionRow inherits Rectangle {
     // the target button can receive the same pointer move and latch its own
     // hover. Once the pointer is truly outside, the strip disappears after
     // the short grace period. This is independent of selection state.
-    property <bool> action-hover-live: touch.has-hover
+    property <bool> action-hover-live: !root.tree-drag-in-progress && (touch.has-hover
         || root.move-up-hover || root.move-down-hover || root.new-child-hover
-        || root.edit-hover || root.delete-hover;
+        || root.edit-hover || root.delete-hover);
     property <bool> action-hover-held: false;
     property <bool> action-hover: root.action-hover-live || root.action-hover-held;
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <bool> drag-cancelled-latch: false;
+    property <bool> suppress-click: false;
+
+    changed drag-cancel-rev => {
+        if (root.drag-pressed || root.drag-started) {
+            root.drag-pressed = false;
+            root.drag-started = false;
+            root.drag-cancelled-latch = true;
+            root.suppress-click = true;
+        }
+    }
 
     changed action-hover-live => {
         if (root.action-hover-live) {
@@ -1359,7 +1380,11 @@ component ConnectionRow inherits Rectangle {
 
     height: Theme.tree-row-height;
     border-radius: Theme.radius-sm;
-    background: data.selected ? Theme.color-accent-subtle
+    border-width: root.drop-targeted ? 1.5px : 0px;
+    border-color: root.drop-targeted ? Theme.color-accent : transparent;
+    opacity: root.drag-source ? 0.55 : 1.0;
+    background: root.drop-targeted ? Theme.color-accent-subtle
+              : data.selected ? Theme.color-accent-subtle
               : root.highlighted ? Theme.color-accent-subtle.with-alpha(0.5)
               : root.action-hover ? Theme.color-hover : transparent;
 
@@ -1408,12 +1433,61 @@ component ConnectionRow inherits Rectangle {
             // unaffected - that was never the "launches accidentally"
             // complaint.
             touch := TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        root.drag-pressed = true;
+                        root.drag-started = false;
+                        root.drag-cancelled-latch = false;
+                        root.suppress-click = false;
+                    } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                        let was-started = root.drag-started;
+                        let was-cancelled = root.drag-cancelled-latch;
+                        root.drag-pressed = false;
+                        root.drag-started = false;
+                        root.drag-cancelled-latch = false;
+                        if (was-cancelled) {
+                            root.suppress-click = true;
+                            root.drag-cancelled();
+                        } else if (was-started) {
+                            root.suppress-click = true;
+                            let abs-x = touch.absolute-position.x + touch.mouse-x;
+                            let abs-y = touch.absolute-position.y + touch.mouse-y;
+                            root.drag-dropped(abs-x, abs-y);
+                        }
+                    } else if (e.kind == PointerEventKind.cancel) {
+                        let was-started = root.drag-started;
+                        let was-cancelled = root.drag-cancelled-latch;
+                        root.drag-pressed = false;
+                        root.drag-started = false;
+                        root.drag-cancelled-latch = false;
+                        if (was-started || was-cancelled) {
+                            root.suppress-click = true;
+                            root.drag-cancelled();
+                        }
+                    }
+                }
+                moved => {
+                    if (root.drag-enabled && root.drag-pressed && !root.drag-cancelled-latch) {
+                        let dx = touch.mouse-x - touch.pressed-x;
+                        let dy = touch.mouse-y - touch.pressed-y;
+                        if (root.drag-started || dx >= 8px || dx <= -8px || dy >= 8px || dy <= -8px) {
+                            root.drag-started = true;
+                            root.suppress-click = true;
+                            let abs-x = touch.absolute-position.x + touch.mouse-x;
+                            let abs-y = touch.absolute-position.y + touch.mouse-y;
+                            root.drag-moved(abs-x, abs-y);
+                        }
+                    }
+                }
                 clicked => {
-                    if (data.is-group) { root.toggled(); }
-                    else { root.selected(); }
+                    if (!root.suppress-click) {
+                        if (data.is-group) { root.toggled(); }
+                        else { root.selected(); }
+                    }
+                    root.suppress-click = false;
                 }
                 double-clicked => {
-                    if (!data.is-group) { root.activated(); }
+                    if (!root.suppress-click && !data.is-group) { root.activated(); }
                 }
             }
 
@@ -2569,7 +2643,17 @@ export component AppWindow inherits Window {
     // ── Side panel ────────────────────────────────────────────────────
     in property <[ConnRow]> connections;
     in-out property <int>   active-panel: 0;
+    changed active-panel => {
+        if (self.active-panel != 0 && root.tree-drag-active) {
+            root.cancel-active-drags();
+        }
+    }
     in-out property <bool>  sidebar-collapsed: false;
+    changed sidebar-collapsed => {
+        if (self.sidebar-collapsed && root.tree-drag-active) {
+            root.cancel-active-drags();
+        }
+    }
     // `int` (not `length`) — the Rust side stores/round-trips it as a plain
     // pixel integer via the settings table, same as every other persisted
     // int preference (theme-mode, density,...).
@@ -2579,6 +2663,11 @@ export component AppWindow inherits Window {
     callback sidebar-width-changed(int);
     // live search/filter for the connection tree and keys tree.
     in-out property <string> conn-filter: "";
+    changed conn-filter => {
+        if (root.tree-drag-active) {
+            root.cancel-active-drags();
+        }
+    }
     in-out property <string> cred-filter: "";
     callback conn-filter-changed(string);
     callback cred-filter-changed(string);
@@ -2645,6 +2734,16 @@ export component AppWindow inherits Window {
     in-out property <string> drag-status-hint: "";
     property <int>           drop-drag-cancel-rev: 0;
     property <bool>          drop-escape-swallowed: false;
+    // Live connection-tree drag state (P14.14 Slice b). Safe inert defaults.
+    in property <bool>       tree-drag-available: false;
+    in-out property <bool>   tree-drag-active: false;
+    in-out property <int>    tree-drag-source: -1;
+    in-out property <bool>   tree-drop-line-visible: false;
+    in-out property <length> tree-drop-line-y: 0px;
+    in-out property <int>    tree-drop-group-index: -1;
+    property <int>           tree-auto-scroll-dir: 0;
+    property <length>        tree-drag-last-abs-x: 0px;
+    property <length>        tree-drag-last-abs-y: 0px;
     // Which pane is currently focused (0-based pane id).
     in-out property <int> active-pane: 0;
     // Number of detached (background) sessions — shown in palette.
@@ -2667,6 +2766,11 @@ export component AppWindow inherits Window {
     callback pane-drag-move(int, length, length, length, length);
     callback pane-drag-drop(int, length, length, length, length);
     callback pane-drag-cancel();
+    callback tree-drag-move(int, length, length);
+    callback tree-drag-drop(int, length, length);
+    callback tree-drag-cancel();
+    callback tree-session-drag-move(string, length, length, length, length);
+    callback tree-session-drag-drop(string, length, length, length, length);
     callback close-pane();
     callback detach-session();
     callback pane-focused(int);
@@ -2938,6 +3042,11 @@ export component AppWindow inherits Window {
         root.tab-drag-source = -1;
         root.tab-drag-target = -1;
         root.tab-drag-active = false;
+        root.tree-drag-active = false;
+        root.tree-drag-source = -1;
+        root.tree-drop-line-visible = false;
+        root.tree-drop-group-index = -1;
+        root.tree-auto-scroll-dir = 0;
     }
     callback tab-navigation-key(KeyEvent) -> EventResult;
     tab-navigation-key(e) => {
@@ -3081,6 +3190,11 @@ export component AppWindow inherits Window {
     in property <bool> workspace-saved-credentials-supported: false;
     in property <bool> workspace-secret-store-supported: false;
     in property <bool> workspace-writable: false;
+    changed workspace-writable => {
+        if (!self.workspace-writable && root.tree-drag-active) {
+            root.cancel-active-drags();
+        }
+    }
     in property <bool> workspace-control-transfer-supported: false;
     in property <bool> workspace-control-request-available: false;
     in property <bool> workspace-control-request-pending: false;
@@ -3283,7 +3397,7 @@ export component AppWindow inherits Window {
             if (!root.divider-drag-active && e.text == Key.Escape) {
                 root.divider-escape-swallowed = false;
             }
-            if (!(root.drop-drag-active || root.tab-drag-active) && e.text == Key.Escape) {
+            if (!(root.drop-drag-active || root.tab-drag-active || root.tree-drag-active) && e.text == Key.Escape) {
                 root.drop-escape-swallowed = false;
             }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
@@ -3300,11 +3414,12 @@ export component AppWindow inherits Window {
                 root.divider-drag-cancel-rev += 1;
                 root.divider-escape-swallowed = true;
                 accept
-            } else if ((root.drop-drag-active || root.tab-drag-active) && e.text == Key.Escape) {
+            } else if ((root.drop-drag-active || root.tab-drag-active || root.tree-drag-active) && e.text == Key.Escape) {
                 root.drop-escape-swallowed = true;
                 root.cancel-active-drags();
                 root.tab-dock-cancel();
                 root.pane-drag-cancel();
+                root.tree-drag-cancel();
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -3589,33 +3704,182 @@ export component AppWindow inherits Window {
                                 width: 100%; height: 100%;
                                 clicked => { conn-tree-focus.focus(); }
                             }
-                            ListView {
+                            conn-tree-scroll := ScrollView {
                                 width: 100%; height: 100%;
-                                for conn[idx] in connections: conn-row := ConnectionRow {
-                                    data: conn;
-                                    row-index: idx;
-                                    row-count: connections.length;
-                                    highlighted: idx == conn-tree-focus.kb-idx;
-                                    activated     => { root.row-activated(idx); }
-                                    selected      => { root.row-selected(idx); }
-                                    toggled       => { root.toggle-conn-row(idx); }
-                                    edit-clicked  => {
-                                        if (conn.is-group) { root.edit-group(conn.id); }
-                                        else { root.edit-conn(conn.id); }
+                                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                                viewport-width: self.visible-width;
+                                viewport-height: max(self.visible-height, connections.length * Theme.tree-row-height);
+                                accessible-role: list;
+                                accessible-orientation: Orientation.vertical;
+                                accessible-item-count: connections.length;
+
+                                VerticalLayout {
+                                    x: 0px; y: 0px;
+                                    width: conn-tree-scroll.visible-width;
+                                    spacing: 0px;
+                                    padding: 0px;
+                                    alignment: start;
+
+                                    for conn[idx] in connections: conn-row := ConnectionRow {
+                                        width: parent.width;
+                                        data: conn;
+                                        row-index: idx;
+                                        row-count: connections.length;
+                                        highlighted: idx == conn-tree-focus.kb-idx;
+                                        drag-enabled: root.tree-drag-available
+                                            && root.workspace-writable
+                                            && !root.workspace-refresh-required
+                                            && root.conn-filter == "";
+                                        tree-drag-in-progress: root.tree-drag-active;
+                                        drag-source: root.tree-drag-active && root.tree-drag-source == idx;
+                                        drop-targeted: root.tree-drag-active && root.tree-drop-group-index == idx;
+                                        drag-cancel-rev: root.drop-drag-cancel-rev;
+                                        activated     => { root.row-activated(idx); }
+                                        selected      => { root.row-selected(idx); }
+                                        toggled       => { root.toggle-conn-row(idx); }
+                                        edit-clicked  => {
+                                            if (conn.is-group) { root.edit-group(conn.id); }
+                                            else { root.edit-conn(conn.id); }
+                                        }
+                                        new-sub => { root.new-connection(conn.id); }
+                                        duplicate-clicked => { root.duplicate-conn-row(conn.id); }
+                                        connect-in-split-clicked => { root.connect-in-split-row(conn.id); }
+                                        delete-clicked => {
+                                            root.delete-conn-row(conn.id, conn.is-group);
+                                        }
+                                        move-up => {
+                                            if (conn.is-group) { root.reorder-group-row(conn.id, -1); }
+                                            else { root.reorder-conn-row(conn.id, -1); }
+                                        }
+                                        move-down => {
+                                            if (conn.is-group) { root.reorder-group-row(conn.id, 1); }
+                                            else { root.reorder-conn-row(conn.id, 1); }
+                                        }
+                                        drag-moved(abs-x, abs-y) => {
+                                            if (!root.tree-drag-active) {
+                                                root.drop-escape-swallowed = false;
+                                            }
+                                            root.tree-drag-active = true;
+                                            root.tree-drag-source = idx;
+                                            root.tree-drag-last-abs-x = abs-x;
+                                            root.tree-drag-last-abs-y = abs-y;
+
+                                            let sess-x = abs-x - session-area.absolute-position.x;
+                                            let sess-y = abs-y - session-area.absolute-position.y;
+                                            let over-session = !conn.is-group
+                                                && root.pane-split-available
+                                                && sess-x >= 0px && sess-x <= session-area.width
+                                                && sess-y >= 0px && sess-y <= session-area.height;
+
+                                            if (over-session) {
+                                                root.tree-drop-line-visible = false;
+                                                root.tree-drop-group-index = -1;
+                                                root.tree-auto-scroll-dir = 0;
+                                                root.tree-session-drag-move(
+                                                    conn.id,
+                                                    sess-x,
+                                                    sess-y,
+                                                    session-area.width,
+                                                    max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                                            } else {
+                                                if (root.drop-drag-active || root.drag-status-hint != "") {
+                                                    root.tree-drag-cancel();
+                                                }
+                                                let list-x = abs-x - conn-tree-scroll.absolute-position.x;
+                                                let list-y = abs-y - conn-tree-scroll.absolute-position.y;
+                                                let over-tree = list-x >= 0px && list-x <= conn-tree-scroll.width
+                                                    && list-y >= 0px && list-y <= conn-tree-scroll.height;
+                                                if (over-tree) {
+                                                    let can-scroll = conn-tree-scroll.viewport-height > conn-tree-scroll.visible-height;
+                                                    let min-y = min(0px, conn-tree-scroll.visible-height - conn-tree-scroll.viewport-height);
+                                                    if (can-scroll && list-y < 24px && conn-tree-scroll.viewport-y < 0px) {
+                                                        root.tree-auto-scroll-dir = -1;
+                                                    } else if (can-scroll && list-y > conn-tree-scroll.height - 24px
+                                                        && conn-tree-scroll.viewport-y > min-y) {
+                                                        root.tree-auto-scroll-dir = 1;
+                                                    } else {
+                                                        root.tree-auto-scroll-dir = 0;
+                                                    }
+                                                    let content-y = list-y - conn-tree-scroll.viewport-y;
+                                                    root.tree-drag-move(idx, content-y, Theme.tree-row-height);
+                                                } else {
+                                                    root.tree-auto-scroll-dir = 0;
+                                                    root.tree-drop-line-visible = false;
+                                                    root.tree-drop-group-index = -1;
+                                                }
+                                            }
+                                        }
+                                        drag-dropped(abs-x, abs-y) => {
+                                            let sess-x = abs-x - session-area.absolute-position.x;
+                                            let sess-y = abs-y - session-area.absolute-position.y;
+                                            let over-session = !conn.is-group
+                                                && root.pane-split-available
+                                                && sess-x >= 0px && sess-x <= session-area.width
+                                                && sess-y >= 0px && sess-y <= session-area.height;
+                                            let list-x = abs-x - conn-tree-scroll.absolute-position.x;
+                                            let list-y = abs-y - conn-tree-scroll.absolute-position.y;
+                                            let over-tree = list-x >= 0px && list-x <= conn-tree-scroll.width
+                                                && list-y >= 0px && list-y <= conn-tree-scroll.height;
+                                            let content-y = list-y - conn-tree-scroll.viewport-y;
+
+                                            root.tree-drag-active = false;
+                                            root.tree-drag-source = -1;
+                                            root.tree-drop-line-visible = false;
+                                            root.tree-drop-group-index = -1;
+                                            root.tree-auto-scroll-dir = 0;
+
+                                            if (over-session) {
+                                                root.tree-session-drag-drop(
+                                                    conn.id,
+                                                    sess-x,
+                                                    sess-y,
+                                                    session-area.width,
+                                                    max(0px, session-area.height - (root.broadcast-active ? 46px : 0px)));
+                                            } else if (over-tree) {
+                                                if (root.drop-drag-active || root.drag-status-hint != "") {
+                                                    root.tree-drag-cancel();
+                                                }
+                                                root.tree-drag-drop(idx, content-y, Theme.tree-row-height);
+                                            } else {
+                                                root.tree-drag-cancel();
+                                            }
+                                        }
+                                        drag-cancelled => {
+                                            root.tree-drag-active = false;
+                                            root.tree-drag-source = -1;
+                                            root.tree-drop-line-visible = false;
+                                            root.tree-drop-group-index = -1;
+                                            root.tree-auto-scroll-dir = 0;
+                                            root.tree-drag-cancel();
+                                        }
                                     }
-                                    new-sub => { root.new-connection(conn.id); }
-                                    duplicate-clicked => { root.duplicate-conn-row(conn.id); }
-                                    connect-in-split-clicked => { root.connect-in-split-row(conn.id); }
-                                    delete-clicked => {
-                                        root.delete-conn-row(conn.id, conn.is-group);
-                                    }
-                                    move-up => {
-                                        if (conn.is-group) { root.reorder-group-row(conn.id, -1); }
-                                        else { root.reorder-conn-row(conn.id, -1); }
-                                    }
-                                    move-down => {
-                                        if (conn.is-group) { root.reorder-group-row(conn.id, 1); }
-                                        else { root.reorder-conn-row(conn.id, 1); }
+                                }
+                            }
+                            if root.tree-drag-active && root.tree-drop-line-visible : tree-drop-line := Rectangle {
+                                x: Theme.space-2;
+                                y: clamp(
+                                    root.tree-drop-line-y + conn-tree-scroll.viewport-y - 1px,
+                                    0px,
+                                    max(0px, conn-tree-scroll.height - 2px));
+                                width: max(0px, conn-tree-scroll.visible-width - Theme.space-4);
+                                height: 2px;
+                                border-radius: 1px;
+                                background: Theme.color-accent;
+                            }
+                            tree-auto-scroll-timer := Timer {
+                                interval: 16ms;
+                                running: root.tree-drag-active && root.tree-auto-scroll-dir != 0;
+                                triggered => {
+                                    let min-y = min(0px, conn-tree-scroll.visible-height - conn-tree-scroll.viewport-height);
+                                    let step = root.tree-auto-scroll-dir * 6px;
+                                    let next-y = clamp(conn-tree-scroll.viewport-y - step, min-y, 0px);
+                                    if (next-y != conn-tree-scroll.viewport-y) {
+                                        conn-tree-scroll.viewport-y = next-y;
+                                        let list-y = root.tree-drag-last-abs-y - conn-tree-scroll.absolute-position.y;
+                                        let content-y = list-y - conn-tree-scroll.viewport-y;
+                                        root.tree-drag-move(root.tree-drag-source, content-y, Theme.tree-row-height);
+                                    } else {
+                                        root.tree-auto-scroll-dir = 0;
                                     }
                                 }
                             }

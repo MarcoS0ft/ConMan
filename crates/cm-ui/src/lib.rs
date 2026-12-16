@@ -34,6 +34,7 @@ pub mod keys;
 mod selection;
 pub mod terminal_renderer;
 pub mod tree;
+mod tree_drag;
 
 // The Slint-generated component types (from `ui/app.slint`). The generated
 // code is machine-written and does not follow the workspace lints, so the
