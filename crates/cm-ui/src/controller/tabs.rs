@@ -1,9 +1,14 @@
 //! Tab lifecycle: push/open/select/close, and the resize-tab debounce path.
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::thread;
 
-use cm_core::LocalSettings;
+use cm_core::{
+    AdmissionResult, GridSnapshot, LocalSettings, SessionCancelHandle, SessionCommand, StagedArc,
+    TerminalBufferExportReply, TerminalSearchOperation, TerminalSearchOutcome, TerminalSearchReply,
+    latest::{LatestSender, latest_channel},
+};
 use cm_session::{PaneGroup, Session, SessionStatus, Surface};
 use slint::{ComponentHandle, Model, SharedString, TimerMode, VecModel};
 
@@ -192,6 +197,87 @@ fn wire_tab_disconnect(ctx: &Ctx) {
 /// `open_local_tab` for a plain local shell with none. The UI already omits
 /// this menu item when neither applies (`TabItem::can_duplicate`); the
 /// `None` arm below is defense in depth, not the primary guard.
+/// Inert [`Session`] backing the sessionless Home / Launchpad tab
+/// (`Tab::is_empty == true`).
+///
+/// Retains both ends of an idle `latest_channel` so its receiver never reports
+/// closed, spawns zero OS processes or threads, and keeps `Tab::session`
+/// non-optional across the controller.
+struct HomePlaceholderSession {
+    _tx: LatestSender<StagedArc<GridSnapshot>>,
+    surface: Surface,
+    cancellation: SessionCancelHandle,
+}
+
+impl HomePlaceholderSession {
+    fn new() -> Self {
+        let (tx, rx) = latest_channel::<StagedArc<GridSnapshot>>();
+        Self {
+            _tx: tx,
+            surface: Surface::TerminalGrid(rx),
+            cancellation: SessionCancelHandle::new(|| {}),
+        }
+    }
+}
+
+impl Session for HomePlaceholderSession {
+    fn surface(&self) -> &Surface {
+        &self.surface
+    }
+
+    fn rdp_resize_ready(&self) -> bool {
+        false
+    }
+
+    fn take_rdp_resize_ready_event(&self) -> bool {
+        false
+    }
+
+    fn status(&self) -> SessionStatus {
+        SessionStatus::Disconnected
+    }
+
+    fn shutdown(&self) {
+        self.cancellation.cancel();
+    }
+
+    fn cancel_handle(&self) -> &SessionCancelHandle {
+        &self.cancellation
+    }
+
+    fn try_admit(&self, _command: SessionCommand) -> AdmissionResult {
+        AdmissionResult::Closed
+    }
+
+    fn search_terminal(
+        &self,
+        operation: TerminalSearchOperation,
+        reply: Sender<TerminalSearchReply>,
+    ) {
+        let response = match operation {
+            TerminalSearchOperation::Start {
+                search_id, from, ..
+            }
+            | TerminalSearchOperation::Continue { search_id, from } => {
+                TerminalSearchReply::Result {
+                    search_id,
+                    owner_content_revision: from.owner_content_revision,
+                    outcome: TerminalSearchOutcome::NotTerminal,
+                }
+            }
+            TerminalSearchOperation::Cancel { search_id } => TerminalSearchReply::Rejected {
+                search_id,
+                outcome: TerminalSearchOutcome::NotTerminal,
+            },
+        };
+        let _ = reply.send(response);
+    }
+
+    fn request_terminal_buffer_export(&self, reply: Sender<TerminalBufferExportReply>) {
+        let _ = reply.send(TerminalBufferExportReply::NotTerminal);
+    }
+}
+
 fn wire_tab_duplicate(ctx: &Ctx) {
     ctx.ui.on_tab_duplicate({
         let state = ctx.state.clone();
@@ -208,6 +294,7 @@ fn wire_tab_duplicate(ctx: &Ctx) {
                 let st = state.borrow();
                 st.tabs
                     .get(idx)
+                    .filter(|t| !t.is_empty)
                     .map(|t| (t.origin_connection_id, t.is_remote))
             };
             let Some((origin_connection_id, is_remote)) = target else {
@@ -383,7 +470,7 @@ pub(super) fn push_tab(
         // (and only the Home tab) is pushed with `is_empty: true`.
         is_home: is_empty,
         // #1: see `TabItem::can_duplicate`'s doc comment.
-        can_duplicate: origin_connection_id.is_some() || !is_remote,
+        can_duplicate: !is_empty && (origin_connection_id.is_some() || !is_remote),
     });
     ui.set_active_tab(active as i32);
     ui.set_session_status(SharedString::from(initial_status));
@@ -402,33 +489,49 @@ pub(super) fn open_local_tab(
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
 ) {
-    open_local_tab_inner(state, tab_model, ui, false);
+    let (size, ls) = {
+        let st = state.borrow();
+        (st.current_grid(), st.local_settings.clone())
+    };
+    spawn_local_tab(state, tab_model, ui, ls, size);
 }
 
-/// opens a tab backed by the same plain local shell, but
-/// fronted by the Launchpad ("home" state) until the user picks something
-/// from it. Used for the app's empty-workspace slot (non-first-launch
-/// startup with nothing to restore) and for "explicitly emptied" - closing
-/// the last real tab lands here instead of quitting (see `close_tab`).
+/// Opens the sessionless Home / Launchpad tab (`Tab::is_empty == true`) without
+/// spawning any local shell, PTY, or pump threads. Used for the app's
+/// empty-workspace slot (non-first-launch startup with nothing to restore) and
+/// when closing the last real tab instead of quitting (see `close_tab`).
 pub(super) fn open_empty_tab(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
 ) {
-    open_local_tab_inner(state, tab_model, ui, true);
-}
-
-fn open_local_tab_inner(
-    state: &Rc<RefCell<State>>,
-    tab_model: &Rc<VecModel<TabItem>>,
-    ui: &AppWindow,
-    is_empty: bool,
-) {
-    let (size, ls) = {
-        let st = state.borrow();
-        (st.current_grid(), st.local_settings.clone())
-    };
-    spawn_local_tab(state, tab_model, ui, ls, size, is_empty);
+    let session: Box<dyn Session> = Box::new(HomePlaceholderSession::new());
+    push_tab(
+        state,
+        tab_model,
+        ui,
+        PushTabArgs {
+            session,
+            endpoint_id: None,
+            connect_info: None,
+            is_remote: false,
+            title: "Home".to_string(),
+            initial_status: "",
+            origin_connection_id: None,
+            is_empty: true,
+            identity: "Home".to_string(),
+            kind: String::new(),
+            insecure_transport: false,
+        },
+    );
+    ui.set_session_identity(SharedString::from("Home"));
+    ui.set_overlay_connecting(false);
+    ui.set_overlay_error(false);
+    ui.set_rdp_active(false);
+    ui.set_rdp_frame(slint::Image::default());
+    ui.set_session_insecure(false);
+    ui.set_launchpad_open(true);
+    launchpad::refresh_recents(state, ui);
 }
 
 /// opens a local-shell tab for the quick-connect dialog's
@@ -442,10 +545,10 @@ pub(super) fn open_local_tab_quick(
     ls: LocalSettings,
 ) {
     let size = state.borrow().current_grid();
-    spawn_local_tab(state, tab_model, ui, ls, size, false);
+    spawn_local_tab(state, tab_model, ui, ls, size);
 }
 
-/// Shared tail of [`open_local_tab_inner`] / [`open_local_tab_quick`]: spawn
+/// Shared tail of [`open_local_tab`] / [`open_local_tab_quick`]: spawn
 /// the local shell and push its tab.
 fn spawn_local_tab(
     state: &Rc<RefCell<State>>,
@@ -453,7 +556,6 @@ fn spawn_local_tab(
     ui: &AppWindow,
     ls: LocalSettings,
     size: TerminalSize,
-    is_empty: bool,
 ) {
     let provider = state.borrow().session_provider.clone();
     let options = cm_core::TerminalOptions {
@@ -468,16 +570,8 @@ fn spawn_local_tab(
     };
     let used: Vec<u32> = state.borrow().tabs.iter().map(|t| t.num).collect();
     let num = lowest_free_number(&used);
-    // the Launchpad-fronted empty/"home" tab isn't a shell the
-    // user asked for - it must never pick up the "shell N" numbering real
-    // local-terminal tabs use (that's `Tab::num`/`lowest_free_number`'s job).
-    // Give it an explicit, non-shell title instead of falling through to the
-    // shell default below.
-    let (title, identity) = if is_empty {
-        ("Home".to_string(), "Home".to_string())
-    } else {
-        (format!("shell {num}"), format!("shell {num}"))
-    };
+    let title = format!("shell {num}");
+    let identity = title.clone();
     push_tab(
         state,
         tab_model,
@@ -490,7 +584,7 @@ fn spawn_local_tab(
             title,
             initial_status: "connected",
             origin_connection_id: None,
-            is_empty,
+            is_empty: false,
             identity: identity.clone(),
             kind: String::new(),
             insecure_transport: false,
@@ -502,13 +596,8 @@ fn spawn_local_tab(
     ui.set_rdp_active(false);
     ui.set_rdp_frame(slint::Image::default());
     ui.set_session_insecure(false);
-    if is_empty {
-        ui.set_launchpad_open(true);
-        launchpad::refresh_recents(state, ui);
-    } else {
-        ui.set_launchpad_open(false);
-        defer_focus_active_session(ui);
-    }
+    ui.set_launchpad_open(false);
+    defer_focus_active_session(ui);
 }
 
 pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
@@ -795,6 +884,9 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
         return;
     }
     for tab in &mut st.tabs {
+        if tab.is_empty {
+            continue;
+        }
         if (tab.scale - scale).abs() > f32::EPSILON {
             tab.renderer.set_scale(font_size_px, scale);
             tab.scale = scale;

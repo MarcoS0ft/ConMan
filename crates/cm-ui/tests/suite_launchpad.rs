@@ -1,7 +1,7 @@
-//! Launchpad coverage for the Linux J1 / Windows W10 journey: the empty/home
-//! tab renders the Launchpad while reporting connected status. The regular
-//! `harness()` always uses `first_launch: true`, which never reaches the
-//! Launchpad. This suite uses `support::harness_with(false)` to reach the
+//! Launchpad coverage for the Linux J1 / Windows W10 journey: the sessionless
+//! Home tab renders the Launchpad without spawning a phantom local shell. The
+//! regular `harness()` always uses `first_launch: true`, which never reaches
+//! the Launchpad. This suite uses `support::harness_with(false)` to reach the
 //! `open_empty_tab` branch deterministically (an in-memory repo with no
 //! session-tab snapshot to restore).
 
@@ -22,7 +22,7 @@ use support::{
 fn launchpad_suite() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
 
-    empty_tab_shows_launchpad_while_connected();
+    home_tab_shows_launchpad_without_spawning_local_shell();
     home_shows_the_branded_wordmark();
     recent_empty_and_no_match_states();
     launchpad_scrolls_at_compact_height();
@@ -88,28 +88,35 @@ fn recent_empty_and_no_match_states() {
     assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-no-matches").is_none());
 }
 
-/// J1/W10: a non-first-launch start with nothing to restore lands on the
-/// Launchpad-fronted empty/home tab -- `is_empty: true` in the tab model,
-/// `launchpad_open: true`, greeting text present, AND the tab's own reported
-/// status is still `"connected"` (an empty tab is not
-/// a broken/disconnected one, it is a real, live, empty local shell wearing
-/// a friendlier front-end).
-fn empty_tab_shows_launchpad_while_connected() {
-    let (h, _repo, _provider) = harness_with(false);
-    pump_ticks(1);
+/// J1/W10 + C4: a non-first-launch start with nothing to restore lands on the
+/// sessionless Launchpad Home tab (`is_empty: true`) with zero local shell
+/// spawns, `launchpad_open: true`, no connecting/error overlays, `"Home"`
+/// status pill without a StatusDot, empty Home tab accessible-value, and no
+/// `"running shell"` / `"active connection"` close-confirmation modal.
+fn home_tab_shows_launchpad_without_spawning_local_shell() {
+    let (h, _repo, provider) = harness_with(false);
+    pump_ticks(2);
 
+    assert_eq!(
+        provider.local_spawn_count(),
+        0,
+        "sessionless Home must spawn zero local shells on startup"
+    );
     assert!(
         h.ui.get_launchpad_open(),
         "a clean, non-first-launch start with nothing to restore must open on the Launchpad"
     );
     assert!(
+        !h.ui.get_overlay_connecting(),
+        "Home must not show the connecting overlay"
+    );
+    assert!(
+        !h.ui.get_overlay_error(),
+        "Home must not show the error overlay"
+    );
+    assert!(
         !h.ui.get_launchpad_greeting().is_empty(),
         "Launchpad must render a real (non-empty) greeting"
-    );
-    assert_eq!(
-        h.ui.get_session_status().as_str(),
-        "connected",
-        "the empty/Launchpad tab is backed by a live local shell, not a disconnected placeholder"
     );
 
     // P14.2 Item 4: Home must not present itself as a connected session.
@@ -135,6 +142,25 @@ fn empty_tab_shows_launchpad_while_connected() {
         Some(""),
         "Home tab accessible-value must be empty"
     );
+
+    // Opening a second tab spawns exactly one local shell; closing Home uses
+    // only the dedicated Home confirmation (never a "running shell" or
+    // "active connection" warning) and leaves the live shell intact.
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    assert_eq!(provider.local_spawn_count(), 1);
+    h.ui.invoke_close_tab(0);
+    assert!(h.ui.get_close_confirm_open());
+    assert_eq!(h.ui.get_close_confirm_title().as_str(), "Close Home tab?");
+    let msg = h.ui.get_close_confirm_message().to_ascii_lowercase();
+    assert!(
+        !msg.contains("running shell") && !msg.contains("connection"),
+        "Home close must never warn about a running shell or active connection: {msg:?}"
+    );
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(provider.local_spawn_count(), 1);
 }
 
 fn launchpad_scrolls_at_compact_height() {

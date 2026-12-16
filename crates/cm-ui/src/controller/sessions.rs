@@ -178,7 +178,9 @@ fn wire_key_input(ctx: &Ctx) {
             }
 
             let st = state.borrow();
-            if let Some(tab) = st.tabs.get(st.active) {
+            if let Some(tab) = st.tabs.get(st.active)
+                && !tab.is_empty
+            {
                 let evs: Vec<SessionInput> = input::map_key(text.as_str(), special, mods)
                     .into_iter()
                     .map(SessionInput::Key)
@@ -2210,7 +2212,9 @@ fn wire_rdp_key_up(ctx: &Ctx) {
                 return;
             }
             let st = state.borrow();
-            if let Some(tab) = st.tabs.get(st.active) {
+            if let Some(tab) = st.tabs.get(st.active)
+                && !tab.is_empty
+            {
                 let events = input::map_rdp_key_up(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
@@ -2791,6 +2795,9 @@ pub(super) fn disconnect_tab(
         let Some(tab) = st.tabs.get(tab_idx) else {
             return;
         };
+        if tab.is_empty {
+            return;
+        }
         tab.session.shutdown();
         for ep in &tab.extra_panes {
             ep.session.shutdown();
@@ -4210,6 +4217,10 @@ fn tick_tab(
     toast_next_id: &Rc<RefCell<i32>>,
     ui: &AppWindow,
 ) -> bool {
+    if st.tabs[i].is_empty {
+        return false;
+    }
+
     // selection lifecycle, "clears on focus change": a pane-focus switch
     // (Ctrl+Shift+arrow, or clicking a different pane) invalidates every
     // pane's selection in this tab — cheap and simple, and correct since a
@@ -4562,6 +4573,9 @@ fn focused_pane_is_terminal(st: &State) -> bool {
     let Some(tab) = st.tabs.get(st.active) else {
         return false;
     };
+    if tab.is_empty {
+        return false;
+    }
     let focused = tab.pane_group.focused();
     if focused == 0 {
         matches!(tab.session.surface(), Surface::TerminalGrid(_))

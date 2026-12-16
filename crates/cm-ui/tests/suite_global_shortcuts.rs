@@ -605,10 +605,12 @@ fn home_reserved_ctrl_shift_chords_dispatch_globally() {
         !h.ui.get_launchpad_open(),
         "Ctrl+Shift+T must leave Launchpad and show the new terminal"
     );
-    let new_tab_keys_before = provider.terminal_key_events_for(1).len();
+    // Home is sessionless (0 local spawns), so the tab opened by Ctrl+Shift+T
+    // is the first session allocated by `provider` (session_id 0).
+    let new_tab_keys_before = provider.terminal_key_events_for(0).len();
     dispatch_text(&h.ui, "a");
     assert_eq!(
-        provider.terminal_key_events_for(1).len(),
+        provider.terminal_key_events_for(0).len(),
         new_tab_keys_before + 1,
         "WindowEvent typing after Ctrl+Shift+T from Home must reach the new terminal tab"
     );

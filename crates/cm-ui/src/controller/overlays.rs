@@ -136,17 +136,14 @@ fn wire_toast_dismissed(ctx: &Ctx) {
 }
 
 pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &SessionStatus) {
-    // an "empty" tab (the Launchpad-fronted local shell used
-    // for the home/new-tab-without-a-live-session state) shows the Launchpad
-    // instead of the terminal for as long as its underlying shell reports
-    // Connected - the only status a fresh local shell should ever be in.
-    // If it somehow isn't (spawn raced into a weird state), fall through to
-    // the normal handling below so the tab is never stuck invisible.
-    if tab.is_empty && matches!(status, SessionStatus::Connected) {
+    // The sessionless Home / Launchpad tab (`Tab::is_empty == true`) always
+    // shows the Launchpad with no connecting/error overlay regardless of its
+    // placeholder session's status.
+    if tab.is_empty {
         ui.set_overlay_connecting(false);
         ui.set_overlay_error(false);
         ui.set_launchpad_open(true);
-        ui.set_session_status(SharedString::from("connected"));
+        ui.set_session_status(SharedString::from(""));
         return;
     }
     match status {
