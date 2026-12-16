@@ -267,6 +267,7 @@ impl Session for ScriptedSession {
 ///   the UI to script a specific overlay scenario, then mutate that same
 ///   `Arc` from the test to move the session through its lifecycle.
 pub(crate) struct MockSessionProvider {
+    next_local_status: Mutex<Option<Arc<Mutex<SessionStatus>>>>,
     next_remote_status: Mutex<Arc<Mutex<SessionStatus>>>,
     // The execute-gate tests need to prove a
     // *blocked* reconnect/connect-in-split never dials the provider at all --
@@ -326,6 +327,7 @@ impl MockSessionProvider {
 
     pub(crate) fn new(terminal_staging: StreamStagingBudget) -> Arc<Self> {
         Arc::new(Self {
+            next_local_status: Mutex::new(None),
             next_remote_status: Mutex::new(Arc::new(Mutex::new(SessionStatus::Connected))),
             local_spawn_calls: AtomicUsize::new(0),
             ssh_connect_calls: AtomicUsize::new(0),
@@ -353,6 +355,16 @@ impl MockSessionProvider {
             ssh_verifiers: Mutex::new(Vec::new()),
             rdp_verifiers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Installs a one-shot status cell for the very next `spawn_local` call
+    /// so tests can drive `SessionStatus::Exited` on a specific local shell
+    /// without affecting subsequent local spawns.
+    pub(crate) fn script_next_local(&self, cell: Arc<Mutex<SessionStatus>>) {
+        *self
+            .next_local_status
+            .lock()
+            .expect("MockSessionProvider.next_local_status poisoned") = Some(cell);
     }
 
     /// Installs the status cell every subsequent `connect_ssh`/`connect_rdp`
@@ -702,9 +714,15 @@ impl SessionProvider for MockSessionProvider {
             .lock()
             .expect("MockSessionProvider local spawn sizes mutex poisoned")
             .push(size);
+        let status = self
+            .next_local_status
+            .lock()
+            .expect("MockSessionProvider.next_local_status poisoned")
+            .take()
+            .unwrap_or_else(|| Arc::new(Mutex::new(SessionStatus::Connected)));
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ScriptedSession::new(
-            Arc::new(Mutex::new(SessionStatus::Connected)),
+            status,
             self.terminal_outputs.clone(),
             session_id,
             self.scripted_shared(),

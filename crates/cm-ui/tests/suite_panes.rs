@@ -66,6 +66,9 @@ fn panes_suite() {
     zoom_restore_full_area_pill_resizes_and_hidden_siblings_skip_rasterization();
     zoom_auto_restores_on_broadcast_focus_dir_split_close_and_move();
     swap_panes_exchanges_rects_keeps_focus_and_settles_once();
+    auto_close_exited_primary_shell_tab_syncs_pane_zoomed_and_split_surface();
+    split_area_resize_updates_global_surface_and_hidden_siblings_on_unzoom();
+    divider_escape_swallowed_resets_after_lost_escape_release();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -3764,4 +3767,350 @@ fn swap_panes_exchanges_rects_keeps_focus_and_settles_once() {
     assert!((p1_back.x - 0.35).abs() < 1e-4 && (p1_back.w - 0.65).abs() < 1e-4);
     assert_eq!(provider.resize_cells_for(0).len(), r0_before + 2);
     assert_eq!(provider.resize_cells_for(1).len(), r1_before + 2);
+}
+
+/// P14.7 review Finding #1 regression:
+/// - (a) When Tab 0 is a zoomed split tab and Tab 1's local shell exits
+///   (`SessionStatus::Exited`), auto-closing Tab 1 onto Tab 0 restores
+///   `pane-zoomed == true`, `split-surface-active == true` (`pane-area` mounted),
+///   `pane-layout`, `active-pane`, and the `"Zoomed"` pill.
+/// - (b) When a zoomed split tab's primary shell exits and auto-closes onto an
+///   unzoomed split tab, `pane-zoomed` resets to `false` while keeping
+///   `split-surface-active == true` and all split cells mounted.
+fn auto_close_exited_primary_shell_tab_syncs_pane_zoomed_and_split_surface() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    // Build zoomed split Tab 0 (panes 0 and 1; focus pane 1 and zoom it).
+    h.ui.invoke_split_pane_h();
+    pump_ticks(4);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(2);
+    assert!(h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 1);
+    let _ = find_by_id(&h.ui, "AppWindow::pane-area");
+    let _ = find_by_id(&h.ui, "PaneSlot::pane-zoomed-pill");
+
+    // (a) Open local shell Tab 1 with a scripted status cell, then let it exit.
+    let tab1_status = std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_local(tab1_status.clone());
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 0);
+
+    *tab1_status.lock().expect("tab1 status lock") =
+        cm_core::SessionStatus::Exited(cm_core::ExitStatus {
+            code: 0,
+            success: true,
+        });
+    assert!(pump_until(50, || h.ui.get_tabs().row_count() == 1));
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert!(
+        h.ui.get_pane_zoomed(),
+        "auto-closing Tab 1 onto zoomed Tab 0 must restore pane-zoomed == true"
+    );
+    assert_eq!(h.ui.get_pane_layout(), 1, "Tab 0 HSplit layout must sync");
+    assert_eq!(h.ui.get_active_pane(), 1, "Tab 0 focused pane must sync");
+    assert_eq!(h.ui.get_pane_cells().row_count(), 1);
+    let _ = find_by_id(&h.ui, "AppWindow::pane-area");
+    let _ = find_by_id(&h.ui, "PaneSlot::pane-zoomed-pill");
+
+    // (b) Unzoom Tab 0, open a zoomed split Tab 1 whose primary shell exits,
+    //     and confirm falling back onto unzoomed split Tab 0 clears pane-zoomed.
+    h.ui.invoke_restore_pane_zoom();
+    pump_ticks(2);
+    assert!(!h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+
+    let tab1_primary_status =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_local(tab1_primary_status.clone());
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(4);
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(h.ui.get_pane_zoomed());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 1);
+
+    *tab1_primary_status.lock().expect("tab1 primary lock") =
+        cm_core::SessionStatus::Exited(cm_core::ExitStatus {
+            code: 0,
+            success: true,
+        });
+    assert!(pump_until(50, || h.ui.get_tabs().row_count() == 1));
+    assert_eq!(h.ui.get_active_tab(), 0);
+    assert!(
+        !h.ui.get_pane_zoomed(),
+        "auto-closing a zoomed split tab onto an unzoomed split tab must reset pane-zoomed"
+    );
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    let _ = find_by_id(&h.ui, "AppWindow::pane-area");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_element_id(
+            &h.ui,
+            "PaneSlot::pane-zoomed-pill",
+        )
+        .next()
+        .is_none(),
+        "Zoomed pill must not appear on unzoomed Tab 0"
+    );
+}
+
+/// P14.7 review Finding #2 regression:
+/// - Resizing the window while a split tab is active (both unzoomed and zoomed)
+///   updates `State::{surface_w, surface_h}` via `pane-area`'s `split-area-resized`.
+/// - While zoomed, hidden sibling panes receive zero resizes during window resize,
+///   then immediately receive the updated post-resize split dimensions on unzoom.
+/// - Background split tabs switched into after a resize also immediately compute
+///   fresh split-pane dimensions from the updated `(surface_w, surface_h)`.
+fn split_area_resize_updates_global_surface_and_hidden_siblings_on_unzoom() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    pump_ticks(12);
+
+    let full_grid_900 = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("Tab 0 must settle to 900x600 full grid");
+
+    // Split Tab 0 H (sessions 0 and 1) at 900x600.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(12);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    let split_900_s0 = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("session 0 must settle at 900x600 split");
+
+    // 1) Resize window AFTER splitting (unzoomed): 900x600 -> 1300x750.
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1300.0, 750.0));
+    pump_ticks(12);
+    let split_1300_s0 = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("session 0 must settle at 1300x750 split");
+    let split_1300_s1 = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("session 1 must settle at 1300x750 split");
+    assert!(
+        split_1300_s0.cols > split_900_s0.cols && split_1300_s0.rows > split_900_s0.rows,
+        "pane 0 must grow after resizing window while split ({split_900_s0:?} -> {split_1300_s0:?})"
+    );
+    assert_eq!(split_1300_s0, split_1300_s1);
+
+    // Open Tab 1 (session 2): its spawn grid proves `State::{surface_w, surface_h}`
+    // updated to the 1300x750 split area rather than staying stuck at 900x600.
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    let full_grid_1300 = *provider
+        .local_spawn_sizes()
+        .last()
+        .expect("Tab 1 spawn size");
+    assert!(
+        full_grid_1300.cols > full_grid_900.cols && full_grid_1300.rows > full_grid_900.rows,
+        "State::{{surface_w, surface_h}} must reflect 1300x750 resize ({full_grid_900:?} -> {full_grid_1300:?})"
+    );
+
+    // Split Tab 1 H (sessions 2 and 3) so we also verify background split-tab
+    // reconciliation after a later resize.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(12);
+    let bg_split_1300_s2 = *provider
+        .resize_cells_for(2)
+        .last()
+        .expect("Tab 1 pane 0 settled at 1300x750");
+    assert_eq!(bg_split_1300_s2, split_1300_s0);
+
+    // 2) Return to Tab 0, zoom pane 1 (hiding pane 0), then resize to 1700x900.
+    h.ui.invoke_select_tab(0);
+    pump_ticks(4);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    h.ui.invoke_toggle_pane_zoom();
+    pump_ticks(12);
+    assert!(h.ui.get_pane_zoomed());
+    let zoomed_1300_s1 = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("zoomed pane 1 settled at 1300x750");
+    let s0_resizes_before_zoom_resize = provider.resize_cells_for(0).len();
+    let s2_resizes_before_zoom_resize = provider.resize_cells_for(2).len();
+
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1700.0, 900.0));
+    pump_ticks(12);
+    let zoomed_1700_s1 = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("zoomed pane 1 must resize on 1700x900 window resize");
+    assert!(
+        zoomed_1700_s1.cols > zoomed_1300_s1.cols && zoomed_1700_s1.rows > zoomed_1300_s1.rows,
+        "zoomed pane 1 must grow to 1700x900 ({zoomed_1300_s1:?} -> {zoomed_1700_s1:?})"
+    );
+    assert_eq!(
+        provider.resize_cells_for(0).len(),
+        s0_resizes_before_zoom_resize,
+        "hidden sibling pane 0 must skip resize while zoomed"
+    );
+    assert_eq!(
+        provider.resize_cells_for(2).len(),
+        s2_resizes_before_zoom_resize,
+        "background split Tab 1 must stay lazy while inactive"
+    );
+
+    // Unzoom Tab 0: hidden sibling pane 0 must IMMEDIATELY receive the updated
+    // post-1700x900 half-split dimensions (before any subsequent Slint timer).
+    h.ui.invoke_restore_pane_zoom();
+    assert!(!h.ui.get_pane_zoomed());
+    let split_1700_s0 = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("hidden sibling pane 0 must receive post-resize dims immediately on unzoom");
+    let split_1700_s1 = *provider
+        .resize_cells_for(1)
+        .last()
+        .expect("restored pane 1 must settle to post-resize split dims");
+    assert!(
+        split_1700_s0.cols > split_1300_s0.cols && split_1700_s0.rows > split_1300_s0.rows,
+        "hidden sibling must get post-1700x900 dims on unzoom ({split_1300_s0:?} -> {split_1700_s0:?})"
+    );
+    assert_eq!(
+        split_1700_s0, split_1700_s1,
+        "both panes must settle to matching 1700x900 split dims on unzoom"
+    );
+
+    // Switching to background split Tab 1 must immediately reconcile both panes
+    // from the updated (1700x900) `State::{surface_w, surface_h}`.
+    h.ui.invoke_select_tab(1);
+    let bg_split_1700_s2 = *provider
+        .resize_cells_for(2)
+        .last()
+        .expect("background Tab 1 pane 0 must reconcile on switch");
+    let bg_split_1700_s3 = *provider
+        .resize_cells_for(3)
+        .last()
+        .expect("background Tab 1 pane 1 must reconcile on switch");
+    assert_eq!(
+        bg_split_1700_s2, split_1700_s0,
+        "background split Tab 1 pane 0 must match updated 1700x900 split dims"
+    );
+    assert_eq!(
+        bg_split_1700_s3, split_1700_s0,
+        "background split Tab 1 pane 1 must match updated 1700x900 split dims"
+    );
+
+    // Opening a new single-pane tab confirms global `State::{surface_w, surface_h}`
+    // reflects the 1700x900 zoomed resize.
+    h.ui.invoke_new_tab();
+    let full_grid_1700 = *provider
+        .local_spawn_sizes()
+        .last()
+        .expect("new tab spawn size after 1700x900 zoomed resize");
+    assert!(
+        full_grid_1700.cols > full_grid_1300.cols && full_grid_1700.rows > full_grid_1300.rows,
+        "global session area must reflect 1700x900 resize ({full_grid_1300:?} -> {full_grid_1700:?})"
+    );
+}
+
+/// P14.7 review Finding #3 regression:
+/// Cancelling a divider drag with Escape when window focus is lost before the
+/// Escape key-up arrives must NOT leave `divider-escape-swallowed` latched and
+/// swallow a subsequent RDP Escape `KeyUp`.
+fn divider_escape_swallowed_resets_after_lost_escape_release() {
+    use slint::LogicalPosition;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+    pump_ticks(10);
+
+    // Open an RDP tab (session 1) and join it right of Tab 0 (session 0) so we
+    // have a live vertical pane divider alongside a real RDP pane (pane 1).
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("esc-latch-rdp.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(4);
+    let term_tab_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let rdp_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(rdp_tab_id, term_tab_id, 1);
+    pump_ticks(4);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Start dragging the divider, cancel with Escape KeyPressed, and deliberately
+    // omit KeyReleased (simulating window focus loss before release).
+    let divider = find_by_id(&h.ui, "PaneDividerHandle::divider-area");
+    let div_pos = divider.absolute_position();
+    let div_size = divider.size();
+    let start = LogicalPosition::new(
+        div_pos.x + div_size.width / 2.0,
+        div_pos.y + div_size.height / 2.0,
+    );
+    let dragged = LogicalPosition::new(start.x + 80.0, start.y);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: dragged });
+    let _ = find_by_id(&h.ui, "AppWindow::divider-drag-guide");
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    // No KeyReleased here!
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: dragged,
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+
+    // Focus the RDP pane (pane 1, session 1) and send a fresh Escape press+release.
+    h.ui.invoke_pane_focused(1);
+    h.ui.invoke_focus_active_session();
+    pump_ticks(2);
+    let rdp_before = provider.rdp_keyboard_events_for(1).len();
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+
+    let rdp_events = provider.rdp_keyboard_events_for(1);
+    let new_events = &rdp_events[rdp_before..];
+    assert_eq!(
+        new_events.len(),
+        2,
+        "RDP pane must receive both Escape KeyDown and KeyUp after an earlier lost Escape release (got {new_events:?})"
+    );
+    assert!(
+        matches!(new_events[0], cm_core::RdpInputEvent::KeyDown { .. }),
+        "first event must be KeyDown, got {:?}",
+        new_events[0]
+    );
+    assert!(
+        matches!(new_events[1], cm_core::RdpInputEvent::KeyUp { .. }),
+        "second event must be KeyUp (must not be swallowed by stale latch), got {:?}",
+        new_events[1]
+    );
 }

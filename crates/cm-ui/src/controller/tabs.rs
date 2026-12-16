@@ -29,6 +29,7 @@ pub(super) fn wire_tabs(ctx: &Ctx) {
     wire_tab_disconnect(ctx);
     wire_tab_duplicate(ctx);
     wire_surface_resized(ctx);
+    wire_split_area_resized(ctx);
 }
 
 /// Request Slint `FocusScope` transfer to the currently active session surface
@@ -356,6 +357,38 @@ fn wire_surface_resized(ctx: &Ctx) {
     }
 }
 
+fn wire_split_area_resized(ctx: &Ctx) {
+    let state = ctx.state.clone();
+    let weak = ctx.ui.as_weak();
+    let debounce = ctx.resize_debounce.clone();
+    ctx.ui.on_split_area_resized(move |w, h| {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.scale = ui.window().scale_factor();
+            st.surface_w = w;
+            st.surface_h = h;
+            let active = st.active;
+            for (idx, tab) in st.tabs.iter_mut().enumerate() {
+                if idx != active && !tab.is_empty {
+                    tab.needs_resize = true;
+                }
+            }
+            tracing::debug!("split-area resize event  {w:.0}x{h:.0} logical (debouncing)");
+            st.wake_if_live();
+        }
+        let state = state.clone();
+        let weak = weak.clone();
+        debounce.start(TimerMode::SingleShot, RESIZE_DEBOUNCE, move || {
+            if let Some(ui) = weak.upgrade() {
+                apply_settled_resize(&state, &ui);
+            }
+        });
+    });
+}
+
 pub(super) fn lowest_free_number(used: &[u32]) -> u32 {
     let mut n = 1;
     while used.contains(&n) {
@@ -487,6 +520,9 @@ pub(super) fn push_tab(
         move_targets: Default::default(),
     });
     ui.set_active_tab(active as i32);
+    ui.set_pane_layout(0);
+    ui.set_active_pane(0);
+    panes::rebuild_pane_cells(state);
     ui.set_pane_zoomed(false);
     ui.set_session_status(SharedString::from(initial_status));
     ui.set_connecting_kind(SharedString::from(kind));
@@ -647,18 +683,20 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     // carry the new `rev`; the single-pane `rev` prop is set after (values
     // first, then `rev`) so `TerminalScrollbar` evaluates against fresh values.
     if st.tabs[idx].needs_resize {
+        let (chrome_height, gutter) = panes::split_pane_metrics(ui);
         let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
-        reconcile_tab_resize(&mut st.tabs[idx], w, h, scale, font_size_px);
-    }
-    let target_zoomed = st.tabs[idx].zoomed_pane.is_some();
-    if target_zoomed {
-        ui.set_pane_zoomed(true);
+        reconcile_tab_resize(
+            &mut st.tabs[idx],
+            w,
+            h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
     }
     st.scroll_rev = st.scroll_rev.wrapping_add(1);
     sessions::render_active_structural(&mut st, ui);
-    if !target_zoomed {
-        ui.set_pane_zoomed(false);
-    }
     ui.set_term_scroll_rev(st.scroll_rev as i32);
     st.wake_if_live();
     panes::refresh_has_move_target_tabs(&st, ui);
@@ -888,18 +926,20 @@ pub(super) fn close_tab(
     ui.set_session_identity(SharedString::from(primary.identity.as_str()));
     ui.set_connecting_kind(SharedString::from(primary.kind.as_str()));
     if st.tabs[active].needs_resize {
+        let (chrome_height, gutter) = panes::split_pane_metrics(ui);
         let (w, h, scale, font_size_px) = (st.surface_w, st.surface_h, st.scale, st.font_size_px);
-        reconcile_tab_resize(&mut st.tabs[active], w, h, scale, font_size_px);
+        reconcile_tab_resize(
+            &mut st.tabs[active],
+            w,
+            h,
+            scale,
+            font_size_px,
+            chrome_height,
+            gutter,
+        );
     }
     ui.set_session_insecure(st.tabs[active].has_insecure_transport());
-    let target_zoomed = st.tabs[active].zoomed_pane.is_some();
-    if target_zoomed {
-        ui.set_pane_zoomed(true);
-    }
     sessions::render_active_structural(&mut st, ui);
-    if !target_zoomed {
-        ui.set_pane_zoomed(false);
-    }
     st.wake_if_live();
     panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
@@ -969,7 +1009,15 @@ pub(super) fn restore_single_pane_surface_size(st: &mut State, tab_idx: usize) {
     resize_pane_settled(primary, w, h, scale, font_size_px);
 }
 
-pub(super) fn reconcile_tab_resize(tab: &mut Tab, w: f32, h: f32, scale: f32, font_size_px: f32) {
+pub(super) fn reconcile_tab_resize(
+    tab: &mut Tab,
+    w: f32,
+    h: f32,
+    scale: f32,
+    font_size_px: f32,
+    chrome_height: f32,
+    gutter: f32,
+) {
     if tab.is_empty {
         tab.needs_resize = false;
         return;
@@ -983,6 +1031,28 @@ pub(super) fn reconcile_tab_resize(tab: &mut Tab, w: f32, h: f32, scale: f32, fo
         pane.surface_w = w;
         pane.surface_h = h;
         resize_pane_settled(pane, w, h, scale, font_size_px);
+    } else if w > 0.0 && h > 0.0 {
+        // Recompute every visible split pane's content rect from the full split
+        // area `(w, h)`. `effective_pane_rects` omits hidden siblings while a
+        // pane is zoomed so they never receive resizes until restore (when
+        // `settle_tab_pane_sizes` catches them up using updated `State::{surface_w,
+        // surface_h}`), while background split tabs switched into after a
+        // window/sidebar/broadcast-bar resize immediately settle to fresh dims.
+        for rect in panes::effective_pane_rects(tab) {
+            let (pane_w, pane_h) = panes::split_pane_rect_dims(rect, w, h, chrome_height, gutter);
+            let Some(pane) = tab.pane_mut(rect.pane) else {
+                continue;
+            };
+            if (pane.surface_w - pane_w).abs() > 0.5
+                || (pane.surface_h - pane_h).abs() > 0.5
+                || (pane.scale - scale).abs() > f32::EPSILON
+            {
+                pane.surface_w = pane_w;
+                pane.surface_h = pane_h;
+                pane.cached_terminal_key = None;
+            }
+            resize_pane_settled(pane, pane.surface_w, pane.surface_h, scale, font_size_px);
+        }
     } else {
         let zoomed_pane = tab.zoomed_pane;
         for (pane_id, pane) in tab.panes.iter_mut().enumerate() {
@@ -1005,6 +1075,7 @@ pub(super) fn reconcile_tab_resize(tab: &mut Tab, w: f32, h: f32, scale: f32, fo
 }
 
 pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let (chrome_height, gutter) = panes::split_pane_metrics(ui);
     let mut st = state.borrow_mut();
     let scale = st.scale;
     let font_size_px = st.font_size_px;
@@ -1022,7 +1093,7 @@ pub(super) fn apply_settled_resize(state: &Rc<RefCell<State>>, ui: &AppWindow) {
             tab.needs_resize = true;
             continue;
         }
-        reconcile_tab_resize(tab, w, h, scale, font_size_px);
+        reconcile_tab_resize(tab, w, h, scale, font_size_px, chrome_height, gutter);
     }
     sessions::render_active(&mut st, ui);
     st.wake_if_live();

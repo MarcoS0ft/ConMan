@@ -391,7 +391,7 @@ pub(super) fn rebuild_pane_cells(state: &Rc<RefCell<State>>) {
 /// structural split/close/tab-switch transitions) that already hold a live
 /// `&mut State` borrow and would otherwise double-borrow the `RefCell` by going
 /// through the `Rc` wrapper.
-fn effective_pane_rects(tab: &Tab) -> Vec<cm_session::PaneRect> {
+pub(super) fn effective_pane_rects(tab: &Tab) -> Vec<cm_session::PaneRect> {
     if let Some(zoomed) = tab.zoomed_pane
         && tab.pane_group.count() > 1
         && zoomed < tab.pane_group.count()
@@ -942,8 +942,8 @@ fn wire_pane_resized(ctx: &Ctx) {
                 let active = st.active;
                 // Update only the resized sub-pane's own `PaneState::{surface_w,
                 // surface_h, scale}`. Global `State::{surface_w, surface_h}`
-                // stays strictly the full unsplit session area, written only by
-                // `tabs::wire_surface_resized`.
+                // stays strictly the full session area, written only by
+                // `tabs::wire_surface_resized` and `tabs::wire_split_area_resized`.
                 if let Ok(pane_id) = usize::try_from(pane_idx)
                     && let Some(pane) = st
                         .tabs
@@ -1534,11 +1534,9 @@ pub(super) fn keyboard_resize_pane(
             return false;
         }
         if area_w > 0.0 && area_h > 0.0 {
-            let cards_w = (area_w - gutter).max(0.0);
-            let cards_h = (area_h - gutter).max(0.0);
             for rect in tab.pane_group.rects() {
-                let pane_w = (rect.w * cards_w - gutter).max(1.0);
-                let pane_h = (rect.h * cards_h - gutter - chrome_height).max(1.0);
+                let (pane_w, pane_h) =
+                    split_pane_rect_dims(rect, area_w, area_h, chrome_height, gutter);
                 if let Some(pane) = tab.pane_mut(rect.pane)
                     && ((pane.surface_w - pane_w).abs() > 0.5
                         || (pane.surface_h - pane_h).abs() > 0.5
@@ -1786,11 +1784,30 @@ fn endpoint_or_rollback(
 /// Read the authoritative split-pane chrome height and gutter metrics from
 /// `Theme` in `theme.slint` (`export { Theme };` in `app.slint`), avoiding
 /// hand-synced magic constants in Rust.
-fn split_pane_metrics(ui: &AppWindow) -> (f32, f32) {
+pub(super) fn split_pane_metrics(ui: &AppWindow) -> (f32, f32) {
     let theme = ui.global::<crate::Theme>();
     (
         theme.get_pane_chrome_height(),
         theme.get_pane_split_gutter(),
+    )
+}
+
+/// Content dimensions for a split pane's fractional `rect` inside a split area
+/// of size `(area_w, area_h)` using `Theme.pane-chrome-height` and
+/// `Theme.pane-split-gutter` (mirrors `pane-area` -> `pane-cards-area` ->
+/// `PaneSlot::pane-content` in `app.slint`).
+pub(super) fn split_pane_rect_dims(
+    rect: cm_session::PaneRect,
+    area_w: f32,
+    area_h: f32,
+    chrome_height: f32,
+    gutter: f32,
+) -> (f32, f32) {
+    let cards_w = (area_w - gutter).max(0.0);
+    let cards_h = (area_h - gutter).max(0.0);
+    (
+        (rect.w * cards_w - gutter).max(1.0),
+        (rect.h * cards_h - gutter - chrome_height).max(1.0),
     )
 }
 
@@ -2861,17 +2878,13 @@ pub(super) fn do_close_pane(
     if ui.get_broadcast_target_open() {
         refresh_broadcast_menu_models_for_state(&state.borrow());
     }
-    // Re-render and structurally rebuild the active tab's pane model once.
+    // Re-render and structurally rebuild the active tab's pane model once
+    // (also synchronizes `pane-layout`, `active-pane`, and `pane-zoomed`).
     let mut st = state.borrow_mut();
     sessions::render_active_structural(&mut st, ui);
-    let zoomed_after = st
-        .tabs
-        .get(st.active)
-        .is_some_and(|tab| tab.zoomed_pane.is_some());
     st.wake_if_live();
     refresh_pane_move_targets_for_state(&st, tab_model, ui);
     drop(st);
-    ui.set_pane_zoomed(zoomed_after);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
     tabs::defer_focus_active_session(ui);
@@ -3050,11 +3063,8 @@ fn settle_tab_pane_sizes(
         }
         return;
     }
-    let cards_w = (area_w - gutter).max(0.0);
-    let cards_h = (area_h - gutter).max(0.0);
     for rect in effective_pane_rects(tab) {
-        let pane_w = (rect.w * cards_w - gutter).max(1.0);
-        let pane_h = (rect.h * cards_h - gutter - chrome_height).max(1.0);
+        let (pane_w, pane_h) = split_pane_rect_dims(rect, area_w, area_h, chrome_height, gutter);
         let Some(pane) = tab.pane_mut(rect.pane) else {
             continue;
         };
@@ -3276,17 +3286,7 @@ fn finalize_pane_move_ui(
             search::refresh_search_ui_from(ui, &st);
         }
         st.scroll_rev = st.scroll_rev.wrapping_add(1);
-        let zoomed_after = st
-            .tabs
-            .get(active)
-            .is_some_and(|tab| tab.zoomed_pane.is_some());
-        if zoomed_after {
-            ui.set_pane_zoomed(true);
-        }
         sessions::render_active_structural(&mut st, ui);
-        if !zoomed_after {
-            ui.set_pane_zoomed(false);
-        }
         ui.set_term_scroll_rev(st.scroll_rev as i32);
         st.wake_redraw();
     }

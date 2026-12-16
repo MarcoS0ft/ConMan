@@ -5234,9 +5234,18 @@ fn tick(
         ui.set_active_tab(active as i32);
         panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
         if st.tabs[active].needs_resize {
+            let (chrome_height, gutter) = panes::split_pane_metrics(ui);
             let (w, h, scale, font_size_px) =
                 (st.surface_w, st.surface_h, st.scale, st.font_size_px);
-            tabs::reconcile_tab_resize(&mut st.tabs[active], w, h, scale, font_size_px);
+            tabs::reconcile_tab_resize(
+                &mut st.tabs[active],
+                w,
+                h,
+                scale,
+                font_size_px,
+                chrome_height,
+                gutter,
+            );
         }
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
@@ -5333,11 +5342,35 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
 }
 
 /// Update the active tab's surface and structurally rebuild `pane-cells` /
-/// `pane-dividers` via `set_vec`. Reserved for tab switches and pane topology
-/// changes.
+/// `pane-dividers` via `set_vec`, keeping `pane-layout`, `active-pane`, and
+/// `pane-zoomed` synchronized on every structural transition. Reserved for tab
+/// switches, auto-close fallbacks, and pane topology changes.
 pub(super) fn render_active_structural(st: &mut State, ui: &AppWindow) {
+    let (pane_layout, active_pane, is_zoomed) = st
+        .tabs
+        .get(st.active)
+        .map(|tab| {
+            (
+                panes::layout_to_int(tab.pane_group.layout()),
+                tab.pane_group.focused() as i32,
+                tab.pane_group.count() > 1 && tab.zoomed_pane.is_some(),
+            )
+        })
+        .unwrap_or((0, 0, false));
+    ui.set_pane_layout(pane_layout);
+    ui.set_active_pane(active_pane);
+    // Set `pane-zoomed` to `true` BEFORE rebuilding `pane-cells` (so zooming
+    // or switching onto a zoomed split tab keeps `split-surface-active` true
+    // continuously) and clear it AFTER (so switching onto an unzoomed split
+    // tab populates all split cells before clearing `pane-zoomed`).
+    if is_zoomed {
+        ui.set_pane_zoomed(true);
+    }
     render_active_surface(st, ui);
     panes::rebuild_pane_cells_for_state(st);
+    if !is_zoomed {
+        ui.set_pane_zoomed(false);
+    }
 }
 
 #[cfg(any(test, feature = "ui-introspection"))]

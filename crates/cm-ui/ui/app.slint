@@ -2177,6 +2177,7 @@ component PaneDividerHandle inherits Rectangle {
     in property <length> area-height;
     in property <bool> equalize-available: false;
     in property <int> cancel-rev: 0;
+    callback drag-started();
     callback drag-updated(bool /* is-vertical */, float /* x-fraction */, float /* y-fraction */, float /* extent */);
     callback drag-ended();
     callback moved(int, float);
@@ -2242,6 +2243,7 @@ component PaneDividerHandle inherits Rectangle {
                 root.drag-pressed = true;
                 root.drag-moved = false;
                 root.drag-cancelled = false;
+                root.drag-started();
             } else if (e.kind == PointerEventKind.cancel) {
                 if (root.drag-pressed) {
                     root.drag-pressed = false;
@@ -2524,6 +2526,10 @@ export component AppWindow inherits Window {
     callback detach-session();
     callback pane-focused(int);
     callback pane-resized(int, length, length);
+    // Native-only full split-area resize notification from `pane-area` so
+    // `State::{surface_w, surface_h}` stays current while split/zoomed without
+    // touching browser `application_ui`'s `on_surface_resized`.
+    callback split-area-resized(length, length);
     callback pane-divider-moved(int, float);
     callback pane-scroll(int, length, length);
     callback pane-rdp-scroll(int, length, length, length, length, length, length);
@@ -3116,6 +3122,9 @@ export component AppWindow inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
+            if (!root.divider-drag-active && e.text == Key.Escape) {
+                root.divider-escape-swallowed = false;
+            }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-down(
                     e.text,
@@ -3905,6 +3914,19 @@ export component AppWindow inherits Window {
                     background: Theme.color-strip;
                     clip: true;
 
+                    // Sample after layout assigns `pane-area` its initial rectangle
+                    // so `set_vec` never re-enters an active `RefCell<State>` borrow.
+                    split-area-init-timer := Timer {
+                        interval: 1ms;
+                        running: true;
+                        triggered => {
+                            split-area-init-timer.stop();
+                            root.split-area-resized(pane-area.width, pane-area.height);
+                        }
+                    }
+                    changed width => { root.split-area-resized(self.width, self.height); }
+                    changed height => { root.split-area-resized(self.width, self.height); }
+
                     pane-cards-area := Rectangle {
                         x: Theme.pane-split-gutter / 2;
                         y: Theme.pane-split-gutter / 2;
@@ -3988,6 +4010,9 @@ export component AppWindow inherits Window {
                             area-height: parent.height;
                             equalize-available: root.pane-split-available;
                             cancel-rev: root.divider-drag-cancel-rev;
+                            drag-started => {
+                                root.divider-escape-swallowed = false;
+                            }
                             drag-updated(is-vert, gx, gy, gext) => {
                                 root.divider-drag-vertical = is-vert;
                                 root.divider-drag-x = gx;
