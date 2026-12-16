@@ -723,12 +723,17 @@ impl TerminalRenderer {
         let w = buf.width();
         let h = buf.height();
         let stride = w as usize * 4;
-        let bytes = buf.make_mut_bytes();
 
-        // Pad the whole buffer with the terminal background first; cells overpaint their
-        // own bg, leaving any sub-cell remainder as a clean bg margin (never scaled text).
-        let bg = self.theme.bg;
-        fill_rect(bytes, stride, 0, 0, w as usize, h as usize, bg);
+        // Pad the whole buffer with the terminal background first; cells overpaint only
+        // non-default backgrounds, leaving any sub-cell remainder as a clean bg margin.
+        let default_bg = self.theme.bg;
+        buf.make_mut_slice().fill(Rgba8Pixel::new(
+            default_bg.0,
+            default_bg.1,
+            default_bg.2,
+            0xff,
+        ));
+        let bytes = buf.make_mut_bytes();
 
         let cols = usize::from(snap.size.cols);
         let rows = usize::from(snap.size.rows);
@@ -740,53 +745,110 @@ impl TerminalRenderer {
         // from "at the tail with no scrollback," which is the correct fallback).
         let abs_top = snap.scrollback_len.saturating_sub(snap.scroll_offset);
 
-        // Paint every cell background before any glyph. Glyphs are deliberately clipped only
-        // to the framebuffer, not their cell: a later spacer/neighbor background must not
-        // erase a wide glyph tail or italic overhang drawn into that neighbor.
+        // Prepare row-sliced search-match lookup once per frame. When `matches`
+        // is empty (the common case) this allocates nothing and performs zero
+        // match checks in the inner loop. When sorted by `absolute_line` (the
+        // standard owner-search order) a single monotonic cursor slices each row
+        // in O(1) amortized with zero allocations; unsorted inputs fall back to
+        // a sorted `(orig_idx, match)` copy preserving first-match precedence.
+        let mut row_matches = if matches.is_empty() {
+            RowMatches::Empty
+        } else if matches
+            .windows(2)
+            .all(|pair| pair[0].absolute_line <= pair[1].absolute_line)
+        {
+            RowMatches::Sorted {
+                slice: matches,
+                cursor: 0,
+            }
+        } else {
+            let mut items: Vec<(usize, SearchMatch)> =
+                matches.iter().copied().enumerate().collect();
+            items.sort_unstable_by_key(|(idx, m)| (m.absolute_line, *idx));
+            RowMatches::Indexed { items, cursor: 0 }
+        };
+
+        // Paint every non-default cell background before any glyph. Glyphs are
+        // deliberately clipped only to the framebuffer, not their cell: a later
+        // spacer/neighbor background must not erase a wide glyph tail or italic
+        // overhang drawn into that neighbor.
         for row in 0..rows {
             let abs_row = u16::try_from(abs_top + row as u32).unwrap_or(u16::MAX);
             let absolute_line = u64::from(abs_top) + row as u64;
+            let row_sel_span = selection.and_then(|s| s.row_span(abs_row, snap.size.cols));
+            let row_search_range = match &mut row_matches {
+                RowMatches::Empty => 0..0,
+                RowMatches::Sorted { slice, cursor } => {
+                    while *cursor < slice.len() && slice[*cursor].absolute_line < absolute_line {
+                        *cursor += 1;
+                    }
+                    let start = *cursor;
+                    while *cursor < slice.len() && slice[*cursor].absolute_line == absolute_line {
+                        *cursor += 1;
+                    }
+                    start..*cursor
+                }
+                RowMatches::Indexed { items, cursor } => {
+                    while *cursor < items.len() && items[*cursor].1.absolute_line < absolute_line {
+                        *cursor += 1;
+                    }
+                    let start = *cursor;
+                    while *cursor < items.len() && items[*cursor].1.absolute_line == absolute_line {
+                        *cursor += 1;
+                    }
+                    start..*cursor
+                }
+            };
+            let oy = row * ch_h;
+            let row_base = row * cols;
             for col in 0..cols {
-                let idx = row * cols + col;
-                let Some(cell) = snap.cells.get(idx) else {
+                let Some(cell) = snap.cells.get(row_base + col) else {
                     continue;
                 };
                 let col_u16 = col as u16;
-                let (_, bg) = self.resolved_cell_colors(
+                let bg = self.resolved_cell_bg(
                     cell,
-                    abs_row,
-                    absolute_line,
                     col_u16,
-                    snap.size.cols,
-                    selection,
-                    matches,
+                    row_sel_span,
+                    &row_matches,
+                    row_search_range.clone(),
                     current_match,
                 );
-                let ox = col * cw;
-                let oy = row * ch_h;
-                fill_rect(bytes, stride, ox, oy, cw, ch_h, bg);
+                if bg != default_bg {
+                    let ox = col * cw;
+                    fill_rect(bytes, stride, ox, oy, cw, ch_h, bg);
+                }
             }
         }
 
         // Compose glyphs and decorations only after the complete background plane exists.
         for row in 0..rows {
+            let oy = row * ch_h;
+            let row_base = row * cols;
             for col in 0..cols {
-                let idx = row * cols + col;
-                let Some(cell) = snap.cells.get(idx) else {
+                let Some(cell) = snap.cells.get(row_base + col) else {
                     continue;
                 };
+                if cell.attrs.hidden() {
+                    continue;
+                }
+                let has_glyph = !cell.grapheme.is_empty() && cell.grapheme != " ";
+                let underline = cell.attrs.underline();
+                let strikethrough = cell.attrs.strikethrough();
+                if !has_glyph && !underline && !strikethrough {
+                    continue;
+                }
                 // Selection/search affect only the already-painted background. Resolve the
-                // foreground directly here so the glyph pass does not repeat their linear
-                // match scan for every cell.
+                // foreground directly here so the glyph pass does not repeat their match
+                // scan for every cell.
                 let fg = if cell.attrs.reverse() {
                     self.theme.resolve(cell.bg, false)
                 } else {
                     self.theme.resolve(cell.fg, true)
                 };
                 let ox = col * cw;
-                let oy = row * ch_h;
 
-                if !cell.attrs.hidden() && !cell.grapheme.is_empty() {
+                if has_glyph {
                     let style = font_style(cell.attrs);
                     let metrics = self.metrics;
                     let opacity = if cell.attrs.dim() { 128 } else { 255 };
@@ -805,15 +867,13 @@ impl TerminalRenderer {
                     );
                 }
 
-                if !cell.attrs.hidden() {
-                    if cell.attrs.underline() {
-                        let y = oy + (self.metrics.baseline as usize + 1).min(ch_h - 1);
-                        fill_rect(bytes, stride, ox, y, cw, 1.min(ch_h), fg);
-                    }
-                    if cell.attrs.strikethrough() {
-                        let y = oy + ch_h / 2;
-                        fill_rect(bytes, stride, ox, y, cw, 1, fg);
-                    }
+                if underline {
+                    let y = oy + (self.metrics.baseline as usize + 1).min(ch_h - 1);
+                    fill_rect(bytes, stride, ox, y, cw, 1.min(ch_h), fg);
+                }
+                if strikethrough {
+                    let y = oy + ch_h / 2;
+                    fill_rect(bytes, stride, ox, y, cw, 1, fg);
                 }
             }
         }
@@ -822,37 +882,43 @@ impl TerminalRenderer {
         buf
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resolved_cell_colors(
+    fn resolved_cell_bg(
         &self,
         cell: &cm_core::Cell,
-        abs_row: u16,
-        absolute_line: u64,
         col: u16,
-        cols: u16,
-        selection: Option<&Selection>,
-        matches: &[SearchMatch],
+        row_sel_span: Option<(u16, u16)>,
+        row_matches: &RowMatches<'_>,
+        row_search_range: std::ops::Range<usize>,
         current_match: Option<usize>,
-    ) -> (Rgb, Rgb) {
-        let mut fg = self.theme.resolve(cell.fg, true);
-        let mut bg = self.theme.resolve(cell.bg, false);
-        if cell.attrs.reverse() {
-            std::mem::swap(&mut fg, &mut bg);
+    ) -> Rgb {
+        if row_sel_span.is_some_and(|(from, to)| col >= from && col <= to) {
+            return self.theme.selection_bg;
         }
-        if let Some(sel) = selection
-            && sel.contains(abs_row, col, cols)
-        {
-            bg = self.theme.selection_bg;
-        } else if let Some(match_index) =
-            matches.iter().position(|m| m.contains(absolute_line, col))
-        {
-            bg = if current_match == Some(match_index) {
-                self.theme.search_current_bg
-            } else {
-                self.theme.search_bg
+        if !row_search_range.is_empty() {
+            let matched = match row_matches {
+                RowMatches::Empty => None,
+                RowMatches::Sorted { slice, .. } => slice[row_search_range.clone()]
+                    .iter()
+                    .position(|m| col >= m.col_start && col <= m.col_end)
+                    .map(|rel| row_search_range.start + rel),
+                RowMatches::Indexed { items, .. } => items[row_search_range]
+                    .iter()
+                    .find(|(_, m)| col >= m.col_start && col <= m.col_end)
+                    .map(|(orig_idx, _)| *orig_idx),
             };
+            if let Some(match_index) = matched {
+                return if current_match == Some(match_index) {
+                    self.theme.search_current_bg
+                } else {
+                    self.theme.search_bg
+                };
+            }
         }
-        (fg, bg)
+        if cell.attrs.reverse() {
+            self.theme.resolve(cell.fg, true)
+        } else {
+            self.theme.resolve(cell.bg, false)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -884,7 +950,7 @@ impl TerminalRenderer {
                 fill_rect(bytes, stride, ox, oy, cw, ch_h, cursor_color);
                 if let Some(cell) = snap.cells.get(row * usize::from(snap.size.cols) + col) {
                     let cell_bg = self.theme.resolve(cell.bg, false);
-                    if !cell.attrs.hidden() && !cell.grapheme.is_empty() {
+                    if !cell.attrs.hidden() && !cell.grapheme.is_empty() && cell.grapheme != " " {
                         let style = font_style(cell.attrs);
                         let metrics = self.metrics;
                         let opacity = if cell.attrs.dim() { 128 } else { 255 };
@@ -940,21 +1006,35 @@ impl TerminalRenderer {
     }
 }
 
+enum RowMatches<'a> {
+    Empty,
+    Sorted {
+        slice: &'a [SearchMatch],
+        cursor: usize,
+    },
+    Indexed {
+        items: Vec<(usize, SearchMatch)>,
+        cursor: usize,
+    },
+}
+
 // ── Pixel helpers ───────────────────────────────────────────────────────────────────
 fn fill_rect(bytes: &mut [u8], stride: usize, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
     let width_px = stride / 4;
     let max_y = bytes.len() / stride;
+    let x_end = (x + w).min(width_px);
+    if x >= x_end {
+        return;
+    }
+    let pixel = [c.0, c.1, c.2, 0xff];
+    let x0 = x * 4;
+    let x1 = x_end * 4;
     // Clip to the buffer in both axes so a cell straddling the right/bottom edge cannot
     // bleed into the next row or past the end of the buffer.
     for py in y..(y + h).min(max_y) {
         let row = py * stride;
-        for px in x..(x + w).min(width_px) {
-            let i = row + px * 4;
-            bytes[i] = c.0;
-            bytes[i + 1] = c.1;
-            bytes[i + 2] = c.2;
-            bytes[i + 3] = 0xff;
-        }
+        let (chunks, _) = bytes[row + x0..row + x1].as_chunks_mut::<4>();
+        chunks.fill(pixel);
     }
 }
 
@@ -2006,6 +2086,280 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// P14.15b Item 3: verify pixel-for-pixel equivalence of `render_to_full`'s
+    /// default-bg skip, `slice.fill`, space short-circuit, hoisted row selection
+    /// span, and sorted/unsorted row-sliced search matches against a brute-force
+    /// per-cell reference rasterizer.
+    #[test]
+    fn render_to_full_fast_paths_match_reference_pixel_for_pixel() {
+        let mut opt_renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let mut ref_renderer = TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark());
+        let m = opt_renderer.cell_metrics();
+
+        let rows = 5u16;
+        let cols = 12u16;
+        let mut cells = vec![
+            mk(" ", Color::Default, Color::Default, CellAttrs::empty(), 1);
+            usize::from(rows) * usize::from(cols)
+        ];
+        // Mix of default bg, ANSI bg, reverse video, glyphs, underlined &
+        // strikethrough spaces, and hidden cells.
+        cells[0] = mk("A", Color::Default, Color::Default, CellAttrs::empty(), 1);
+        cells[2] = mk(
+            "B",
+            Color::Palette(1),
+            Color::Palette(4),
+            CellAttrs::empty(),
+            1,
+        );
+        cells[4] = mk(
+            " ",
+            Color::Palette(2),
+            Color::Default,
+            CellAttrs::UNDERLINE | CellAttrs::STRIKETHROUGH,
+            1,
+        );
+        cells[usize::from(cols) + 1] = mk(
+            "R",
+            Color::Palette(3),
+            Color::Palette(5),
+            CellAttrs::REVERSE,
+            1,
+        );
+        cells[usize::from(cols) * 2 + 3] = mk(
+            "X",
+            Color::Rgb {
+                r: 200,
+                g: 100,
+                b: 50,
+            },
+            Color::Rgb {
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+            CellAttrs::BOLD,
+            1,
+        );
+        cells[usize::from(cols) * 3 + 5] =
+            mk("H", Color::Palette(6), Color::Default, CellAttrs::HIDDEN, 1);
+        cells[usize::from(cols) * 4 + 7] =
+            mk("Z", Color::Default, Color::Default, CellAttrs::DIM, 1);
+
+        let mut snapshot = snap(
+            rows,
+            cols,
+            cells,
+            CursorState {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: CursorShape::Block,
+            },
+        );
+        snapshot.scrollback_len = 20;
+        snapshot.scroll_offset = 10; // abs_top = 10 (lines 10..15)
+
+        let sel = Selection::new(
+            SelectionPoint { row: 11, col: 4 },
+            SelectionPoint { row: 13, col: 6 },
+        );
+        let sorted_matches = vec![
+            SearchMatch {
+                absolute_line: 10,
+                col_start: 1,
+                col_end: 3,
+            },
+            SearchMatch {
+                absolute_line: 12,
+                col_start: 0,
+                col_end: 4,
+            },
+            SearchMatch {
+                absolute_line: 14,
+                col_start: 6,
+                col_end: 9,
+            },
+        ];
+        // Same matches in unsorted order + an overlapping match on line 14 to
+        // verify first-match index precedence matches `iter().position()`.
+        let unsorted_matches = vec![
+            SearchMatch {
+                absolute_line: 14,
+                col_start: 6,
+                col_end: 9,
+            },
+            SearchMatch {
+                absolute_line: 10,
+                col_start: 1,
+                col_end: 3,
+            },
+            SearchMatch {
+                absolute_line: 14,
+                col_start: 7,
+                col_end: 10,
+            },
+            SearchMatch {
+                absolute_line: 12,
+                col_start: 0,
+                col_end: 4,
+            },
+        ];
+
+        let target_w = u32::from(cols) * m.cell_w + 5;
+        let target_h = u32::from(rows) * m.cell_h + 7;
+
+        let reference_render = |r: &mut TerminalRenderer,
+                                selection: Option<&Selection>,
+                                matches: &[SearchMatch],
+                                current_match: Option<usize>,
+                                focused: bool|
+         -> Vec<u8> {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(target_w, target_h);
+            let w = buf.width();
+            let h = buf.height();
+            let stride = w as usize * 4;
+            let bytes = buf.make_mut_bytes();
+            let cw = r.metrics.cell_w as usize;
+            let ch_h = r.metrics.cell_h as usize;
+            let abs_top = snapshot
+                .scrollback_len
+                .saturating_sub(snapshot.scroll_offset);
+            fill_rect(bytes, stride, 0, 0, w as usize, h as usize, r.theme.bg);
+            for row in 0..usize::from(rows) {
+                let abs_row = u16::try_from(abs_top + row as u32).unwrap_or(u16::MAX);
+                let absolute_line = u64::from(abs_top) + row as u64;
+                for col in 0..usize::from(cols) {
+                    let cell = &snapshot.cells[row * usize::from(cols) + col];
+                    let mut fg = r.theme.resolve(cell.fg, true);
+                    let mut bg = r.theme.resolve(cell.bg, false);
+                    if cell.attrs.reverse() {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if let Some(s) = selection
+                        && s.contains(abs_row, col as u16, cols)
+                    {
+                        bg = r.theme.selection_bg;
+                    } else if let Some(mi) = matches
+                        .iter()
+                        .position(|sm| sm.contains(absolute_line, col as u16))
+                    {
+                        bg = if current_match == Some(mi) {
+                            r.theme.search_current_bg
+                        } else {
+                            r.theme.search_bg
+                        };
+                    }
+                    fill_rect(bytes, stride, col * cw, row * ch_h, cw, ch_h, bg);
+                }
+            }
+            for row in 0..usize::from(rows) {
+                for col in 0..usize::from(cols) {
+                    let cell = &snapshot.cells[row * usize::from(cols) + col];
+                    let fg = if cell.attrs.reverse() {
+                        r.theme.resolve(cell.bg, false)
+                    } else {
+                        r.theme.resolve(cell.fg, true)
+                    };
+                    let ox = col * cw;
+                    let oy = row * ch_h;
+                    if !cell.attrs.hidden() && !cell.grapheme.is_empty() {
+                        let style = font_style(cell.attrs);
+                        let metrics = r.metrics;
+                        let opacity = if cell.attrs.dim() { 128 } else { 255 };
+                        let g = r.glyph(&cell.grapheme, style);
+                        blit_cluster(
+                            bytes,
+                            stride,
+                            w,
+                            h,
+                            ox,
+                            oy,
+                            metrics.baseline,
+                            &g,
+                            fg,
+                            opacity,
+                        );
+                    }
+                    if !cell.attrs.hidden() {
+                        if cell.attrs.underline() {
+                            let y = oy + (r.metrics.baseline as usize + 1).min(ch_h - 1);
+                            fill_rect(bytes, stride, ox, y, cw, 1.min(ch_h), fg);
+                        }
+                        if cell.attrs.strikethrough() {
+                            let y = oy + ch_h / 2;
+                            fill_rect(bytes, stride, ox, y, cw, 1, fg);
+                        }
+                    }
+                }
+            }
+            r.draw_cursor(bytes, stride, w, h, &snapshot, cw, ch_h, focused);
+            bytes.to_vec()
+        };
+
+        for (label, sel_opt, matches_slice, cur, focused) in [
+            ("empty_matches_focused", None, &[][..], None, true),
+            (
+                "sorted_matches_and_selection_focused",
+                Some(&sel),
+                sorted_matches.as_slice(),
+                Some(2),
+                true,
+            ),
+            (
+                "unsorted_overlapping_matches_unfocused",
+                Some(&sel),
+                unsorted_matches.as_slice(),
+                Some(0),
+                false,
+            ),
+        ] {
+            let actual = opt_renderer.render_to_full(
+                &snapshot,
+                target_w,
+                target_h,
+                sel_opt,
+                matches_slice,
+                cur,
+                focused,
+            );
+            let expected =
+                reference_render(&mut ref_renderer, sel_opt, matches_slice, cur, focused);
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_slice(),
+                "pixel mismatch for case {label}"
+            );
+        }
+
+        // Also verify space cells never invoke backend glyph rasterization.
+        let (mut fake, calls) = fake_renderer();
+        let space_snap = snap(
+            1,
+            3,
+            vec![
+                mk(" ", Color::Default, Color::Default, CellAttrs::empty(), 1),
+                mk(
+                    " ",
+                    Color::Palette(2),
+                    Color::Default,
+                    CellAttrs::UNDERLINE,
+                    1,
+                ),
+                mk("A", Color::Default, Color::Default, CellAttrs::empty(), 1),
+            ],
+            blank_cursor(),
+        );
+        let _ = fake.render(&space_snap);
+        let rasterized = calls.lock().unwrap();
+        assert_eq!(
+            rasterized.len(),
+            1,
+            "space cells must short-circuit before glyph lookup: {rasterized:?}"
+        );
+        assert_eq!(rasterized[0].0, "A");
     }
 
     /// profiling aid: a warm 80x24 ASCII grid should reuse the per-renderer atlas.
