@@ -41,6 +41,8 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     wire_pane_focused(ctx);
     wire_pane_resized(ctx);
     wire_pane_divider_moved(ctx);
+    wire_pane_scroll(ctx);
+    wire_pane_rdp_scroll(ctx);
     wire_broadcast_target(ctx);
 }
 
@@ -866,6 +868,38 @@ fn wire_pane_divider_moved(ctx: &Ctx) {
             if changed {
                 rebuild_pane_cells(&state);
             }
+        }
+    });
+}
+
+fn wire_pane_scroll(ctx: &Ctx) {
+    ctx.ui.on_pane_scroll({
+        let state = ctx.state.clone();
+        move |pane_idx, _dx, dy| {
+            let Ok(pane_idx) = usize::try_from(pane_idx) else {
+                return;
+            };
+            let st = state.borrow();
+            let Some(tab) = st.tabs.get(st.active) else {
+                return;
+            };
+            sessions::scroll_terminal_pane(tab, pane_idx, dy);
+        }
+    });
+}
+
+fn wire_pane_rdp_scroll(ctx: &Ctx) {
+    ctx.ui.on_pane_rdp_scroll({
+        let state = ctx.state.clone();
+        move |pane_idx, x, y, _dx, dy, surface_w, surface_h| {
+            let Ok(pane_idx) = usize::try_from(pane_idx) else {
+                return;
+            };
+            let st = state.borrow();
+            let Some(tab) = st.tabs.get(st.active) else {
+                return;
+            };
+            sessions::scroll_rdp_pane(tab, pane_idx, x, y, dy, surface_w, surface_h);
         }
     });
 }

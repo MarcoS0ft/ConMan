@@ -53,6 +53,7 @@ fn panes_suite() {
     closing_pane_shifts_or_closes_terminal_search_cleanly();
     out_of_range_pane_disconnect_is_safe_noop();
     split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_focus();
+    hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -2109,5 +2110,159 @@ fn split_output_updates_in_place_without_rerendering_clean_panes_or_dropping_foc
             && counts_after_font[1] > counts_after_theme[1]
             && counts_after_font[2] > counts_after_theme[2],
         "font size change must invalidate all 3 cached frames: before={counts_after_theme:?}, after={counts_after_font:?}"
+    );
+}
+
+/// P14.15b Item 2: wheel scrolling an unfocused split pane scrolls THAT pane on
+/// the very first wheel event without stealing keyboard focus, both through the
+/// real Slint `PaneSlot` `PointerScrolled` path (terminal) and `pane-rdp-scroll`
+/// (RDP). `Shift+PageUp` scrolls the currently focused pane, not pane 0.
+fn hovered_unfocused_split_scroll_and_shift_page_up_target_right_pane() {
+    let (h, _repo, provider) = harness();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Seed both panes with scrollback-capable snapshots (scrollback_len = 200).
+    let grid = fixture_grid(24, 80, 200);
+    provider.publish_terminal_grid(0, grid.clone());
+    provider.publish_terminal_grid(1, grid);
+    pump_ticks(2);
+
+    // Focus pane 0 explicitly.
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_focus_active_session();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    // Find pane 1's mounted TerminalSurface (the right-hand pane in the H-split).
+    let mut surfaces: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-content")
+            .collect();
+    assert_eq!(surfaces.len(), 2, "expected 2 mounted PaneSlot contents");
+    surfaces.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    let pane1_pos = surfaces[1].absolute_position();
+    let pane1_size = surfaces[1].size();
+    let pane1_center = slint::LogicalPosition::new(
+        pane1_pos.x + pane1_size.width / 2.0,
+        pane1_pos.y + pane1_size.height / 2.0,
+    );
+
+    let p0_before = provider.terminal_scroll_offsets_for(0).len();
+    let p1_before = provider.terminal_scroll_offsets_for(1).len();
+
+    // Dispatch a single wheel event over unfocused pane 1.
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: pane1_center,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: pane1_center,
+            delta_x: 0.0,
+            delta_y: 40.0,
+        });
+
+    assert_eq!(
+        h.ui.get_active_pane(),
+        0,
+        "wheel-scrolling unfocused pane 1 must NOT steal focus from pane 0"
+    );
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(0).len(),
+        p0_before,
+        "wheel-scrolling pane 1 must NOT scroll pane 0"
+    );
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(1).len(),
+        p1_before + 1,
+        "very first wheel event over unfocused pane 1 must scroll pane 1"
+    );
+
+    // Out-of-range pane indices must be safe no-ops.
+    h.ui.invoke_pane_scroll(-1, 0.0, 40.0);
+    h.ui.invoke_pane_scroll(99, 0.0, 40.0);
+    assert_eq!(provider.terminal_scroll_offsets_for(0).len(), p0_before);
+    assert_eq!(provider.terminal_scroll_offsets_for(1).len(), p1_before + 1);
+
+    // Focus pane 1 and send Shift+PageUp (special = 11, MOD_SHIFT = 4):
+    // must scroll pane 1, not hardcoded pane 0.
+    h.ui.invoke_pane_focused(1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 1);
+    let p0_before_pgup = provider.terminal_scroll_offsets_for(0).len();
+    let p1_before_pgup = provider.terminal_scroll_offsets_for(1).len();
+    h.ui.invoke_key_input("".into(), 11, 4);
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(0).len(),
+        p0_before_pgup,
+        "Shift+PageUp with pane 1 focused must not scroll pane 0"
+    );
+    assert_eq!(
+        provider.terminal_scroll_offsets_for(1).len(),
+        p1_before_pgup + 1,
+        "Shift+PageUp with pane 1 focused must scroll pane 1"
+    );
+
+    // Mixed RDP (pane 0) + Terminal (pane 1): open an RDP tab via quick-connect
+    // and split with a local shell (which focuses terminal pane 1), then
+    // wheel-scroll unfocused RDP pane 0 via real PointerScrolled without
+    // stealing focus from pane 1.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("rdp-scroll.example".into());
+    h.ui.set_qc_username("alice".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    provider.publish_rdp_frame(0, 800, 600);
+    pump_ticks(2);
+
+    h.ui.invoke_split_pane_h_with();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell -> pane 1 focused
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "split must focus terminal pane 1"
+    );
+
+    let mut mixed_surfaces: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-content")
+            .collect();
+    assert_eq!(mixed_surfaces.len(), 2);
+    mixed_surfaces.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    // Left pane (index 0) is unfocused RDP pane 0.
+    let rdp_pos = mixed_surfaces[0].absolute_position();
+    let rdp_size = mixed_surfaces[0].size();
+    let rdp_center = slint::LogicalPosition::new(
+        rdp_pos.x + rdp_size.width / 2.0,
+        rdp_pos.y + rdp_size.height / 2.0,
+    );
+    // Session IDs allocated so far: 0 (initial), 1 (H-split), 2 (RDP), 3 (Local split).
+    let rdp_events_before = provider.rdp_pointer_events_for(2).len();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: rdp_center,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: rdp_center,
+            delta_x: 0.0,
+            delta_y: 120.0,
+        });
+    assert_eq!(
+        h.ui.get_active_pane(),
+        1,
+        "wheel-scrolling unfocused RDP pane 0 must NOT steal focus from pane 1"
+    );
+    let rdp_events_after = provider.rdp_pointer_events_for(2);
+    assert!(
+        rdp_events_after.len() > rdp_events_before
+            && rdp_events_after
+                .iter()
+                .any(|e| matches!(e, cm_core::RdpInputEvent::Scroll { .. })),
+        "very first wheel event over unfocused RDP pane 0 must forward RDP scroll events: {rdp_events_after:?}"
     );
 }

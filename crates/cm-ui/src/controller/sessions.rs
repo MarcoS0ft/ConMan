@@ -166,7 +166,8 @@ fn wire_key_input(ctx: &Ctx) {
                     let st = state.borrow();
                     st.tabs
                         .get(st.active)
-                        .map_or(24, |t| i64::from(t.primary_pane().rows.max(1)))
+                        .and_then(Tab::focused_pane)
+                        .map_or(24, |pane| i64::from(pane.rows.max(1)))
                 };
                 let delta = if special == PAGE_UP {
                     page_rows
@@ -980,25 +981,25 @@ fn clamp_scroll(current: &GridSnapshot, delta: i64) -> u32 {
     (i64::from(current.scroll_offset) + delta).clamp(0, i64::from(current.scrollback_len)) as u32
 }
 
-/// request a scroll-offset change for the active tab's **primary**
-/// terminal session (matches `wire_scroll`'s pre-existing "always the active
-/// tab's `session`, not whichever pane is focused" scope — see the task
-/// report). No-op before the first snapshot arrives, or for a non-terminal
-/// surface (RDP).
+/// Request a scroll-offset change for the active tab's **focused** terminal
+/// pane (used by `Shift+PageUp` / `Shift+PageDown`). No-op before the first
+/// snapshot arrives, or for a non-terminal surface (RDP).
 fn scroll_active_tab_by(state: &Rc<RefCell<State>>, delta: i64) {
     let st = state.borrow();
     let Some(tab) = st.tabs.get(st.active) else {
         return;
     };
-    let primary = tab.primary_pane();
-    if !matches!(primary.session.surface(), Surface::TerminalGrid(_)) {
+    let Some(pane) = tab.focused_pane() else {
+        return;
+    };
+    if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
         return;
     }
-    let Some(last) = primary.last.as_deref() else {
+    let Some(last) = pane.last.as_deref() else {
         return;
     };
     admit_session_input(
-        primary.session.as_ref(),
+        pane.session.as_ref(),
         SessionInput::Scroll(clamp_scroll(last, delta)),
     );
 }
@@ -1297,47 +1298,75 @@ fn wire_rdp_pointer(ctx: &Ctx) {
     });
 }
 
+/// Scroll one terminal pane by a wheel delta without altering keyboard focus.
+pub(super) fn scroll_terminal_pane(tab: &Tab, pane_idx: usize, dy: f32) {
+    if dy == 0.0 {
+        return;
+    }
+    let Some(pane) = tab.pane(pane_idx) else {
+        return;
+    };
+    if !matches!(pane.session.surface(), Surface::TerminalGrid(_)) {
+        return;
+    }
+    let Some(last) = pane.last.as_deref() else {
+        return;
+    };
+    if last.mouse_tracking {
+        // The app has grabbed the wheel (e.g. less/vim/htop with mouse
+        // reporting on) — forward it as a wheel-button mouse event.
+        if let Some(ev) = input::map_scroll(dy, 0, 0, 0) {
+            admit_session_input(pane.session.as_ref(), SessionInput::Mouse(ev));
+        }
+        return;
+    }
+    let delta: i64 = if dy > 0.0 {
+        i64::from(WHEEL_SCROLL_LINES)
+    } else {
+        -i64::from(WHEEL_SCROLL_LINES)
+    };
+    admit_session_input(
+        pane.session.as_ref(),
+        SessionInput::Scroll(clamp_scroll(last, delta)),
+    );
+}
+
+/// Forward a wheel scroll event to one RDP pane without altering keyboard focus.
+pub(super) fn scroll_rdp_pane(
+    tab: &Tab,
+    pane_idx: usize,
+    x: f32,
+    y: f32,
+    dy: f32,
+    surface_w: f32,
+    surface_h: f32,
+) {
+    let Some(pane) = tab.pane(pane_idx) else {
+        return;
+    };
+    if matches!(pane.session.surface(), Surface::Framebuffer(_)) {
+        let coords = input::RdpCoords {
+            surface_w,
+            surface_h,
+            rdp_w: pane.rdp_w,
+            rdp_h: pane.rdp_h,
+        };
+        let events = input::map_rdp_scroll(dy, x, y, &coords);
+        if !events.is_empty() {
+            admit_session_input(pane.session.as_ref(), SessionInput::Rdp(events));
+        }
+    }
+}
+
 fn wire_scroll(ctx: &Ctx) {
     ctx.ui.on_scroll({
         let state = ctx.state.clone();
         move |_dx, dy| {
-            if dy == 0.0 {
-                return;
-            }
             let st = state.borrow();
-            // Terminal scroll only — RDP scroll is handled by on_rdp_scroll (fix c).
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
-            let primary = tab.primary_pane();
-            if !matches!(primary.session.surface(), Surface::TerminalGrid(_)) {
-                return;
-            }
-            let Some(last) = primary.last.as_deref() else {
-                return;
-            };
-            if last.mouse_tracking {
-                // The app has grabbed the wheel (e.g. less/vim/htop with
-                // mouse reporting on) — forward it as a wheel-button mouse
-                // event, exactly like earlier behavior.
-                if let Some(ev) = input::map_scroll(dy, 0, 0, 0) {
-                    admit_session_input(primary.session.as_ref(), SessionInput::Mouse(ev));
-                }
-                return;
-            }
-            // no mouse-tracking app has claimed the wheel — scroll our
-            // own scrollback viewport instead. Previously this silently did
-            // nothing useful: `encode_mouse` returns empty bytes with no
-            // mouse mode active, so a wheel notch was a no-op.
-            let delta: i64 = if dy > 0.0 {
-                i64::from(WHEEL_SCROLL_LINES)
-            } else {
-                -i64::from(WHEEL_SCROLL_LINES)
-            };
-            admit_session_input(
-                primary.session.as_ref(),
-                SessionInput::Scroll(clamp_scroll(last, delta)),
-            );
+            scroll_terminal_pane(tab, 0, dy);
         }
     });
 }
@@ -1350,22 +1379,7 @@ fn wire_rdp_scroll(ctx: &Ctx) {
             let Some(tab) = st.tabs.get(st.active) else {
                 return;
             };
-            let Some(pane) = tab.focused_pane() else {
-                return;
-            };
-            if matches!(pane.session.surface(), Surface::Framebuffer(_)) {
-                let coords = input::RdpCoords {
-                    surface_w,
-                    surface_h,
-                    rdp_w: pane.rdp_w,
-                    rdp_h: pane.rdp_h,
-                };
-                // Use actual pointer position instead of surface centre.
-                let events = input::map_rdp_scroll(dy, x, y, &coords);
-                if !events.is_empty() {
-                    admit_session_input(pane.session.as_ref(), SessionInput::Rdp(events));
-                }
-            }
+            scroll_rdp_pane(tab, 0, x, y, dy, surface_w, surface_h);
         }
     });
 }

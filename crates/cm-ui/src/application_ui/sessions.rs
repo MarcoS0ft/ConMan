@@ -1705,6 +1705,93 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         }
     });
 
+    ui.on_pane_scroll({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |pane, _dx, dy| {
+            if dy == 0.0 {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane) = usize::try_from(pane) else {
+                return;
+            };
+            let data = {
+                let state = shared.borrow();
+                usize::try_from(ui.get_active_tab())
+                    .ok()
+                    .and_then(|index| state.sessions.tab_order.get(index))
+                    .and_then(|group_id| state.sessions.pane_groups.get(group_id))
+                    .and_then(|group| group.panes.get(pane))
+                    .copied()
+                    .and_then(|key| {
+                        state.sessions.view(key).and_then(|view| {
+                            view.latest.as_ref().map(|snapshot| {
+                                let base = view.requested_viewport;
+                                let step = (dy.abs() / 24.0).ceil().max(1.0) as u32;
+                                let next = if dy > 0.0 {
+                                    base.saturating_add(step).min(snapshot.scrollback_len)
+                                } else {
+                                    base.saturating_sub(step)
+                                };
+                                (key, next)
+                            })
+                        })
+                    })
+            };
+            if let Some((key, offset)) = data {
+                set_viewport(&ui, &shared, key, offset);
+            }
+        }
+    });
+
+    ui.on_pane_rdp_scroll({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |pane, x, y, _dx, dy, surface_w, surface_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane) = usize::try_from(pane) else {
+                return;
+            };
+            let target = {
+                let state = shared.borrow();
+                if state.control
+                    != Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+                {
+                    return;
+                }
+                usize::try_from(ui.get_active_tab())
+                    .ok()
+                    .and_then(|index| state.sessions.tab_order.get(index))
+                    .and_then(|group_id| state.sessions.pane_groups.get(group_id))
+                    .and_then(|group| group.panes.get(pane))
+                    .copied()
+                    .and_then(|key| {
+                        let view = state.sessions.view(key).filter(|view| {
+                            view.kind == ConnectionKind::Rdp
+                                && view.status == "connected"
+                                && view.surface_valid
+                                && view.rdp_frame.is_some()
+                        })?;
+                        let frame = &view.rdp_frame.as_ref()?.source;
+                        Some((
+                            key,
+                            crate::input::RdpCoords {
+                                surface_w,
+                                surface_h,
+                                rdp_w: frame.width,
+                                rdp_h: frame.height,
+                            },
+                        ))
+                    })
+            };
+            if let Some((key, coords)) = target {
+                let events = crate::input::map_rdp_scroll(dy, x, y, &coords);
+                submit_rdp_events_for_key(&ui, &shared, key, events);
+            }
+        }
+    });
+
     ui.on_key_input({
         let shared = shared.clone();
         let weak = ui.as_weak();

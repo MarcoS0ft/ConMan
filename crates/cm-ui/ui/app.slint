@@ -1746,8 +1746,8 @@ component PaneSlot inherits Rectangle {
     callback rdp-release-keys();
     callback pointer(int, int, length, length, int, length, length);
     callback rdp-pointer(int, int, length, length, int, length, length);
-    callback scroll(length, length);                        // terminal panes
-    callback rdp-scroll(length, length, length, length, length, length); // RDP panes
+    callback scroll(int, length, length);                        // terminal panes
+    callback rdp-scroll(int, length, length, length, length, length, length); // RDP panes
     callback resized(length, length);
     callback geometry-changed(string, string, length, length, length, length);
     // Scrollback viewport state for this pane's overlay scrollbar, mirrored
@@ -1832,8 +1832,7 @@ component PaneSlot inherits Rectangle {
                 }
             }
             scroll(dx, dy) => {
-                root.pane-focused(root.pane-index);
-                if (root.is-focused) { root.scroll(dx, dy); }
+                root.scroll(root.pane-index, dx, dy);
             }
             resized(w, h)  => { root.resized(w, h); }
         }
@@ -1860,8 +1859,7 @@ component PaneSlot inherits Rectangle {
                 }
             }
             rdp-scroll(x, y, dx, dy, w, h) => {
-                root.pane-focused(root.pane-index);
-                if (root.is-focused) { root.rdp-scroll(x, y, dx, dy, w, h); }
+                root.rdp-scroll(root.pane-index, x, y, dx, dy, w, h);
             }
             resized(w, h) => { root.resized(w, h); }
             geometry-changed(id, generation, x, y, w, h) => {
@@ -2318,6 +2316,8 @@ export component AppWindow inherits Window {
     callback pane-focused(int);
     callback pane-resized(int, length, length);
     callback pane-divider-moved(int, float);
+    callback pane-scroll(int, length, length);
+    callback pane-rdp-scroll(int, length, length, length, length, length, length);
     // per-pane disconnect inside a split - arg is the pane id
     // (`PaneCell.pane`, same identity `pane-resized` already forwards),
     // never "whichever pane is focused" like `close-pane` above (a
@@ -3736,9 +3736,9 @@ export component AppWindow inherits Window {
                             key-up(t, s, m) => { root.rdp-key-up(t, s, m); }
                             rdp-release-keys => { root.rdp-release-keys(); }
                             pointer(b, k, px, py, m, w, h) => { root.pointer(b, k, px, py, m, w, h); }
-                            scroll(dx, dy) => { root.scroll(dx, dy); }
+                            scroll(pane, dx, dy) => { root.pane-scroll(pane, dx, dy); }
                             rdp-pointer(b, k, px, py, m, w, h) => { root.rdp-pointer(b, k, px, py, m, w, h); }
-                            rdp-scroll(px, py, dx, dy, w, h) => { root.rdp-scroll(px, py, dx, dy, w, h); }
+                            rdp-scroll(pane, px, py, dx, dy, w, h) => { root.pane-rdp-scroll(pane, px, py, dx, dy, w, h); }
                             resized(w, h) => { root.pane-resized(cell.pane, w, h); }
                             geometry-changed(id, generation, x, y, w, h) => {
                                 root.rdp-surface-geometry-changed(id, generation, x, y, w, h);
