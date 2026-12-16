@@ -3145,6 +3145,7 @@ pub(super) fn reattach_session(
             move_targets: ModelRc::default(),
         });
         ui.set_active_tab(active as i32);
+        ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
         ui.set_pane_layout(0);
         ui.set_active_pane(0);
         ui.set_pane_zoomed(false);

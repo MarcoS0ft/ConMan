@@ -521,6 +521,7 @@ pub(super) fn push_tab(
         move_targets: Default::default(),
     });
     ui.set_active_tab(active as i32);
+    ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     ui.set_pane_layout(0);
     ui.set_active_pane(0);
     panes::rebuild_pane_cells(state);
@@ -662,6 +663,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     st.drop_overlay = panes::DropOverlayCache::default();
     st.active = idx;
     ui.set_active_tab(idx as i32);
+    ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     let pane_layout = st.tabs[idx].pane_group.layout();
     ui.set_pane_layout(panes::layout_to_int(pane_layout));
     ui.set_active_pane(st.tabs[idx].pane_group.focused() as i32);
@@ -920,6 +922,7 @@ pub(super) fn close_tab(
     }
     let active = st.active;
     ui.set_active_tab(active as i32);
+    ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     // Reset pane layout when switching to a single-pane tab.
     let pane_layout = st.tabs[active].pane_group.layout();
     ui.set_pane_layout(panes::layout_to_int(pane_layout));

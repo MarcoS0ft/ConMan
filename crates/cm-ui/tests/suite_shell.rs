@@ -679,19 +679,43 @@ fn overflowing_tabs_keep_active_and_new_tab_reachable() {
     let new_tab = find_by_id(&h.ui, "AppWindow::new-tab-btn");
     let window = h.ui.root_element();
     assert_horizontally_contained(&new_tab, &window, "pinned New Tab action");
+    assert_horizontally_contained(
+        &find_by_id(&h.ui, "AppWindow::tab-list-btn"),
+        &window,
+        "pinned All tabs action",
+    );
 
-    // Overflow navigation is itself a real, pinned action. Moving to the
-    // previous tab must select and reveal it rather than merely shifting
-    // pixels while leaving the active tab hidden.
-    let previous = find_by_id(&h.ui, "AppWindow::tab-scroll-left-btn");
-    previous.invoke_accessible_default_action();
+    // Overflow chevrons scroll the viewport without changing the active tab,
+    // and disable at the strip boundaries.
+    let scroll_left = find_by_id(&h.ui, "AppWindow::tab-scroll-left-btn");
+    let scroll_right = find_by_id(&h.ui, "AppWindow::tab-scroll-right-btn");
+    assert_eq!(
+        scroll_left.accessible_label().as_deref(),
+        Some("Scroll tabs left")
+    );
+    assert_eq!(
+        scroll_right.accessible_label().as_deref(),
+        Some("Scroll tabs right")
+    );
+    assert_eq!(scroll_left.accessible_enabled(), Some(true));
+    assert_eq!(scroll_right.accessible_enabled(), Some(false));
+
+    let scroll_before = h.ui.get_tab_scroll();
+    scroll_left.invoke_accessible_default_action();
     pump_ticks(1);
-    assert_eq!(h.ui.get_active_tab() as usize, active_index - 1);
-    let previous_active = nth_by_id(&h.ui, "AppWindow::tab-item", active_index - 1);
-    assert_horizontally_contained(&previous_active, &viewport, "previous overflow tab");
+    assert_eq!(
+        h.ui.get_active_tab() as usize,
+        active_index,
+        "scrolling tabs left must never change active-tab"
+    );
+    assert!(
+        h.ui.get_tab_scroll() < scroll_before,
+        "scrolling tabs left must decrease tab-scroll"
+    );
+    assert_eq!(scroll_right.accessible_enabled(), Some(true));
 
-    // It remains a real, usable action after overflow and reveals the newly
-    // active tab without an outer-window resize.
+    // Selecting a new tab while scrolled away brings the newly active tab
+    // fully into view without an outer-window resize.
     let before = h.ui.get_tabs().row_count();
     new_tab.invoke_accessible_default_action();
     pump_ticks(1);
@@ -701,34 +725,35 @@ fn overflowing_tabs_keep_active_and_new_tab_reachable() {
 }
 
 /// The navigation affordances are governed by actual available strip width,
-/// not an arbitrary tab count. Two tabs fit beside a minimum sidebar at this
-/// boundary, then overflow when the same sidebar is widened to its supported
-/// maximum. The active item and pinned New Tab action remain reachable in
-/// both states.
+/// not an arbitrary tab count. Tabs shrink toward `Theme.tab-min-width` before
+/// overflowing: 3 tabs fit beside a minimum sidebar at 900 px, then overflow
+/// when the same sidebar is widened to its supported 480 px maximum.
 fn tab_navigation_tracks_measured_overflow() {
     let (h, _repo, _provider) = harness();
     h.ui.window()
         .set_size(slint::LogicalSize::new(900.0, 600.0));
     h.ui.set_sidebar_width(180);
     find_by_id(&h.ui, "AppWindow::new-tab-btn").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::new-tab-btn").invoke_accessible_default_action();
     pump_ticks(1);
 
-    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_tabs().row_count(), 3);
     assert!(
         find_by_id_opt(&h.ui, "AppWindow::tab-scroll-left-btn").is_none()
-            && find_by_id_opt(&h.ui, "AppWindow::tab-scroll-right-btn").is_none(),
-        "tab navigation must stay absent while both tabs fit"
+            && find_by_id_opt(&h.ui, "AppWindow::tab-scroll-right-btn").is_none()
+            && find_by_id_opt(&h.ui, "AppWindow::tab-list-btn").is_none(),
+        "tab navigation must stay absent while all three tabs fit"
     );
     let viewport = find_by_id(&h.ui, "AppWindow::tabs-viewport");
-    let active = nth_by_id(&h.ui, "AppWindow::tab-item", 1);
+    let active = nth_by_id(&h.ui, "AppWindow::tab-item", 2);
     assert_horizontally_contained(&active, &viewport, "fitting active tab");
 
     h.ui.set_sidebar_width(480);
     pump_ticks(1);
-    let previous = find_by_id(&h.ui, "AppWindow::tab-scroll-left-btn");
-    let next = find_by_id(&h.ui, "AppWindow::tab-scroll-right-btn");
+    let scroll_left = find_by_id(&h.ui, "AppWindow::tab-scroll-left-btn");
+    let scroll_right = find_by_id(&h.ui, "AppWindow::tab-scroll-right-btn");
     let narrow_viewport = find_by_id(&h.ui, "AppWindow::tabs-viewport");
-    let narrow_active = nth_by_id(&h.ui, "AppWindow::tab-item", 1);
+    let narrow_active = nth_by_id(&h.ui, "AppWindow::tab-item", 2);
     assert_horizontally_contained(
         &narrow_active,
         &narrow_viewport,
@@ -740,22 +765,19 @@ fn tab_navigation_tracks_measured_overflow() {
         "pinned New Tab under measured overflow",
     );
 
-    previous.invoke_accessible_default_action();
+    let scroll_max = h.ui.get_tab_scroll();
+    assert!(scroll_max > 0.0);
+    scroll_left.invoke_accessible_default_action();
     pump_ticks(1);
-    assert_eq!(h.ui.get_active_tab(), 0);
-    assert_horizontally_contained(
-        &nth_by_id(&h.ui, "AppWindow::tab-item", 0),
-        &narrow_viewport,
-        "previous tab reached through overflow navigation",
-    );
+    assert_eq!(h.ui.get_active_tab(), 2);
+    assert!(h.ui.get_tab_scroll() < scroll_max);
 
-    next.invoke_accessible_default_action();
+    scroll_right.invoke_accessible_default_action();
     pump_ticks(1);
-    assert_eq!(h.ui.get_active_tab(), 1);
-    assert_horizontally_contained(
-        &nth_by_id(&h.ui, "AppWindow::tab-item", 1),
-        &narrow_viewport,
-        "next tab reached through overflow navigation",
+    assert_eq!(h.ui.get_active_tab(), 2);
+    assert!(
+        (h.ui.get_tab_scroll() - scroll_max).abs() < 0.5,
+        "scrolling right must return toward the trailing boundary"
     );
 }
 
