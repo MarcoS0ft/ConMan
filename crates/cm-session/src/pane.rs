@@ -1,19 +1,22 @@
 //! Pane-group abstraction for split-pane tabs.
 //!
 //! A [`PaneGroup`] models the layout and focus of an arbitrary number (up to
-//! [`MAX_PANES`]) of panes within a tab as a **recursive binary split tree**
-//! Each leaf carries a dense
-//! pane id in `0..count`; id `0` is always the tab's "primary" pane (the
-//! controller keeps its session/renderer in `Tab` fields directly, while ids
-//! `1..count` live in `Tab::extra_panes` — see `cm-ui/src/controller/mod.rs`).
-//! The PaneGroup itself carries no session references; the
-//! controller is the session owner); it only tracks geometry and focus.
+//! [`MAX_PANES`]) of panes within a tab as a **recursive binary split tree**.
+//! Each leaf carries a dense pane id in `0..count`, matching the controller's
+//! parallel `Vec<PaneState>` indices directly. The `PaneGroup` itself carries
+//! no session references (the controller is the session owner); it only tracks
+//! geometry and focus.
 //!
 //! Ids stay dense on every mutation: splitting always allocates `count` as
 //! the new leaf's id (append), and closing a leaf renumbers every id above
 //! the closed one down by one — this mirrors `Vec::remove`'s shifting
-//! behavior exactly, so the controller's parallel `Vec<ExtraPaneState>`
-//! (indexed by `id - 1`) never needs its own remapping pass.
+//! behavior exactly, so the controller's parallel `Vec<PaneState>` never
+//! needs its own remapping pass.
+//!
+//! Untouched (`!manual`) maximal contiguous runs of same-direction splits are
+//! auto-balanced on every [`PaneGroup::split_at`] / [`PaneGroup::close`],
+//! while any split node resized via [`PaneGroup::resize_split`] becomes a
+//! pinned boundary until [`PaneGroup::equalize`] resets it.
 
 use std::collections::HashMap;
 
@@ -31,8 +34,26 @@ pub enum PaneLayout {
     VSplit,
 }
 
+/// Which side of the target pane [`PaneGroup::split_at`] places the newly
+/// created leaf on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// First child of the new split (left for [`PaneLayout::HSplit`], top for
+    /// [`PaneLayout::VSplit`]).
+    Before,
+    /// Second child of the new split (right for [`PaneLayout::HSplit`], bottom
+    /// for [`PaneLayout::VSplit`]).
+    After,
+}
+
 /// Maximum number of panes a [`PaneGroup`] will hold.
 pub const MAX_PANES: usize = 6;
+
+/// Minimum first-child fraction for any split divider.
+pub const MIN_SPLIT_RATIO: f32 = 0.15;
+
+/// Maximum first-child fraction for any split divider.
+pub const MAX_SPLIT_RATIO: f32 = 0.85;
 
 /// A fractional (0.0..=1.0) rectangle for one pane, relative to the session
 /// area's top-left corner — the shape the UI layer positions a `PaneSlot` at
@@ -79,23 +100,36 @@ enum Node {
     Split {
         dir: PaneLayout,
         ratio: f32,
+        manual: bool,
         a: Box<Node>,
         b: Box<Node>,
     },
 }
 
 impl Node {
-    /// Replace the leaf with id `target` in-place with `replacement`.
-    /// Returns `true` if the leaf was found (and replaced).
-    fn replace_leaf(&mut self, target: usize, replacement: Node) -> bool {
+    /// Replace the leaf with id `target` in-place with an untouched
+    /// (`manual: false`) split of direction `dir` whose children are `target`
+    /// and `new_id`, ordered according to `side`. Returns `true` if `target`
+    /// was found and replaced.
+    fn split_leaf(&mut self, target: usize, dir: PaneLayout, side: Side, new_id: usize) -> bool {
         match self {
             Node::Leaf(id) if *id == target => {
-                *self = replacement;
+                let (a, b) = match side {
+                    Side::Before => (Box::new(Node::Leaf(new_id)), Box::new(Node::Leaf(target))),
+                    Side::After => (Box::new(Node::Leaf(target)), Box::new(Node::Leaf(new_id))),
+                };
+                *self = Node::Split {
+                    dir,
+                    ratio: 0.5,
+                    manual: false,
+                    a,
+                    b,
+                };
                 true
             }
             Node::Leaf(_) => false,
             Node::Split { a, b, .. } => {
-                a.replace_leaf(target, replacement.clone()) || b.replace_leaf(target, replacement)
+                a.split_leaf(target, dir, side, new_id) || b.split_leaf(target, dir, side, new_id)
             }
         }
     }
@@ -109,18 +143,91 @@ impl Node {
             if let Node::Leaf(id) = a.as_ref()
                 && *id == target
             {
-                *self = (**b).clone();
+                let promoted = std::mem::replace(b.as_mut(), Node::Leaf(0));
+                *self = promoted;
                 return true;
             }
             if let Node::Leaf(id) = b.as_ref()
                 && *id == target
             {
-                *self = (**a).clone();
+                let promoted = std::mem::replace(a.as_mut(), Node::Leaf(0));
+                *self = promoted;
                 return true;
             }
             return a.remove_leaf(target) || b.remove_leaf(target);
         }
         false
+    }
+
+    /// Exchange the tree positions of leaves `first` and `second`.
+    /// Returns the number of leaves updated (`2` when both are present).
+    fn swap_leaves(&mut self, first: usize, second: usize) -> usize {
+        match self {
+            Node::Leaf(id) => {
+                if *id == first {
+                    *id = second;
+                    1
+                } else if *id == second {
+                    *id = first;
+                    1
+                } else {
+                    0
+                }
+            }
+            Node::Split { a, b, .. } => a.swap_leaves(first, second) + b.swap_leaves(first, second),
+        }
+    }
+
+    /// Clear `manual` on every `Node::Split` in this subtree.
+    fn clear_manual(&mut self) {
+        if let Node::Split { manual, a, b, .. } = self {
+            *manual = false;
+            a.clear_manual();
+            b.clear_manual();
+        }
+    }
+
+    /// Auto-balance every maximal contiguous run of same-direction splits where
+    /// `manual == false`, giving each child branch of the run an equal share
+    /// (clamped to `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`).
+    ///
+    /// Any `Node::Split` with `manual == true` is a pinned boundary: its own
+    /// `ratio` is preserved and splits separated across it are not merged into
+    /// a single run.
+    fn autobalance(&mut self) {
+        let _ = self.autobalance_in_run(None);
+    }
+
+    fn autobalance_in_run(&mut self, parent_run_dir: Option<PaneLayout>) -> usize {
+        let Node::Split {
+            dir,
+            ratio,
+            manual,
+            a,
+            b,
+        } = self
+        else {
+            return 1;
+        };
+
+        if *manual {
+            let _ = a.autobalance_in_run(None);
+            let _ = b.autobalance_in_run(None);
+            return 1;
+        }
+
+        let dir = *dir;
+        let left_shares = a.autobalance_in_run(Some(dir));
+        let right_shares = b.autobalance_in_run(Some(dir));
+        let total = left_shares + right_shares;
+        debug_assert!(total >= 2);
+        *ratio = (left_shares as f32 / total as f32).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+
+        if parent_run_dir == Some(dir) {
+            total
+        } else {
+            1
+        }
     }
 
     /// Decrement every leaf id strictly greater than `threshold` by one —
@@ -154,7 +261,13 @@ impl Node {
                     },
                 );
             }
-            Node::Split { dir, ratio, a, b } => match dir {
+            Node::Split {
+                dir,
+                ratio,
+                manual: _,
+                a,
+                b,
+            } => match dir {
                 PaneLayout::HSplit => {
                     let first = w * *ratio;
                     a.rects_into(x, y, first, h, out);
@@ -179,6 +292,7 @@ impl Node {
     fn set_split_ratio(&mut self, target: usize, index: &mut usize, ratio: f32) -> bool {
         let Node::Split {
             ratio: current,
+            manual,
             a,
             b,
             ..
@@ -188,6 +302,7 @@ impl Node {
         };
         if *index == target {
             *current = ratio;
+            *manual = true;
             return true;
         }
         *index += 1;
@@ -203,7 +318,14 @@ impl Node {
         next_split: &mut usize,
         out: &mut Vec<PaneDivider>,
     ) {
-        let Node::Split { dir, ratio, a, b } = self else {
+        let Node::Split {
+            dir,
+            ratio,
+            manual: _,
+            a,
+            b,
+        } = self
+        else {
             return;
         };
         let split = *next_split;
@@ -269,30 +391,66 @@ impl PaneGroup {
         }
     }
 
-    /// Split the focused pane with the given direction, appending a new leaf.
+    /// Split leaf `target` with the given direction, placing a new leaf with
+    /// id equal to the previous `count` on `side` of `target`.
     ///
-    /// Returns the id of the newly created pane (always `count - 1` after
-    /// the split, i.e. the previous `count`), or `None` if the group is
-    /// already at [`MAX_PANES`].
-    pub fn split(&mut self, layout: PaneLayout) -> Option<usize> {
-        if self.count >= MAX_PANES {
+    /// Returns `None` — and changes nothing — if already at [`MAX_PANES`], if
+    /// `target` is out of range, or if `layout` is [`PaneLayout::Single`].
+    /// On success, moves focus to the new leaf and auto-balances untouched
+    /// (`!manual`) maximal same-direction split runs.
+    pub fn split_at(&mut self, target: usize, layout: PaneLayout, side: Side) -> Option<usize> {
+        if self.count >= MAX_PANES || target >= self.count || layout == PaneLayout::Single {
             return None;
         }
         let new_id = self.count;
-        let focused = self.focused;
-        let replaced = self.root.replace_leaf(
-            focused,
-            Node::Split {
-                dir: layout,
-                ratio: 0.5,
-                a: Box::new(Node::Leaf(focused)),
-                b: Box::new(Node::Leaf(new_id)),
-            },
-        );
-        debug_assert!(replaced, "focused pane id must always exist in the tree");
+        let replaced = self.root.split_leaf(target, layout, side, new_id);
+        debug_assert!(replaced, "in-range target pane id must exist in the tree");
+        if !replaced {
+            return None;
+        }
         self.count += 1;
         self.focused = new_id;
+        self.root.autobalance();
         Some(new_id)
+    }
+
+    /// Split the focused pane with the given direction, appending a new leaf
+    /// after it.
+    ///
+    /// Returns the id of the newly created pane (always `count - 1` after
+    /// the split, i.e. the previous `count`), or `None` if the group is
+    /// already at [`MAX_PANES`] or `layout` is [`PaneLayout::Single`].
+    pub fn split(&mut self, layout: PaneLayout) -> Option<usize> {
+        self.split_at(self.focused, layout, Side::After)
+    }
+
+    /// Close leaf `id`, promoting its sibling and renumbering ids above `id`
+    /// down by one to keep ids dense.
+    ///
+    /// Returns `Some(id)` on success, or `None` if `id` is out of range or
+    /// this is the last pane. If `id` was focused, focus falls back using the
+    /// [`Self::close_focused`] rule (`id.min(new_count - 1)`); otherwise the
+    /// focused pane remains the same pane (shifting its id down by one if it
+    /// was above `id`). Auto-balances untouched (`!manual`) maximal
+    /// same-direction split runs afterwards.
+    pub fn close(&mut self, id: usize) -> Option<usize> {
+        if self.count <= 1 || id >= self.count {
+            return None;
+        }
+        let removed = self.root.remove_leaf(id);
+        debug_assert!(removed, "in-range pane id must exist in the tree");
+        if !removed {
+            return None;
+        }
+        self.root.renumber_above(id);
+        self.count -= 1;
+        if self.focused == id {
+            self.focused = id.min(self.count - 1);
+        } else if self.focused > id {
+            self.focused -= 1;
+        }
+        self.root.autobalance();
+        Some(id)
     }
 
     /// Close the currently focused pane.
@@ -301,22 +459,33 @@ impl PaneGroup {
     /// the last pane (cannot close the last pane via this API — callers must
     /// handle "close entire tab" separately). Surviving ids above the closed
     /// one are renumbered down by one to stay dense (module docs) — the
-    /// caller's parallel per-pane state (e.g. `Vec<ExtraPaneState>`) should
-    /// be updated with an equivalent `Vec::remove` at the matching index.
+    /// caller's parallel per-pane state should be updated with an equivalent
+    /// `Vec::remove` at the matching index.
     pub fn close_focused(&mut self) -> Option<usize> {
-        if self.count <= 1 {
-            return None;
+        self.close(self.focused)
+    }
+
+    /// Exchange the tree positions of leaves `a` and `b`.
+    ///
+    /// Pane ids, count, split ratios, manual divider pins, and focus are
+    /// unchanged. Returns `false` (and changes nothing) if either id is out
+    /// of range or `a == b`.
+    pub fn swap(&mut self, a: usize, b: usize) -> bool {
+        if a >= self.count || b >= self.count || a == b {
+            return false;
         }
-        let closed = self.focused;
-        let removed = self.root.remove_leaf(closed);
-        debug_assert!(removed, "focused pane id must always exist in the tree");
-        self.root.renumber_above(closed);
-        self.count -= 1;
-        // Focus falls back to the pane that took the closed pane's id slot
-        // (the sibling that got promoted keeps its own id, shifted down if it
-        // was above `closed`); clamp defensively.
-        self.focused = closed.min(self.count - 1);
-        Some(closed)
+        let swapped = self.root.swap_leaves(a, b);
+        debug_assert_eq!(swapped, 2, "both in-range pane ids must exist in the tree");
+        swapped == 2
+    }
+
+    /// Reset all manual divider pins across the tree and distribute every
+    /// maximal same-direction split run equally among its child branches
+    /// (clamped to `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`). Orthogonal nested
+    /// splits count as one share in their enclosing run.
+    pub fn equalize(&mut self) {
+        self.root.clear_manual();
+        self.root.autobalance();
     }
 
     /// Move focus in the given screen direction, using each pane's geometry
@@ -453,15 +622,21 @@ impl PaneGroup {
         out
     }
 
-    /// Resize a split by preorder id. Ratios remain in `[0.15, 0.85]` so
-    /// either child always retains a usable part of the session area.
+    /// Resize a split by preorder id and mark it as manually pinned so
+    /// subsequent `split_at` / `close` auto-balancing preserves its ratio
+    /// until [`Self::equalize`]. Ratios remain in
+    /// `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]` so either child always retains a
+    /// usable part of the session area.
     pub fn resize_split(&mut self, split: usize, ratio: f32) -> bool {
         if !ratio.is_finite() {
             return false;
         }
         let mut index = 0;
-        self.root
-            .set_split_ratio(split, &mut index, ratio.clamp(0.15, 0.85))
+        self.root.set_split_ratio(
+            split,
+            &mut index,
+            ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
+        )
     }
 }
 
