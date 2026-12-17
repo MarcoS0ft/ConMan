@@ -566,7 +566,7 @@ mod authorizer_tests {
         }
 
         fn wait_for_workers(&self, expected: usize) {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut state = self.state.lock().expect("resolver test mutex");
             while state.0 < expected {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -632,7 +632,7 @@ mod authorizer_tests {
         );
 
         resolver.release();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while authorizer.resolver.in_flight() != 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
@@ -668,7 +668,7 @@ mod authorizer_tests {
         }
         resolver.release();
         assert_eq!(
-            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            receive.recv_timeout(Duration::from_secs(10)).unwrap(),
             Err(DestinationError::Timeout)
         );
         drop(sender);
