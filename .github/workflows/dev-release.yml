@@ -82,8 +82,8 @@ jobs:
             echo "- Tested by CI run: ${{ github.event.workflow_run.html_url }}"
             echo "- Release run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo
-            echo "Packages include Linux DEB/RPM/Arch (conman-cli, conman-gui)/AppImage/portable/static formats, a macOS DMG, and Windows Velopack/portable formats."
-            echo "Windows and dynamic Linux executables are compressed with checksum-verified UPX 5.2.0. The macOS app and DMG are Developer ID signed; the final DMG is notarized, stapled, and Gatekeeper-validated."
+            echo "Packages include Linux x86_64/aarch64 DEB/RPM/Arch (conman-cli, conman-gui)/AppImage/portable/static formats, a macOS arm64 DMG, and Windows x86_64/arm64 Velopack/portable formats."
+            echo "Windows x86_64 and dynamic Linux executables are compressed with checksum-verified UPX 5.2.0; Windows arm64 is uncompressed because UPX 5.2.0 does not support win64/arm64 PE input. The macOS app and DMG are Developer ID signed; the final DMG is notarized, stapled, and Gatekeeper-validated."
           } > release-notes.md
 
       - name: Remove previous rolling release and tag

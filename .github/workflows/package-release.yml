@@ -75,16 +75,36 @@ jobs:
             os: Linux
             arch: X64
             platform: linux-x86_64
+            target_arch: x86_64
+            cross: false
+            python: python3
+          - name: Linux aarch64 (cross)
+            os: Linux
+            arch: X64
+            platform: linux-aarch64
+            target_arch: aarch64
+            cross: true
             python: python3
           - name: macOS arm64
             os: macOS
             arch: ARM64
             platform: macos-arm64
+            target_arch: arm64
+            cross: false
             python: python3
           - name: Windows x86_64
             os: Windows
             arch: X64
             platform: windows-x86_64
+            target_arch: x86_64
+            cross: false
+            python: py -3
+          - name: Windows arm64 (cross)
+            os: Windows
+            arch: X64
+            platform: windows-arm64
+            target_arch: arm64
+            cross: true
             python: py -3
 
     runs-on: [self-hosted, local-ci, "${{ matrix.os }}", "${{ matrix.arch }}"]
@@ -219,32 +239,32 @@ jobs:
           & $zig.FullName version
 
       - name: Test workspace
-        if: inputs.run_tests
+        if: inputs.run_tests && matrix.cross != true
         run: cargo test --locked --workspace
 
       - name: Test UI accessibility and interaction boundary
-        if: inputs.run_tests
+        if: inputs.run_tests && matrix.cross != true
         run: cargo test --locked -p cm-ui --features ui-introspection
 
       - name: Test release staging contracts
-        if: runner.os == 'Linux' && inputs.run_tests
+        if: runner.os == 'Linux' && inputs.run_tests && matrix.cross != true
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s scripts/dist -p 'test_*.py' -v
 
       - name: Set up Node.js for browser and web client tests
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.cross != true
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           package-manager-cache: false
 
       - name: Test Linux packaging contracts
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.cross != true
         run: scripts/package/linux/test-packaging.sh
 
       - name: Test browser, gateway, and web client contracts
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.cross != true
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -267,7 +287,7 @@ jobs:
         run: ./scripts/package/windows/bootstrap-velopack.ps1
 
       - name: Test Windows packaging contracts
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.cross != true
         shell: pwsh
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -275,11 +295,54 @@ jobs:
           py -3 -m unittest scripts/package/windows/test_windows_packaging.py -v
 
       - name: Build release executables
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && matrix.cross != true
         run: cargo build --locked --workspace --release --bins
 
+      - name: Configure Windows ARM64 cross toolchain
+        if: runner.os == 'Windows' && matrix.cross == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add aarch64-pc-windows-msvc --toolchain 1.96.0
+          if ($LASTEXITCODE -ne 0) { throw "Could not add aarch64-pc-windows-msvc Rust target" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "Visual Studio vswhere.exe was not found" }
+          $install = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1)
+          if (-not $install) {
+            throw "No Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.ARM64 was found; install the Windows ARM64 MSVC build tools on this runner"
+          }
+          $armLinker = Get-ChildItem (Join-Path $install "VC\Tools\MSVC") -Recurse -Filter link.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\arm64\\link\.exe$' } | Select-Object -First 1
+          if (-not $armLinker) {
+            throw "Windows ARM64 MSVC build tools are missing; install the Visual Studio component Microsoft.VisualStudio.Component.VC.Tools.ARM64 on this runner"
+          }
+          $clangDir = $null
+          foreach ($candidate in @(
+            (Join-Path $install "VC\Tools\Llvm\x64\bin"),
+            (Join-Path $install "VC\Tools\Llvm\bin")
+          )) {
+            if ((Test-Path (Join-Path $candidate "clang-cl.exe")) -and (Test-Path (Join-Path $candidate "clang.exe"))) {
+              $clangDir = $candidate
+              break
+            }
+          }
+          if (-not $clangDir) {
+            throw "Host clang-cl/clang binaries are missing; install the Visual Studio component Microsoft.VisualStudio.Component.VC.Llvm.Clang on this runner"
+          }
+          $clangDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "ARM64 linker: $($armLinker.FullName)"
+          Write-Host "clang directory: $clangDir"
+
+      - name: Build cross-compiled Windows arm64 release executables
+        if: runner.os == 'Windows' && matrix.cross == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --workspace --release --bins --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows arm64 release build failed" }
+
       - name: Stage, compress, and verify release executables
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && matrix.cross != true
         id: prepare
         run: >-
           ${{ matrix.python }} scripts/dist/prepare_release.py
@@ -288,20 +351,42 @@ jobs:
           --platform '${{ matrix.platform }}'
           --expected-version '${{ inputs.expected_version }}'
 
+      - name: Stage Windows arm64 release executables without UPX
+        if: runner.os == 'Windows' && matrix.cross == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionOutput = & py -3 scripts/dist/release_version.py
+          if ($LASTEXITCODE -ne 0) { throw "Could not derive the embedded release version" }
+          $version = ([string]($versionOutput | Out-String)).Trim()
+          if (-not $version) { throw "Release version derivation returned an empty value" }
+          $releaseArgs = @(
+            "scripts/dist/prepare_release.py",
+            "--target-dir", "target/aarch64-pc-windows-msvc/release",
+            "--stage-dir", "dist/stage",
+            "--platform", "windows-arm64",
+            "--expected-version", "${{ inputs.expected_version }}",
+            "--reported-version", $version
+          )
+          & py -3 @releaseArgs
+          if ($LASTEXITCODE -ne 0) { throw "Windows arm64 release staging failed" }
+
       - name: Build Linux native and portable packages
         if: runner.os == 'Linux'
         shell: bash
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
+          ARCH: ${{ matrix.target_arch }}
         run: |
           scripts/package/linux/build-portable-container.sh dist/packages
           scripts/package/linux/build-static-container.sh dist/packages
 
       - name: Build matched gateway and WebAssembly release assets
-        if: runner.os == 'Linux' && inputs.release_channel == 'stable'
+        if: runner.os == 'Linux' && matrix.cross != true && inputs.release_channel == 'stable'
         shell: bash
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
+          CONMAN_GATEWAY_ARCHES: x86_64 aarch64
         run: |
           set -euo pipefail
           gateway_args=(dist/packages)

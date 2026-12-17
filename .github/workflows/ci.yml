@@ -255,3 +255,98 @@ jobs:
           path: dist/raw/
           if-no-files-found: error
           retention-days: 7
+
+  aarch64-gate:
+    name: ${{ matrix.name }} cross-check
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux aarch64
+            os: Linux
+            arch: X64
+            platform: linux-aarch64
+          - name: Windows arm64
+            os: Windows
+            arch: X64
+            platform: windows-arm64
+
+    runs-on: [self-hosted, local-ci, "${{ matrix.os }}", "${{ matrix.arch }}"]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          clean: false
+
+      - name: Clean workspace while preserving compiler caches
+        run: |
+          git reset --hard
+          git clean -ffdx -e target/ -e .zig/
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal
+
+      - name: Cross-check Linux aarch64 in the pinned Bookworm builder
+        if: runner.os == 'Linux'
+        shell: bash
+        run: scripts/package/linux/check-arch-container.sh aarch64
+
+      - name: Bootstrap Zig 0.15.2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/bootstrap-zig.ps1
+          $zig = Get-ChildItem .zig -Filter zig.exe -Recurse | Select-Object -First 1
+          if (-not $zig) { throw "Zig bootstrap produced no zig.exe" }
+          $zig.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $zig.FullName version
+
+      - name: Configure Windows ARM64 cross toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add aarch64-pc-windows-msvc --toolchain 1.96.0
+          if ($LASTEXITCODE -ne 0) { throw "Could not add aarch64-pc-windows-msvc Rust target" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "Visual Studio vswhere.exe was not found" }
+          $install = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1)
+          if (-not $install) {
+            throw "No Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.ARM64 was found; install the Windows ARM64 MSVC build tools on this runner"
+          }
+          $armLinker = Get-ChildItem (Join-Path $install "VC\Tools\MSVC") -Recurse -Filter link.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\arm64\\link\.exe$' } | Select-Object -First 1
+          if (-not $armLinker) {
+            throw "Windows ARM64 MSVC build tools are missing; install the Visual Studio component Microsoft.VisualStudio.Component.VC.Tools.ARM64 on this runner"
+          }
+          $clangDir = $null
+          foreach ($candidate in @(
+            (Join-Path $install "VC\Tools\Llvm\x64\bin"),
+            (Join-Path $install "VC\Tools\Llvm\bin")
+          )) {
+            if ((Test-Path (Join-Path $candidate "clang-cl.exe")) -and (Test-Path (Join-Path $candidate "clang.exe"))) {
+              $clangDir = $candidate
+              break
+            }
+          }
+          if (-not $clangDir) {
+            throw "Host clang-cl/clang binaries are missing; install the Visual Studio component Microsoft.VisualStudio.Component.VC.Llvm.Clang on this runner"
+          }
+          $clangDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "ARM64 linker: $($armLinker.FullName)"
+          Write-Host "clang directory: $clangDir"
+
+      - name: Cross-check Windows arm64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --locked --target aarch64-pc-windows-msvc -p conman -p conmanctl --bins
+          if ($LASTEXITCODE -ne 0) { throw "Windows arm64 cargo check failed" }
