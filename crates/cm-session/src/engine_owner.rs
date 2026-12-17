@@ -233,6 +233,12 @@ pub(crate) trait ControlSource {
     fn should_flush_on_close(&self) -> bool {
         false
     }
+
+    /// Returns `true` when an explicit shutdown or remote cancellation has
+    /// been requested, so coalesced trailing snapshots must not be published.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl ControlSource for Receiver<Msg> {
@@ -347,6 +353,13 @@ impl ControlSource for AdmissionControlSource<'_> {
         self.remote.is_finished()
             && !self.remote.is_cancelled()
             && !self
+                .shutdown
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.remote.is_cancelled()
+            || self
                 .shutdown
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
@@ -1395,6 +1408,7 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
             }
         }
         if dirty_snapshot
+            && !control_rx.is_cancelled()
             && last_snapshot_at.is_none_or(|t| t.elapsed() >= SNAPSHOT_COALESCE_WINDOW)
         {
             publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
@@ -1459,7 +1473,8 @@ pub(crate) fn run_engine_owner<T: Transport, S: SnapshotSink, C: ControlSource>(
                 if failed {
                     break;
                 }
-                if !dirty_snapshot
+                if !control_rx.is_cancelled()
+                    && !dirty_snapshot
                     && last_snapshot_at.is_none_or(|t| t.elapsed() >= SNAPSHOT_COALESCE_WINDOW)
                 {
                     publish_snapshot!(scroll.effective_offset(engine.scrollback_len()));
@@ -1779,6 +1794,7 @@ mod tests {
         written: Arc<Mutex<Vec<u8>>>,
         write_signal: Option<std::sync::mpsc::Sender<()>>,
         resource_failure: Option<Arc<AtomicBool>>,
+        cancel_on_write: Option<Arc<AtomicBool>>,
     }
 
     impl Default for RecordingTransport {
@@ -1787,6 +1803,7 @@ mod tests {
                 written: Arc::new(Mutex::new(Vec::new())),
                 write_signal: None,
                 resource_failure: None,
+                cancel_on_write: None,
             }
         }
     }
@@ -1794,6 +1811,9 @@ mod tests {
     impl Transport for RecordingTransport {
         fn write(&mut self, bytes: &[u8]) {
             if !bytes.is_empty() {
+                if let Some(cancel) = &self.cancel_on_write {
+                    cancel.store(true, Ordering::Release);
+                }
                 self.written.lock().unwrap().extend_from_slice(bytes);
                 if let Some(signal) = &self.write_signal {
                     let _ = signal.send(());
@@ -1829,6 +1849,7 @@ mod tests {
             written: Arc::new(Mutex::new(Vec::new())),
             write_signal: Some(write_tx),
             resource_failure: None,
+            cancel_on_write: None,
         };
         let written = transport.written.clone();
         let start = Instant::now();
@@ -2784,14 +2805,13 @@ mod tests {
             published: Arc::clone(&published),
             notify: Some(pub_tx),
         };
-        let (dsr_tx, dsr_rx) = std::sync::mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
         let transport = RecordingTransport {
-            write_signal: Some(dsr_tx),
+            cancel_on_write: Some(Arc::clone(&shutdown)),
             ..RecordingTransport::default()
         };
         let transport_written = Arc::clone(&transport.written);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = Arc::clone(&shutdown);
         let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let start = Instant::now();
@@ -2830,21 +2850,16 @@ mod tests {
             .unwrap()
             .expect("leading snapshot present");
 
-        // Feed a second chunk within < 8 ms containing a DSR query (\x1b[6n])
-        // and synchronize on its transport response so we know deterministically
-        // that the owner ingested chunk 2 and marked `dirty_snapshot = true`
-        // BEFORE explicit cancellation fires.
+        // Feed a second chunk within < 8 ms containing a DSR query (\x1b[6n]).
+        // The transport marks the explicit shutdown flag synchronously while
+        // handling the DSR response, so cancellation is ordered after chunk 2
+        // ingestion without relying on a cross-thread wake-up deadline.
         remote_tx
             .send(b"DROPPED-ON-CANCEL\x1b[6n".to_vec())
             .unwrap();
-        dsr_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("owner must ingest chunk 2 and emit DSR reply before cancel");
-
-        shutdown.store(true, Ordering::Release);
-        remote_tx.close();
         let _ = control_tx.send(Msg::Shutdown);
         worker.join().unwrap();
+        remote_tx.close();
         admission.close();
 
         assert!(
@@ -3082,6 +3097,7 @@ mod tests {
             written: Arc::new(Mutex::new(Vec::new())),
             write_signal: None,
             resource_failure: Some(Arc::clone(&resource_failure)),
+            cancel_on_write: None,
         };
         let written = transport.written.clone();
 
