@@ -1,4 +1,5 @@
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -183,7 +184,10 @@ fn build_vendored(link_mode: LinkMode) {
         build.arg(format!("-Dtarget={zig_target}"));
     }
 
-    run(build, "zig build");
+    run_zig_build(
+        build,
+        &[zig_cache_dir.as_path(), zig_global_cache_dir.as_path()],
+    );
 
     let lib_dir = install_prefix.join("lib");
     let include_dir = install_prefix.join("include");
@@ -437,6 +441,47 @@ fn run(mut command: Command, context: &str) {
     assert!(status.success(), "{context} failed with status {status}");
 }
 
+fn zig_cache_failure(stderr: &str) -> bool {
+    stderr.contains("failed to check cache")
+        || stderr.contains("file_hash FileNotFound")
+        || stderr.contains("unable to find named lazypath")
+}
+
+fn run_zig_build(mut build: Command, cache_dirs: &[&Path]) {
+    let output = build
+        .output()
+        .unwrap_or_else(|error| panic!("failed to execute zig build: {error}"));
+    if output.status.success() {
+        let _ = std::io::stdout().write_all(&output.stdout);
+        let _ = std::io::stderr().write_all(&output.stderr);
+        return;
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if zig_cache_failure(&stderr) {
+        eprintln!(
+            "libghostty-vt-sys: stale Zig cache detected; clearing {} cache and retrying",
+            cache_dirs
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_owned())
+        );
+        for dir in cache_dirs {
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).unwrap_or_else(|error| {
+                    panic!("failed to remove stale Zig cache {}: {error}", dir.display())
+                });
+            }
+        }
+        run(build, "zig build");
+        return;
+    }
+
+    let _ = std::io::stdout().write_all(&output.stdout);
+    let _ = std::io::stderr().write_all(&output.stderr);
+    panic!("zig build failed with status {}", output.status);
+}
+
 /// Returns directories to search for the built library artifact.
 /// On Windows, Zig may place the DLL in `bin/` and the import lib in `lib/`,
 /// so both are included.
@@ -556,5 +601,16 @@ mod tests {
         ] {
             assert_eq!(zig_target(rust_target), expected);
         }
+    }
+
+    #[test]
+    fn zig_cache_failures_are_recoverable() {
+        assert!(zig_cache_failure(
+            "error: failed to check cache: 'dependencies.zig' file_hash FileNotFound"
+        ));
+        assert!(zig_cache_failure(
+            "thread main panic: unable to find named lazypath 'tables.zig'"
+        ));
+        assert!(!zig_cache_failure("error: expected type 'u32', found 'u64'"));
     }
 }

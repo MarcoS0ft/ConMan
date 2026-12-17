@@ -1867,8 +1867,7 @@ fn tab_strip_new_tab_button_gating_and_context_menu_actions() {
         )
         .expect("valid Telnet connection");
         let id = repo.upsert_connection(&conn).expect("save connection");
-        repo.record_recent(id, 1000 + i as i64)
-            .expect("record recent");
+        repo.record_recent(id, 1000 + i).expect("record recent");
     }
 
     let agent_mode = support::agent_mode_fixture(0, true, true, false);
