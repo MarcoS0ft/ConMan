@@ -66,6 +66,10 @@ jobs:
           mkdir -p update-feeds
           mv dist/appcast-dev.xml update-feeds/
 
+      - name: Verify release assets
+        shell: bash
+        run: python3 scripts/dist/verify_release_assets.py dist --require-arch
+
       - name: Write release notes
         shell: bash
         run: |
@@ -78,7 +82,7 @@ jobs:
             echo "- Tested by CI run: ${{ github.event.workflow_run.html_url }}"
             echo "- Release run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo
-            echo "Packages include Linux DEB/RPM/AppImage/portable/static formats, a macOS DMG, and Windows Velopack/portable formats."
+            echo "Packages include Linux DEB/RPM/Arch (conman-cli, conman-gui)/AppImage/portable/static formats, a macOS DMG, and Windows Velopack/portable formats."
             echo "Windows and dynamic Linux executables are compressed with checksum-verified UPX 5.2.0. The macOS app and DMG are Developer ID signed; the final DMG is notarized, stapled, and Gatekeeper-validated."
           } > release-notes.md
 

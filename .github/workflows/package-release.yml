@@ -121,6 +121,7 @@ jobs:
               binutils \
               cpio \
               desktop-file-utils \
+              file \
               pkg-config \
               libfontconfig1-dev \
               libgl1-mesa-dev \
@@ -132,12 +133,14 @@ jobs:
               openssh-client \
               podman \
               rpm \
-              rpm2cpio
+              rpm2cpio \
+              zstd
           elif command -v dnf >/dev/null 2>&1; then
             sudo dnf install -y \
               binutils \
               cpio \
               desktop-file-utils \
+              file \
               pkgconf-pkg-config \
               fontconfig-devel \
               mesa-libGL-devel \
@@ -148,7 +151,8 @@ jobs:
               openssh-clients \
               podman \
               rpm \
-              rpm-build
+              rpm-build \
+              zstd
           else
             echo "Unsupported Linux package manager" >&2
             exit 1
@@ -305,6 +309,11 @@ jobs:
             gateway_args+=(--version "${EXPECTED_VERSION}")
           fi
           scripts/package/gateway/build-release-container.sh "${gateway_args[@]}"
+
+      - name: Verify Linux release assets
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 scripts/dist/verify_release_assets.py dist/packages --require-arch
 
       - name: Build ad-hoc-signed macOS app and DMG
         if: runner.os == 'macOS' && !inputs.sign_macos

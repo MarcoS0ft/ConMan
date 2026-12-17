@@ -80,6 +80,7 @@ jobs:
               binutils \
               cpio \
               desktop-file-utils \
+              file \
               pkg-config \
               libfontconfig1-dev \
               libgl1-mesa-dev \
@@ -90,12 +91,14 @@ jobs:
               libxkbcommon-dev \
               openssh-client \
               rpm \
-              rpm2cpio
+              rpm2cpio \
+              zstd
           elif command -v dnf >/dev/null 2>&1; then
             sudo dnf install -y \
               binutils \
               cpio \
               desktop-file-utils \
+              file \
               pkgconf-pkg-config \
               fontconfig-devel \
               mesa-libGL-devel \
@@ -105,7 +108,8 @@ jobs:
               libxkbcommon-devel \
               openssh-clients \
               rpm \
-              rpm-build
+              rpm-build \
+              zstd
           else
             echo "Unsupported Linux package manager" >&2
             exit 1
