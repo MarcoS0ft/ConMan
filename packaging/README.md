@@ -7,9 +7,12 @@ addresses, account names, or machine-specific paths.
 
 ## Deliverables
 
-- Linux x86_64: DEB, RPM, AppImage, UPX-compressed portable archive, and a
-  separately built static-musl archive containing `conman` and `conmanctl`.
-  Stable releases additionally publish the matched headless browser gateway RPM
+- Linux x86_64: DEB, RPM, split Arch packages (`conman-cli-<pkgver>-1-x86_64.pkg.tar.zst`
+  and `conman-gui-<pkgver>-1-x86_64.pkg.tar.zst`), AppImage, UPX-compressed
+  portable archive, and a separately built static-musl archive containing
+  `conman` and `conmanctl`. The Arch packages install independently or together
+  (`pacman -U conman-cli-*.pkg.tar.zst conman-gui-*.pkg.tar.zst`) and share no
+  files. Stable releases additionally publish the matched headless browser gateway RPM
   (`conman-gateway-<version>-1.x86_64.rpm`), the standalone WebAssembly client
   archive (`conman-web-<version>.tar.gz`), and `SHA256SUMS-conman-web-gateway`.
 - macOS arm64: a signed `ConMan.app` inside a DMG, with an opt-in installer for
@@ -52,6 +55,14 @@ scripts/package/macos/release.sh --target-dir target/release --output-dir dist/p
 scripts/package/windows/bootstrap-velopack.ps1
 scripts/package/windows/build.ps1 -StageDir dist/stage -OutputDir dist/packages
 ```
+
+`scripts/package/linux/build-portable-container.sh` also produces the split
+Arch `conman-cli` and `conman-gui` `.pkg.tar.zst` packages from the same
+finalized Debian 12 Bookworm stage. On Debian/Fedora hosts the builder
+evaluates `packaging/arch/PKGBUILD` and assembles the pacman archives directly
+with `python3`, `zstd`, `binutils`, `desktop-file-utils`, and `file`, so no Arch
+host, container, or `makepkg` is required; `CONMAN_ARCH_BACKEND=makepkg` runs
+the same `PKGBUILD` through `makepkg` on Arch instead.
 
 The Linux entrypoints use digest-pinned baseline containers. For the headless
 gateway and WebAssembly client, `scripts/package/gateway/build-release-container.sh`

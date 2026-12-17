@@ -1,7 +1,9 @@
 # ConMan Linux packages
 
-Linux has four distribution formats. All package builders consume an already
-built `conman` and `conmanctl`; they never mutate Cargo's output directory.
+Linux ships Debian (DEB), RPM, split Arch (`conman-cli` and `conman-gui`
+`.pkg.tar.zst`), AppImage, generic portable tarball, and static-musl archive
+formats. All package builders consume an already built `conman` and
+`conmanctl`; they never mutate Cargo's output directory.
 Every artifact also contains the root `LICENSE-MIT` and `LICENSE-APACHE` plus
 the bundled-font notice, OFL, and Symbols Nerd Font MIT license.
 
@@ -27,7 +29,7 @@ container. The wrapper derives a local builder-image tag from the checked-in
 Containerfile, so OS packages, Rust 1.96.0, and Zig 0.15.2 are provisioned once
 and reused until that definition changes. It runs the repository release
 finalizer (including UPX and its integrity/version checks), then creates the
-DEB, RPM, AppImage, and generic Linux tar archive from that one finalized
+DEB, RPM, Arch, AppImage, and generic Linux tar archive from that one finalized
 stage:
 
 ```sh
@@ -39,12 +41,49 @@ AppStream metadata, and icon. Build native packages on the oldest distribution
 release supported by the release; package metadata cannot make a binary built
 against a newer glibc run on an older one.
 
-Native packages also install the root-owned marker
+The DEB and RPM packages also install the root-owned marker
 `/usr/share/conman/install-context.json`. The Linux update primitives recognize
 this exact marker and provide a desktop installer handoff without invoking
-`sudo`, `dpkg`, `rpm`, `apt`, or `dnf`. AppImage staging requires a writable
-runtime-resolved image parent. These primitives are not yet connected to the
-application's update worker, so automatic updates remain unavailable.
+`sudo`, `dpkg`, `rpm`, `apt`, or `dnf`. The Arch packages deliberately omit this
+marker: the update primitives currently recognize only the DEB and RPM install
+contexts, so an Arch installation remains package-manager owned via `pacman`
+and is not an automatic-update handoff channel. AppImage staging requires a
+writable runtime-resolved image parent. These primitives are not yet connected
+to the application's update worker, so automatic updates remain unavailable.
+
+## Arch packages
+
+`scripts/package/linux/build-arch.sh` splits the same finalized release stage
+into two pacman packages:
+
+- `conman-cli-<pkgver>-1-<arch>.pkg.tar.zst` contains `/usr/bin/conmanctl` and
+  the CLI license files.
+- `conman-gui-<pkgver>-1-<arch>.pkg.tar.zst` contains `/usr/bin/conman`, the
+  desktop entry, AppStream metadata, hicolor icon, and the project/font license
+  files.
+
+The packages share no files, so each installs alone or both together with
+`pacman -U conman-cli-*.pkg.tar.zst conman-gui-*.pkg.tar.zst`. The GUI package
+declares `conman-cli` as an optional dependency and its AppStream metadata
+describes only the `conman` binary it ships. Both packages depend on `glibc`
+and `libgcc`; the GUI additionally declares the runtime X11, Wayland,
+xkbcommon, EGL/GL, fontconfig, and hicolor icon packages that its dynamically
+loaded libraries require. Package metadata and file layout live in
+`packaging/arch/PKGBUILD`.
+
+The default pure builder evaluates the PKGBUILD package functions and writes
+deterministic `.pkg.tar.zst` archives (`.PKGINFO`, `.BUILDINFO`, gzipped
+`.MTREE`, and payload) with `scripts/package/linux/arch_package.py` using
+`python3`, `zstd`, `binutils`, `desktop-file-utils`, `file`, and `tar`. It
+works on Debian and Fedora runners without an Arch host, container, or
+`makepkg`. On an Arch host, `CONMAN_ARCH_BACKEND=makepkg` runs the same PKGBUILD
+through `makepkg` instead, and both backends get the same post-build
+verification. Set `SOURCE_DATE_EPOCH` to pin the build date (default: the HEAD
+commit timestamp) and `CONMAN_ARCH_PACKAGER` to override the maintainer field.
+When the stage binaries are UPX-compressed, set
+`CONMAN_ARCH_DEPENDENCY_BINARY_DIR` to the matching uncompressed Cargo output
+directory so the builder can audit their `DT_NEEDED` libraries; the portable
+container wrapper does this automatically.
 
 The AppImage contains both programs. It launches ConMan normally and provides
 the following CLI workflow:

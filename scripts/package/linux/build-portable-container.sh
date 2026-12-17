@@ -64,5 +64,9 @@ mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR" "$TOOLS_CACHE_DIR"
     '
 
 scripts/package/linux/build-rpm.sh "${REPO_ROOT}/dist/linux-stage" "$OUTPUT_DIR"
+# UPX hides DT_NEEDED, so the Arch builder audits shared libraries against the
+# uncompressed Cargo outputs that were staged inside the container.
+CONMAN_ARCH_DEPENDENCY_BINARY_DIR="${TARGET_CACHE_DIR}/release" \
+    "${SCRIPT_DIR}/build-arch.sh" "${REPO_ROOT}/dist/linux-stage" "$OUTPUT_DIR"
 
-printf 'Finalized Linux DEB, RPM, AppImage, and tar artifacts are in %s\n' "$OUTPUT_DIR"
+printf 'Finalized Linux DEB, RPM, Arch, AppImage, and tar artifacts are in %s\n' "$OUTPUT_DIR"

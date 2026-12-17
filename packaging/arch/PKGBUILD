@@ -1,0 +1,74 @@
+# Split Arch Linux packages for Connection Manager.
+#
+# This file is the single source of truth for the Arch package metadata and
+# file layout. It repackages an already finalized (UPX-compressed and
+# version-verified) release stage; it never compiles or strips anything.
+#
+# Invoke it through scripts/package/linux/build-arch.sh, which provides the
+# stage and the environment below. The release path evaluates these package
+# functions directly and assembles the .pkg.tar.zst archives without makepkg,
+# so they build on any Linux runner. On an Arch host,
+# CONMAN_ARCH_BACKEND=makepkg runs this same file through makepkg instead.
+#
+# Required environment:
+#   CONMAN_ARCH_VERSION  pacman-safe pkgver derived from the binaries
+#   CONMAN_ARCH_SHA256   SHA-256 of conman-stage.tar.gz (makepkg backend only)
+#
+# The stage tarball holds bin/{conman,conmanctl}, licenses/* and
+# desktop/{com.marcos0ft.conman.desktop,com.marcos0ft.conman.metainfo.xml,
+# com.marcos0ft.conman.png}.
+
+pkgbase=conman
+pkgname=('conman-cli' 'conman-gui')
+pkgver=${CONMAN_ARCH_VERSION:?Use scripts/package/linux/build-arch.sh to set the release version}
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url='https://github.com/MarcoS0ft/ConMan'
+license=('MIT OR Apache-2.0')
+options=('!strip' '!debug')
+source=('conman-stage.tar.gz')
+sha256sums=("${CONMAN_ARCH_SHA256:?Use scripts/package/linux/build-arch.sh to checksum the stage}")
+
+# The two packages share no files: each can be installed alone or together.
+# libgcc (not the gcc-libs meta package) owns libgcc_s.so.1.
+
+package_conman-cli() {
+  pkgdesc='Connection Manager command-line tool (conmanctl)'
+  depends=('glibc' 'libgcc')
+  optdepends=('gnome-keyring: Secret Service provider for saved credentials'
+              'kwallet: Secret Service provider for saved credentials on KDE')
+  conflicts=('conman-bin')
+
+  install -Dm755 bin/conmanctl "$pkgdir/usr/bin/conmanctl"
+  install -Dm644 licenses/LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 licenses/LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}
+
+package_conman-gui() {
+  pkgdesc='Connection Manager desktop app for terminal, SSH, Telnet and RDP sessions'
+  # The binary links glibc, libgcc and fontconfig; winit, glutin and xkbcommon
+  # load the X11, Wayland, xkbcommon and EGL/GL libraries at runtime.
+  license=('MIT OR Apache-2.0' 'OFL-1.1' 'MIT')
+  depends=('glibc' 'libgcc' 'fontconfig' 'hicolor-icon-theme' 'libglvnd'
+           'libx11' 'libxcursor' 'libxi' 'libxrender' 'libxkbcommon'
+           'libxkbcommon-x11' 'wayland')
+  optdepends=('conman-cli: conmanctl command-line tool'
+              'gnome-keyring: Secret Service provider for saved credentials'
+              'kwallet: Secret Service provider for saved credentials on KDE'
+              'openssh: ssh-agent for agent-based SSH authentication')
+  # /usr/bin/conman is also the LLNL serial console manager's executable.
+  conflicts=('conman' 'conman-bin')
+
+  local f
+  install -Dm755 bin/conman "$pkgdir/usr/bin/conman"
+  install -Dm644 desktop/com.marcos0ft.conman.desktop \
+    "$pkgdir/usr/share/applications/com.marcos0ft.conman.desktop"
+  # conmanctl ships in conman-cli, so this component provides only conman.
+  sed '/<binary>conmanctl<\/binary>/d' desktop/com.marcos0ft.conman.metainfo.xml |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/metainfo/com.marcos0ft.conman.metainfo.xml"
+  install -Dm644 desktop/com.marcos0ft.conman.png \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.marcos0ft.conman.png"
+  for f in licenses/*; do
+    install -Dm644 "$f" "$pkgdir/usr/share/licenses/$pkgname/${f##*/}"
+  done
+}

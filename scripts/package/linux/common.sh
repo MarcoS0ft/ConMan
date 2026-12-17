@@ -122,6 +122,46 @@ rpm_version() {
     printf '%s' "$1" | sed 's/-/~/; s/+/./g; s/[^0-9A-Za-z._~]/./g'
 }
 
+arch_pkgver() {
+    # pacman forbids '-' in pkgver and, unlike dpkg/rpm, has no '~'. A letter
+    # directly after the release number sorts before it ("0.1.0dev" <
+    # "0.1.0"), so SemVer prereleases are glued on; numeric-only prereleases
+    # get a "pre" prefix. Build metadata stays as a dotted suffix.
+    local version=$1 release prerelease="" build=""
+    case "$version" in *+*) build=${version#*+}; version=${version%%+*} ;; esac
+    case "$version" in *-*) prerelease=${version#*-}; version=${version%%-*} ;; esac
+    release=$version
+    case "$prerelease" in
+        '') ;;
+        [A-Za-z]*) release="${release}${prerelease}" ;;
+        *) release="${release}pre.${prerelease}" ;;
+    esac
+    [ -z "$build" ] || release="${release}.${build}"
+    printf '%s' "$release" | sed 's/[^0-9A-Za-z._]/./g'
+}
+
+elf_pacman_arch() {
+    # Package for the architecture of the executable, not of the build host.
+    need_command readelf
+    case "$(LC_ALL=C readelf -hW "$1" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')" in
+        'Advanced Micro Devices X86-64') printf 'x86_64\n' ;;
+        AArch64) printf 'aarch64\n' ;;
+        *) die "unsupported ELF machine for Arch packaging: $1" ;;
+    esac
+}
+
+arch_soname_package() {
+    # Arch package owning each DT_NEEDED soname of the release binaries.
+    # Runtime dlopen() libraries are declared in packaging/arch/PKGBUILD.
+    case "$1" in
+        libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libutil.so.1|\
+        ld-linux-x86-64.so.2|ld-linux-aarch64.so.1) printf 'glibc\n' ;;
+        libgcc_s.so.1) printf 'libgcc\n' ;;
+        libfontconfig.so.1) printf 'fontconfig\n' ;;
+        *) return 1 ;;
+    esac
+}
+
 install_distribution_notices() {
     local repo_root=$1 destination=$2 required
     for required in LICENSE-MIT LICENSE-APACHE; do
