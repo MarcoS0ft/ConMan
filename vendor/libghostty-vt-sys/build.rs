@@ -147,12 +147,12 @@ fn build_vendored(link_mode: LinkMode) {
 
     // ConMan patch: build a *portable* libghostty-vt. By default the Zig
     // library is compiled for the `x86_64_v3` baseline (AVX2/BMI2/FMA — every
-    // x86-64 CPU since ~2013/Haswell) instead of the build host's native
-    // microarchitecture. A native build on a bleeding-edge CPU (e.g. Zen 5)
-    // emits AVX-512/newer instructions that crash `STATUS_ILLEGAL_INSTRUCTION`
-    // (0xc000001d) on older-but-still-recent x86-64 targets. Overridable via
-    // `LIBGHOSTTY_VT_SYS_CPU` (any Zig CPU model: `native`, `baseline`,
-    // `x86_64_v2`, `x86_64_v4`, …). Non-x86 targets keep zig's native default.
+    // x86-64 CPU since ~2013/Haswell) or the generic ARMv8-A `baseline` on
+    // aarch64 instead of the build host's native microarchitecture. A native
+    // build on a bleeding-edge CPU (e.g. Zen 5 or Apple M4) emits extra
+    // instructions that can crash on older x86-64/ARM64 targets. Overridable
+    // via `LIBGHOSTTY_VT_SYS_CPU` (any Zig CPU model: `native`, `baseline`,
+    // `x86_64_v2`, `x86_64_v4`, …).
     if let Some(cpu) = zig_cpu_model(&target) {
         build.arg(format!("-Dcpu={cpu}"));
     }
@@ -359,23 +359,32 @@ fn zig_optimize_mode() -> &'static str {
     }
 }
 
+/// ConMan patch: default Zig `-Dcpu` model for portable release builds.
+///
+/// `x86_64_v3` keeps Haswell-or-newer x86-64 compatibility, while
+/// `baseline` keeps ARMv8-A compatibility across aarch64 hosts (including
+/// Apple Silicon and Linux server CPUs). Targets outside these families return
+/// `None` and keep Zig's native default.
+fn default_zig_cpu_model(target: &str) -> Option<&'static str> {
+    if target.starts_with("x86_64") {
+        Some("x86_64_v3")
+    } else if target.starts_with("aarch64") {
+        Some("baseline")
+    } else {
+        None
+    }
+}
+
 /// ConMan patch: decide the Zig `-Dcpu` model for a *portable* build.
 ///
-/// Returns `None` (zig's native default) unless the target is x86-64, in which
-/// case it defaults to `x86_64_v3` so a binary built on a very new CPU still
-/// runs on any Haswell-or-newer x86-64 machine. `LIBGHOSTTY_VT_SYS_CPU`
-/// overrides the model for any target (empty value = fall back to native).
-/// x86-only `x86_64_v*` model names must not leak to aarch64/other arches,
-/// hence the arch gate.
+/// `LIBGHOSTTY_VT_SYS_CPU` overrides the model for any target (empty value =
+/// fall back to Zig's native default). x86-only `x86_64_v*` model names must
+/// not leak to aarch64/other arches, hence the arch gate.
 fn zig_cpu_model(target: &str) -> Option<String> {
     if let Ok(cpu) = env::var("LIBGHOSTTY_VT_SYS_CPU") {
         return (!cpu.is_empty()).then_some(cpu);
     }
-    if target.starts_with("x86_64") {
-        Some("x86_64_v3".to_string())
-    } else {
-        None
-    }
+    default_zig_cpu_model(target).map(str::to_owned)
 }
 
 /// Clone ghostty at the pinned commit into OUT_DIR/ghostty-src.
@@ -503,5 +512,49 @@ mod tests {
             zig_cache_dirs(first, Some(root)),
             zig_cache_dirs(second, Some(root))
         );
+    }
+
+    #[test]
+    fn default_cpu_models_are_portable_per_architecture() {
+        assert_eq!(
+            default_zig_cpu_model("x86_64-unknown-linux-gnu"),
+            Some("x86_64_v3")
+        );
+        assert_eq!(
+            default_zig_cpu_model("x86_64-pc-windows-msvc"),
+            Some("x86_64_v3")
+        );
+        assert_eq!(
+            default_zig_cpu_model("aarch64-unknown-linux-gnu"),
+            Some("baseline")
+        );
+        assert_eq!(
+            default_zig_cpu_model("aarch64-unknown-linux-musl"),
+            Some("baseline")
+        );
+        assert_eq!(
+            default_zig_cpu_model("aarch64-apple-darwin"),
+            Some("baseline")
+        );
+        assert_eq!(
+            default_zig_cpu_model("aarch64-pc-windows-msvc"),
+            Some("baseline")
+        );
+        assert_eq!(default_zig_cpu_model("riscv64gc-unknown-linux-gnu"), None);
+    }
+
+    #[test]
+    fn zig_targets_cover_the_cross_compiled_release_platforms() {
+        for (rust_target, expected) in [
+            ("x86_64-unknown-linux-gnu", "x86_64-linux-gnu"),
+            ("aarch64-unknown-linux-gnu", "aarch64-linux-gnu"),
+            ("x86_64-unknown-linux-musl", "x86_64-linux-musl"),
+            ("aarch64-unknown-linux-musl", "aarch64-linux-musl"),
+            ("aarch64-apple-darwin", "aarch64-macos-none"),
+            ("x86_64-pc-windows-msvc", "x86_64-windows-msvc"),
+            ("aarch64-pc-windows-msvc", "aarch64-windows-msvc"),
+        ] {
+            assert_eq!(zig_target(rust_target), expected);
+        }
     }
 }

@@ -263,6 +263,36 @@ class BuildOrchestrationTests(unittest.TestCase):
                 ],
             )
 
+    def test_gateway_target_selects_cross_gateway_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args, paths = self._make_build_fixture(directory)
+            args.gateway_target = "aarch64-unknown-linux-gnu"
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(paths["home"]),
+                "CARGO_HOME": str(paths["cargo_home"]),
+            }
+            calls: list[list[str]] = []
+
+            def fake_run(command: list[str], *, cwd: Path, env: dict[str, str], check: bool):
+                calls.append(list(command))
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(stamp, "create_stamp", return_value=({}, b'{"stamp":1}\n', "c" * 64)), \
+                 patch.object(build.subprocess, "run", side_effect=fake_run):
+                build.build(args)
+
+            gateway_cmd = calls[0]
+            target_index = gateway_cmd.index("--target")
+            self.assertEqual(gateway_cmd[target_index + 1], "aarch64-unknown-linux-gnu")
+            assemble_cmd = calls[4]
+            binary_index = assemble_cmd.index("--gateway-binary")
+            self.assertEqual(
+                assemble_cmd[binary_index + 1],
+                str(paths["target"] / "aarch64-unknown-linux-gnu" / "release/conman-gateway"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

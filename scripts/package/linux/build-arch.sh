@@ -45,17 +45,17 @@ case "$BACKEND" in
     *) die "CONMAN_ARCH_BACKEND must be pure or makepkg, got: $BACKEND" ;;
 esac
 require_release_binaries "$BINARY_DIR"
+ARCH=$(elf_pacman_arch "${BINARY_DIR}/conman")
+[ "$(elf_pacman_arch "${BINARY_DIR}/conmanctl")" = "$ARCH" ] || \
+    die "conman and conmanctl target different architectures"
 if [ "${CONMAN_ARCH_ALLOW_UNFINALIZED:-0}" = 1 ]; then
     printf 'warning: packaging an unfinalized stage; never publish these packages\n' >&2
 else
-    require_finalized_stage "$BINARY_DIR"
+    require_finalized_stage "$BINARY_DIR" "linux-${ARCH}"
 fi
 VERSION=$(binary_version "$BINARY_DIR")
 require_expected_version "$VERSION"
 PKGVER=$(arch_pkgver "$VERSION")
-ARCH=$(elf_pacman_arch "${BINARY_DIR}/conman")
-[ "$(elf_pacman_arch "${BINARY_DIR}/conmanctl")" = "$ARCH" ] || \
-    die "conman and conmanctl target different architectures"
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
     BUILDDATE=$SOURCE_DATE_EPOCH
 else
@@ -271,7 +271,7 @@ PY
 
 desktop-file-validate \
     "${INSPECT_DIR}/conman-gui/usr/share/applications/com.marcos0ft.conman.desktop"
-if [ "$(normalize_arch "$(uname -m)")" = "$ARCH" ]; then
+if [ "${CONMAN_TARGET_EXEC:-0}" = 1 ] || [ "$(normalize_arch "$(uname -m)")" = "$ARCH" ]; then
     "${INSPECT_DIR}/conman-cli/usr/bin/conmanctl" --version | grep -Fq "$VERSION" || \
         die "packaged conmanctl version smoke failed"
     "${INSPECT_DIR}/conman-gui/usr/bin/conman" --version | grep -Fq "$VERSION" || \

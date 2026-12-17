@@ -18,7 +18,38 @@ function Existing([string] $Path) {
 $stage = Existing $StageDir
 $output = Existing $OutputDir
 $metadata = Get-Content -LiteralPath (Join-Path $stage "release-metadata.json") -Raw | ConvertFrom-Json
-$base = "conman-$($metadata.sanitized_version)-windows-x86_64"
+$platform = [string]$metadata.platform
+$platformRuntime = @{
+    "windows-x86_64" = "win-x64"
+    "windows-arm64" = "win-arm64"
+}
+if (-not $platformRuntime.ContainsKey($platform)) {
+    throw "Expected windows-x86_64 or windows-arm64 release metadata, got '$platform'"
+}
+$runtime = $platformRuntime[$platform]
+$base = "conman-$($metadata.sanitized_version)-$platform"
+
+function Get-PeMachine([string] $Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $reader = New-Object IO.BinaryReader($stream)
+        $stream.Position = 0x3c
+        $peOffset = $reader.ReadInt32()
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) { throw "Not a PE file: $Path" }
+        return $reader.ReadUInt16()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+$expectedMachine = if ($runtime -eq "win-x64") { 0x8664 } elseif ($runtime -eq "win-arm64") { 0xAA64 } else { throw "Unsupported runtime: $runtime" }
+foreach ($name in @("conman.exe", "conmanctl.exe", "ghostty-vt.dll")) {
+    $path = Join-Path $stage $name
+    if ((Get-PeMachine $path) -ne $expectedMachine) {
+        throw "Staged $name PE machine does not match $runtime"
+    }
+}
 
 function Optional-Property {
     param([Parameter(Mandatory)] $Object, [Parameter(Mandatory)] [string] $Name)
@@ -115,6 +146,17 @@ try {
     $unexpected = @($payload | Where-Object { $_ -notin $allowedPayload })
     if ($unexpected.Count -ne 0) {
         throw "Velopack package contains unexplained members: $($unexpected -join ', ')"
+    }
+    $nuspecEntry = $nupkg.GetEntry("com.marcos0ft.conman.nuspec")
+    if ($null -eq $nuspecEntry) { throw "Velopack package is missing its nuspec manifest" }
+    $reader = New-Object IO.StreamReader($nuspecEntry.Open())
+    try { $nuspec = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    $expectedArchitecture = if ($runtime -eq "win-x64") { "x64" } elseif ($runtime -eq "win-arm64") { "arm64" } else { throw "Unsupported runtime: $runtime" }
+    if ($nuspec -notmatch "<machineArchitecture>$expectedArchitecture</machineArchitecture>") {
+        throw "Velopack nuspec machineArchitecture does not match $runtime"
+    }
+    if ($nuspec -notmatch "<rid>$([regex]::Escape($runtime))</rid>") {
+        throw "Velopack nuspec runtime identifier does not match $runtime"
     }
 } finally { $nupkg.Dispose() }
 

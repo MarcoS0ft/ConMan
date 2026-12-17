@@ -281,6 +281,77 @@ class DistributionContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("release expects 9.9.9", result.stderr)
 
+    def test_windows_arm64_cross_stage_skips_upx_and_uses_reported_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").mkdir()
+            version = "0.2.0-dev.12+g0123456789"
+            for name in ("conman.exe", "conmanctl.exe"):
+                binary = root / "target" / name
+                binary.write_bytes(f"stub {version}\x00".encode("utf-8"))
+                binary.chmod(0o755)
+            (root / "target/ghostty-vt.dll").write_bytes(b"dll")
+
+            result = self.run_prepare(
+                root,
+                "windows-arm64",
+                "--reported-version",
+                version,
+                "--expected-version",
+                version,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metadata = json.loads((root / "stage/release-metadata.json").read_text())
+            self.assertEqual(metadata["platform"], "windows-arm64")
+            self.assertEqual(metadata["version"], version)
+            self.assertFalse(metadata["packed_with_upx"])
+            self.assertTrue((root / "stage/ghostty-vt.dll").is_file())
+
+    def test_cross_stage_requires_reported_version_to_match_staged_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").mkdir()
+            for name in ("conman.exe", "conmanctl.exe"):
+                binary = root / "target" / name
+                binary.write_bytes(b"stub 0.2.0-dev.12+g0123456789\x00")
+                binary.chmod(0o755)
+            (root / "target/ghostty-vt.dll").write_bytes(b"dll")
+
+            result = self.run_prepare(
+                root,
+                "windows-arm64",
+                "--reported-version",
+                "0.2.0-dev.13+g0123456789",
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not contain reported version", result.stderr)
+
+    def test_linux_aarch64_cross_stage_supports_upx_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").mkdir()
+            version = "0.2.0-dev.12+g0123456789"
+            for name in ("conman", "conmanctl"):
+                binary = root / "target" / name
+                binary.write_bytes(f"stub {version}\x00".encode("utf-8"))
+                binary.chmod(0o755)
+
+            result = self.run_prepare(
+                root,
+                "linux-aarch64",
+                "--reported-version",
+                version,
+                "--skip-upx",
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metadata = json.loads((root / "stage/release-metadata.json").read_text())
+            self.assertEqual(metadata["platform"], "linux-aarch64")
+            self.assertEqual(metadata["version"], version)
+            self.assertFalse(metadata["packed_with_upx"])
+
     def test_package_contains_both_windows_executables_and_dll(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

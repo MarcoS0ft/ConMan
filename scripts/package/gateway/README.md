@@ -17,15 +17,25 @@ To package directly from an already-verified finite browser package created by
 
     python3 scripts/package/gateway/build-release.py /path/to/package dist/gateway
 
-The package input must pass `package_tools.py verify`. The Linux `x86_64`
-release targets a `glibc >= 2.36` runtime baseline (including Fedora 43 and
-other modern RPM distributions) with an `x86-64-v3` CPU baseline, including
+The package input must pass `package_tools.py verify`. The Linux release builds
+`x86_64` and `aarch64` gateway binaries from one shared browser build identity
+using `scripts/package/browser/build.py --gateway-target ...`, so the WASM
+assets and standalone web archive are byte-identical across architectures.
+Both target a `glibc >= 2.36` runtime baseline (including Fedora 43 and other
+modern RPM distributions); x86_64 uses the `x86-64-v3` CPU baseline including
 AVX2. The builder emits:
 
-- `conman-gateway-VERSION-1.x86_64.rpm`, requiring `glibc >= 2.36`, `libgcc`,
+- `conman-gateway-VERSION-1.x86_64.rpm` and
+  `conman-gateway-VERSION-1.aarch64.rpm`, requiring `glibc >= 2.36`, `libgcc`,
   and `systemd >= 250`
-- `conman-web-VERSION.tar.gz`, standalone same-origin browser assets
-- `SHA256SUMS-conman-web-gateway`, covering both release artifacts
+- `conman-web-VERSION.tar.gz`, standalone same-origin browser assets shared
+  across both gateway RPMs
+- `SHA256SUMS-conman-web-gateway`, covering all release artifacts
+
+Set `CONMAN_GATEWAY_ARCHES="x86_64 aarch64"` (the release workflow default) to
+build both RPMs in one container invocation from the shared WASM build; pass
+`--extra-package aarch64=/path/to/package` to `build-release.py` when packaging
+already-built per-architecture package directories directly.
 
 Direct RPM packaging dependencies are Python 3.11+, `rpmbuild`, `rpm`,
 `rpm2cpio`, and `cpio` (all included in `Containerfile.gateway`). The gateway

@@ -24,7 +24,21 @@ ensure_linux_builder_image() {
     build_context=$(dirname "$containerfile")
 
     need_command sha256sum
-    image_key=$(sha256sum "$containerfile" | cut -c1-16)
+    mapfile -t copy_sources < <(
+        sed -n 's/^[[:space:]]*COPY[[:space:]]\+\([^[:space:]]\+\).*/\1/p' "$containerfile"
+    )
+    if [ "${#copy_sources[@]}" -eq 0 ]; then
+        image_key=$(sha256sum "$containerfile" | cut -c1-16)
+    else
+        image_key=$(
+            {
+                sha256sum "$containerfile" | cut -d' ' -f1
+                for source in "${copy_sources[@]}"; do
+                    sha256sum "$build_context/$source" | cut -d' ' -f1
+                done
+            } | sha256sum | cut -c1-16
+        )
+    fi
     image="localhost/conman-${image_name}:${image_key}"
     if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
         printf 'Building cached Linux packaging image %s\n' "$image" >&2
@@ -79,13 +93,16 @@ require_release_binaries() {
 }
 
 require_finalized_stage() {
-    local binary_dir=$1 metadata="${1}/release-metadata.json"
+    local binary_dir=$1 expected_platform=${2:-} metadata="${1}/release-metadata.json"
     [ -f "$metadata" ] || die "missing release finalization metadata: $metadata (use build-portable-container.sh)"
-    python3 - "$metadata" <<'PY' || die "release stage is not finalized for Linux"
+    [ -n "$expected_platform" ] || die "require_finalized_stage needs the expected Linux platform (for example linux-aarch64)"
+    python3 - "$metadata" "$expected_platform" <<'PY' || die "release stage is not finalized for Linux"
 import json
 import sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-assert data.get("platform") == "linux-x86_64"
+expected = sys.argv[2]
+assert expected in ("linux-x86_64", "linux-aarch64"), expected
+assert data.get("platform") == expected, (data.get("platform"), expected)
 assert data.get("packed_with_upx") is True
 assert sorted(data.get("executables", [])) == ["conman", "conmanctl"]
 PY
@@ -93,6 +110,10 @@ PY
 
 binary_version() {
     local binary_dir=$1 conman_version ctl_version
+    if [ -n "${CONMAN_REPORTED_VERSION:-}" ]; then
+        printf '%s\n' "$CONMAN_REPORTED_VERSION"
+        return
+    fi
     conman_version=$("${binary_dir}/conman" --version | awk 'NF { value=$NF } END { print value }')
     ctl_version=$("${binary_dir}/conmanctl" --version | awk 'NF { value=$NF } END { print value }')
     [ -n "$conman_version" ] || die "conman --version returned no version"

@@ -8,13 +8,12 @@ REPO_ROOT=$(linux_package_root)
 BINARY_DIR=${1:-"${REPO_ROOT}/target/release"}
 OUTPUT_DIR=${2:-"${REPO_ROOT}/dist/packages"}
 ARCH=$(normalize_arch "${ARCH:-$(uname -m)}")
-[ "$ARCH" = x86_64 ] || die "automatic AppImage tooling is currently available only for x86_64"
 
 need_command file
 need_command curl
 need_command sha256sum
 require_release_binaries "$BINARY_DIR"
-require_finalized_stage "$BINARY_DIR"
+require_finalized_stage "$BINARY_DIR" "linux-${ARCH}"
 VERSION=$(binary_version "$BINARY_DIR")
 DEPLOY_BINARY_DIR=${APPIMAGE_DEPLOY_BINARY_DIR:-$BINARY_DIR}
 require_release_binaries "$DEPLOY_BINARY_DIR"
@@ -51,23 +50,42 @@ fetch_tool() {
 
 # linuxdeploy build 367 / commit 07333c6e942c7d71782b66be924c5d867f9dfdfc
 # and appimagetool build 295. Their upstream uses a mutable `continuous` tag,
-# so bytes are pinned here; any upstream replacement fails closed until review.
-LINUXDEPLOY_BIN=$(fetch_tool "${LINUXDEPLOY:-}" linuxdeploy linuxdeploy-x86_64.AppImage \
-    linuxdeploy/linuxdeploy 421ca71d5c69ea97c6309276232990d43df1dcece0edfaa26bbf926ff96ed12e)
-APPIMAGETOOL_BIN=$(fetch_tool "${APPIMAGETOOL:-}" appimagetool appimagetool-x86_64.AppImage \
-    AppImage/appimagetool a6d71e2b6cd66f8e8d16c37ad164658985e0cf5fcaa950c90a482890cb9d13e0)
+# so bytes are pinned per architecture here; any upstream replacement fails
+# closed until review.
+case "$ARCH" in
+    x86_64)
+        LINUXDEPLOY_ASSET=linuxdeploy-x86_64.AppImage
+        LINUXDEPLOY_SHA=421ca71d5c69ea97c6309276232990d43df1dcece0edfaa26bbf926ff96ed12e
+        APPIMAGETOOL_ASSET=appimagetool-x86_64.AppImage
+        APPIMAGETOOL_SHA=a6d71e2b6cd66f8e8d16c37ad164658985e0cf5fcaa950c90a482890cb9d13e0
+        RUNTIME_ASSET=runtime-x86_64
+        RUNTIME_SHA=1cc49bcf1e2ccd593c379adb17c9f85a36d619088296504de95b1d06215aebbf
+        ;;
+    aarch64)
+        LINUXDEPLOY_ASSET=linuxdeploy-aarch64.AppImage
+        LINUXDEPLOY_SHA=25703f02796c400e02126d3caa844048f6bc9701e38a723e3f2644346ecec287
+        APPIMAGETOOL_ASSET=appimagetool-aarch64.AppImage
+        APPIMAGETOOL_SHA=d6a061996de690434996c2a523eafedd0a23780aaf02d69ce364537e71607e94
+        RUNTIME_ASSET=runtime-aarch64
+        RUNTIME_SHA=9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900
+        ;;
+    *) die "unsupported AppImage architecture: $ARCH" ;;
+esac
+LINUXDEPLOY_BIN=$(fetch_tool "${LINUXDEPLOY:-}" linuxdeploy "$LINUXDEPLOY_ASSET" \
+    linuxdeploy/linuxdeploy "$LINUXDEPLOY_SHA")
+APPIMAGETOOL_BIN=$(fetch_tool "${APPIMAGETOOL:-}" appimagetool "$APPIMAGETOOL_ASSET" \
+    AppImage/appimagetool "$APPIMAGETOOL_SHA")
 if [ -n "${APPIMAGE_RUNTIME:-}" ]; then
     RUNTIME_BIN=$APPIMAGE_RUNTIME
     [ -f "$RUNTIME_BIN" ] || die "AppImage runtime not found: $RUNTIME_BIN"
 else
-    RUNTIME_BIN="${TOOLS_DIR}/runtime-x86_64"
-    RUNTIME_SHA=1cc49bcf1e2ccd593c379adb17c9f85a36d619088296504de95b1d06215aebbf
+    RUNTIME_BIN="${TOOLS_DIR}/${RUNTIME_ASSET}"
     if [ -e "$RUNTIME_BIN" ] && ! (verify_sha256 "$RUNTIME_BIN" "$RUNTIME_SHA") 2>/dev/null; then
         rm -f "$RUNTIME_BIN"
     fi
     if [ ! -f "$RUNTIME_BIN" ]; then
         curl -fL --retry 3 -o "$RUNTIME_BIN" \
-            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+            "https://github.com/AppImage/type2-runtime/releases/download/continuous/${RUNTIME_ASSET}"
     fi
     verify_sha256 "$RUNTIME_BIN" "$RUNTIME_SHA"
 fi
@@ -76,6 +94,14 @@ if [ ! -e /dev/fuse ] || [ "${APPIMAGE_EXTRACT_AND_RUN:-0}" = 1 ]; then
     EXTRACT=(--appimage-extract-and-run)
     export APPIMAGE_EXTRACT_AND_RUN=1
 fi
+TARGET_RUNNER=${CONMAN_TARGET_RUNNER:-}
+run_target() {
+    if [ -n "$TARGET_RUNNER" ]; then
+        "$TARGET_RUNNER" "$@"
+    else
+        "$@"
+    fi
+}
 
 APPDIR="${WORK}/ConMan.AppDir"
 mkdir -p "${APPDIR}/usr/bin"
@@ -92,7 +118,7 @@ install_distribution_notices "$REPO_ROOT" "${APPDIR}/usr/share/doc/conman"
 ln -s usr/share/applications/com.marcos0ft.conman.desktop "${APPDIR}/com.marcos0ft.conman.desktop"
 ln -s usr/share/icons/hicolor/128x128/apps/com.marcos0ft.conman.png "${APPDIR}/com.marcos0ft.conman.png"
 
-"$LINUXDEPLOY_BIN" "${EXTRACT[@]}" --appdir "$APPDIR" \
+run_target "$LINUXDEPLOY_BIN" "${EXTRACT[@]}" --appdir "$APPDIR" \
     --executable "${APPDIR}/usr/bin/conman" \
     --executable "${APPDIR}/usr/bin/conmanctl" \
     --desktop-file "${APPDIR}/usr/share/applications/com.marcos0ft.conman.desktop" \
@@ -107,18 +133,18 @@ install -m0755 "${BINARY_DIR}/conmanctl" "${APPDIR}/usr/bin/conmanctl"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
 ARTIFACT="${OUTPUT_DIR}/ConMan-$(artifact_version "$VERSION")-${ARCH}.AppImage"
-ARCH="$ARCH" "$APPIMAGETOOL_BIN" "${EXTRACT[@]}" \
+ARCH="$ARCH" run_target "$APPIMAGETOOL_BIN" "${EXTRACT[@]}" \
     --runtime-file "$RUNTIME_BIN" "$APPDIR" "$ARTIFACT"
 chmod 0755 "$ARTIFACT"
 
 # Validate the embedded CLI and the opt-in PATH installation without opening a GUI.
-APPIMAGE_EXTRACT_AND_RUN=1 "$ARTIFACT" --conmanctl --version | grep -Fq "$VERSION" || \
+APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --conmanctl --version | grep -Fq "$VERSION" || \
     die "AppImage conmanctl version smoke failed"
-APPIMAGE_EXTRACT_AND_RUN=1 "$ARTIFACT" --version | grep -Fq "$VERSION" || \
+APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --version | grep -Fq "$VERSION" || \
     die "AppImage conman version smoke failed"
 TEST_HOME="${WORK}/home"
-HOME="$TEST_HOME" APPIMAGE_EXTRACT_AND_RUN=1 "$ARTIFACT" --install-cli >/dev/null
-"${TEST_HOME}/.local/bin/conmanctl" --version | grep -Fq "$VERSION" || \
+HOME="$TEST_HOME" APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --install-cli >/dev/null
+APPIMAGE_EXTRACT_AND_RUN=1 run_target "${TEST_HOME}/.local/bin/conmanctl" --version | grep -Fq "$VERSION" || \
     die "AppImage conmanctl installation smoke failed"
 write_sha256 "$ARTIFACT"
 printf 'AppImage: %s\n' "$ARTIFACT"

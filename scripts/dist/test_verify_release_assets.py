@@ -185,6 +185,19 @@ class ReleaseAssetVerificationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("unexpected Arch package name", result.stderr)
 
+    def test_require_arch_accepts_matched_packages_for_multiple_architectures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for arch in ("x86_64", "aarch64"):
+                for package in ("cli", "gui"):
+                    name = f"conman-{package}-0.3.0-1-{arch}.pkg.tar.zst"
+                    write_asset(directory, name)
+                    write_sidecar(directory, name)
+
+            result = run_verifier(directory, "--require-arch")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_require_arch_accepts_absent_arch_when_not_requested(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

@@ -13,6 +13,7 @@ import stamp
 
 ZIG_NEUTRAL_CACHE_ROOT = "/tmp/conman-zig-cache"
 FORBIDDEN_PATH_CHARS = ("\x1f", "\x00", "\r", "\n")
+GATEWAY_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
 
 def user_cargo_build_dir_prefix(cargo_home: Path) -> str | None:
@@ -103,6 +104,9 @@ def build(args: argparse.Namespace) -> None:
     zig = Path(args.zig).resolve(strict=True)
     bindgen = Path(args.wasm_bindgen).resolve(strict=True)
     ghostty = Path(args.ghostty_source).resolve(strict=True)
+    gateway_target = getattr(args, "gateway_target", stamp.NATIVE_TARGET)
+    if gateway_target not in GATEWAY_TARGETS:
+        raise stamp.StampError(f"unsupported gateway target: {gateway_target}")
     # Preflight the frozen stamp FIRST against the caller's clean environment.
     _, encoded, build_id = stamp.create_stamp(root, ghostty, zig, bindgen)
 
@@ -155,7 +159,7 @@ def build(args: argparse.Namespace) -> None:
             "--locked",
             "--release",
             "--target",
-            stamp.NATIVE_TARGET,
+            gateway_target,
             "-p",
             "conman-gateway",
             "--bin",
@@ -226,7 +230,7 @@ def build(args: argparse.Namespace) -> None:
         "--stamp",
         str(stamp_path),
         "--gateway-binary",
-        str(target / stamp.NATIVE_TARGET / "release/conman-gateway"),
+        str(target / gateway_target / "release/conman-gateway"),
         "--wasm-bindgen-dir",
         str(generated),
         "--staging",
@@ -259,6 +263,12 @@ def main() -> int:
         "--cargo-target-dir",
         required=True,
         help="existing Cargo target directory shared with the workspace build cache",
+    )
+    parser.add_argument(
+        "--gateway-target",
+        default=stamp.NATIVE_TARGET,
+        choices=GATEWAY_TARGETS,
+        help="Rust target triple for the gateway binary (WASM is shared across targets)",
     )
     args = parser.parse_args()
     try:

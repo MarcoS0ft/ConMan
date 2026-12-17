@@ -6,6 +6,14 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 REPO_ROOT=$(linux_package_root)
 OUTPUT_DIR=${1:-"${REPO_ROOT}/dist/packages"}
+ARCH=$(normalize_arch "${ARCH:-$(uname -m)}")
+case "$ARCH" in
+    x86_64|aarch64) ;;
+    *) die "unsupported Linux package architecture: $ARCH" ;;
+esac
+if [ "$(uname -m)" != "x86_64" ] && [ "$ARCH" != "$(normalize_arch "$(uname -m)")" ]; then
+    die "cross Linux packaging uses the pinned x86_64 Bookworm builder"
+fi
 ENGINE=${ENGINE:-}
 if [ -z "$ENGINE" ]; then
     if command -v podman >/dev/null 2>&1; then ENGINE=podman
@@ -25,14 +33,25 @@ TARGET_CACHE_DIR=${TARGET_CACHE_DIR:-"${CACHE_ROOT}/targets/bookworm-${BUILDER_K
 TOOLS_CACHE_DIR=${TOOLS_CACHE_DIR:-"${CACHE_ROOT}/tools"}
 mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR" "$TOOLS_CACHE_DIR"
 
-# Debian 12 provides a conservative glibc baseline. The image is digest-pinned;
-# artifacts are built and dependency-scanned inside the same distribution.
+# Debian 12 provides a conservative glibc 2.36 baseline. The image is
+# digest-pinned and carries both native amd64 and cross aarch64 build tooling
+# plus qemu-user so aarch64 binaries can be staged, dependency-scanned, and
+# smoke-tested inside the same distribution without a second ARM64 runner.
+LIBGHOSTTY_CPU=${LIBGHOSTTY_VT_SYS_CPU:-}
+if [ -z "$LIBGHOSTTY_CPU" ]; then
+    if [ "$ARCH" = x86_64 ]; then LIBGHOSTTY_CPU=x86_64_v2; else LIBGHOSTTY_CPU=baseline; fi
+fi
+TARGET_RUNNER=""
+if [ "$ARCH" = aarch64 ]; then TARGET_RUNNER=/usr/bin/qemu-aarch64-static; fi
 "$ENGINE" run --rm \
     -e CARGO_HOME=/cargo \
     -e CARGO_TARGET_DIR=/work/target/package-bookworm \
     -e APPIMAGE_EXTRACT_AND_RUN=1 \
+    -e CONMAN_TARGET_ARCH="$ARCH" \
+    -e CONMAN_TARGET_EXEC=1 \
+    -e CONMAN_TARGET_RUNNER="$TARGET_RUNNER" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION:-}" \
-    -e LIBGHOSTTY_VT_SYS_CPU="${LIBGHOSTTY_VT_SYS_CPU:-x86_64_v2}" \
+    -e LIBGHOSTTY_VT_SYS_CPU="$LIBGHOSTTY_CPU" \
     -e TOOLS_DIR=/tools-cache/appimage-tools \
     -v "${REPO_ROOT}:/work:Z" \
     -v "${CARGO_CACHE_DIR}:/cargo:Z" \
@@ -42,11 +61,27 @@ mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR" "$TOOLS_CACHE_DIR"
     -w /work \
     "$BUILDER_IMAGE" \
     bash -euxo pipefail -c '
-        cargo build --locked --release -p conman -p conmanctl
+        git config --global --add safe.directory /work
+        target_arch="$CONMAN_TARGET_ARCH"
+        if [ "$target_arch" = "x86_64" ]; then
+          target_args=()
+          target_dir=/work/target/package-bookworm/release
+        else
+          target_args=(--target aarch64-unknown-linux-gnu)
+          target_dir=/work/target/package-bookworm/aarch64-unknown-linux-gnu/release
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+          export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          export PKG_CONFIG_ALLOW_CROSS=1
+          export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        fi
+        cargo build --locked --release "${target_args[@]}" -p conman -p conmanctl
+        stage_dir="/work/dist/linux-stage-${target_arch}"
         prepare_args=(
-          --target-dir /work/target/package-bookworm/release
-          --stage-dir /work/dist/linux-stage
-          --platform linux-x86_64
+          --target-dir "$target_dir"
+          --stage-dir "$stage_dir"
+          --platform "linux-${target_arch}"
           --upx-cache /tools-cache/upx
         )
         if [ -n "$EXPECTED_VERSION" ]; then
@@ -54,19 +89,16 @@ mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR" "$TOOLS_CACHE_DIR"
         fi
         python3 scripts/dist/prepare_release.py "${prepare_args[@]}"
         . scripts/package/linux/common.sh
-        install_distribution_notices /work /work/dist/linux-stage/licenses
-        PACKAGE_DEPENDENCY_BINARY_DIR=/work/target/package-bookworm/release \
-          scripts/package/linux/build-deb.sh /work/dist/linux-stage /output
-        APPIMAGE_DEPLOY_BINARY_DIR=/work/target/package-bookworm/release \
-          scripts/package/linux/build-appimage.sh /work/dist/linux-stage /output
+        install_distribution_notices /work "${stage_dir}/licenses"
+        ARCH="$target_arch" PACKAGE_DEPENDENCY_BINARY_DIR="$target_dir" \
+          scripts/package/linux/build-deb.sh "$stage_dir" /output
+        ARCH="$target_arch" APPIMAGE_DEPLOY_BINARY_DIR="$target_dir" \
+          scripts/package/linux/build-appimage.sh "$stage_dir" /output
         python3 scripts/dist/package_release.py \
-          --stage-dir /work/dist/linux-stage --output-dir /output
+          --stage-dir "$stage_dir" --output-dir /output
+        ARCH="$target_arch" scripts/package/linux/build-rpm.sh "$stage_dir" /output
+        CONMAN_ARCH_DEPENDENCY_BINARY_DIR="$target_dir" \
+          scripts/package/linux/build-arch.sh "$stage_dir" /output
     '
 
-scripts/package/linux/build-rpm.sh "${REPO_ROOT}/dist/linux-stage" "$OUTPUT_DIR"
-# UPX hides DT_NEEDED, so the Arch builder audits shared libraries against the
-# uncompressed Cargo outputs that were staged inside the container.
-CONMAN_ARCH_DEPENDENCY_BINARY_DIR="${TARGET_CACHE_DIR}/release" \
-    "${SCRIPT_DIR}/build-arch.sh" "${REPO_ROOT}/dist/linux-stage" "$OUTPUT_DIR"
-
-printf 'Finalized Linux DEB, RPM, Arch, AppImage, and tar artifacts are in %s\n' "$OUTPUT_DIR"
+printf 'Finalized Linux %s DEB, RPM, Arch, AppImage, and tar artifacts are in %s\n' "$ARCH" "$OUTPUT_DIR"

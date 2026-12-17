@@ -9,12 +9,17 @@ BINARY_DIR=${1:-"${REPO_ROOT}/target/release"}
 OUTPUT_DIR=${2:-"${REPO_ROOT}/dist/packages"}
 ARCH=$(normalize_arch "${ARCH:-$(uname -m)}")
 RPM_ARCH=$(rpm_arch "$ARCH")
+HOST_RPM_ARCH=$(normalize_arch "$(uname -m)")
+BUILDARCH_LINE=""
+if [ "$RPM_ARCH" = "$HOST_RPM_ARCH" ]; then
+    BUILDARCH_LINE="BuildArch:      ${RPM_ARCH}"
+fi
 
 need_command rpmbuild
 need_command file
 need_command sha256sum
 require_release_binaries "$BINARY_DIR"
-require_finalized_stage "$BINARY_DIR"
+require_finalized_stage "$BINARY_DIR" "linux-${ARCH}"
 VERSION=$(binary_version "$BINARY_DIR")
 RPM_VERSION=$(rpm_version "$VERSION")
 
@@ -22,6 +27,10 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/conman-rpm.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
 TOP="${WORK}/rpmbuild"
 mkdir -p "${TOP}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+RPMBUILD_ARGS=(--define "_topdir ${TOP}" --define "_buildhost build.conman.invalid")
+if [ "$RPM_ARCH" != "$HOST_RPM_ARCH" ]; then
+    RPMBUILD_ARGS+=(--target "$RPM_ARCH")
+fi
 cp "${BINARY_DIR}/conman" "${TOP}/SOURCES/conman"
 cp "${BINARY_DIR}/conmanctl" "${TOP}/SOURCES/conmanctl"
 cp "${REPO_ROOT}/packaging/linux/com.marcos0ft.conman.desktop" "${TOP}/SOURCES/"
@@ -38,7 +47,7 @@ Release:        1
 Summary:        Connection Manager
 License:        MIT OR Apache-2.0
 URL:            https://github.com/MarcoS0ft/conman
-BuildArch:      ${RPM_ARCH}
+${BUILDARCH_LINE}
 Requires:       glibc >= 2.35, fontconfig >= 2.12.6, libgcc
 Source0:        conman
 Source1:        conmanctl
@@ -58,6 +67,8 @@ Desktop connection manager for terminal, SSH, Telnet, and RDP sessions.
 
 %build
 
+%global __os_install_post %{nil}
+
 %install
 install -Dm0755 %{SOURCE0} %{buildroot}%{_bindir}/conman
 install -Dm0755 %{SOURCE1} %{buildroot}%{_bindir}/conmanctl
@@ -65,34 +76,33 @@ install -Dm0644 /dev/stdin %{buildroot}%{_datadir}/conman/install-context.json <
 {"schema":1,"product":"conman","kind":"rpm","package":"conman"}
 MARKER
 install -Dm0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/com.marcos0ft.conman.desktop
-install -Dm0644 %{SOURCE3} %{buildroot}%{_metainfodir}/com.marcos0ft.conman.appdata.xml
+install -Dm0644 %{SOURCE3} %{buildroot}/usr/share/metainfo/com.marcos0ft.conman.appdata.xml
 install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/com.marcos0ft.conman.png
-install -Dm0644 %{SOURCE5} %{buildroot}%{_licensedir}/conman/LICENSE-MIT
-install -Dm0644 %{SOURCE6} %{buildroot}%{_licensedir}/conman/LICENSE-APACHE
-install -Dm0644 %{SOURCE7} %{buildroot}%{_licensedir}/conman/FONT-NOTICE.md
-install -Dm0644 %{SOURCE8} %{buildroot}%{_licensedir}/conman/JetBrainsMono-OFL.txt
-install -Dm0644 %{SOURCE9} %{buildroot}%{_licensedir}/conman/SymbolsNerdFont-LICENSE-MIT.txt
+install -Dm0644 %{SOURCE5} %{buildroot}/usr/share/licenses/conman/LICENSE-MIT
+install -Dm0644 %{SOURCE6} %{buildroot}/usr/share/licenses/conman/LICENSE-APACHE
+install -Dm0644 %{SOURCE7} %{buildroot}/usr/share/licenses/conman/FONT-NOTICE.md
+install -Dm0644 %{SOURCE8} %{buildroot}/usr/share/licenses/conman/JetBrainsMono-OFL.txt
+install -Dm0644 %{SOURCE9} %{buildroot}/usr/share/licenses/conman/SymbolsNerdFont-LICENSE-MIT.txt
 
 %files
 %{_bindir}/conman
 %{_bindir}/conmanctl
 %{_datadir}/conman/install-context.json
 %{_datadir}/applications/com.marcos0ft.conman.desktop
-%{_metainfodir}/com.marcos0ft.conman.appdata.xml
+/usr/share/metainfo/com.marcos0ft.conman.appdata.xml
 %{_datadir}/icons/hicolor/128x128/apps/com.marcos0ft.conman.png
-%license %{_licensedir}/conman/LICENSE-MIT
-%license %{_licensedir}/conman/LICENSE-APACHE
-%license %{_licensedir}/conman/FONT-NOTICE.md
-%license %{_licensedir}/conman/JetBrainsMono-OFL.txt
-%license %{_licensedir}/conman/SymbolsNerdFont-LICENSE-MIT.txt
+%license /usr/share/licenses/conman/LICENSE-MIT
+%license /usr/share/licenses/conman/LICENSE-APACHE
+%license /usr/share/licenses/conman/FONT-NOTICE.md
+%license /usr/share/licenses/conman/JetBrainsMono-OFL.txt
+%license /usr/share/licenses/conman/SymbolsNerdFont-LICENSE-MIT.txt
 
 %changelog
 * Sun Aug 30 2026 ConMan maintainers - ${RPM_VERSION}-1
 - Automated ConMan package
 EOF
 
-rpmbuild --define "_topdir ${TOP}" --define "_buildhost build.conman.invalid" \
-    -bb "${TOP}/SPECS/conman.spec"
+rpmbuild "${RPMBUILD_ARGS[@]}" -bb "${TOP}/SPECS/conman.spec"
 BUILT=$(find "${TOP}/RPMS" -type f -name '*.rpm' -print -quit)
 [ -n "$BUILT" ] || die "rpmbuild produced no binary RPM"
 mkdir -p "$OUTPUT_DIR"

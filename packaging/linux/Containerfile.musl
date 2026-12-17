@@ -3,6 +3,8 @@ FROM docker.io/library/rust@sha256:8b5aee3b8fb41756d8447a47f96edc87a21f1e0c2b5ad
 ARG ZIG_VERSION=0.15.2
 ARG ZIG_SHA256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
 
+COPY zig-musl-cc.sh /usr/local/bin/zig-musl-cc
+
 RUN apk add --no-cache \
         bash \
         binutils \
@@ -30,14 +32,41 @@ RUN apk add --no-cache \
         perl \
         pkgconf \
         python3 \
+        qemu-aarch64 \
         tar \
         xz \
         xz-dev \
         xz-static \
         zlib-dev \
         zlib-static \
+    && mkdir -p /opt/sysroot-aarch64 \
+    && apk --arch aarch64 --root /opt/sysroot-aarch64 --initdb --no-cache --allow-untrusted \
+        --no-scripts --repositories-file /etc/apk/repositories add \
+        binutils \
+        brotli-dev \
+        brotli-static \
+        bzip2-dev \
+        bzip2-static \
+        expat-dev \
+        expat-static \
+        fontconfig-dev \
+        fontconfig-static \
+        freetype-dev \
+        freetype-static \
+        gcc \
+        libpng-dev \
+        libpng-static \
+        libxkbcommon-dev \
+        libxkbcommon-static \
+        linux-headers \
+        musl-dev \
+        xz-dev \
+        xz-static \
+        zlib-dev \
+        zlib-static \
     && rustup toolchain install 1.96.0 --profile minimal \
         --component clippy --component rustfmt \
+    && rustup target add aarch64-unknown-linux-musl --toolchain 1.96.0 \
     && curl -fsSL --retry 3 \
         -o /tmp/zig.tar.xz \
         "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
@@ -45,6 +74,9 @@ RUN apk add --no-cache \
     && mkdir -p /opt/zig \
     && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 \
     && rm /tmp/zig.tar.xz \
+    && chmod 0755 /usr/local/bin/zig-musl-cc \
+    && ln -sf zig-musl-cc /usr/local/bin/zig-cc-aarch64-linux-musl \
+    && ln -sf zig-musl-cc /usr/local/bin/zig-cxx-aarch64-linux-musl \
     && zig_version=$(/opt/zig/zig version) \
     && test "$zig_version" = "$ZIG_VERSION"
 

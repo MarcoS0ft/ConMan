@@ -68,7 +68,7 @@ def verify_sidecar(sidecar: Path, directory: Path) -> str:
 
 
 def verify_arch_packages(directory: Path, require_arch: bool) -> None:
-    arch_packages: dict[str, list[re.Match[str]]] = {"cli": [], "gui": []}
+    arch_packages: dict[str, dict[str, list[re.Match[str]]]] = {}
     for artifact in sorted(directory.glob("*.pkg.tar.zst")):
         match = ARCH_PACKAGE_RE.fullmatch(artifact.name)
         if match is None:
@@ -76,24 +76,29 @@ def verify_arch_packages(directory: Path, require_arch: bool) -> None:
         sidecar = artifact.with_name(artifact.name + ".sha256")
         if not sidecar.is_file():
             raise ReleaseAssetError(f"Arch package is missing checksum sidecar: {artifact.name}")
-        arch_packages[match.group("package")].append(match)
+        packages = arch_packages.setdefault(match.group("arch"), {"cli": [], "gui": []})
+        packages[match.group("package")].append(match)
 
     if not require_arch:
         return
-    for package in ("cli", "gui"):
-        matches = arch_packages[package]
-        if len(matches) != 1:
-            names = [match.group(0) for match in matches]
-            raise ReleaseAssetError(
-                f"expected exactly one conman-{package} Arch package, found {len(matches)}: {names}"
-            )
-    cli, gui = arch_packages["cli"][0], arch_packages["gui"][0]
-    for field in ("version", "release", "arch"):
-        if cli.group(field) != gui.group(field):
-            raise ReleaseAssetError(
-                f"conman-cli and conman-gui {field} differ: "
-                f"{cli.group(field)!r} vs {gui.group(field)!r}"
-            )
+    if not arch_packages:
+        raise ReleaseAssetError("expected matched conman-cli and conman-gui Arch packages, found none")
+    for arch, packages in sorted(arch_packages.items()):
+        for package in ("cli", "gui"):
+            matches = packages[package]
+            if len(matches) != 1:
+                names = [match.group(0) for match in matches]
+                raise ReleaseAssetError(
+                    f"expected exactly one conman-{package} Arch package for {arch}, "
+                    f"found {len(matches)}: {names}"
+                )
+        cli, gui = packages["cli"][0], packages["gui"][0]
+        for field in ("version", "release"):
+            if cli.group(field) != gui.group(field):
+                raise ReleaseAssetError(
+                    f"conman-cli and conman-gui {field} differ for {arch}: "
+                    f"{cli.group(field)!r} vs {gui.group(field)!r}"
+                )
 
 
 def verify_directory(directory: Path, require_arch: bool) -> list[str]:

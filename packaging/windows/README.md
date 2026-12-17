@@ -1,16 +1,30 @@
 # Windows packages
 
-The installed Windows lineage is Velopack 1.2.0:
+The installed Windows lineage is Velopack 1.2.0. The same layout is produced
+for `windows-x86_64` (`win-x64`) and `windows-arm64` (`win-arm64`):
 
-- `conman-<version>-windows-x86_64-<channel>-setup.exe` is the per-user
+- `conman-<version>-windows-<arch>-<channel>-setup.exe` is the per-user
   one-click Setup. It installs under `%LocalAppData%` without UAC.
-- `conman-<version>-windows-x86_64-<channel>.msi` is the per-machine package.
+- `conman-<version>-windows-<arch>-<channel>.msi` is the per-machine package.
   It installs under the explicit Program Files root and requests ordinary UAC.
-- `conman-<version>-windows-x86_64-<channel>-full.nupkg` is the full update
+- `conman-<version>-windows-<arch>-<channel>-full.nupkg` is the full update
   package. It is the only installed-update asset authorized by the signed
   `conman-update.json` manifest; Velopack does not select a channel or version.
-- `conman-<version>-windows-x86_64.zip` is the standalone portable package.
+- `conman-<version>-windows-<arch>.zip` is the standalone portable package.
   Portable installs are check/download-only and are never replaced in place.
+
+The Windows arm64 artifacts are cross-compiled on the self-hosted x86_64
+Windows runner with the `aarch64-pc-windows-msvc` Rust target, the Microsoft
+Visual Studio **MSVC v143 ARM64 build tools** component
+(`Microsoft.VisualStudio.Component.VC.Tools.ARM64`), and the **C++ Clang
+Compiler for Windows** component (`Microsoft.VisualStudio.Component.VC.Llvm.Clang`,
+providing `clang`/`clang-cl` required by `ring` and `aws-lc-sys`). Zig 0.15.2
+targets `aarch64-windows-msvc` for `ghostty-vt.dll`. UPX 5.2.0 does not support
+`win64/arm64` PE input, so Windows arm64 binaries remain uncompressed and
+`release-metadata.json` records `packed_with_upx: false`; x86_64 keeps the
+existing UPX path. `validate.ps1` checks the PE machine type of the staged
+executables/DLL, the MSI ProductVersion, and the Velopack nuspec
+`machineArchitecture`/`rid` for the selected architecture.
 
 The full package contains only `conman.exe`, `bin/conmanctl.exe`,
 `ghostty-vt.dll`, and the five distribution notices/licenses. Velopack owns its
@@ -32,7 +46,10 @@ Pass `-VpkPath` to the checked tool package or `vpk.exe`. When a package is
 passed, the script extracts and executes only its pinned `net8.0/vpk.dll` with
 dotnet 8. There is no floating `latest` tool or network feed in the build.
 
-Build after `scripts/dist/prepare_release.py` has finalized the UPX binaries.
+Build after `scripts/dist/prepare_release.py` has finalized the staged binaries
+(UPX-compressed for x86_64, uncompressed for arm64 with `--reported-version`
+derived from `scripts/dist/release_version.py` because arm64 binaries cannot run
+on the x86_64 cross-build host).
 Velopack keeps the full SemVer package version. MSI uses
 `major.minor.(2 * Git revision + stable)`, where `stable` is `1` for a stable
 version and `0` for a development build. For example, development revision 406

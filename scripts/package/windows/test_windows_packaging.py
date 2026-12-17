@@ -81,7 +81,9 @@ class WindowsPackagingContracts(unittest.TestCase):
         combined = "\n".join((source, validation, bootstrap))
         for required in (
             "com.marcos0ft.conman",
-            '"--runtime", "win-x64"',
+            '"windows-x86_64" = "win-x64"',
+            '"windows-arm64" = "win-arm64"',
+            '"--runtime", $runtime',
             '"--msi", "true"',
             '"--instLocation", "Either"',
             '"--delta", "None"',
@@ -113,6 +115,9 @@ class WindowsPackagingContracts(unittest.TestCase):
         self.assertIn("Portable ZIP contents differ", source)
         self.assertIn("sha256", source.lower())
         self.assertIn("only installed-update asset", source)
+        self.assertIn("Get-PeMachine", source)
+        self.assertIn("machineArchitecture", source)
+        self.assertIn("Expected windows-x86_64 or windows-arm64", source)
 
     def test_build_and_validation_share_the_msi_version_mapping(self) -> None:
         for path in (BUILD_SCRIPT, VALIDATE_SCRIPT):

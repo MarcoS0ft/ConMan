@@ -7,6 +7,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(linux_package_root)
 OUTPUT_DIR=""
 EXPECTED_VERSION=${EXPECTED_VERSION:-}
+GATEWAY_ARCHES=${CONMAN_GATEWAY_ARCHES:-x86_64}
+for arch in $GATEWAY_ARCHES; do
+    case "$arch" in
+        x86_64|aarch64) ;;
+        *) die "unsupported gateway architecture: $arch" ;;
+    esac
+done
 
 usage() {
     cat <<'EOF'
@@ -97,6 +104,7 @@ fi
 # preflight passes cleanly and build.py applies deterministic path remapping.
 "$ENGINE" run --rm \
     -e CARGO_HOME=/conman-cache/cargo \
+    -e CONMAN_GATEWAY_ARCHES="$GATEWAY_ARCHES" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
     -e PYTHONDONTWRITEBYTECODE=1 \
     -v "${REPO_ROOT}:/workspace/conman:ro,Z" \
@@ -130,26 +138,68 @@ fi
             npm ci --ignore-scripts --prefix /workspace
         fi
 
-        python3 /workspace/conman/scripts/package/browser/build.py \
-            --source-root /workspace/conman \
-            --ghostty-source /conman-cache/ghostty \
-            --zig /opt/zig/zig \
-            --wasm-bindgen /opt/wasm-bindgen/bin/wasm-bindgen \
-            --cargo-target-dir /conman-cache/target \
-            --output "$build_root/build"
+        package_specs=()
+        first_arch=""
+        first_package=""
+        extra_package_args=()
+        for arch in $CONMAN_GATEWAY_ARCHES; do
+          case "$arch" in
+            x86_64) gateway_target=x86_64-unknown-linux-gnu ;;
+            aarch64) gateway_target=aarch64-unknown-linux-gnu ;;
+            *) echo "unsupported gateway architecture: $arch" >&2; exit 1 ;;
+          esac
+          build_dir="$build_root/build-${arch}"
+          if [ "$arch" = "aarch64" ]; then
+            CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+            CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+            AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            PKG_CONFIG_ALLOW_CROSS=1 \
+            python3 /workspace/conman/scripts/package/browser/build.py \
+              --source-root /workspace/conman \
+              --ghostty-source /conman-cache/ghostty \
+              --zig /opt/zig/zig \
+              --wasm-bindgen /opt/wasm-bindgen/bin/wasm-bindgen \
+              --cargo-target-dir /conman-cache/target \
+              --gateway-target "$gateway_target" \
+              --output "$build_dir"
+          else
+            python3 /workspace/conman/scripts/package/browser/build.py \
+              --source-root /workspace/conman \
+              --ghostty-source /conman-cache/ghostty \
+              --zig /opt/zig/zig \
+              --wasm-bindgen /opt/wasm-bindgen/bin/wasm-bindgen \
+              --cargo-target-dir /conman-cache/target \
+              --gateway-target "$gateway_target" \
+              --output "$build_dir"
+          fi
+          package_path="$build_dir/package"
+          package_specs+=("$arch:$package_path")
+          if [ -z "$first_arch" ]; then
+            first_arch=$arch
+            first_package=$package_path
+          else
+            extra_package_args+=(--extra-package "$arch=$package_path")
+          fi
+        done
 
-        # Verify ELF dynamic dependencies and glibc <= 2.36 symbol versions.
-        python3 - "$build_root/build/package/bin/conman-gateway" <<'\''PY'\''
+        # Verify ELF dynamic dependencies and glibc <= 2.36 symbol versions for
+        # every produced gateway architecture.
+        for spec in "${package_specs[@]}"; do
+          arch=${spec%%:*}
+          package_path=${spec#*:}
+          python3 - "$package_path/bin/conman-gateway" "$arch" <<'\''PY'\''
 import re
 import subprocess
 import sys
 
 binary = sys.argv[1]
+arch = sys.argv[2]
 allowed_needed = {
     "libc.so.6",
     "libm.so.6",
     "libgcc_s.so.1",
-    "ld-linux-x86-64.so.2",
+    {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1"}[arch],
 }
 max_glibc = (2, 36, 0)
 
@@ -175,18 +225,23 @@ if too_new:
 
 highest = max(glibc_versions)
 highest_str = f"{highest[0]}.{highest[1]}.{highest[2]}" if highest[2] else f"{highest[0]}.{highest[1]}"
-print(f"verified ELF baseline for {binary}: DT_NEEDED={sorted(needed)} max_glibc={highest_str}")
+print(f"verified {arch} ELF baseline for {binary}: DT_NEEDED={sorted(needed)} max_glibc={highest_str}")
 PY
+        done
 
         release_args=(
             /workspace/conman/scripts/package/gateway/build-release.py
-            "$build_root/build/package"
+            "$first_package"
             /conman-output
+            --arch "$first_arch"
         )
+        if [ "${#extra_package_args[@]}" -gt 0 ]; then
+          release_args+=("${extra_package_args[@]}")
+        fi
         if [ -n "$EXPECTED_VERSION" ]; then
             release_args+=(--version "$EXPECTED_VERSION")
         fi
         python3 "${release_args[@]}"
     '
 
-printf 'Finalized Linux gateway RPM, WebAssembly archive, and checksums are in %s\n' "$OUTPUT_DIR"
+printf 'Finalized Linux gateway RPM(s), WebAssembly archive, and checksums are in %s\n' "$OUTPUT_DIR"

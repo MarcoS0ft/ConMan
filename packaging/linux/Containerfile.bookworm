@@ -4,7 +4,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG ZIG_VERSION=0.15.2
 ARG ZIG_SHA256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
 
-RUN apt-get update \
+RUN dpkg --add-architecture arm64 \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -12,15 +13,29 @@ RUN apt-get update \
         desktop-file-utils \
         dpkg-dev \
         file \
+        gcc-aarch64-linux-gnu \
+        g++-aarch64-linux-gnu \
         git \
+        libc6:arm64 \
+        libfontconfig1:arm64 \
         libfontconfig1-dev \
+        libfontconfig1-dev:arm64 \
+        libgcc-s1:arm64 \
+        libstdc++6:arm64 \
         libxkbcommon-dev \
+        libxkbcommon-dev:arm64 \
+        libxkbcommon0:arm64 \
         pkg-config \
         python3 \
+        qemu-user-static \
+        rpm \
+        rpm2cpio \
         xz-utils \
+        zstd \
     && rm -rf /var/lib/apt/lists/* \
     && rustup toolchain install 1.96.0 --profile minimal \
         --component clippy --component rustfmt \
+    && rustup target add aarch64-unknown-linux-gnu --toolchain 1.96.0 \
     && curl -fsSL --retry 3 \
         -o /tmp/zig.tar.xz \
         "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \

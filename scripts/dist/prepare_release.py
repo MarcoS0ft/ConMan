@@ -32,12 +32,21 @@ UPX_ASSETS = {
         "3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1",
         "upx",
     ),
+    # UPX 5.2.0 also handles linux/arm64 ELF inputs from an x86_64 host.
+    "linux-aarch64": (
+        f"upx-{UPX_VERSION}-amd64_linux.tar.xz",
+        "3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1",
+        "upx",
+    ),
     "windows-x86_64": (
         f"upx-{UPX_VERSION}-win64.zip",
         "b471ebf1b7f20f4a89150264ed9a008a2a5bfd247f3c6d1184a75bb59ca08f5d",
         "upx.exe",
     ),
 }
+# UPX 5.2.0 rejects win64/arm64 PE files ("not yet supported"), so Windows
+# ARM64 artifacts are staged uncompressed with explicit metadata instead.
+UPX_UNSUPPORTED = frozenset({"windows-arm64"})
 
 VERSION_RE = re.compile(
     r"(?<![0-9A-Za-z])"
@@ -238,9 +247,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--platform",
         required=True,
-        choices=("linux-x86_64", "macos-arm64", "windows-x86_64"),
+        choices=(
+            "linux-x86_64",
+            "linux-aarch64",
+            "macos-arm64",
+            "windows-x86_64",
+            "windows-arm64",
+        ),
     )
     parser.add_argument("--expected-version")
+    parser.add_argument(
+        "--reported-version",
+        help=(
+            "canonical version embedded in the staged binaries; skips executing "
+            "them for cross-compiled targets that cannot run on this host"
+        ),
+    )
     parser.add_argument("--upx-cache", type=Path, default=Path(".cache/upx"))
     parser.add_argument(
         "--skip-upx",
@@ -306,14 +328,33 @@ def main() -> int:
             raise RuntimeError(f"required Windows runtime library is missing: {dll}")
         shutil.copy2(dll, args.stage_dir / dll.name)
 
-    version = reported_version(staged_executables[0])
+    cross_version = args.reported_version
+    if cross_version is not None:
+        cross_version = cross_version.strip()
+        if "\n" in cross_version or "\r" in cross_version or not VERSION_RE.fullmatch(cross_version):
+            raise RuntimeError(f"reported version is not one exact SemVer value: {args.reported_version!r}")
+        encoded_version = cross_version.encode("utf-8")
+        for executable in staged_executables:
+            if encoded_version not in executable.read_bytes():
+                raise RuntimeError(
+                    f"staged executable does not contain reported version "
+                    f"{cross_version}: {executable}"
+                )
+        version = cross_version
+    else:
+        version = reported_version(staged_executables[0])
     if args.expected_version and version != args.expected_version:
         raise RuntimeError(
             f"binary reports {version}, but release expects {args.expected_version}"
         )
 
     packed = False
-    if args.platform in UPX_ASSETS and not args.skip_upx:
+    if args.platform in UPX_UNSUPPORTED:
+        print(
+            f"INFO: UPX {UPX_VERSION} does not support {args.platform} binaries; "
+            "staging uncompressed executables"
+        )
+    elif args.platform in UPX_ASSETS and not args.skip_upx:
         upx = provision_upx(args.platform, args.upx_cache)
         run([str(upx.resolve()), "--version"])
         for executable in staged_executables:
@@ -323,11 +364,13 @@ def main() -> int:
     elif args.platform in UPX_ASSETS:
         print("WARNING: UPX explicitly skipped; this is not permitted for official artifacts")
 
-    # Packing must not alter identity or startup viability. This smoke check also
-    # runs on macOS, where UPX is intentionally unsupported.
-    for executable in staged_executables:
-        if reported_version(executable) != version:
-            raise RuntimeError(f"version changed after staging/finalization: {executable}")
+    # Packing must not alter identity or startup viability. Cross-compiled
+    # binaries cannot be executed on this host, so their identity is the
+    # embedded version marker checked above instead of an execution probe.
+    if cross_version is None:
+        for executable in staged_executables:
+            if reported_version(executable) != version:
+                raise RuntimeError(f"version changed after staging/finalization: {executable}")
 
     metadata = {
         "version": version,

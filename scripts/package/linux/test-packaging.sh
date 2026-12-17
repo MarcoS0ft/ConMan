@@ -251,4 +251,36 @@ assert any(
 )
 PY
 
+mkdir -p "${WORK}/stage-aarch64"
+cat >"${WORK}/stage-aarch64/release-metadata.json" <<'EOF'
+{
+  "version": "0.1.0-dev.2+gabc",
+  "sanitized_version": "0.1.0-dev.2-gabc",
+  "platform": "linux-aarch64",
+  "packed_with_upx": true,
+  "upx_version": "5.2.0",
+  "executables": ["conman", "conmanctl"]
+}
+EOF
+require_finalized_stage "${WORK}/stage-aarch64" linux-aarch64
+if (require_finalized_stage "${WORK}/stage-aarch64" linux-x86_64) >/dev/null 2>&1; then
+    die "finalized-stage validation accepted a mismatched architecture"
+fi
+[ "$(CONMAN_REPORTED_VERSION='0.1.0-dev.2+gabc' binary_version "${WORK}/does-not-exist")" = '0.1.0-dev.2+gabc' ]
+
+grep -q 'aarch64-unknown-linux-gnu' "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh"
+grep -q 'qemu-user-static' "${REPO_ROOT}/packaging/linux/Containerfile.bookworm"
+grep -q 'aarch64-unknown-linux-gnu' "${REPO_ROOT}/packaging/linux/Containerfile.bookworm"
+grep -q 'aarch64-unknown-linux-musl' "${REPO_ROOT}/scripts/package/linux/build-static-container.sh"
+grep -q 'aarch64-unknown-linux-musl' "${REPO_ROOT}/packaging/linux/Containerfile.musl"
+grep -q 'aarch64-alpine-linux-musl-gcc' "${REPO_ROOT}/packaging/linux/zig-musl-cc.sh"
+grep -q 'qemu-aarch64' "${REPO_ROOT}/packaging/linux/Containerfile.musl"
+grep -q 'linuxdeploy-aarch64.AppImage' "${REPO_ROOT}/scripts/package/linux/build-appimage.sh"
+grep -q '25703f02796c400e02126d3caa844048f6bc9701e38a723e3f2644346ecec287' \
+    "${REPO_ROOT}/scripts/package/linux/build-appimage.sh"
+grep -q 'CONMAN_GATEWAY_ARCHES' "${REPO_ROOT}/scripts/package/gateway/build-release-container.sh"
+grep -q 'aarch64-pc-windows-msvc' "${REPO_ROOT}/.github/workflows/package-release.yml"
+grep -q 'linux-aarch64' "${REPO_ROOT}/.github/workflows/ci.yml"
+grep -q 'windows-arm64' "${REPO_ROOT}/.github/workflows/ci.yml"
+
 printf 'Linux packaging contract tests passed.\n'

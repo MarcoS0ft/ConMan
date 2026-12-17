@@ -1,15 +1,15 @@
 # Install the ConMan browser gateway
 
 The release RPM installs the headless gateway, its matching browser client,
-systemd service, and first-run setup command. Fedora 43 x86_64 is the supported
-packaging baseline, with an x86-64-v3 CPU requirement (including AVX2).
-Install it on the machine that can reach the SSH, Telnet, and RDP destinations.
-The service runs without a graphical desktop or an interactive login after
-setup.
+systemd service, and first-run setup command. Fedora 43 x86_64 and aarch64 are
+the supported packaging baselines; the x86_64 binary uses an x86-64-v3 CPU
+baseline (including AVX2). Install it on the machine that can reach the SSH,
+Telnet, and RDP destinations. The service runs without a graphical desktop or
+an interactive login after setup.
 
-Install the RPM, then run the single setup command:
+Install the RPM for your architecture, then run the single setup command:
 
-    sudo dnf install ./conman-gateway-0.3.0-1.x86_64.rpm
+    sudo dnf install ./conman-gateway-0.3.0-1.x86_64.rpm    # or .aarch64.rpm
     sudo /usr/sbin/conman-gateway-setup
 
 Setup first provisions a private GNOME Keyring with an encrypted systemd unlock

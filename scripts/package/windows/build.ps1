@@ -34,9 +34,15 @@ if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) {
     throw "Release metadata not found: $metadataPath"
 }
 $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
-if ($metadata.platform -ne "windows-x86_64") {
-    throw "Expected windows-x86_64 release metadata, got '$($metadata.platform)'"
+$platform = [string]$metadata.platform
+$platformRuntime = @{
+    "windows-x86_64" = "win-x64"
+    "windows-arm64" = "win-arm64"
 }
+if (-not $platformRuntime.ContainsKey($platform)) {
+    throw "Expected windows-x86_64 or windows-arm64 release metadata, got '$platform'"
+}
+$runtime = $platformRuntime[$platform]
 if ($metadata.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
     throw "Invalid release version in metadata: '$($metadata.version)'"
 }
@@ -132,7 +138,7 @@ try {
         "pack", "--packId", "com.marcos0ft.conman", "--packVersion", [string]$metadata.version,
         "--packDir", $velopackStage, "--mainExe", "conman.exe", "--packAuthors", "MarcoS0ft",
         "--packTitle", "Connection Manager", "--icon", (Join-Path $repo "resources/ConMan.ico"),
-        "--shortcuts", "StartMenuRoot", "--channel", $channel, "--runtime", "win-x64",
+        "--shortcuts", "StartMenuRoot", "--channel", $channel, "--runtime", $runtime,
         "--delta", "None", "--msi", "true", "--msiVersion", $msiVersion, "--instLocation", "Either",
         "--outputDir", $velopackOutput, "--yes", "true", "--skip-updates", "true"
     )
@@ -142,7 +148,7 @@ try {
     if ($fullPackages.Count -ne 1 -or $setups.Count -ne 1 -or $msis.Count -ne 1) {
         throw "Velopack produced unexpected artifacts (full=$($fullPackages.Count), setup=$($setups.Count), msi=$($msis.Count))"
     }
-    $velopackBase = "conman-$($metadata.sanitized_version)-windows-x86_64"
+    $velopackBase = "conman-$($metadata.sanitized_version)-$platform"
     $full = Join-Path $output "$velopackBase-$channel-full.nupkg"
     $setup = Join-Path $output "$velopackBase-$channel-setup.exe"
     $msi = Join-Path $output "$velopackBase-$channel.msi"
@@ -159,7 +165,7 @@ try {
     if (Test-Path -LiteralPath $velopackOutput) { Remove-Item -LiteralPath $velopackOutput -Recurse -Force }
 }
 
-$base = "conman-$($metadata.sanitized_version)-windows-x86_64"
+$base = "conman-$($metadata.sanitized_version)-$platform"
 $portableFiles = [ordered]@{
     "conman.exe" = Join-Path $stage "conman.exe"
     "conmanctl.exe" = Join-Path $stage "conmanctl.exe"

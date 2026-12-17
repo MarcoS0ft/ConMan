@@ -14,7 +14,10 @@ integrity digest are pinned in `package-lock.json`. The tooling package is
 private and adds no runtime browser, Rust, or workspace dependency.
 
 Build the gateway and browser from one source stamp, with the identical compiled
-identity, then assemble and verify the package:
+identity, then assemble and verify the package. Pass `--gateway-target
+aarch64-unknown-linux-gnu` (or `x86_64-unknown-linux-gnu`, the default) to
+select the gateway binary architecture; the Rust WASM target and build identity
+stay unchanged so both architectures share the generated web client:
 
 ```sh
 python3 scripts/package/browser/build.py \

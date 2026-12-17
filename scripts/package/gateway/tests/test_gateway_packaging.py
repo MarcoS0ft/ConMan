@@ -469,6 +469,16 @@ class BuildReleaseTests(unittest.TestCase):
             ],
         )
 
+    def test_spec_and_rpmbuild_command_support_aarch64(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "conman-gateway.spec"
+            build_release.write_spec(spec, "0.3.0", "1", "aarch64")
+            lines = spec.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(line.startswith("BuildArch:") for line in lines))
+        argv = build_release.rpmbuild_command(Path("/tmp/top"), spec, "aarch64")
+        self.assertIn("--target", argv)
+        self.assertEqual(argv[argv.index("--target") + 1], "aarch64")
+
     def test_stage_web_client_copies_integration_md_directly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

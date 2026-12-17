@@ -17,6 +17,12 @@ require_release_binaries "$BINARY_DIR"
 assert_fully_static_elf "${BINARY_DIR}/conman"
 assert_fully_static_elf "${BINARY_DIR}/conmanctl"
 VERSION=$(binary_version "$BINARY_DIR")
+if [ -n "${CONMAN_REPORTED_VERSION:-}" ]; then
+    LC_ALL=C grep -aFq "$VERSION" "${BINARY_DIR}/conman" || \
+        die "conman does not contain the reported release version: $VERSION"
+    LC_ALL=C grep -aFq "$VERSION" "${BINARY_DIR}/conmanctl" || \
+        die "conmanctl does not contain the reported release version: $VERSION"
+fi
 require_expected_version "$VERSION"
 NAME="conman-$(artifact_version "$VERSION")-linux-${ARCH}-static"
 

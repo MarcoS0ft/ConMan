@@ -14,7 +14,7 @@ need_command dpkg-deb
 need_command file
 need_command sha256sum
 require_release_binaries "$BINARY_DIR"
-require_finalized_stage "$BINARY_DIR"
+require_finalized_stage "$BINARY_DIR" "linux-${ARCH}"
 VERSION=$(binary_version "$BINARY_DIR")
 DEB_VERSION=$(deb_version "$VERSION")
 

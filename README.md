@@ -47,9 +47,10 @@ Chromium testing covered SSH, Telnet, concurrent RDP sessions, and reopening a
 saved SSH connection after a gateway cold boot. Broader browser compatibility
 and performance qualification are pending.
 
-The Fedora 43 x86_64 gateway RPM includes the browser client. Install it and
-run `sudo conman-gateway-setup` to configure the owner, allowed destinations,
-and unattended startup. The [gateway setup guide](docs/gateway-setup.md)
+The Fedora 43 x86_64 and aarch64 gateway RPMs include the browser client.
+Install the package for your architecture and run `sudo conman-gateway-setup`
+to configure the owner, allowed destinations, and unattended startup. The
+[gateway setup guide](docs/gateway-setup.md)
 covers HTTPS, manual installation, and recovery. If you serve the separate
 web archive, follow the [web integration guide](docs/web-client-integration.md)
 to connect it to the matching gateway.
@@ -58,16 +59,18 @@ to connect it to the matching gateway.
 
 Rolling builds are published on the [Releases](../../releases) page for:
 
-- Linux x86_64: DEB, RPM, AppImage, portable archive, and static-musl archive.
+- Linux x86_64 and aarch64: DEB, RPM, split Arch packages (`conman-cli` and
+  `conman-gui`), AppImage, portable archive, and static-musl archive.
 - macOS arm64: Developer ID-signed and notarized DMG, including `conmanctl`.
-- Windows x86_64: Velopack Setup/MSI packages and portable ZIP.
+- Windows x86_64 and arm64: Velopack Setup/MSI packages and portable ZIP.
 
-Stable releases from 0.3 also include the experimental Linux gateway RPM and
-the standalone WebAssembly client archive.
+Stable releases from 0.3 also include the experimental Linux gateway RPMs
+(x86_64 and aarch64 with a shared standalone WebAssembly client archive).
 
-Each release includes SHA-256 checksums. Linux and Windows release executables
-are UPX-compressed and verified during packaging; macOS executables are signed
-and notarized without UPX.
+Each release includes SHA-256 checksums. Linux and Windows x86_64 release
+executables are UPX-compressed and verified during packaging; Windows arm64 is
+staged uncompressed because pinned UPX 5.2.0 does not yet support `win64/arm64`
+PE files. macOS executables are signed and notarized without UPX.
 
 ## Getting started
 
