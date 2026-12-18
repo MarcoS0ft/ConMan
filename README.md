@@ -1,9 +1,10 @@
 # Connection Manager
 
 ConMan is a cross-platform desktop connection manager for local terminals,
-SSH, Telnet, and RDP sessions. It combines saved connections, split panes,
-tabs, terminal history, clipboard integration, and protocol-specific session
-actions in one native application.
+SSH, Telnet, and RDP sessions. It combines saved connections with optional
+connection and group colour labels, split panes, tabs, terminal history,
+clipboard integration, and protocol-specific session actions in one native
+application.
 
 The companion `conmanctl` program provides a scriptable interface for listing,
 importing, and exporting connections and configuration. Saved connections live
