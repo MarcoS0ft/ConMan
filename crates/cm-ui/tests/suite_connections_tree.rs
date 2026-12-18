@@ -37,6 +37,7 @@ fn connections_tree_suite() {
     tree_drag_reorders_and_nests_groups_and_rejects_self_or_descendant();
     tree_drag_guards_filter_readonly_escape_and_autoscroll();
     tree_drag_after_click_suppresses_double_click_activation();
+    connection_and_group_colour_stripes_inherit_override_and_clear();
 }
 
 fn dispatch_left_click(ui: &cm_ui::AppWindow, position: LogicalPosition) {
@@ -1247,5 +1248,181 @@ fn tree_drag_after_click_suppresses_double_click_activation() {
         tab_count(&h.ui),
         tabs_before + 1,
         "normal double-click on Alpha after suppressed drags must open a session tab"
+    );
+}
+
+/// P14.10 Part B Slice (c): Group colour propagates as a 3px leading stripe onto
+/// child and nested-child connection rows, explicit connection colour overrides
+/// group colour, and clearing returns to inherited.
+fn connection_and_group_colour_stripes_inherit_override_and_clear() {
+    let (h, repo, _provider) = harness();
+
+    // Create root group "Prod" with Orange (2).
+    h.ui.invoke_new_group("".into());
+    pump_ticks(1);
+    {
+        let mut g = h.ui.get_group_form();
+        g.name = "Prod".into();
+        g.color = 2; // orange
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let prod = repo
+        .list_groups()
+        .expect("list_groups")
+        .into_iter()
+        .find(|g| g.name == "Prod")
+        .expect("Prod saved");
+
+    // Create nested subgroup "EU" under Prod with no explicit colour (inherits Orange).
+    h.ui.invoke_new_group(prod.id.get().to_string().into());
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_group_form().inherited_color,
+        2,
+        "new child group under Prod must report inherited orange (2)"
+    );
+    {
+        let mut g = h.ui.get_group_form();
+        g.name = "EU".into();
+        g.color = 0; // inherit
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let eu = repo
+        .list_groups()
+        .expect("list_groups")
+        .into_iter()
+        .find(|g| g.name == "EU")
+        .expect("EU saved");
+
+    // Expand Prod, then expand EU so both nested subgroup and child rows are visible.
+    let prod_idx = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "Prod")
+        .expect("Prod row present");
+    if !h.ui.get_connections().row_data(prod_idx).unwrap().expanded {
+        h.ui.invoke_toggle_conn_row(prod_idx as i32);
+        pump_ticks(1);
+    }
+    let eu_idx = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "EU")
+        .expect("EU row present");
+    if !h.ui.get_connections().row_data(eu_idx).unwrap().expanded {
+        h.ui.invoke_toggle_conn_row(eu_idx as i32);
+        pump_ticks(1);
+    }
+
+    // Create child connection under Prod (inheriting Orange), nested child under EU
+    // (inheriting Orange from ancestor Prod), and uncoloured root connection.
+    for (parent_id, name, color) in [
+        (prod.id.get().to_string(), "prod-direct", 0),
+        (eu.id.get().to_string(), "eu-nested", 0),
+        (String::new(), "root-plain", 0),
+    ] {
+        h.ui.invoke_new_connection(parent_id.into());
+        pump_ticks(1);
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = name.into();
+            form.host = format!("{name}.lab").into();
+            form.auth_method = 2; // Agent
+            form.color = color;
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+        pump_ticks(1);
+    }
+
+    let row_color = |label: &str| -> i32 {
+        let model = h.ui.get_connections();
+        (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .find(|r| r.label.as_str() == label)
+            .unwrap_or_else(|| panic!("ConnRow {label:?} not found"))
+            .color_label
+    };
+    let row_has_3px_stripe = |label: &str| -> bool {
+        let row = row_with_label(&h.ui, label);
+        let mut found = false;
+        row.visit_descendants(|elem| {
+            if elem.id().as_deref() == Some("ConnectionRow::conn-color-stripe") {
+                assert!(
+                    (elem.size().width - 3.0).abs() < 0.5,
+                    "conn-color-stripe on {label:?} must be 3px wide, got {}",
+                    elem.size().width
+                );
+                found = true;
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        found
+    };
+
+    assert_eq!(row_color("Prod"), 2);
+    assert_eq!(row_color("EU"), 2, "nested subgroup inherits parent colour");
+    assert_eq!(
+        row_color("prod-direct"),
+        2,
+        "direct child inherits group colour"
+    );
+    assert_eq!(
+        row_color("eu-nested"),
+        2,
+        "nested child inherits ancestor group colour"
+    );
+    assert_eq!(row_color("root-plain"), 0, "uncoloured root row has 0");
+
+    assert!(row_has_3px_stripe("Prod"));
+    assert!(row_has_3px_stripe("EU"));
+    assert!(row_has_3px_stripe("prod-direct"));
+    assert!(row_has_3px_stripe("eu-nested"));
+    assert!(
+        !row_has_3px_stripe("root-plain"),
+        "uncoloured row must not render conn-color-stripe"
+    );
+
+    // Override eu-nested explicitly to Purple (7).
+    let eu_nested = repo
+        .list_connections()
+        .expect("list_connections")
+        .into_iter()
+        .find(|c| c.name == "eu-nested")
+        .expect("eu-nested saved");
+    h.ui.invoke_edit_conn(eu_nested.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut form = h.ui.get_profile_form();
+        form.color = 7; // purple
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        row_color("eu-nested"),
+        7,
+        "explicit connection colour must override ancestor group colour"
+    );
+    assert_eq!(
+        row_color("prod-direct"),
+        2,
+        "sibling connection must still inherit group colour"
+    );
+
+    // Clear eu-nested back to None (0) -> returns to inherited Orange (2).
+    h.ui.invoke_edit_conn(eu_nested.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut form = h.ui.get_profile_form();
+        form.color = 0;
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        row_color("eu-nested"),
+        2,
+        "clearing explicit colour must return tree row to inherited colour"
     );
 }

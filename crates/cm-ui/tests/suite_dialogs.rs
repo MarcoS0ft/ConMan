@@ -31,8 +31,17 @@ slint::slint! {
         out property <color> card: Theme.color-card;
         out property <color> elevated: Theme.color-elevated;
         out property <color> base: Theme.color-base;
+        out property <color> strip: Theme.color-strip;
         out property <color> connecting-foreground: Theme.color-connecting-foreground;
         out property <color> error-foreground: Theme.color-error-foreground;
+        out property <color> label-red: Theme.color-label-red;
+        out property <color> label-orange: Theme.color-label-orange;
+        out property <color> label-yellow: Theme.color-label-yellow;
+        out property <color> label-green: Theme.color-label-green;
+        out property <color> label-teal: Theme.color-label-teal;
+        out property <color> label-blue: Theme.color-label-blue;
+        out property <color> label-purple: Theme.color-label-purple;
+        out property <color> label-gray: Theme.color-label-gray;
     }
 }
 
@@ -66,6 +75,8 @@ fn dialogs_suite() {
     profile_editor_cancel_clears_the_transient_inline_password();
     profile_editor_fields_stay_packed_and_scroll_clear_of_footer();
     semantic_foregrounds_meet_normal_text_contrast();
+    color_label_tokens_meet_graphical_contrast_in_dark_and_light();
+    profile_and_group_editors_colour_manifest_persistence_and_inheritance();
     dialog_and_button_bounds();
     cred_row_activate_and_a11y_survive_the_content_cell_restructure();
 }
@@ -1414,6 +1425,269 @@ fn contrast_ratio(a: slint::Color, b: slint::Color) -> f64 {
     let a = luminance(a);
     let b = luminance(b);
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn color_label_tokens_meet_graphical_contrast_in_dark_and_light() {
+    let probe = ThemeProbe::new().expect("ThemeProbe");
+    for dark_mode in [true, false] {
+        probe.set_dark_mode(dark_mode);
+        let surfaces = [
+            ("overlay", probe.get_overlay()),
+            ("card", probe.get_card()),
+            ("elevated", probe.get_elevated()),
+            ("base", probe.get_base()),
+            ("strip", probe.get_strip()),
+        ];
+        let labels = [
+            ("red", probe.get_label_red()),
+            ("orange", probe.get_label_orange()),
+            ("yellow", probe.get_label_yellow()),
+            ("green", probe.get_label_green()),
+            ("teal", probe.get_label_teal()),
+            ("blue", probe.get_label_blue()),
+            ("purple", probe.get_label_purple()),
+            ("gray", probe.get_label_gray()),
+        ];
+        for (name, color) in labels {
+            for (surface_name, surface) in surfaces {
+                let ratio = contrast_ratio(color, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "color-label-{name} has only {ratio:.2}:1 contrast on {surface_name} (dark_mode={dark_mode}); need >= 3.0:1"
+                );
+            }
+        }
+        // Every label in the same theme must be distinct from every other label.
+        for i in 0..labels.len() {
+            for j in (i + 1)..labels.len() {
+                assert_ne!(
+                    labels[i].1, labels[j].1,
+                    "color-label-{} and color-label-{} must be distinct (dark_mode={dark_mode})",
+                    labels[i].0, labels[j].0
+                );
+            }
+        }
+    }
+}
+
+/// P14.10 Part B Slice (c): Colour swatch picker in ProfileEditor & GroupEditor:
+/// - "Colour" section + all 9 radio-button swatches ("Colour: none".."Colour: gray")
+/// - Saving & reopening preserves colour on both connections and groups
+/// - "(from group)" inheritance hint appears when inheriting, updates dynamically
+///   when changing the Group selector, hides on explicit override, and returns
+///   when cleared back to "Colour: none"
+/// - Both editors remain unclipped at 1280x760 and compact 520x400.
+fn profile_and_group_editors_colour_manifest_persistence_and_inheritance() {
+    use cm_core::ColorLabel;
+    use i_slint_backend_testing::AccessibleRole;
+
+    let (h, repo, _provider) = harness();
+    let expected_labels = [
+        "Colour: none",
+        "Colour: red",
+        "Colour: orange",
+        "Colour: yellow",
+        "Colour: green",
+        "Colour: teal",
+        "Colour: blue",
+        "Colour: purple",
+        "Colour: gray",
+    ];
+
+    // 1) GroupEditor: verify "Colour" manifest, pick "teal", save & reopen.
+    h.ui.invoke_new_group("".into());
+    pump_ticks(1);
+    let group_dialog = find_singleton(&h.ui, "GroupEditor");
+    find_descendant_by_label(&group_dialog, "Colour");
+    for (idx, label) in expected_labels.iter().enumerate() {
+        let swatch = find_descendant_by_label(&group_dialog, label);
+        assert_eq!(
+            swatch.accessible_role(),
+            Some(AccessibleRole::RadioButton),
+            "GroupEditor swatch {label} must have radio-button role"
+        );
+        assert_eq!(
+            swatch.accessible_checked(),
+            Some(idx == 0),
+            "GroupEditor swatch {label} initial checked state"
+        );
+    }
+
+    // Check GroupEditor layout bounds at both 1280x760 and compact 520x400.
+    for (w, ht) in [(1280.0_f32, 760.0_f32), (520.0, 400.0)] {
+        h.ui.window().set_size(slint::LogicalSize::new(w, ht));
+        pump_ticks(1);
+        let gd = find_singleton(&h.ui, "GroupEditor");
+        assert_within(&gd, &h.ui.root_element(), "GroupEditor", "window");
+        assert_within(
+            &find_by_id(&h.ui, "GroupEditor::group-save-btn"),
+            &gd,
+            "GroupEditor Save button",
+            "GroupEditor",
+        );
+        assert_within(
+            &find_by_id(&h.ui, "GroupEditor::group-cancel-btn"),
+            &gd,
+            "GroupEditor Cancel button",
+            "GroupEditor",
+        );
+        for label in expected_labels {
+            let sw = find_descendant_by_label(&gd, label);
+            assert_within(&sw, &gd, label, "GroupEditor");
+        }
+    }
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    {
+        let mut gform = h.ui.get_group_form();
+        gform.name = "Prod".into();
+        h.ui.set_group_form(gform);
+    }
+    find_descendant_by_label(&find_singleton(&h.ui, "GroupEditor"), "Colour: teal")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_group_form().color, 5, "teal is canonical index 5");
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_group_editor_open());
+
+    let prod = repo
+        .list_groups()
+        .expect("list_groups")
+        .into_iter()
+        .find(|g| g.name == "Prod")
+        .expect("Prod group persisted");
+    assert_eq!(prod.color, Some(ColorLabel::Teal));
+
+    // Reopen Prod in GroupEditor and confirm "Colour: teal" is checked.
+    h.ui.invoke_edit_group(prod.id.get().to_string().into());
+    pump_ticks(1);
+    let group_dialog = find_singleton(&h.ui, "GroupEditor");
+    assert_eq!(
+        find_descendant_by_label(&group_dialog, "Colour: teal").accessible_checked(),
+        Some(true)
+    );
+    find_by_id(&h.ui, "GroupEditor::group-cancel-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    // 2) ProfileEditor: create a new connection at Root -> verify manifest, bounds,
+    //    and dynamic "(from group)" indicator when switching Group selector to Prod.
+    h.ui.invoke_new_connection("".into());
+    pump_ticks(1);
+    let profile_dialog = find_singleton(&h.ui, "ProfileEditor");
+    find_descendant_by_label(&profile_dialog, "Colour");
+    for (idx, label) in expected_labels.iter().enumerate() {
+        let swatch = find_descendant_by_label(&profile_dialog, label);
+        assert_eq!(
+            swatch.accessible_role(),
+            Some(AccessibleRole::RadioButton),
+            "ProfileEditor swatch {label} must have radio-button role"
+        );
+        assert_eq!(swatch.accessible_checked(), Some(idx == 0));
+    }
+    assert!(
+        find_by_id_opt(&h.ui, "ProfileEditor::profile-color-inherited-row").is_none(),
+        "root connection with no colour must not show (from group) hint"
+    );
+
+    // Check ProfileEditor layout bounds at both 1280x760 and compact 520x400.
+    for (w, ht) in [(1280.0_f32, 760.0_f32), (520.0, 400.0)] {
+        h.ui.window().set_size(slint::LogicalSize::new(w, ht));
+        pump_ticks(1);
+        let pd = find_singleton(&h.ui, "ProfileEditor");
+        assert_within(&pd, &h.ui.root_element(), "ProfileEditor", "window");
+        assert_within(
+            &find_by_id(&h.ui, "ProfileEditor::profile-save-btn"),
+            &pd,
+            "ProfileEditor Save button",
+            "ProfileEditor",
+        );
+        assert_within(
+            &find_by_id(&h.ui, "ProfileEditor::profile-cancel-btn"),
+            &pd,
+            "ProfileEditor Cancel button",
+            "ProfileEditor",
+        );
+        for label in expected_labels {
+            let sw = find_descendant_by_label(&pd, label);
+            assert_within(&sw, &pd, label, "ProfileEditor");
+        }
+    }
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    // Switch Group selector to "Prod" (index 1) -> triggers form-edited -> "(from group)" appears.
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "prod-web-01".into();
+        form.host = "prod-web-01.example".into();
+        form.auth_method = 2; // Agent
+        form.selected_group_idx = 1; // Prod
+        h.ui.set_profile_form(form);
+    }
+    h.ui.invoke_profile_form_edited();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_profile_form().inherited_color,
+        5,
+        "switching Group selector to Prod must dynamically populate inherited-color = teal (5)"
+    );
+    let inherited_row = find_by_id(&h.ui, "ProfileEditor::profile-color-inherited-row");
+    find_descendant_by_label(&inherited_row, "(from group)");
+    find_descendant_by_label(&inherited_row, "teal");
+
+    // Pick explicit "Colour: red" -> "(from group)" disappears, save persists Red.
+    find_descendant_by_label(&find_singleton(&h.ui, "ProfileEditor"), "Colour: red")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_profile_form().color, 1);
+    assert!(
+        find_by_id_opt(&h.ui, "ProfileEditor::profile-color-inherited-row").is_none(),
+        "explicit colour override must hide (from group) hint"
+    );
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    let saved = repo
+        .list_connections()
+        .expect("list_connections")
+        .into_iter()
+        .find(|c| c.name == "prod-web-01")
+        .expect("prod-web-01 persisted");
+    assert_eq!(saved.color, Some(ColorLabel::Red));
+    assert_eq!(saved.group_id, Some(prod.id));
+
+    // Reopen -> "Colour: red" checked; clear back to "Colour: none" -> "(from group)" returns;
+    // save persists color: None (inherited teal).
+    h.ui.invoke_edit_conn(saved.id.get().to_string().into());
+    pump_ticks(1);
+    let profile_dialog = find_singleton(&h.ui, "ProfileEditor");
+    assert_eq!(
+        find_descendant_by_label(&profile_dialog, "Colour: red").accessible_checked(),
+        Some(true)
+    );
+    find_descendant_by_label(&profile_dialog, "Colour: none").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_profile_form().color, 0);
+    let inherited_row = find_by_id(&h.ui, "ProfileEditor::profile-color-inherited-row");
+    find_descendant_by_label(&inherited_row, "(from group)");
+    find_descendant_by_label(&inherited_row, "teal");
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    let reloaded = repo
+        .list_connections()
+        .expect("list_connections")
+        .into_iter()
+        .find(|c| c.id == saved.id)
+        .expect("prod-web-01 still exists");
+    assert_eq!(
+        reloaded.color, None,
+        "clearing explicit colour must save None and return to group inheritance"
+    );
 }
 
 /// Save/Cancel sit within the dialog's own bounds, and the dialog sits

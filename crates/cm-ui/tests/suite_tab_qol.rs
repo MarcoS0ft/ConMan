@@ -38,6 +38,7 @@ fn tab_qol_suite() {
     batch_close_and_home_insert_keep_last_active_tab_selection_and_search_in_sync();
     tab_list_menu_and_tab_rename_dialog_never_leak_keys_to_rdp();
     tab_management_available_gates_double_click_rename_and_defaults_false();
+    tab_colour_stripe_inherits_from_group_live_updates_and_respects_home_and_shrunk_widths();
 }
 
 fn ctrl_zero_targets_home_and_digits_number_connections() {
@@ -1229,5 +1230,178 @@ fn tab_management_available_gates_double_click_rename_and_defaults_false() {
     assert!(
         !h.ui.get_tab_rename_open(),
         "double-clicking a non-Home tab must not open TabRenameDialog when tab-management-available is false"
+    );
+}
+
+/// P14.10 Part B Slice (c): Group/connection colour appears on opened TabItem
+/// with a visible stripe under the tab title (distinct from the active-tab
+/// accent bar), stays 0 on Home, fits shrunk tabs, and live-updates when the
+/// connection or its group is edited.
+fn tab_colour_stripe_inherits_from_group_live_updates_and_respects_home_and_shrunk_widths() {
+    use std::ops::ControlFlow;
+
+    let (h, repo, _provider) = harness_with(false);
+    // Home tab (index 0) must stay uncoloured with no tab-color-stripe.
+    assert_eq!(h.ui.get_tabs().row_data(0).unwrap().color_label, 0);
+
+    // Create a coloured group "Staging" (green = 4) and a child SSH connection inheriting it.
+    h.ui.invoke_new_group("".into());
+    pump_ticks(1);
+    {
+        let mut g = h.ui.get_group_form();
+        g.name = "Staging".into();
+        g.color = 4; // green
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let staging = repo
+        .list_groups()
+        .expect("list_groups")
+        .into_iter()
+        .find(|g| g.name == "Staging")
+        .expect("Staging group saved");
+
+    h.ui.invoke_new_connection(staging.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "stage-api".into();
+        form.host = "stage-api.lab".into();
+        form.auth_method = 2; // Agent
+        form.color = 0; // inherit from Staging
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let conn = repo
+        .list_connections()
+        .expect("list_connections")
+        .into_iter()
+        .find(|c| c.name == "stage-api")
+        .expect("stage-api saved");
+
+    // Expand Staging so stage-api is visible, then open it from the connection tree.
+    let staging_row = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "Staging")
+        .expect("Staging tree row");
+    if !h
+        .ui
+        .get_connections()
+        .row_data(staging_row)
+        .unwrap()
+        .expanded
+    {
+        h.ui.invoke_toggle_conn_row(staging_row as i32);
+        pump_ticks(1);
+    }
+    let row_idx = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "stage-api")
+        .expect("stage-api tree row");
+    h.ui.invoke_row_activated(row_idx as i32);
+    pump_ticks(2);
+
+    let tab_idx = h.ui.get_active_tab() as usize;
+    assert_eq!(
+        h.ui.get_tabs().row_data(tab_idx).unwrap().color_label,
+        4,
+        "tab opened from connection in green group must inherit green (4)"
+    );
+
+    // Verify Tab::tab-color-stripe sits inside the tab above Tab::tab-active-indicator.
+    let tab_elem = nth_by_id(&h.ui, "AppWindow::tab-item", tab_idx);
+    let mut stripe_rect = None;
+    let mut active_bar_rect = None;
+    tab_elem.visit_descendants(|elem| {
+        if elem.id().as_deref() == Some("Tab::tab-color-stripe") {
+            stripe_rect = Some((elem.absolute_position(), elem.size()));
+        } else if elem.id().as_deref() == Some("Tab::tab-active-indicator") {
+            active_bar_rect = Some((elem.absolute_position(), elem.size()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let (sp, ss) = stripe_rect.expect("coloured tab must render Tab::tab-color-stripe");
+    let (ap, _as) = active_bar_rect.expect("active tab must render Tab::tab-active-indicator");
+    assert!(ss.width > 10.0 && ss.height >= 1.5);
+    assert!(
+        sp.y + ss.height <= ap.y + 0.5,
+        "tab-color-stripe ({sp:?}, {ss:?}) must sit cleanly above tab-active-indicator ({ap:?})"
+    );
+
+    // Home tab (index 0) must never render tab-color-stripe.
+    let home_elem = nth_by_id(&h.ui, "AppWindow::tab-item", 0);
+    let mut home_has_stripe = false;
+    home_elem.visit_descendants(|elem| {
+        if elem.id().as_deref() == Some("Tab::tab-color-stripe") {
+            home_has_stripe = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(
+        !home_has_stripe,
+        "Home tab must not render tab-color-stripe"
+    );
+
+    // Live edit the group's colour from Green (4) -> Blue (6) -> open tab updates immediately!
+    h.ui.invoke_edit_group(staging.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut g = h.ui.get_group_form();
+        g.color = 6; // blue
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(tab_idx).unwrap().color_label,
+        6,
+        "editing the group colour must live-update the open tab's colour"
+    );
+
+    // Live edit the connection explicitly to Red (1), then clear back to None (0 -> Blue 6).
+    h.ui.invoke_edit_conn(conn.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut f = h.ui.get_profile_form();
+        f.color = 1; // red
+        h.ui.set_profile_form(f);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_data(tab_idx).unwrap().color_label, 1);
+
+    h.ui.invoke_edit_conn(conn.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut f = h.ui.get_profile_form();
+        f.color = 0; // inherit again
+        h.ui.set_profile_form(f);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(tab_idx).unwrap().color_label,
+        6,
+        "clearing explicit connection colour must live-update open tab back to inherited blue (6)"
+    );
+
+    // Open several more tabs to force shrunk tab widths (~112px..180px) and verify
+    // the colour stripe remains within the tab's bounding box.
+    open_local_tabs(&h.ui, 6);
+    pump_ticks(1);
+    let shrunk_tab = nth_by_id(&h.ui, "AppWindow::tab-item", tab_idx);
+    let tp = shrunk_tab.absolute_position();
+    let ts = shrunk_tab.size();
+    let mut shrunk_stripe = None;
+    shrunk_tab.visit_descendants(|elem| {
+        if elem.id().as_deref() == Some("Tab::tab-color-stripe") {
+            shrunk_stripe = Some((elem.absolute_position(), elem.size()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let (ssp, sss) = shrunk_stripe.expect("shrunk tab must still render tab-color-stripe");
+    assert!(
+        ssp.x >= tp.x - 0.5 && ssp.x + sss.width <= tp.x + ts.width + 0.5,
+        "tab-color-stripe ({ssp:?}, {sss:?}) must stay within shrunk tab ({tp:?}, {ts:?})"
     );
 }

@@ -84,6 +84,7 @@ fn panes_suite() {
     broadcast_excludes_rdp_and_dead_panes_and_updates_status_in_place();
     broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400();
     broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft();
+    split_pane_colours_sync_on_focus_live_edit_broadcast_compact_and_reattach();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -7254,4 +7255,327 @@ fn broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft() {
         "re-opening popup on another tab must never inherit stale bc_draft indices"
     );
     h.ui.invoke_close_broadcast_target();
+}
+
+/// P14.10 Part B Slice (c): Per-pane effective colours on split pane headers,
+/// focused-pane -> TabItem colour synchronization, in-place live update on edit
+/// without destroying panes, coexistence with broadcast + focus bar at 520x400,
+/// and colour preservation across detach/reattach and separate-to-new-tab.
+fn split_pane_colours_sync_on_focus_live_edit_broadcast_compact_and_reattach() {
+    use std::ops::ControlFlow;
+
+    let (h, repo, _provider) = harness();
+
+    // Create group "Prod" (Red = 1) with "prod-db" (inherits Red),
+    // and standalone "dev-box" (Blue = 6).
+    h.ui.invoke_new_group("".into());
+    pump_ticks(1);
+    {
+        let mut g = h.ui.get_group_form();
+        g.name = "Prod".into();
+        g.color = 1; // red
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let prod = repo
+        .list_groups()
+        .expect("list_groups")
+        .into_iter()
+        .find(|g| g.name == "Prod")
+        .expect("Prod saved");
+
+    h.ui.invoke_new_connection(prod.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut f = h.ui.get_profile_form();
+        f.name = "prod-db".into();
+        f.host = "prod-db.lab".into();
+        f.auth_method = 2; // Agent
+        f.color = 0; // inherit Red from Prod
+        h.ui.set_profile_form(f);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    h.ui.invoke_new_connection("".into());
+    pump_ticks(1);
+    {
+        let mut f = h.ui.get_profile_form();
+        f.name = "dev-box".into();
+        f.host = "dev-box.lab".into();
+        f.auth_method = 2; // Agent
+        f.color = 6; // blue
+        h.ui.set_profile_form(f);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    let conns = repo.list_connections().expect("list_connections");
+    let prod_db = conns.iter().find(|c| c.name == "prod-db").unwrap().clone();
+    let dev_box = conns.iter().find(|c| c.name == "dev-box").unwrap().clone();
+
+    // Expand Prod so prod-db is visible, launch prod-db into a new tab, then split with dev-box.
+    let prod_group_row = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "Prod")
+        .expect("Prod group row");
+    if !h
+        .ui
+        .get_connections()
+        .row_data(prod_group_row)
+        .unwrap()
+        .expanded
+    {
+        h.ui.invoke_toggle_conn_row(prod_group_row as i32);
+        pump_ticks(1);
+    }
+    let prod_row = (0..h.ui.get_connections().row_count())
+        .find(|&i| h.ui.get_connections().row_data(i).unwrap().label == "prod-db")
+        .expect("prod-db row");
+    h.ui.invoke_row_activated(prod_row as i32);
+    pump_ticks(2);
+    let split_tab_idx = h.ui.get_active_tab() as usize;
+    assert_eq!(
+        h.ui.get_tabs().row_data(split_tab_idx).unwrap().color_label,
+        1
+    );
+
+    h.ui.invoke_connect_in_split_row(dev_box.id.get().to_string().into());
+    pump_ticks(2);
+
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    assert_eq!(
+        h.ui.get_pane_cells().row_data(0).unwrap().color_label,
+        1,
+        "pane 0 (prod-db) must inherit Red (1)"
+    );
+    assert_eq!(
+        h.ui.get_pane_cells().row_data(1).unwrap().color_label,
+        6,
+        "pane 1 (dev-box) must show Blue (6)"
+    );
+    // Newly opened pane 1 is focused, so the tab strip tracks Blue (6).
+    assert_eq!(h.ui.get_active_pane(), 1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(split_tab_idx).unwrap().color_label,
+        6,
+        "tab colour must sync with focused pane 1 (blue)"
+    );
+
+    // Focusing pane 0 switches tab colour back to Red (1).
+    h.ui.invoke_pane_focused(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_pane(), 0);
+    assert_eq!(
+        h.ui.get_tabs().row_data(split_tab_idx).unwrap().color_label,
+        1,
+        "focusing pane 0 must sync tab colour to pane 0's effective colour (red)"
+    );
+
+    // Capture live PaneSlot handles before editing Prod's colour so we prove
+    // the live colour update uses in-place `set_row_data` without destroying panes.
+    let slot_handles: Vec<i_slint_backend_testing::ElementHandle> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome")
+            .collect();
+    assert_eq!(slot_handles.len(), 2);
+
+    // Live-editing Prod group from Red (1) -> Yellow (3) updates BOTH pane 0
+    // and the tab in place without destroying panes or changing active pane!
+    h.ui.invoke_edit_group(prod.id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut g = h.ui.get_group_form();
+        g.color = 3; // yellow
+        h.ui.set_group_form(g);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert!(
+        slot_handles.iter().all(|el| el.is_valid()),
+        "live colour edit must update PaneCell in place via set_row_data without recreating PaneSlots"
+    );
+
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    assert_eq!(
+        h.ui.get_active_pane(),
+        0,
+        "live colour edit must preserve focused pane"
+    );
+    assert_eq!(
+        h.ui.get_pane_cells().row_data(0).unwrap().color_label,
+        3,
+        "pane 0 must live-update to Yellow (3)"
+    );
+    assert_eq!(
+        h.ui.get_pane_cells().row_data(1).unwrap().color_label,
+        6,
+        "pane 1 (dev-box) must stay Blue (6)"
+    );
+    assert_eq!(
+        h.ui.get_tabs().row_data(split_tab_idx).unwrap().color_label,
+        3,
+        "tab must live-update to Yellow (3)"
+    );
+
+    // Turn broadcast ON and shrink to compact 520x400: verify pane-color-stripe,
+    // pane-active-bar, pane-broadcast-badge, and pane-title all coexist unclipped.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(2);
+
+    let mut color_stripe_count = 0usize;
+    let mut broadcast_badge_count = 0usize;
+    let mut active_bar_count = 0usize;
+    h.ui.root_element().visit_descendants(|elem| {
+        match elem.id().as_deref() {
+            Some("PaneSlot::pane-color-stripe") => {
+                assert!(elem.size().width > 20.0 && elem.size().height >= 1.5);
+                color_stripe_count += 1;
+            }
+            Some("PaneSlot::pane-broadcast-badge") => {
+                assert!(elem.size().width > 0.0 && elem.size().height > 0.0);
+                broadcast_badge_count += 1;
+            }
+            Some("PaneSlot::pane-active-bar") => {
+                assert!(elem.size().width > 20.0 && elem.size().height >= 1.5);
+                active_bar_count += 1;
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert_eq!(
+        color_stripe_count, 2,
+        "both coloured panes must render pane-color-stripe"
+    );
+    assert_eq!(
+        broadcast_badge_count, 2,
+        "both receiving panes must render broadcast badge"
+    );
+    assert_eq!(
+        active_bar_count, 1,
+        "focused pane must keep its distinct 2px active bar"
+    );
+
+    // Verify each pane-color-stripe and pane-broadcast-badge sits within its pane-chrome at 520x400.
+    let chromes: Vec<i_slint_backend_testing::ElementHandle> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome")
+            .collect();
+    assert_eq!(chromes.len(), 2);
+    for chrome in &chromes {
+        let cp = chrome.absolute_position();
+        let cs = chrome.size();
+        let mut saw_stripe = false;
+        let mut saw_badge = false;
+        let mut saw_title = false;
+        chrome.visit_descendants(|elem| {
+            let p = elem.absolute_position();
+            let s = elem.size();
+            match elem.id().as_deref() {
+                Some("PaneSlot::pane-color-stripe") => {
+                    assert!(
+                        p.x >= cp.x - 0.5
+                            && p.x + s.width <= cp.x + cs.width + 0.5
+                            && p.y >= cp.y - 0.5
+                            && p.y + s.height <= cp.y + cs.height + 0.5,
+                        "pane-color-stripe must stay inside pane-chrome at 520x400"
+                    );
+                    saw_stripe = true;
+                }
+                Some("PaneSlot::pane-broadcast-badge") => {
+                    assert!(
+                        p.x >= cp.x - 0.5 && p.x + s.width <= cp.x + cs.width + 0.5,
+                        "pane-broadcast-badge must stay unclipped at 520x400"
+                    );
+                    saw_badge = true;
+                }
+                Some("PaneSlot::pane-title") => {
+                    assert!(
+                        s.width > 0.0,
+                        "pane-title must keep strictly positive width at 520x400 (got {})",
+                        s.width
+                    );
+                    saw_title = true;
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        assert!(saw_stripe && saw_badge && saw_title);
+    }
+
+    h.ui.invoke_toggle_broadcast();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    // Detach pane 1 (dev-box, Blue 6) from the 2-pane split, then reattach it
+    // as a new tab -> Blue (6) colour survives detach & reattach, while the
+    // remaining single-pane split tab keeps prod-db's Yellow (3) colour!
+    h.ui.invoke_pane_focused(1);
+    pump_ticks(1);
+    h.ui.invoke_detach_session();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_detached_count(), 1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(split_tab_idx).unwrap().color_label,
+        3,
+        "surviving pane 0 tab must keep prod-db's Yellow (3) colour"
+    );
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("reattach");
+    pump_ticks(1);
+    let actions = h.ui.get_palette_actions();
+    let reattach_idx = (0..actions.row_count())
+        .find(|&i| {
+            let label = actions.row_data(i).unwrap().label;
+            label.starts_with("Reattach:") && !label.contains("in split")
+        })
+        .expect("Reattach action in palette");
+    h.ui.invoke_palette_activated(reattach_idx as i32);
+    pump_ticks(2);
+    let reattached_idx = h.ui.get_active_tab() as usize;
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(reattached_idx)
+            .unwrap()
+            .color_label,
+        6,
+        "detaching and reattaching a saved connection must preserve its effective colour"
+    );
+
+    // Split the reattached dev-box tab with prod-db and move pane 1 to a new tab
+    // -> moving a pane to a new tab preserves its effective colour too!
+    h.ui.invoke_connect_in_split_row(prod_db.id.get().to_string().into());
+    pump_ticks(2);
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+    assert_eq!(h.ui.get_pane_cells().row_data(0).unwrap().color_label, 6);
+    assert_eq!(h.ui.get_pane_cells().row_data(1).unwrap().color_label, 3);
+    h.ui.invoke_open_session_actions();
+    pump_ticks(1);
+    let menu = find_singleton(&h.ui, "SessionActionsMenu");
+    find_descendant_by_label(&menu, "Move pane to new tab").invoke_accessible_default_action();
+    pump_ticks(2);
+    let moved_tab_idx = h.ui.get_active_tab() as usize;
+    assert_eq!(
+        h.ui.get_tabs().row_data(moved_tab_idx).unwrap().color_label,
+        3,
+        "moving pane to a new tab must preserve its Yellow (3) colour"
+    );
+    assert_eq!(
+        h.ui.get_tabs()
+            .row_data(reattached_idx)
+            .unwrap()
+            .color_label,
+        6,
+        "source tab must keep dev-box's Blue (6) colour"
+    );
+
+    // Sanity-check prod_db still carries its persisted group inheritance.
+    assert_eq!(prod_db.color, None);
 }

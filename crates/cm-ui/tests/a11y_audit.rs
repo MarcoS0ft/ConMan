@@ -334,6 +334,7 @@ fn dialogs_with_native_actions_are_labeled_with_zero_allowlist_entries() {
     i_slint_backend_testing::init_no_event_loop();
 
     let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.show().expect("AppWindow::show() failed");
     app.set_qc_save_available(true);
     app.set_profile_save_and_connect_available(true);
     app.set_workspace_writable(true);
@@ -346,22 +347,79 @@ fn dialogs_with_native_actions_are_labeled_with_zero_allowlist_entries() {
         "Dialog updates must add zero a11y allowlist entries"
     );
 
-    for (open_qc, open_profile, w, label) in [
-        (true, false, 1280.0_f32, "quick-connect-wide"),
-        (true, false, 480.0_f32, "quick-connect-narrow"),
-        (false, true, 1280.0_f32, "profile-editor-wide"),
-        (false, true, 480.0_f32, "profile-editor-narrow"),
+    for (open_qc, open_profile, open_group, w, h, label) in [
+        (
+            true,
+            false,
+            false,
+            1280.0_f32,
+            760.0_f32,
+            "quick-connect-wide",
+        ),
+        (
+            true,
+            false,
+            false,
+            520.0_f32,
+            400.0_f32,
+            "quick-connect-compact",
+        ),
+        (
+            false,
+            true,
+            false,
+            1280.0_f32,
+            760.0_f32,
+            "profile-editor-wide",
+        ),
+        (
+            false,
+            true,
+            false,
+            520.0_f32,
+            400.0_f32,
+            "profile-editor-compact",
+        ),
+        (
+            false,
+            false,
+            true,
+            1280.0_f32,
+            760.0_f32,
+            "group-editor-wide",
+        ),
+        (
+            false,
+            false,
+            true,
+            520.0_f32,
+            400.0_f32,
+            "group-editor-compact",
+        ),
     ] {
         app.set_quick_connect_open(open_qc);
         app.set_profile_editor_open(open_profile);
-        app.window().set_size(slint::LogicalSize::new(w, 760.0));
+        app.set_group_editor_open(open_group);
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        // Ensure repeaters (e.g. ColorSwatchPicker's 9 swatches) instantiate
+        // before walking the element tree.
+        let _ = app.root_element().size();
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
 
         let mut violations: Vec<String> = Vec::new();
+        let mut saw_color_radios = 0usize;
         app.root_element().visit_descendants(|elem: ElementHandle| {
             let id = elem.id().map(|s| s.to_string());
             let id_str = id.as_deref().unwrap_or("<no id>");
             if allowlist.contains(id_str) {
                 return ControlFlow::<()>::Continue(());
+            }
+            if elem.accessible_role() == Some(AccessibleRole::RadioButton)
+                && elem
+                    .accessible_label()
+                    .is_some_and(|l| l.starts_with("Colour: "))
+            {
+                saw_color_radios += 1;
             }
             if let Some(role) = elem.accessible_role()
                 && must_label.contains(&role)
@@ -389,6 +447,12 @@ fn dialogs_with_native_actions_are_labeled_with_zero_allowlist_entries() {
             ControlFlow::Continue(())
         });
 
+        if open_profile || open_group {
+            assert!(
+                saw_color_radios >= 9,
+                "[{label}] open editor must expose 9 colour radio buttons (saw {saw_color_radios})"
+            );
+        }
         assert!(
             violations.is_empty(),
             "Dialog a11y audit found {} violation(s) in {label}:\n{}",
