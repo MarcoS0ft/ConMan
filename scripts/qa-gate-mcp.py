@@ -163,11 +163,11 @@ def set_value_by_label(client: McpClient, elements: list[dict], label: str, valu
     empty/Launchpad tab before this was caught and fixed). The only element
     that actually carries the real two-way `text` binding is the inner
     input, addressed by its `accessible-label` (the human field label, e.g.
-    "HOST"/"USERNAME"/"PRIVATE KEY") + `accessible-role: TextInput` -- the
+    "Host"/"Username"/"Private key") + `accessible-role: TextInput` -- the
     same pattern `mcp-scenario-driver.py::is_host_field` uses, generalized
     here. NOTE: password-type fields bind `accessible-value` to a hardcoded `""`, not `<=>
-    text` -- this function cannot and must not be used for PASSWORD/
-    PASSPHRASE fields; see the module docstring's "why RDP is driven via
+    text` -- this function cannot and must not be used for Password/
+    Passphrase fields; see the module docstring's "why RDP is driven via
     tree-launch" note."""
     el = find_one(elements, accessibleLabel=label, accessibleRole="TextInput")
     if el is None:
@@ -298,12 +298,12 @@ def step_quick_connect_ssh(client: McpClient, window_handle: str, report: Report
             report.record(step + ":click-retry", "pass", f"Quick connect needed {opened['_attempts']} click attempts to open")
 
         elements = get_tree(client, window_handle)
-        set_value_by_label(client, elements, "HOST", args.ssh_host)
-        set_value_by_label(client, elements, "USERNAME", args.ssh_user)
+        set_value_by_label(client, elements, "Host", args.ssh_host)
+        set_value_by_label(client, elements, "Username", args.ssh_user)
         click_by_label(client, elements, "Public key", role="Tab")
-        wait_for_element(client, window_handle, accessibleRole="TextInput", accessibleLabel="PRIVATE KEY")
+        wait_for_element(client, window_handle, accessibleRole="TextInput", accessibleLabel="Private key")
         elements = get_tree(client, window_handle)
-        set_value_by_label(client, elements, "PRIVATE KEY", args.ssh_key_path)
+        set_value_by_label(client, elements, "Private key", args.ssh_key_path)
         click_by_id(client, elements, "QuickConnectForm::qc-connect-btn")
 
         # An unknown host key may TOFU-prompt -- accept it if so (truthful

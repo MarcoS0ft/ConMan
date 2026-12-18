@@ -12,7 +12,7 @@ so it runs anywhere Python3 does.
 
 Runs the core automation smoke sequence:
     initialize -> list_windows -> find the Quick Connect trigger by its
-    accessible label ("Quick connect") -> click_element -> find the "HOST"
+    accessible label ("Quick connect") -> click_element -> find the "Host"
     field in the dialog that opens -> set_element_value -> get_element_properties
     (round-trip check) -> take_screenshot (PNG saved to --out-dir).
 
@@ -139,7 +139,7 @@ def is_quick_connect_button(e: dict) -> bool:
 
 
 def is_host_field(e: dict) -> bool:
-    return e.get("accessibleLabel") == "HOST" and e.get("accessibleRole") == "TextInput"
+    return e.get("accessibleLabel") == "Host" and e.get("accessibleRole") == "TextInput"
 
 
 def run_scenario(
@@ -184,13 +184,13 @@ def run_scenario(
     )
     host_field = find_in_tree(tree_after.get("elements", []), is_host_field)
     if host_field is None:
-        raise McpError("could not find the HOST field after opening the Quick Connect dialog")
-    print(f"find HOST field by accessible label: ok (handle={host_field['handle']})")
+        raise McpError("could not find the Host field after opening the Quick Connect dialog")
+    print(f"find Host field by accessible label: ok (handle={host_field['handle']})")
 
     client.call_tool(
         "set_element_value", {"elementHandle": host_field["handle"], "value": host_value}
     )
-    print(f"set_element_value HOST={host_value!r}: ok")
+    print(f"set_element_value Host={host_value!r}: ok")
 
     props = client.call_tool_json("get_element_properties", {"elementHandle": host_field["handle"]})
     if props.get("accessibleValue") != host_value:
@@ -217,7 +217,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--transcript", default=None, help="append the full JSON-RPC transcript here")
-    ap.add_argument("--host-value", default="mark42-mcp-probe.lab", help="value set into the HOST field")
+    ap.add_argument("--host-value", default="mark42-mcp-probe.lab", help="value set into the Host field")
     ap.add_argument("--screenshot-name", default="mcp-scenario.png")
     ap.add_argument("--wait-secs", type=float, default=30.0, help="bounded poll for the server to come up")
     args = ap.parse_args()
