@@ -2807,7 +2807,9 @@ mod tests {
         };
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
+        let (dsr_tx, dsr_rx) = std::sync::mpsc::channel();
         let transport = RecordingTransport {
+            write_signal: Some(dsr_tx),
             cancel_on_write: Some(Arc::clone(&shutdown)),
             ..RecordingTransport::default()
         };
@@ -2852,11 +2854,15 @@ mod tests {
 
         // Feed a second chunk within < 8 ms containing a DSR query (\x1b[6n]).
         // The transport marks the explicit shutdown flag synchronously while
-        // handling the DSR response, so cancellation is ordered after chunk 2
-        // ingestion without relying on a cross-thread wake-up deadline.
+        // handling the DSR response and signals `dsr_rx`, so cancellation is
+        // ordered strictly after chunk 2 ingestion without racing `Msg::Shutdown`
+        // ahead of `remote_rx` in `AdmissionControlSource::recv_msg_timeout`.
         remote_tx
             .send(b"DROPPED-ON-CANCEL\x1b[6n".to_vec())
             .unwrap();
+        dsr_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("DSR reply proves chunk 2 was ingested before shutdown");
         let _ = control_tx.send(Msg::Shutdown);
         worker.join().unwrap();
         remote_tx.close();

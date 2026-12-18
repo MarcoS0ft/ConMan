@@ -125,7 +125,7 @@ fn build_vendored(link_mode: LinkMode) {
 
     // Build libghostty-vt via zig.
     let install_prefix = out_dir.join("ghostty-install");
-    let cache_root = env::var_os("LIBGHOSTTY_VT_SYS_CACHE_ROOT").map(PathBuf::from);
+    let cache_root = parse_cache_root(env::var_os("LIBGHOSTTY_VT_SYS_CACHE_ROOT"));
     let (zig_cache_dir, zig_global_cache_dir) =
         zig_cache_dirs(&out_dir, cache_root.as_deref());
 
@@ -239,6 +239,20 @@ fn warn_unused_xcframework(lib_dir: &Path) {
             xcframework.display()
         );
     }
+}
+
+fn parse_cache_root(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = raw?;
+    if raw.is_empty() || raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    assert!(
+        path.is_absolute(),
+        "LIBGHOSTTY_VT_SYS_CACHE_ROOT must be an absolute path when set (got '{}')",
+        path.display()
+    );
+    Some(path)
 }
 
 fn zig_cache_dirs(out_dir: &Path, cache_root: Option<&Path>) -> (PathBuf, PathBuf) {
@@ -447,6 +461,32 @@ fn zig_cache_failure(stderr: &str) -> bool {
         || stderr.contains("unable to find named lazypath")
 }
 
+fn remove_stale_cache_path(path: &Path) {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            panic!(
+                "failed to inspect stale Zig cache {}: {error}",
+                path.display()
+            );
+        }
+    };
+    let result = if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::remove_dir_all(path)
+    };
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        panic!(
+            "failed to remove stale Zig cache {}: {error}",
+            path.display()
+        );
+    }
+}
+
 fn run_zig_build(mut build: Command, cache_dirs: &[&Path]) {
     let output = build
         .output()
@@ -467,11 +507,7 @@ fn run_zig_build(mut build: Command, cache_dirs: &[&Path]) {
                 .unwrap_or_else(|| "<unknown>".to_owned())
         );
         for dir in cache_dirs {
-            if dir.exists() {
-                std::fs::remove_dir_all(dir).unwrap_or_else(|error| {
-                    panic!("failed to remove stale Zig cache {}: {error}", dir.display())
-                });
-            }
+            remove_stale_cache_path(dir);
         }
         run(build, "zig build");
         return;
@@ -612,5 +648,76 @@ mod tests {
             "thread main panic: unable to find named lazypath 'tables.zig'"
         ));
         assert!(!zig_cache_failure("error: expected type 'u32', found 'u64'"));
+    }
+
+    #[test]
+    fn cache_root_filters_empty_and_whitespace_values() {
+        use std::ffi::OsString;
+
+        assert_eq!(parse_cache_root(None), None);
+        assert_eq!(parse_cache_root(Some(OsString::from(""))), None);
+        assert_eq!(parse_cache_root(Some(OsString::from("   \t\n "))), None);
+
+        let absolute = env::temp_dir().join("conman-zig-cache-test");
+        assert_eq!(
+            parse_cache_root(Some(absolute.as_os_str().to_os_string())),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "LIBGHOSTTY_VT_SYS_CACHE_ROOT must be an absolute path")]
+    fn cache_root_rejects_relative_path() {
+        let _ = parse_cache_root(Some(std::ffi::OsString::from("relative/zig-cache")));
+    }
+
+    #[test]
+    fn remove_stale_cache_path_handles_missing_directories_and_symlinks() {
+        let unique = format!(
+            "conman-libghostty-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = env::temp_dir().join(unique);
+        let stale_dir = base.join("stale");
+        std::fs::create_dir_all(stale_dir.join("nested")).unwrap();
+        std::fs::write(stale_dir.join("nested/entry"), b"cached").unwrap();
+
+        // Removes directory and tolerates a second removal (simulating concurrent race).
+        remove_stale_cache_path(&stale_dir);
+        assert!(!stale_dir.exists());
+        remove_stale_cache_path(&stale_dir);
+
+        // Removes a plain file cleanly.
+        let stale_file = base.join("stale-file");
+        std::fs::write(&stale_file, b"file").unwrap();
+        remove_stale_cache_path(&stale_file);
+        assert!(!stale_file.exists());
+
+        #[cfg(unix)]
+        {
+            let target_dir = base.join("symlink-target");
+            let sentinel = target_dir.join("keep.txt");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(&sentinel, b"keep").unwrap();
+            let link_path = base.join("cache-link");
+            std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
+
+            // Removes the symlink itself without ENOTDIR and without deleting the target.
+            remove_stale_cache_path(&link_path);
+            assert!(std::fs::symlink_metadata(&link_path).is_err());
+            assert!(sentinel.is_file());
+
+            // Also handles broken symlinks cleanly.
+            let broken_link = base.join("broken-link");
+            std::os::unix::fs::symlink(base.join("does-not-exist"), &broken_link).unwrap();
+            remove_stale_cache_path(&broken_link);
+            assert!(std::fs::symlink_metadata(&broken_link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
