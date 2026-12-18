@@ -97,6 +97,10 @@ export struct PaneCell {
     scroll-offset: int,
     view-rows: int,
     scroll-rev: int,
+    // `true` iff broadcast is active on the window AND this pane is in the
+    // active tab's resolved broadcast target set (same single resolution used
+    // by `broadcast_fan_out`). Always `false` in browser mode.
+    receives-broadcast: bool,
 }
 
 export struct PaneDivider {
@@ -2176,6 +2180,7 @@ component PaneSlot inherits Rectangle {
     // no affordance to show there at all.
     in property <bool>   show-disconnect: false;
     in property <bool>   is-zoomed: false;
+    in property <bool>   receives-broadcast: false;
     in property <bool>   pane-drag-available: false;
     in property <int>    drag-cancel-rev: 0;
     in property <length> drag-origin-x: 0px;
@@ -2362,12 +2367,6 @@ component PaneSlot inherits Rectangle {
         width: 100%; height: root.chrome-height;
         background: Theme.color-elevated;
 
-        if root.is-focused : pane-active-bar := Rectangle {
-            x: 0px; y: 0px;
-            width: 100%; height: 2px;
-            background: Theme.color-accent;
-        }
-
         HorizontalLayout {
             padding-left: Theme.space-2;
             padding-right: Theme.space-1;
@@ -2378,6 +2377,8 @@ component PaneSlot inherits Rectangle {
             // panes without overlapping the action buttons.
             chrome-body := Rectangle {
                 horizontal-stretch: 1;
+                min-width: 0px;
+                clip: true;
                 border-radius: Theme.radius-xs;
                 background: root.chrome-drag-started ? Theme.color-accent-subtle : transparent;
                 chrome-touch := TouchArea {
@@ -2466,6 +2467,36 @@ component PaneSlot inherits Rectangle {
                     Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
+                    }
+                    if root.receives-broadcast : VerticalLayout {
+                        alignment: center;
+                        pane-broadcast-badge := Rectangle {
+                            height: Theme.tag-height + 4px;
+                            border-radius: Theme.radius-pill;
+                            background: Theme.color-broadcast-subtle;
+                            border-width: 1px;
+                            border-color: Theme.color-broadcast-edge;
+                            HorizontalLayout {
+                                padding-left: Theme.space-1 + 2px;
+                                padding-right: Theme.space-1 + 2px;
+                                spacing: Theme.space-1;
+                                pane-broadcast-icon := Text {
+                                    text: "\u{EAAD}";
+                                    color: Theme.color-broadcast;
+                                    font-size: Theme.icon-xs;
+                                    font-family: Theme.font-family-icons;
+                                    vertical-alignment: center;
+                                }
+                                pane-broadcast-label := Text {
+                                    text: "Broadcast";
+                                    color: Theme.color-broadcast;
+                                    font-size: Theme.font-xxs;
+                                    font-family: Theme.font-family;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2580,13 +2611,24 @@ component PaneSlot inherits Rectangle {
 
     // Crisp card border painted above chrome and content; transparent with no
     // TouchArea so it never intercepts input or covers interior pixels.
+    // Broadcast recipients use the dedicated warning hue (`Theme.color-broadcast`)
+    // around the perimeter, while `pane-active-bar` below keeps focus distinct.
     pane-card-border := Rectangle {
         x: 0px; y: 0px;
         width: 100%; height: 100%;
         border-radius: root.show-disconnect ? Theme.radius-sm : 0px;
-        border-width: root.is-focused ? 2px : 1px;
-        border-color: root.is-focused ? Theme.color-accent : Theme.color-stroke;
+        border-width: (root.receives-broadcast || root.is-focused) ? 2px : 1px;
+        border-color: root.receives-broadcast ? Theme.color-broadcast
+            : (root.is-focused ? Theme.color-accent : Theme.color-stroke);
         background: transparent;
+    }
+
+    // 2px accent top bar painted above `pane-card-border` so focus remains
+    // unmistakably distinct from broadcast recipient marking.
+    if root.show-disconnect && root.is-focused : pane-active-bar := Rectangle {
+        x: 0px; y: 0px;
+        width: 100%; height: 2px;
+        background: Theme.color-accent;
     }
 }
 
@@ -4929,6 +4971,7 @@ export component AppWindow inherits Window {
                             // time there's another pane to fall back to.
                             show-disconnect: root.split-surface-active;
                             is-zoomed: root.pane-zoomed;
+                            receives-broadcast: cell.receives-broadcast;
                             pane-drag-available: root.pane-split-available
                                 && !root.pane-zoomed
                                 && root.pane-cells.length > 1;
@@ -5050,7 +5093,7 @@ export component AppWindow inherits Window {
                 // ── Broadcast bar (always visible when active; never silent) ────
                 if broadcast-active : broadcast-bar := Rectangle {
                     height: 46px;
-                    background: Theme.color-elevated;
+                    background: Theme.color-broadcast-subtle;
                     border-width: 1px;
                     border-color: Theme.color-broadcast-edge;
                     HorizontalLayout {
@@ -5060,14 +5103,14 @@ export component AppWindow inherits Window {
                             spacing: Theme.space-2;
                             broadcast-bar-icon := Text {
                                 text: "\u{EAAD}";
-                                color: Theme.color-accent;
+                                color: Theme.color-broadcast;
                                 font-size: Theme.icon-sm;
                                 font-family: Theme.font-family-icons;
                                 vertical-alignment: center;
                             }
                             broadcast-bar-label := Text {
                                 text: "Broadcast on";
-                                color: Theme.color-accent;
+                                color: Theme.color-broadcast;
                                 font-size: Theme.font-sm;
                                 font-family: Theme.font-family;
                                 font-weight: 600;
@@ -5083,14 +5126,14 @@ export component AppWindow inherits Window {
                                 spacing: Theme.space-1;
                                 Text {
                                     text: "→ " + root.broadcast-target-label;
-                                    color: bc-target-touch.has-hover ? Theme.color-accent : Theme.color-text-secondary;
+                                    color: bc-target-touch.has-hover ? Theme.color-broadcast : Theme.color-text;
                                     font-size: Theme.font-sm;
                                     font-family: Theme.font-family;
                                     vertical-alignment: center;
                                 }
                                 broadcast-target-chevron := Text {
                                     text: "\u{EAB4}"; // cod-chevron-down (bundled icon font)
-                                    color: bc-target-touch.has-hover ? Theme.color-accent : Theme.color-text-secondary;
+                                    color: bc-target-touch.has-hover ? Theme.color-broadcast : Theme.color-text;
                                     font-size: Theme.icon-xs;
                                     font-family: Theme.font-family-icons;
                                     vertical-alignment: center;
@@ -5533,13 +5576,13 @@ export component AppWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         height: 18px;
                         border-radius: Theme.radius-sm - 2px;
-                        background: Theme.color-accent-subtle;
+                        background: Theme.color-broadcast-subtle;
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
                             spacing: Theme.space-1;
-                            broadcast-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-accent; font-size: Theme.icon-xs;
+                            broadcast-badge-icon := Text { text: "\u{EAAD}"; color: Theme.color-broadcast; font-size: Theme.icon-xs;
                                 font-family: Theme.font-family-icons; vertical-alignment: center; }
-                            broadcast-badge-label := Text { text: "BC · " + root.broadcast-target-label; color: Theme.color-accent; font-size: Theme.font-xs;
+                            broadcast-badge-label := Text { text: "BC · " + root.broadcast-target-label; color: Theme.color-broadcast; font-size: Theme.font-xs;
                                 font-family: Theme.font-family-mono; font-weight: 700; vertical-alignment: center; }
                         }
                         broadcast-badge-btn := TouchArea {

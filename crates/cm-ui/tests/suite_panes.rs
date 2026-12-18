@@ -78,6 +78,9 @@ fn panes_suite() {
     reorder_dock_return_escape_cancels_and_vertical_jitter_still_clicks();
     tree_to_session_drag_splits_all_four_edges_for_ssh_rdp_and_local_with_exact_preview();
     tree_to_session_drag_guards_home_max_panes_group_return_and_execute_gate();
+    broadcast_marking_matches_target_sets_and_updates_in_place_preserving_focus();
+    broadcast_marking_reevaluates_on_pane_close_and_keeps_focus_bar_distinct();
+    broadcast_theme_tokens_distinct_and_wcag_readable_dark_and_light();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -6268,5 +6271,535 @@ fn tree_to_session_drag_guards_home_max_panes_group_return_and_execute_gate() {
         toast.message.contains("execute scope not granted"),
         "expected execute-gate toast, got {:?}",
         toast.message
+    );
+}
+
+fn pane_cell_broadcast_flags(h: &cm_ui::TestHarness) -> Vec<(i32, bool)> {
+    let model = h.ui.get_pane_cells();
+    (0..model.row_count())
+        .filter_map(|i| model.row_data(i))
+        .map(|cell| (cell.pane, cell.receives_broadcast))
+        .collect()
+}
+
+/// P14.10 Part A: toggling broadcast and switching between "all panes",
+/// custom selections, and saved groups marks the exact resolved target set
+/// in place via `set_row_data` without recreating `PaneSlot` elements or
+/// dropping live keyboard focus. Single-pane tabs stay unmarked (no pane
+/// header), and switching split tabs reflects each tab's own target set.
+fn broadcast_marking_matches_target_sets_and_updates_in_place_preserving_focus() {
+    use i_slint_backend_testing::ElementHandle;
+
+    let (h, _repo, provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    pump_ticks(2);
+
+    // Single-pane tab with broadcast on: no pane cells or pane badges.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 0);
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        0,
+        "single-pane tab must not render per-pane broadcast badges"
+    );
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+
+    // Split into 3 panes and seed initial frames so render counts are live.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    let grid = fixture_grid(24, 80, 10);
+    for id in 0..3 {
+        provider.publish_terminal_grid(id, grid.clone());
+    }
+    pump_ticks(2);
+
+    // Focus pane 0 so keyboard input lands on pane 0's FocusScope.
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_focus_active_session();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    // Broadcast off: every cell reports `receives_broadcast == false` and 0 badges exist.
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, false), (2, false)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        0
+    );
+
+    // Capture live PaneSlot element handles and frame render counts before
+    // toggling broadcast and switching targets — `set_row_data` must keep
+    // every PaneSlot alive and avoid unnecessary terminal re-renders.
+    let slot_handles: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome").collect();
+    assert_eq!(slot_handles.len(), 3);
+    let counts_before = h.active_tab_pane_render_counts();
+
+    // 1. Toggle broadcast ON -> "all panes" marks panes 0, 1, 2.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, true), (2, true)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        3
+    );
+    for icon in ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-icon") {
+        assert_eq!(icon.accessible_label().as_deref(), Some("\u{EAAD}"));
+    }
+    for lbl in ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-label") {
+        assert_eq!(lbl.accessible_label().as_deref(), Some("Broadcast"));
+    }
+    assert!(
+        slot_handles.iter().all(ElementHandle::is_valid),
+        "toggling broadcast on must update via set_row_data without recreating PaneSlots"
+    );
+    assert_eq!(
+        h.active_tab_pane_render_counts(),
+        counts_before,
+        "toggling broadcast must not re-render terminal grids"
+    );
+
+    // Keyboard focus survived: typing 'a' fans out to all 3 panes.
+    let before_all: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "a".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "a".into() });
+    for i in 0..3 {
+        assert_eq!(
+            provider.terminal_key_events_for(i).len(),
+            before_all[i] + 1,
+            "all-panes broadcast must deliver key to pane {i}"
+        );
+    }
+
+    // 2. Switch to custom selection {0, 2} via targeting popup.
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "2 of 3 panes");
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, false), (2, true)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        2
+    );
+    assert!(
+        slot_handles.iter().all(ElementHandle::is_valid),
+        "changing target to custom selection must update via set_row_data without recreating PaneSlots"
+    );
+    assert_eq!(h.active_tab_pane_render_counts(), counts_before);
+
+    // Keyboard focus still alive: typing 'b' fans out ONLY to panes 0 and 2.
+    let before_custom: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "b".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "b".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        before_custom[0] + 1
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_custom[1],
+        "unmarked pane 1 must not receive broadcast input"
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        before_custom[2] + 1
+    );
+
+    // 3. Save a named group "ops" targeting pane 1 only, switch to "all panes",
+    //    then re-select the saved group — PaneSlots still survive in place.
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    // Uncheck Pane 1 & Pane 3, check Pane 2.
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 2").invoke_accessible_default_action();
+    h.ui.set_broadcast_group_name_draft("ops".into());
+    h.ui.invoke_save_broadcast_group();
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "group: ops");
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, true), (2, false)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        1
+    );
+    assert!(slot_handles.iter().all(ElementHandle::is_valid));
+
+    // Switch back to "all panes" and then re-select saved group index 0.
+    h.ui.invoke_select_broadcast_visible();
+    pump_ticks(1);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, true), (2, true)]
+    );
+    assert!(slot_handles.iter().all(ElementHandle::is_valid));
+
+    h.ui.invoke_select_broadcast_group(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "group: ops");
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, true), (2, false)]
+    );
+    assert!(slot_handles.iter().all(ElementHandle::is_valid));
+
+    // Keyboard focus survived saved-group switching: typing 'c' hits ONLY pane 1.
+    let before_group: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "c".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "c".into() });
+    assert_eq!(provider.terminal_key_events_for(0).len(), before_group[0]);
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_group[1] + 1,
+        "saved group 'ops' must deliver key only to pane 1"
+    );
+    assert_eq!(provider.terminal_key_events_for(2).len(), before_group[2]);
+
+    // 4. Toggle broadcast OFF -> all marks clear in place, focus still on pane 0.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    assert!(!h.ui.get_broadcast_active());
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, false), (2, false)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        0
+    );
+    assert!(
+        slot_handles.iter().all(ElementHandle::is_valid),
+        "toggling broadcast off must update via set_row_data without recreating PaneSlots"
+    );
+    let before_off: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "d".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "d".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        before_off[0] + 1,
+        "focused pane 0 must still hold keyboard focus after full broadcast cycle"
+    );
+    assert_eq!(provider.terminal_key_events_for(1).len(), before_off[1]);
+    assert_eq!(provider.terminal_key_events_for(2).len(), before_off[2]);
+
+    // 5. Tab switching while broadcast is ON: marks reflect each tab's own target.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, true), (2, false)]
+    );
+    h.ui.invoke_new_tab();
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, true)],
+        "new split tab defaults to all panes receiving while broadcast is active"
+    );
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, true), (2, false)],
+        "switching back to tab 0 must restore its saved-group marks"
+    );
+}
+
+/// P14.10 Part A: closing a pane in a split tab re-evaluates `receives_broadcast`
+/// on surviving panes (remapping indices cleanly), and a focused receiving pane
+/// retains its distinct 2px accent top bar alongside the broadcast badge/border
+/// without clipping pane header action buttons.
+fn broadcast_marking_reevaluates_on_pane_close_and_keeps_focus_bar_distinct() {
+    use i_slint_backend_testing::ElementHandle;
+
+    let (h, _repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(960.0, 640.0));
+    pump_ticks(2);
+
+    // Create 3 panes and target custom set {0, 2}; focus pane 0 so pane 0 is
+    // both focused AND receiving, pane 1 is unfocused & non-receiving, and
+    // pane 2 is unfocused & receiving.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    h.ui.invoke_pane_focused(0);
+    pump_ticks(1);
+    h.ui.invoke_toggle_broadcast();
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(2);
+
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, false), (2, true)]
+    );
+
+    // Focused receiving pane keeps the 2px accent top bar (`pane-active-bar`)
+    // AND has a broadcast badge that never clips the action buttons.
+    let active_bars: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-active-bar").collect();
+    assert_eq!(
+        active_bars.len(),
+        1,
+        "exactly the focused pane must show the 2px accent top bar"
+    );
+    assert!(
+        (active_bars[0].size().height - 2.0).abs() <= 0.5,
+        "pane-active-bar must remain 2px tall, got {}",
+        active_bars[0].size().height
+    );
+    let scrims: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-inactive-scrim").collect();
+    assert_eq!(
+        scrims.len(),
+        2,
+        "both unfocused panes (including non-receiving pane 1) must keep P14.1 inactive dim"
+    );
+
+    // Verify focused receiving pane's badge sits inside pane-chrome and strictly
+    // left of its split/actions/close buttons (no clipping).
+    let chromes: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome").collect();
+    let badges: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").collect();
+    let close_btns: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-disconnect-btn").collect();
+    assert_eq!(chromes.len(), 3);
+    assert_eq!(badges.len(), 2);
+    assert_eq!(close_btns.len(), 3);
+
+    // Pane 0's active bar sits at the top of pane 0's chrome, and pane 0's
+    // broadcast badge sits strictly left of pane 0's split-right button.
+    let p0_chrome = &chromes[0];
+    assert!(
+        (active_bars[0].absolute_position().x - p0_chrome.absolute_position().x).abs() <= 1.0
+            && (active_bars[0].absolute_position().y - p0_chrome.absolute_position().y).abs()
+                <= 1.0,
+        "pane-active-bar must anchor at the top of focused receiving pane 0"
+    );
+    let p0_badge = &badges[0];
+    let p0_split_right = find_by_id(&h.ui, "PaneSlot::pane-split-right-btn");
+    assert!(
+        p0_badge.absolute_position().x + p0_badge.size().width
+            <= p0_split_right.absolute_position().x + 0.5,
+        "broadcast badge (right={}) must not overlap action buttons (left={})",
+        p0_badge.absolute_position().x + p0_badge.size().width,
+        p0_split_right.absolute_position().x
+    );
+    assert!(
+        badges[1].absolute_position().x + badges[1].size().width
+            <= close_btns[2].absolute_position().x + 0.5,
+        "unfocused receiving pane badge must not overlap close button"
+    );
+
+    // Close non-receiving pane 1 -> surviving panes {0, 2} remap to {0, 1},
+    // both marked as receiving.
+    h.ui.invoke_pane_disconnect(1);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "2 of 2 panes");
+    assert_eq!(pane_cell_broadcast_flags(&h), vec![(0, true), (1, true)]);
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        2
+    );
+
+    // Split again to 3 panes, target {0, 1}, then close targeted pane 0 ->
+    // surviving pane 0 (former pane 1) stays marked, surviving pane 1 (former
+    // excluded pane 2) MUST stay unmarked.
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 3);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, true), (2, false)]
+    );
+    h.ui.invoke_pane_disconnect(0);
+    assert!(h.ui.get_close_confirm_open());
+    h.ui.invoke_close_confirm_accept();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, false)],
+        "closing targeted pane 0 must remap {{0, 1}} -> {{0}} and never leak mark onto former pane 2"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        1
+    );
+}
+
+/// P14.10 Part A: `Theme.color-broadcast` and `Theme.color-broadcast-subtle`
+/// define distinct warning-hue tokens for both Dark and Light themes that stay
+/// clearly separate from `Theme.color-accent` (all presets) and fixed status
+/// colors while meeting WCAG AA (>= 4.5:1) normal-text contrast on every
+/// chrome surface and on `Theme.color-broadcast-subtle`.
+fn broadcast_theme_tokens_distinct_and_wcag_readable_dark_and_light() {
+    fn luminance(r: u8, g: u8, b: u8) -> f64 {
+        let lin = |c: u8| {
+            let v = f64::from(c) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(fg: slint::Color, bg_rgb: (u8, u8, u8)) -> f64 {
+        let f = fg.to_argb_u8();
+        let l1 = luminance(f.red, f.green, f.blue);
+        let l2 = luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    fn composite(over: slint::Color, under: slint::Color) -> (u8, u8, u8) {
+        let o = over.to_argb_u8();
+        let u = under.to_argb_u8();
+        let a = f64::from(o.alpha) / 255.0;
+        let ch = |fg: u8, bg: u8| (f64::from(fg) * a + f64::from(bg) * (1.0 - a)).round() as u8;
+        (ch(o.red, u.red), ch(o.green, u.green), ch(o.blue, u.blue))
+    }
+
+    fn rgb_distance(a: slint::Color, b: slint::Color) -> f64 {
+        let a = a.to_argb_u8();
+        let b = b.to_argb_u8();
+        let dr = f64::from(a.red) - f64::from(b.red);
+        let dg = f64::from(a.green) - f64::from(b.green);
+        let db = f64::from(a.blue) - f64::from(b.blue);
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    let (h, _repo, _provider) = harness();
+    let theme = h.ui.global::<cm_ui::Theme>();
+    let presets: Vec<slint::Color> = theme.get_accent_presets().iter().collect();
+    assert!(!presets.is_empty());
+
+    let mut dark_bc = None;
+    let mut light_bc = None;
+
+    for dark_mode in [true, false] {
+        theme.set_dark_mode(dark_mode);
+        let bc = theme.get_color_broadcast();
+        let bc_subtle = theme.get_color_broadcast_subtle();
+        let bc_edge = theme.get_color_broadcast_edge();
+
+        if dark_mode {
+            dark_bc = Some(bc);
+        } else {
+            light_bc = Some(bc);
+        }
+
+        // Subtle and edge tokens are translucent tints of the broadcast hue.
+        assert!(
+            bc_subtle.to_argb_u8().alpha > 0 && bc_subtle.to_argb_u8().alpha < 128,
+            "color-broadcast-subtle must be a low-alpha tint (dark_mode={dark_mode})"
+        );
+        assert!(
+            bc_edge.to_argb_u8().alpha > bc_subtle.to_argb_u8().alpha,
+            "color-broadcast-edge must be stronger than subtle (dark_mode={dark_mode})"
+        );
+
+        // Clearly distinct from every accent preset.
+        for (idx, preset) in presets.iter().enumerate() {
+            theme.set_accent(*preset);
+            let accent = theme.get_color_accent();
+            let dist = rgb_distance(bc, accent);
+            assert!(
+                dist >= 80.0,
+                "color-broadcast must be distinct from accent preset {idx} (dist={dist:.1}, dark_mode={dark_mode})"
+            );
+        }
+
+        // Clearly distinct from fixed status colors (connected/connecting/disconnected/error).
+        for (name, status_color) in [
+            ("connected", theme.get_color_connected()),
+            ("connecting", theme.get_color_connecting()),
+            ("disconnected", theme.get_color_disconnected()),
+            ("error", theme.get_color_error()),
+        ] {
+            let dist = rgb_distance(bc, status_color);
+            assert!(
+                dist >= 35.0,
+                "color-broadcast must be distinct from status '{name}' (dist={dist:.1}, dark_mode={dark_mode})"
+            );
+        }
+
+        // WCAG AA (>= 4.5:1) normal-text contrast on every surface AND over
+        // `color-broadcast-subtle` composited onto every surface.
+        let surfaces = [
+            ("strip", theme.get_color_strip()),
+            ("base", theme.get_color_base()),
+            ("elevated", theme.get_color_elevated()),
+            ("card", theme.get_color_card()),
+            ("overlay", theme.get_color_overlay()),
+        ];
+        for (sname, surface) in surfaces {
+            let s = surface.to_argb_u8();
+            let direct = contrast_ratio(bc, (s.red, s.green, s.blue));
+            assert!(
+                direct >= 4.5,
+                "color-broadcast contrast on {sname} is {direct:.2}:1 (< 4.5:1, dark_mode={dark_mode})"
+            );
+            let tinted = composite(bc_subtle, surface);
+            let over_subtle = contrast_ratio(bc, tinted);
+            assert!(
+                over_subtle >= 4.5,
+                "color-broadcast contrast on color-broadcast-subtle over {sname} is {over_subtle:.2}:1 (< 4.5:1, dark_mode={dark_mode})"
+            );
+        }
+    }
+
+    assert_ne!(
+        dark_bc, light_bc,
+        "color-broadcast must define distinct tuned values for dark and light themes"
     );
 }

@@ -475,7 +475,7 @@ fn wire_autosplit(ctx: &Ctx, hooks: &mut Vec<Timer>) {
 // CONMAN_AUTOBROADCAST=1 — enable broadcast at startup.
 fn wire_autobroadcast(ctx: &Ctx) {
     if std::env::var("CONMAN_AUTOBROADCAST").as_deref() == Ok("1") {
-        ctx.ui.set_broadcast_active(true);
+        panes::set_broadcast_active(&ctx.state, &ctx.ui, true);
     }
 }
 

@@ -968,6 +968,7 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     scroll_offset,
                     view_rows,
                     scroll_rev: view.surface_serial.min(i32::MAX as u64) as i32,
+                    receives_broadcast: false,
                 });
             }
             let divider = crate::PaneDivider {

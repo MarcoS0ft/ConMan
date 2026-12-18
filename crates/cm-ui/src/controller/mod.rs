@@ -875,6 +875,10 @@ struct State {
     bc_check_model: Rc<VecModel<bool>>,
     bc_group_model: Rc<VecModel<SharedString>>,
     bc_draft: BTreeSet<usize>,
+    /// Mirror of `AppWindow.broadcast-active` so pane-cell builders and in-place
+    /// refreshers resolve `PaneCell.receives_broadcast` from the exact same
+    /// window-level flag without requiring an `AppWindow` handle.
+    broadcast_active: bool,
     /// Shared dialog reply queues and command-palette handles so `panes::do_split`
     /// and `palette::dispatch_palette_action` can open saved connections or
     /// reopen the command palette in split-picker mode without widening every
@@ -1452,6 +1456,7 @@ fn assemble(
         bc_check_model: bc_check_model.clone(),
         bc_group_model: bc_group_model.clone(),
         bc_draft: BTreeSet::new(),
+        broadcast_active: false,
         hk_pending: hk_pending.clone(),
         cert_pending: cert_pending.clone(),
         kbd_pending: kbd_pending.clone(),

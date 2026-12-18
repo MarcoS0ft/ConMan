@@ -85,8 +85,14 @@ export global Theme {
   out property <color> color-accent-text:    #ffffff;   // text/icon on an accent fill
   out property <color> color-accent-subtle:  color-accent.with-alpha(dark-mode ? 0.15 : 0.12);  // selection / armed tint
 
-  // Broadcast "armed" framing reuses the accent at a low alpha (see BroadcastBar).
-  out property <color> color-broadcast-edge: color-accent.with-alpha(dark-mode ? 0.40 : 0.45);
+  // ── Broadcast warning hue (distinct from accent and fixed status colors) ──
+  // Dedicated warm amber-orange token pair with WCAG AA (>= 4.5:1) normal-text
+  // contrast on every chrome surface and on `color-broadcast-subtle` in both
+  // dark and light schemes. Shared across pane recipient marks, the broadcast
+  // bar, and the status-bar broadcast badge.
+  out property <color> color-broadcast:        dark-mode ? #f0883e : #963b00;
+  out property <color> color-broadcast-subtle: color-broadcast.with-alpha(dark-mode ? 0.16 : 0.12);
+  out property <color> color-broadcast-edge:   color-broadcast.with-alpha(dark-mode ? 0.55 : 0.45);
 
   // ── Semantic status colors (never accent-derived) ───────────────────────
   // The fixed colors drive dots, fills, borders, and other decorative accents.

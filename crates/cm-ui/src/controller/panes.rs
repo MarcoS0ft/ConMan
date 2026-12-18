@@ -134,14 +134,30 @@ pub(super) fn remap_pane_set_after_removal(panes: &mut BTreeSet<usize>, removed_
         .collect();
 }
 
+/// Resolve the exact set of pane ids in `tab` that receive broadcast input
+/// when `broadcast_active` is `true` (or an empty set when `false`).
+///
+/// Single source of truth shared by [`broadcast_fan_out`] and
+/// `PaneCell.receives_broadcast` so the visual marking on split panes can
+/// never disagree with actual input fan-out.
+pub(super) fn resolve_broadcast_recipients(tab: &Tab, broadcast_active: bool) -> BTreeSet<usize> {
+    if !broadcast_active {
+        return BTreeSet::new();
+    }
+    tab.broadcast_target
+        .resolve(tab.pane_group.count())
+        .into_iter()
+        .filter(|&id| tab.pane(id).is_some())
+        .collect()
+}
+
 /// Fan `evs` out to exactly the panes selected by `tab.broadcast_target`
 /// (— targeted, not always "all panes"). Extracted from
 /// `wire_key_input`'s broadcast branch (`sessions.rs`) so the targeting
 /// behavior is unit-testable without a live `AppWindow`/Slint event loop —
 /// see the `broadcast_targets_only_selected_panes` test below.
 pub(super) fn broadcast_fan_out(tab: &Tab, evs: &[SessionInput]) {
-    let targets = tab.broadcast_target.resolve(tab.pane_group.count());
-    for id in targets {
+    for id in resolve_broadcast_recipients(tab, true) {
         if let Some(pane) = tab.pane(id) {
             for ev in evs {
                 admit_session_input(pane.session.as_ref(), ev.clone());
@@ -186,6 +202,53 @@ pub(super) fn refresh_broadcast_menu_models_for_state(st: &State) {
     st.bc_group_model.set_vec(names);
 }
 
+/// Update `PaneCell.receives_broadcast` in place via `set_row_data` (never
+/// `set_vec`) for the active split tab so live `PaneSlot` elements and
+/// keyboard focus survive broadcast toggles and target changes.
+pub(super) fn sync_pane_broadcast_marks(state: &Rc<RefCell<State>>) {
+    let update = {
+        let st = state.borrow();
+        let Some(tab) = st.tabs.get(st.active) else {
+            return;
+        };
+        if tab.pane_group.count() <= 1 {
+            return;
+        }
+        let recipients = resolve_broadcast_recipients(tab, st.broadcast_active);
+        (st.pane_model.clone(), recipients)
+    };
+    apply_pane_broadcast_marks(&update.0, &update.1);
+}
+
+fn apply_pane_broadcast_marks(
+    pane_model: &Rc<VecModel<crate::PaneCell>>,
+    recipients: &BTreeSet<usize>,
+) {
+    for row in 0..pane_model.row_count() {
+        let Some(mut cell) = pane_model.row_data(row) else {
+            continue;
+        };
+        let next = usize::try_from(cell.pane)
+            .ok()
+            .is_some_and(|id| recipients.contains(&id));
+        if cell.receives_broadcast != next {
+            cell.receives_broadcast = next;
+            pane_model.set_row_data(row, cell);
+        }
+    }
+}
+
+/// Set the window-level `broadcast-active` flag, keep `State::broadcast_active`
+/// in sync, and update `PaneCell.receives_broadcast` in place via
+/// `set_row_data` without rebuilding `pane_model`.
+pub(super) fn set_broadcast_active(state: &Rc<RefCell<State>>, ui: &AppWindow, active: bool) {
+    {
+        state.borrow_mut().broadcast_active = active;
+    }
+    sync_pane_broadcast_marks(state);
+    ui.set_broadcast_active(active);
+}
+
 pub(super) fn toggle_broadcast(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let now_on = !ui.get_broadcast_active();
     if now_on {
@@ -194,7 +257,7 @@ pub(super) fn toggle_broadcast(state: &Rc<RefCell<State>>, ui: &AppWindow) {
         // unchanged.
         restore_zoom_active_tab(state, ui);
     }
-    ui.set_broadcast_active(now_on);
+    set_broadcast_active(state, ui, now_on);
     if now_on {
         refresh_broadcast_label(state, ui);
     }
@@ -260,6 +323,7 @@ fn wire_broadcast_target(ctx: &Ctx) {
                 }
             }
             if let Some(ui) = weak.upgrade() {
+                sync_pane_broadcast_marks(&state);
                 refresh_broadcast_label(&state, &ui);
                 ui.set_broadcast_target_open(false);
             }
@@ -292,6 +356,7 @@ fn wire_broadcast_target(ctx: &Ctx) {
                 }
             }
             if let Some(ui) = ctx.weak.upgrade() {
+                sync_pane_broadcast_marks(&ctx.state);
                 refresh_broadcast_label(&ctx.state, &ui);
                 ui.set_broadcast_target_open(false);
             }
@@ -319,6 +384,7 @@ fn wire_broadcast_target(ctx: &Ctx) {
                     };
                 }
             }
+            sync_pane_broadcast_marks(&ctx.state);
             refresh_broadcast_label(&ctx.state, &ui);
             ui.set_broadcast_group_name_draft(SharedString::default());
             ui.set_broadcast_target_open(false);
@@ -342,6 +408,7 @@ fn wire_broadcast_target(ctx: &Ctx) {
                 }
             }
             if let Some(ui) = ctx.weak.upgrade() {
+                sync_pane_broadcast_marks(&ctx.state);
                 refresh_broadcast_label(&ctx.state, &ui);
                 ui.set_broadcast_target_open(false);
             }
@@ -412,6 +479,7 @@ pub(super) fn effective_pane_rects(tab: &Tab) -> Vec<cm_session::PaneRect> {
 
 pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
+    let broadcast_active = st.broadcast_active;
     let pane_model = st.pane_model.clone();
     let divider_model = st.pane_divider_model.clone();
     let Some(tab) = st.tabs.get_mut(active) else {
@@ -425,7 +493,7 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
         return;
     }
     divider_model.set_vec(build_pane_divider_rows(tab));
-    pane_model.set_vec(build_pane_cells(tab, st.scroll_rev));
+    pane_model.set_vec(build_pane_cells(tab, st.scroll_rev, broadcast_active));
 }
 
 /// Update live `pane-cells` rows in place via `set_row_data` without tearing
@@ -441,6 +509,7 @@ pub(super) fn sync_pane_cells_in_place_for_state(
     dirty_panes: Option<&BTreeSet<usize>>,
 ) {
     let active = st.active;
+    let broadcast_active = st.broadcast_active;
     let pane_model = st.pane_model.clone();
     let divider_model = st.pane_divider_model.clone();
     let Some(tab) = st.tabs.get_mut(active) else {
@@ -477,6 +546,7 @@ pub(super) fn sync_pane_cells_in_place_for_state(
         return;
     }
     let focused_pane = tab.pane_group.focused();
+    let recipients = resolve_broadcast_recipients(tab, broadcast_active);
     let fallback_scroll_rev = st.scroll_rev as i32;
     for (row, rect) in rects.into_iter().enumerate() {
         if dirty_panes.is_some_and(|dirty| !dirty.contains(&rect.pane)) {
@@ -485,7 +555,8 @@ pub(super) fn sync_pane_cells_in_place_for_state(
         let cell_scroll_rev = pane_model
             .row_data(row)
             .map_or(fallback_scroll_rev, |cell| cell.scroll_rev);
-        let updated = build_pane_cell(tab, rect, focused_pane, cell_scroll_rev);
+        let receives_broadcast = recipients.contains(&rect.pane);
+        let updated = build_pane_cell(tab, rect, focused_pane, cell_scroll_rev, receives_broadcast);
         pane_model.set_row_data(row, updated);
     }
 }
@@ -573,6 +644,7 @@ fn build_pane_cell(
     rect: cm_session::PaneRect,
     focused_pane: usize,
     scroll_rev: i32,
+    receives_broadcast: bool,
 ) -> crate::PaneCell {
     let pane_focused = rect.pane == focused_pane;
     let render_plan = tab
@@ -652,16 +724,29 @@ fn build_pane_cell(
         scroll_offset,
         view_rows,
         scroll_rev,
+        receives_broadcast,
     }
 }
 
-fn build_pane_cells(tab: &mut Tab, scroll_rev: u64) -> Vec<crate::PaneCell> {
+fn build_pane_cells(
+    tab: &mut Tab,
+    scroll_rev: u64,
+    broadcast_active: bool,
+) -> Vec<crate::PaneCell> {
     let rects = effective_pane_rects(tab);
     let focused_pane = tab.pane_group.focused();
+    let recipients = resolve_broadcast_recipients(tab, broadcast_active);
     let scroll_rev = scroll_rev as i32;
     let mut out = Vec::with_capacity(rects.len());
     for rect in rects {
-        out.push(build_pane_cell(tab, rect, focused_pane, scroll_rev));
+        let receives_broadcast = recipients.contains(&rect.pane);
+        out.push(build_pane_cell(
+            tab,
+            rect,
+            focused_pane,
+            scroll_rev,
+            receives_broadcast,
+        ));
     }
     out
 }
@@ -1017,6 +1102,7 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
+        let broadcast_active = st.broadcast_active;
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
@@ -1039,18 +1125,27 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                 });
             if same_slots {
                 let focused_pane = tab.pane_group.focused();
+                let recipients = resolve_broadcast_recipients(tab, broadcast_active);
                 let mut cells = Vec::with_capacity(rects.len());
                 for (row, rect) in rects.into_iter().enumerate() {
+                    let receives_broadcast = recipients.contains(&rect.pane);
                     if rerender_frames {
                         let cell_scroll_rev = pane_model
                             .row_data(row)
                             .map_or(scroll_rev as i32, |cell| cell.scroll_rev);
-                        cells.push(build_pane_cell(tab, rect, focused_pane, cell_scroll_rev));
+                        cells.push(build_pane_cell(
+                            tab,
+                            rect,
+                            focused_pane,
+                            cell_scroll_rev,
+                            receives_broadcast,
+                        ));
                     } else if let Some(mut cell) = pane_model.row_data(row) {
                         cell.x = rect.x;
                         cell.y = rect.y;
                         cell.w = rect.w;
                         cell.h = rect.h;
+                        cell.receives_broadcast = receives_broadcast;
                         cells.push(cell);
                     }
                 }
@@ -1061,7 +1156,7 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                     dividers,
                 }
             } else {
-                let cells = build_pane_cells(tab, scroll_rev);
+                let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
                 ModelUpdate::Rebuild {
                     pane_model,
                     divider_model,
@@ -1269,7 +1364,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
     // Prevent hidden panes from ever receiving unseen broadcast input while
     // leaving `Tab::broadcast_target` (recipients) untouched.
     if ui.get_broadcast_active() {
-        ui.set_broadcast_active(false);
+        set_broadcast_active(state, ui, false);
         let (toast_model, toast_next_id) = {
             let st = state.borrow();
             (st.io.toast_model.clone(), st.io.toast_next_id.clone())
@@ -1286,6 +1381,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
+        let broadcast_active = st.broadcast_active;
         let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
@@ -1299,7 +1395,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
         let focused = tab.pane_group.focused();
         tab.zoomed_pane = Some(focused);
         settle_tab_pane_sizes(tab, geom, metrics);
-        let cells = build_pane_cells(tab, scroll_rev);
+        let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
         st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells)
@@ -1323,6 +1419,7 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
+        let broadcast_active = st.broadcast_active;
         let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
@@ -1335,7 +1432,7 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
         }
         settle_tab_pane_sizes(tab, geom, metrics);
         let dividers = build_pane_divider_rows(tab);
-        let cells = build_pane_cells(tab, scroll_rev);
+        let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
         st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells, dividers)
@@ -3243,7 +3340,7 @@ fn disarm_broadcast_for_pane_move(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     if !ui.get_broadcast_active() {
         return;
     }
-    ui.set_broadcast_active(false);
+    set_broadcast_active(state, ui, false);
     let (toast_model, toast_next_id) = {
         let st = state.borrow();
         (st.io.toast_model.clone(), st.io.toast_next_id.clone())
@@ -4673,6 +4770,12 @@ mod tests {
             Self::new_rdp_with_pixel_sink().0
         }
 
+        fn new_rdp_with_sink() -> (Self, Arc<Mutex<Vec<SessionInput>>>) {
+            let (session, _resized) = Self::new_rdp_with_pixel_sink();
+            let sent = session.sent.clone();
+            (session, sent)
+        }
+
         fn new_rdp_with_pixel_sink() -> (Self, PixelResizeSink) {
             let (_tx, rx) =
                 cm_core::latest::latest_channel::<cm_core::StagedArc<cm_session::FrameUpdate>>();
@@ -4854,6 +4957,104 @@ mod tests {
     }
 
     #[test]
+    fn resolve_broadcast_recipients_matches_fan_out_and_pane_cells_across_modes() {
+        // 1. All panes (including mixed terminal + RDP pane): `resolve_broadcast_recipients`,
+        //    `broadcast_fan_out`, and `build_pane_cells` must agree 100%.
+        let (mut tab, mut sinks) = test_tab(3);
+        let (rdp_session, rdp_sink) = RecordingSession::new_rdp_with_sink();
+        tab.pane_mut(2).unwrap().session = Box::new(rdp_session);
+        sinks[2] = rdp_sink;
+
+        // Broadcast off -> empty set, all cells unmarked.
+        assert!(resolve_broadcast_recipients(&tab, false).is_empty());
+        let off_cells = build_pane_cells(&mut tab, 0, false);
+        assert_eq!(off_cells.len(), 3);
+        assert!(
+            off_cells.iter().all(|c| !c.receives_broadcast),
+            "broadcast off must leave every PaneCell unmarked"
+        );
+
+        // "all panes" -> every existing pane (including RDP) matches `broadcast_fan_out`.
+        let visible_recipients = resolve_broadcast_recipients(&tab, true);
+        assert_eq!(visible_recipients, BTreeSet::from([0, 1, 2]));
+        let visible_cells = build_pane_cells(&mut tab, 0, true);
+        let visible_marked: BTreeSet<usize> = visible_cells
+            .iter()
+            .filter(|c| c.receives_broadcast)
+            .map(|c| c.pane as usize)
+            .collect();
+        assert_eq!(visible_marked, visible_recipients);
+        broadcast_fan_out(&tab, &[SessionInput::Paste(b"all".to_vec())]);
+        let visible_delivered: BTreeSet<usize> = sinks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.lock().unwrap().is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible_delivered, visible_recipients);
+
+        // 2. Custom selection (with a stale out-of-range id 9).
+        for s in &sinks {
+            s.lock().unwrap().clear();
+        }
+        tab.broadcast_target = BroadcastTarget::Custom {
+            name: None,
+            panes: BTreeSet::from([0, 2, 9]),
+        };
+        let custom_recipients = resolve_broadcast_recipients(&tab, true);
+        assert_eq!(custom_recipients, BTreeSet::from([0, 2]));
+        let custom_cells = build_pane_cells(&mut tab, 0, true);
+        let custom_marked: BTreeSet<usize> = custom_cells
+            .iter()
+            .filter(|c| c.receives_broadcast)
+            .map(|c| c.pane as usize)
+            .collect();
+        assert_eq!(custom_marked, custom_recipients);
+        broadcast_fan_out(&tab, &[SessionInput::Paste(b"custom".to_vec())]);
+        let custom_delivered: BTreeSet<usize> = sinks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.lock().unwrap().is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(custom_delivered, custom_recipients);
+
+        // 3. Saved group.
+        for s in &sinks {
+            s.lock().unwrap().clear();
+        }
+        tab.broadcast_target = BroadcastTarget::Custom {
+            name: Some("web-tier".to_owned()),
+            panes: BTreeSet::from([1]),
+        };
+        let group_recipients = resolve_broadcast_recipients(&tab, true);
+        assert_eq!(group_recipients, BTreeSet::from([1]));
+        let group_cells = build_pane_cells(&mut tab, 0, true);
+        let group_marked: BTreeSet<usize> = group_cells
+            .iter()
+            .filter(|c| c.receives_broadcast)
+            .map(|c| c.pane as usize)
+            .collect();
+        assert_eq!(group_marked, group_recipients);
+        broadcast_fan_out(&tab, &[SessionInput::Paste(b"grp".to_vec())]);
+        let group_delivered: BTreeSet<usize> = sinks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.lock().unwrap().is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(group_delivered, group_recipients);
+
+        // Broadcast off with saved group still returns empty set.
+        assert!(resolve_broadcast_recipients(&tab, false).is_empty());
+        assert!(
+            build_pane_cells(&mut tab, 0, false)
+                .iter()
+                .all(|c| !c.receives_broadcast)
+        );
+    }
+
+    #[test]
     fn rdp_in_pane_shape_produces_an_is_rdp_cell() {
         // an extra pane whose session surface is `Framebuffer` (RDP)
         // must render as an `is_rdp` pane-cell carrying its own decoded
@@ -4880,7 +5081,7 @@ mod tests {
         rdp_pane.rdp_w = 4;
         rdp_pane.rdp_h = 4;
 
-        let cells = build_pane_cells(&mut tab, 0);
+        let cells = build_pane_cells(&mut tab, 0, false);
         assert_eq!(cells.len(), 2);
         let primary = cells.iter().find(|c| c.pane == 0).unwrap();
         assert!(!primary.is_rdp, "primary pane is still a plain terminal");

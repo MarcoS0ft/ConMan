@@ -5613,6 +5613,7 @@ fn render_active_surface(st: &mut State, ui: &AppWindow) {
 /// via `set_row_data` (preserving live `PaneSlot` instances, hover state, drag
 /// selection, and keyboard focus).
 pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
+    st.broadcast_active = ui.get_broadcast_active();
     render_active_surface(st, ui);
     panes::sync_pane_cells_in_place_for_state(st, None);
 }
@@ -5622,6 +5623,7 @@ pub(super) fn render_active(st: &mut State, ui: &AppWindow) {
 /// `pane-zoomed` synchronized on every structural transition. Reserved for tab
 /// switches, auto-close fallbacks, and pane topology changes.
 pub(super) fn render_active_structural(st: &mut State, ui: &AppWindow) {
+    st.broadcast_active = ui.get_broadcast_active();
     let (pane_layout, active_pane, is_zoomed) = st
         .tabs
         .get(st.active)
