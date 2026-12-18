@@ -1456,6 +1456,7 @@ pub(super) fn apply_terminal_theme(
         cm_core::TerminalTheme::Dark => TerminalTheme::dark(),
         cm_core::TerminalTheme::Light => TerminalTheme::light(),
     };
+    ui.set_terminal_background(palette.bg_brush());
     let keys: Vec<SessionKey> = {
         let mut state = shared.borrow_mut();
         let mut keys = Vec::new();
@@ -1486,6 +1487,7 @@ struct RdpPointerCapture {
 }
 
 pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
+    ui.set_terminal_background(TerminalTheme::dark().bg_brush());
     let tabs = Rc::new(VecModel::<TabItem>::default());
     ui.set_tabs(ModelRc::from(tabs));
     ui.set_pane_cells(ModelRc::from(Rc::new(
@@ -10781,5 +10783,40 @@ mod tests {
         assert!(!ui.get_kbd_open());
         assert_eq!(ui.get_kbd_prompts().row_count(), 0);
         assert!(app.0.borrow_mut().take_command().is_none());
+    }
+
+    #[test]
+    fn terminal_background_tracks_terminal_theme_independently_of_app_theme() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, _app, shared) = rdp_test_ui(observer);
+        crate::application_ui::preferences::wire_preferences(&ui, &shared);
+
+        let dark_rgb = TerminalTheme::dark().bg;
+        let light_rgb = TerminalTheme::light().bg;
+        let current_rgb = |ui: &AppWindow| {
+            let color = ui.get_terminal_background().color();
+            (color.red(), color.green(), color.blue())
+        };
+
+        assert_eq!(current_rgb(&ui), dark_rgb);
+
+        let mut prefs = test_bootstrap_limits(4, 2).preferences;
+        prefs.theme = cm_core::ThemeMode::Light;
+        prefs.terminal_theme = cm_core::TerminalTheme::Dark;
+        crate::application_ui::preferences::install_preferences(&ui, &prefs, &shared);
+        assert!(!ui.get_dark_mode());
+        assert_eq!(current_rgb(&ui), dark_rgb);
+
+        ui.invoke_settings_terminal_theme_changed(1);
+        assert_eq!(current_rgb(&ui), light_rgb);
+
+        prefs.theme = cm_core::ThemeMode::Dark;
+        prefs.terminal_theme = cm_core::TerminalTheme::Light;
+        crate::application_ui::preferences::install_preferences(&ui, &prefs, &shared);
+        assert!(ui.get_dark_mode());
+        assert_eq!(current_rgb(&ui), light_rgb);
+
+        ui.invoke_settings_terminal_theme_changed(0);
+        assert_eq!(current_rgb(&ui), dark_rgb);
     }
 }

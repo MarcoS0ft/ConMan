@@ -1282,12 +1282,11 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
         );
     }
 
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
@@ -1299,15 +1298,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
         }
         let focused = tab.pane_group.focused();
         tab.zoomed_pane = Some(focused);
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         let cells = build_pane_cells(tab, scroll_rev);
         st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
@@ -1328,12 +1319,11 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
 /// zoomed pane back to its split rect and catching up hidden sibling frames
 /// once. Returns `true` if zoom was active and restored.
 pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow) -> bool {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let update = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
@@ -1343,15 +1333,7 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
         if tab.zoomed_pane.take().is_none() {
             return false;
         }
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         let dividers = build_pane_divider_rows(tab);
         let cells = build_pane_cells(tab, scroll_rev);
         st.drop_overlay = DropOverlayCache::default();
@@ -1405,12 +1387,11 @@ pub(super) fn swap_panes_in_active_tab(
     source_pane: usize,
     target_pane: usize,
 ) -> bool {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let swapped = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let Some(tab) = st.tabs.get_mut(active) else {
             return false;
         };
@@ -1428,15 +1409,7 @@ pub(super) fn swap_panes_in_active_tab(
         }
         tab.pane_group.set_focused(source_pane);
         tab.last_focused_pane = source_pane;
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         st.wake_if_live();
         true
     };
@@ -1453,12 +1426,11 @@ fn swap_focused_pane_with(
     ui: &AppWindow,
     pick_neighbour: impl FnOnce(&PaneGroup) -> Option<usize>,
 ) -> bool {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let swapped = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let Some(tab) = st.tabs.get_mut(active) else {
             return false;
         };
@@ -1472,15 +1444,7 @@ fn swap_focused_pane_with(
         if !tab.pane_group.swap(focused, neighbour) {
             return false;
         }
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         st.wake_if_live();
         true
     };
@@ -1495,12 +1459,11 @@ fn swap_focused_pane_with(
 /// settle affected pane sizes once, and refresh `pane-cells`/`pane-dividers`.
 pub(super) fn equalize_panes(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     restore_zoom_active_tab(state, ui);
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let changed = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
@@ -1508,15 +1471,7 @@ pub(super) fn equalize_panes(state: &Rc<RefCell<State>>, ui: &AppWindow) {
             return;
         }
         tab.pane_group.equalize();
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         st.wake_if_live();
         true
     };
@@ -1533,12 +1488,11 @@ pub(super) fn move_pane_divider(
     split: usize,
     ratio: f32,
 ) {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let changed = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
@@ -1548,15 +1502,7 @@ pub(super) fn move_pane_divider(
         if !tab.pane_group.resize_split(split, ratio) {
             return;
         }
-        settle_tab_pane_sizes(
-            tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(tab, geom, metrics);
         st.wake_if_live();
         true
     };
@@ -1573,11 +1519,12 @@ pub(super) fn keyboard_resize_pane(
     ui: &AppWindow,
     dir: FocusDir,
 ) -> bool {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let debounce = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale) = (st.surface_w, st.surface_h, st.scale);
+        let (area_w, area_h) = st.effective_session_area();
+        let scale = st.scale;
         let debounce = st.resize_debounce.upgrade();
         let Some(tab) = st.tabs.get_mut(active) else {
             return false;
@@ -1593,17 +1540,29 @@ pub(super) fn keyboard_resize_pane(
         }
         if area_w > 0.0 && area_h > 0.0 {
             for rect in tab.pane_group.rects() {
-                let (pane_w, pane_h) =
-                    split_pane_rect_dims(rect, area_w, area_h, chrome_height, gutter);
-                if let Some(pane) = tab.pane_mut(rect.pane)
-                    && ((pane.surface_w - pane_w).abs() > 0.5
+                let (content_w, content_h) = split_pane_rect_dims(
+                    rect,
+                    area_w,
+                    area_h,
+                    metrics.chrome_height,
+                    metrics.gutter,
+                );
+                if let Some(pane) = tab.pane_mut(rect.pane) {
+                    let (pane_w, pane_h) = match pane.session.surface() {
+                        Surface::TerminalGrid(_) => {
+                            inset_terminal_dims(content_w, content_h, metrics.terminal_padding)
+                        }
+                        Surface::Framebuffer(_) => (content_w, content_h),
+                    };
+                    if (pane.surface_w - pane_w).abs() > 0.5
                         || (pane.surface_h - pane_h).abs() > 0.5
-                        || (pane.scale - scale).abs() > f32::EPSILON)
-                {
-                    pane.surface_w = pane_w;
-                    pane.surface_h = pane_h;
-                    pane.scale = scale;
-                    pane.cached_terminal_key = None;
+                        || (pane.scale - scale).abs() > f32::EPSILON
+                    {
+                        pane.surface_w = pane_w;
+                        pane.surface_h = pane_h;
+                        pane.scale = scale;
+                        pane.cached_terminal_key = None;
+                    }
                 }
             }
         }
@@ -1743,7 +1702,8 @@ fn reserve_split_slot_at(
     let outcome = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let primary_surface = (st.surface_w, st.surface_h);
+        let primary_surface = st.effective_session_area();
+        let terminal_padding = st.terminal_padding;
         let toast_model = st.io.toast_model.clone();
         let toast_next_id = st.io.toast_next_id.clone();
         let split_info = match st.tabs.get_mut(active) {
@@ -1760,8 +1720,15 @@ fn reserve_split_slot_at(
                 let dims = if !incumbent_has_chrome {
                     Some(primary_surface)
                 } else {
-                    tab.pane(incumbent_pane_idx)
-                        .map(|incumbent| (incumbent.surface_w, incumbent.surface_h))
+                    tab.pane(incumbent_pane_idx).map(|incumbent| {
+                        match incumbent.session.surface() {
+                            Surface::TerminalGrid(_) => (
+                                incumbent.surface_w + 2.0 * terminal_padding,
+                                incumbent.surface_h + 2.0 * terminal_padding,
+                            ),
+                            Surface::Framebuffer(_) => (incumbent.surface_w, incumbent.surface_h),
+                        }
+                    })
                 };
                 match dims {
                     None => Err(false),
@@ -1859,15 +1826,32 @@ fn endpoint_or_rollback(
     }
 }
 
-/// Read the authoritative split-pane chrome height and gutter metrics from
-/// `Theme` in `theme.slint` (`export { Theme };` in `app.slint`), avoiding
-/// hand-synced magic constants in Rust.
-pub(super) fn split_pane_metrics(ui: &AppWindow) -> (f32, f32) {
+/// Authoritative split-pane chrome height, Comfortable Cards gutter, and
+/// uniform terminal inner padding read from `Theme` in `theme.slint`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SplitPaneMetrics {
+    pub(super) chrome_height: f32,
+    pub(super) gutter: f32,
+    pub(super) terminal_padding: f32,
+}
+
+/// Read the authoritative split-pane chrome height, gutter, and terminal
+/// padding metrics from `Theme` in `theme.slint` (`export { Theme };` in
+/// `app.slint`), avoiding hand-synced magic constants in Rust.
+pub(super) fn split_pane_metrics(ui: &AppWindow) -> SplitPaneMetrics {
     let theme = ui.global::<crate::Theme>();
-    (
-        theme.get_pane_chrome_height(),
-        theme.get_pane_split_gutter(),
-    )
+    SplitPaneMetrics {
+        chrome_height: theme.get_pane_chrome_height(),
+        gutter: theme.get_pane_split_gutter(),
+        terminal_padding: theme.get_terminal_padding(),
+    }
+}
+
+/// Inset a terminal pane's `pane-content` dimensions by `2 * terminal_padding`
+/// on each axis to match `TerminalSurface::viewport` in `app.slint`.
+pub(super) fn inset_terminal_dims(w: f32, h: f32, terminal_padding: f32) -> (f32, f32) {
+    let inset = 2.0 * terminal_padding;
+    ((w - inset).max(1.0), (h - inset).max(1.0))
 }
 
 /// Content dimensions for a split pane's fractional `rect` inside a split area
@@ -1991,11 +1975,22 @@ fn commit_split_pane(
     scale: f32,
     metadata: SplitPaneMetadata,
 ) {
+    let terminal_padding = ui.global::<crate::Theme>().get_terminal_padding();
     {
         let mut st = state.borrow_mut();
         let active = st.active;
         if let Some(tab) = st.tabs.get_mut(active) {
-            settle_split_incumbent(tab, incumbent_pane_idx, pane_w, pane_h, scale);
+            let (inc_w, inc_h) = match tab.pane(incumbent_pane_idx).map(|p| p.session.surface()) {
+                Some(Surface::TerminalGrid(_)) => {
+                    inset_terminal_dims(pane_w, pane_h, terminal_padding)
+                }
+                _ => (pane_w, pane_h),
+            };
+            settle_split_incumbent(tab, incumbent_pane_idx, inc_w, inc_h, scale);
+            let (new_w, new_h) = match session.surface() {
+                Surface::TerminalGrid(_) => inset_terminal_dims(pane_w, pane_h, terminal_padding),
+                Surface::Framebuffer(_) => (pane_w, pane_h),
+            };
             let pane = PaneState {
                 endpoint_id: metadata.endpoint_id,
                 session,
@@ -2007,8 +2002,8 @@ fn commit_split_pane(
                 cols: size.cols,
                 rows: size.rows,
                 scale,
-                surface_w: pane_w,
-                surface_h: pane_h,
+                surface_w: new_w,
+                surface_h: new_h,
                 sel: PaneSelectionState::default(),
                 last_frame: None,
                 rdp_w: 0,
@@ -2278,17 +2273,18 @@ fn do_local_split_at(
         slot.scale,
         util::terminal_theme_for(ui),
     );
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let (pane_w, pane_h) = split_pane_dims(
         layout,
         slot.surface_w,
         slot.surface_h,
         slot.incumbent_has_chrome,
-        chrome_height,
-        gutter,
+        metrics.chrome_height,
+        metrics.gutter,
     );
+    let (term_w, term_h) = inset_terminal_dims(pane_w, pane_h, metrics.terminal_padding);
     let size = if pane_w > 0.0 && pane_h > 0.0 {
-        util::grid_for(&renderer, pane_w, pane_h, slot.scale)
+        util::grid_for(&renderer, term_w, term_h, slot.scale)
     } else {
         INITIAL_SIZE
     };
@@ -2434,17 +2430,18 @@ pub(super) fn connect_in_split_at(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
-            let (chrome_height, gutter) = split_pane_metrics(ui);
+            let metrics = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
-                chrome_height,
-                gutter,
+                metrics.chrome_height,
+                metrics.gutter,
             );
+            let (term_w, term_h) = inset_terminal_dims(pane_w, pane_h, metrics.terminal_padding);
             let size = if pane_w > 0.0 && pane_h > 0.0 {
-                util::grid_for(&renderer, pane_w, pane_h, slot.scale)
+                util::grid_for(&renderer, term_w, term_h, slot.scale)
             } else {
                 INITIAL_SIZE
             };
@@ -2568,17 +2565,18 @@ pub(super) fn connect_in_split_at(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
-            let (chrome_height, gutter) = split_pane_metrics(ui);
+            let metrics = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
-                chrome_height,
-                gutter,
+                metrics.chrome_height,
+                metrics.gutter,
             );
+            let (term_w, term_h) = inset_terminal_dims(pane_w, pane_h, metrics.terminal_padding);
             let size = if pane_w > 0.0 && pane_h > 0.0 {
-                util::grid_for(&renderer, pane_w, pane_h, slot.scale)
+                util::grid_for(&renderer, term_w, term_h, slot.scale)
             } else {
                 INITIAL_SIZE
             };
@@ -2704,14 +2702,14 @@ pub(super) fn connect_in_split_at(
                 slot.scale,
                 util::terminal_theme_for(ui),
             );
-            let (chrome_height, gutter) = split_pane_metrics(ui);
+            let metrics = split_pane_metrics(ui);
             let (pane_w, pane_h) = split_pane_dims(
                 layout,
                 slot.surface_w,
                 slot.surface_h,
                 slot.incumbent_has_chrome,
-                chrome_height,
-                gutter,
+                metrics.chrome_height,
+                metrics.gutter,
             );
 
             // Connect-into-a-split-pane
@@ -2858,12 +2856,11 @@ pub(super) fn do_close_pane(
     pane_id: usize,
     detach: bool,
 ) {
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
     let (closed_session, search_closed, closed_label, new_layout, new_focused, tab_label) = {
         let mut st = state.borrow_mut();
         let active = st.active;
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         let Some(tab) = st.tabs.get(active) else {
             return;
         };
@@ -2927,15 +2924,7 @@ pub(super) fn do_close_pane(
             && let Some(tab) = st.tabs.get_mut(active)
             && tab.pane_group.count() > 1
         {
-            settle_tab_pane_sizes(
-                tab,
-                area_w,
-                area_h,
-                scale,
-                font_size_px,
-                chrome_height,
-                gutter,
-            );
+            settle_tab_pane_sizes(tab, geom, metrics);
         }
         tabs::restore_single_pane_surface_size(&mut st, active);
         (
@@ -3171,50 +3160,62 @@ pub(super) fn reattach_session(
 /// Compute and settle every pane's logical surface dimensions in `tab` from
 /// the unsplit session area (`area_w`, `area_h`) and `PaneGroup::rects()`,
 /// sending at most one resize per pane whose dimensions or scale changed.
-fn settle_tab_pane_sizes(
-    tab: &mut Tab,
-    area_w: f32,
-    area_h: f32,
-    scale: f32,
-    font_size_px: f32,
-    chrome_height: f32,
-    gutter: f32,
-) {
+fn settle_tab_pane_sizes(tab: &mut Tab, geom: ViewportGeometry, metrics: SplitPaneMetrics) {
     if tab.is_empty {
         tab.needs_resize = false;
         return;
     }
-    if area_w <= 0.0 || area_h <= 0.0 {
+    if geom.area_w <= 0.0 || geom.area_h <= 0.0 {
         tab.needs_resize = true;
         return;
     }
     tab.needs_resize = false;
     if tab.pane_group.count() <= 1 {
         let primary = tab.primary_pane_mut();
-        if (primary.surface_w - area_w).abs() > 0.5
-            || (primary.surface_h - area_h).abs() > 0.5
-            || (primary.scale - scale).abs() > f32::EPSILON
+        let (w, h) = match primary.session.surface() {
+            Surface::Framebuffer(_) => (geom.area_w, geom.area_h),
+            Surface::TerminalGrid(_) => (geom.term_w, geom.term_h),
+        };
+        if w <= 0.0 || h <= 0.0 {
+            tab.needs_resize = true;
+            return;
+        }
+        if (primary.surface_w - w).abs() > 0.5
+            || (primary.surface_h - h).abs() > 0.5
+            || (primary.scale - geom.scale).abs() > f32::EPSILON
         {
-            primary.surface_w = area_w;
-            primary.surface_h = area_h;
+            primary.surface_w = w;
+            primary.surface_h = h;
             primary.cached_terminal_key = None;
-            tabs::resize_pane_settled(primary, area_w, area_h, scale, font_size_px);
+            tabs::resize_pane_settled(primary, w, h, geom.scale, geom.font_size_px);
         }
         return;
     }
     for rect in effective_pane_rects(tab) {
-        let (pane_w, pane_h) = split_pane_rect_dims(rect, area_w, area_h, chrome_height, gutter);
+        let (content_w, content_h) = split_pane_rect_dims(
+            rect,
+            geom.area_w,
+            geom.area_h,
+            metrics.chrome_height,
+            metrics.gutter,
+        );
         let Some(pane) = tab.pane_mut(rect.pane) else {
             continue;
         };
+        let (pane_w, pane_h) = match pane.session.surface() {
+            Surface::TerminalGrid(_) => {
+                inset_terminal_dims(content_w, content_h, metrics.terminal_padding)
+            }
+            Surface::Framebuffer(_) => (content_w, content_h),
+        };
         if (pane.surface_w - pane_w).abs() > 0.5
             || (pane.surface_h - pane_h).abs() > 0.5
-            || (pane.scale - scale).abs() > f32::EPSILON
+            || (pane.scale - geom.scale).abs() > f32::EPSILON
         {
             pane.surface_w = pane_w;
             pane.surface_h = pane_h;
             pane.cached_terminal_key = None;
-            tabs::resize_pane_settled(pane, pane_w, pane_h, scale, font_size_px);
+            tabs::resize_pane_settled(pane, pane_w, pane_h, geom.scale, geom.font_size_px);
         }
     }
 }
@@ -3516,12 +3517,11 @@ pub(super) fn move_pane_to_tab(
     if !intra_tab {
         disarm_broadcast_for_pane_move(state, ui);
     }
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
 
     let (removed_src_tab, final_dst_tab, search_closed) = {
         let mut st = state.borrow_mut();
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         if let Some(endpoint) = st
             .tabs
             .get(src_tab)
@@ -3574,15 +3574,7 @@ pub(super) fn move_pane_to_tab(
                 }
                 tab.search.on_pane_moved_intra_tab(src_pane, new_pane_idx);
                 tab.last_focused_pane = new_pane_idx;
-                settle_tab_pane_sizes(
-                    tab,
-                    area_w,
-                    area_h,
-                    scale,
-                    font_size_px,
-                    chrome_height,
-                    gutter,
-                );
+                settle_tab_pane_sizes(tab, geom, metrics);
                 new_pane_idx
             };
             if prev_active == src_tab {
@@ -3646,15 +3638,7 @@ pub(super) fn move_pane_to_tab(
                     surviving.sel.clear();
                 }
                 src.last_focused_pane = src.pane_group.focused();
-                settle_tab_pane_sizes(
-                    src,
-                    area_w,
-                    area_h,
-                    scale,
-                    font_size_px,
-                    chrome_height,
-                    gutter,
-                );
+                settle_tab_pane_sizes(src, geom, metrics);
                 (pane, dst_tab)
             };
 
@@ -3670,15 +3654,7 @@ pub(super) fn move_pane_to_tab(
             debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
             debug_assert_eq!(new_pane_idx, dst.panes.len() - 1);
             dst.last_focused_pane = new_pane_idx;
-            settle_tab_pane_sizes(
-                dst,
-                area_w,
-                area_h,
-                scale,
-                font_size_px,
-                chrome_height,
-                gutter,
-            );
+            settle_tab_pane_sizes(dst, geom, metrics);
             st.active = final_dst_tab;
             st.last_active_tab = final_dst_tab;
             (src_had_single, final_dst_tab, search_closed)
@@ -3756,12 +3732,11 @@ pub(super) fn move_pane_to_new_tab(
     }
 
     disarm_broadcast_for_pane_move(state, ui);
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
 
     let (new_tab_idx, search_closed) = {
         let mut st = state.borrow_mut();
-        let (area_w, area_h, scale, font_size_px) =
-            (st.surface_w, st.surface_h, st.scale, st.font_size_px);
+        let geom = st.viewport_geometry();
         if let Some(endpoint) = st
             .tabs
             .get(src_tab)
@@ -3801,15 +3776,7 @@ pub(super) fn move_pane_to_new_tab(
                 surviving.sel.clear();
             }
             src.last_focused_pane = src.pane_group.focused();
-            settle_tab_pane_sizes(
-                src,
-                area_w,
-                area_h,
-                scale,
-                font_size_px,
-                chrome_height,
-                gutter,
-            );
+            settle_tab_pane_sizes(src, geom, metrics);
             pane
         };
 
@@ -3826,15 +3793,7 @@ pub(super) fn move_pane_to_new_tab(
             needs_resize: false,
             zoomed_pane: None,
         };
-        settle_tab_pane_sizes(
-            &mut new_tab,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(&mut new_tab, geom, metrics);
         let new_tab_idx = src_tab + 1;
         st.tabs.insert(new_tab_idx, new_tab);
         st.active = new_tab_idx;
@@ -3913,7 +3872,7 @@ pub(super) fn reattach_into_split(
     }
 
     disarm_broadcast_for_pane_move(state, ui);
-    let (chrome_height, gutter) = split_pane_metrics(ui);
+    let metrics = split_pane_metrics(ui);
 
     let (scale, fonts, font_family, font_size_px) = {
         let st = state.borrow();
@@ -3934,7 +3893,7 @@ pub(super) fn reattach_into_split(
 
     let (search_closed, detached_remaining) = {
         let mut st = state.borrow_mut();
-        let (area_w, area_h) = (st.surface_w, st.surface_h);
+        let geom = st.viewport_geometry();
         let entry = st.detached.remove(detached_idx);
         let DetachedEntry {
             endpoint_id,
@@ -4001,15 +3960,7 @@ pub(super) fn reattach_into_split(
         debug_assert_eq!(dst.panes.len(), dst.pane_group.count());
         debug_assert_eq!(new_pane_idx, dst.panes.len() - 1);
         dst.last_focused_pane = new_pane_idx;
-        settle_tab_pane_sizes(
-            dst,
-            area_w,
-            area_h,
-            scale,
-            font_size_px,
-            chrome_height,
-            gutter,
-        );
+        settle_tab_pane_sizes(dst, geom, metrics);
         st.active = dst_tab;
         st.last_active_tab = dst_tab;
         (search_closed, st.detached.len())
@@ -4260,7 +4211,7 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             let next = {
                 let mut st = state.borrow_mut();
                 let (next, _) = evaluate_tab_dock_hit(
@@ -4295,7 +4246,7 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             }
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
@@ -4353,7 +4304,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             let next = {
                 let mut st = state.borrow_mut();
                 let (next, _) = evaluate_pane_drag_hit(
@@ -4384,7 +4335,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |source_pane, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
@@ -4534,7 +4485,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             let next = {
                 let mut st = state.borrow_mut();
                 if st.conn_tree.conn_by_id(conn_id.get()).is_none() {
@@ -4580,7 +4531,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             }
-            let (_, split_gutter) = split_pane_metrics(&ui);
+            let split_gutter = split_pane_metrics(&ui).gutter;
             enum DropOutcome {
                 None,
                 ExecuteBlocked(String),

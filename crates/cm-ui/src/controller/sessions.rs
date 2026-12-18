@@ -3707,7 +3707,7 @@ pub(super) fn pane_resolution_override(
 /// pane's actual size is what lets `RdpSurface`'s `Image` display 1:1
 /// instead of bitmap-scaling.
 fn apply_pane_resolution(state: &Rc<RefCell<State>>, settings: &mut RdpSettings) {
-    let target = state.borrow().target_px();
+    let target = state.borrow().rdp_target_px();
     let (width, height) = pane_resolution_override(target, (settings.width, settings.height));
     settings.width = width;
     settings.height = height;
@@ -5332,18 +5332,9 @@ fn tick(
         ui.set_active_tab(active as i32);
         panes::refresh_pane_move_targets_for_state(&st, tab_model, ui);
         if st.tabs[active].needs_resize {
-            let (chrome_height, gutter) = panes::split_pane_metrics(ui);
-            let (w, h, scale, font_size_px) =
-                (st.surface_w, st.surface_h, st.scale, st.font_size_px);
-            tabs::reconcile_tab_resize(
-                &mut st.tabs[active],
-                w,
-                h,
-                scale,
-                font_size_px,
-                chrome_height,
-                gutter,
-            );
+            let metrics = panes::split_pane_metrics(ui);
+            let geom = st.viewport_geometry();
+            tabs::reconcile_tab_resize(&mut st.tabs[active], geom, metrics);
         }
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
@@ -5367,6 +5358,7 @@ fn tick(
 /// currently visible pane(s) need (and get) an immediate re-render here.
 pub(super) fn apply_terminal_theme_to_all(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let theme = util::terminal_theme_for(ui);
+    ui.set_terminal_background(theme.bg_brush());
     let mut st = state.borrow_mut();
     for tab in &mut st.tabs {
         for pane in tab.panes_iter_mut() {

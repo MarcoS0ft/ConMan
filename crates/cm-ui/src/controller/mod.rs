@@ -712,6 +712,18 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ViewportGeometry {
+    /// Single-pane terminal inner dimensions (reported by `TerminalSurface::resized`).
+    pub(super) term_w: f32,
+    pub(super) term_h: f32,
+    /// Full unpadded session-area dimensions (reported by `RdpSurface::resized` / `pane-area`).
+    pub(super) area_w: f32,
+    pub(super) area_h: f32,
+    pub(super) scale: f32,
+    pub(super) font_size_px: f32,
+}
+
 struct State {
     tabs: Vec<Tab>,
     active: usize,
@@ -719,8 +731,14 @@ struct State {
     /// Canonical effective primary terminal family applied to every renderer.
     font_family: String,
     scale: f32,
+    /// Single-pane terminal inner dimensions (inset by `2 * Theme.terminal-padding`).
     surface_w: f32,
     surface_h: f32,
+    /// Full unpadded `session-area` dimensions (used for RDP surfaces and split-pane layout).
+    session_area_w: f32,
+    session_area_h: f32,
+    /// Authoritative `Theme.terminal-padding` (logical px) read from Slint `Theme`.
+    terminal_padding: f32,
     conn_tree: ConnectionTree,
     keys_panel: KeysPanel,
     /// Shared OS clipboard handle (factored out of the RDP-only
@@ -957,6 +975,48 @@ impl State {
             ))
         } else {
             None
+        }
+    }
+
+    /// Full unpadded `session-area` logical dimensions, falling back to
+    /// `(surface_w, surface_h)` when only `surface_w/h` were seeded directly.
+    fn effective_session_area(&self) -> (f32, f32) {
+        if self.session_area_w > 0.0 && self.session_area_h > 0.0 {
+            (self.session_area_w, self.session_area_h)
+        } else {
+            (self.surface_w, self.surface_h)
+        }
+    }
+
+    fn rdp_target_px(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.effective_session_area();
+        if w > 0.0 && h > 0.0 {
+            Some((
+                (w * self.scale).round().max(1.0) as u32,
+                (h * self.scale).round().max(1.0) as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn single_pane_surface_dims(&self, is_rdp: bool) -> (f32, f32) {
+        if is_rdp {
+            self.effective_session_area()
+        } else {
+            (self.surface_w, self.surface_h)
+        }
+    }
+
+    fn viewport_geometry(&self) -> ViewportGeometry {
+        let (area_w, area_h) = self.effective_session_area();
+        ViewportGeometry {
+            term_w: self.surface_w,
+            term_h: self.surface_h,
+            area_w,
+            area_h,
+            scale: self.scale,
+            font_size_px: self.font_size_px,
         }
     }
 
@@ -1310,6 +1370,7 @@ fn assemble(
 
     let fonts = TerminalFontSystem::shared_fast_startup();
     let font_family = fonts.resolve_family(&stored_settings.font_family);
+    let terminal_padding = ui.global::<crate::Theme>().get_terminal_padding();
     let state = Rc::new(RefCell::new(State {
         tabs: Vec::new(),
         active: 0,
@@ -1318,6 +1379,9 @@ fn assemble(
         scale,
         surface_w: 0.0,
         surface_h: 0.0,
+        session_area_w: 0.0,
+        session_area_h: 0.0,
+        terminal_padding,
         conn_tree,
         keys_panel,
         // Created lazily; fails soft if arboard has no clipboard (e.g. no display in CI).

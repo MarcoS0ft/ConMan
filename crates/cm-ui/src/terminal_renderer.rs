@@ -290,6 +290,14 @@ impl TerminalTheme {
         }
     }
 
+    /// Solid Slint brush matching [`Self::bg`], fed to `AppWindow.terminal-background`
+    /// so the padded outer terminal rectangle matches rendered cell backgrounds seamlessly.
+    #[must_use]
+    pub(crate) fn bg_brush(&self) -> slint::Brush {
+        let (r, g, b) = self.bg;
+        slint::Brush::SolidColor(slint::Color::from_rgb_u8(r, g, b))
+    }
+
     /// Resolve a [`Color`] to concrete RGB. `is_fg` selects the default fg vs bg.
     fn resolve(&self, c: Color, is_fg: bool) -> Rgb {
         match c {

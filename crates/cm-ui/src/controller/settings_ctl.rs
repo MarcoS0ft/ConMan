@@ -650,6 +650,7 @@ pub(super) fn apply_settings_to_ui(settings: &AppSettings, state: &AppState, ui:
     ui.set_density(density_index(settings.density));
     ui.set_accent_index(accent_index(settings.accent_color));
     ui.set_settings_terminal_theme(terminal_theme_index(settings.terminal_theme));
+    ui.set_terminal_background(util::terminal_theme_for(ui).bg_brush());
     ui.set_settings_font_size(settings.font_size);
     ui.set_settings_scrollback_limit(settings.scrollback_limit.to_string().into());
     ui.set_settings_always_show_scrollbar(settings.always_show_scrollbar);
