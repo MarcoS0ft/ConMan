@@ -271,10 +271,10 @@ PY
 
 desktop-file-validate \
     "${INSPECT_DIR}/conman-gui/usr/share/applications/com.marcos0ft.conman.desktop"
-if [ "${CONMAN_TARGET_EXEC:-0}" = 1 ] || [ "$(normalize_arch "$(uname -m)")" = "$ARCH" ]; then
-    "${INSPECT_DIR}/conman-cli/usr/bin/conmanctl" --version | grep -Fq "$VERSION" || \
+if [ "${CONMAN_TARGET_EXEC:-0}" = 1 ] || [ -n "${CONMAN_TARGET_RUNNER:-}" ] || [ "$(normalize_arch "$(uname -m)")" = "$ARCH" ]; then
+    run_target "${INSPECT_DIR}/conman-cli/usr/bin/conmanctl" --version | grep -Fq "$VERSION" || \
         die "packaged conmanctl version smoke failed"
-    "${INSPECT_DIR}/conman-gui/usr/bin/conman" --version | grep -Fq "$VERSION" || \
+    run_target "${INSPECT_DIR}/conman-gui/usr/bin/conman" --version | grep -Fq "$VERSION" || \
         die "packaged conman version smoke failed"
 fi
 

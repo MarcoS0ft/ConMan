@@ -53,10 +53,10 @@ if [ "$ARCH" = aarch64 ]; then TARGET_RUNNER=/usr/bin/qemu-aarch64-static; fi
     -e EXPECTED_VERSION="${EXPECTED_VERSION:-}" \
     -e LIBGHOSTTY_VT_SYS_CPU="$LIBGHOSTTY_CPU" \
     -e TOOLS_DIR=/tools-cache/appimage-tools \
-    -v "${REPO_ROOT}:/work:Z" \
-    -v "${CARGO_CACHE_DIR}:/cargo:Z" \
-    -v "${TARGET_CACHE_DIR}:/work/target/package-bookworm:Z" \
-    -v "${TOOLS_CACHE_DIR}:/tools-cache:Z" \
+    -v "${REPO_ROOT}:/work:z" \
+    -v "${CARGO_CACHE_DIR}:/cargo:z" \
+    -v "${TARGET_CACHE_DIR}:/work/target/package-bookworm:z" \
+    -v "${TOOLS_CACHE_DIR}:/tools-cache:z" \
     -v "${OUTPUT_DIR}:/output:Z" \
     -w /work \
     "$BUILDER_IMAGE" \
@@ -86,6 +86,9 @@ if [ "$ARCH" = aarch64 ]; then TARGET_RUNNER=/usr/bin/qemu-aarch64-static; fi
         )
         if [ -n "$EXPECTED_VERSION" ]; then
           prepare_args+=(--expected-version "$EXPECTED_VERSION")
+        fi
+        if [ -n "${CONMAN_TARGET_RUNNER:-}" ]; then
+          prepare_args+=(--target-runner "$CONMAN_TARGET_RUNNER")
         fi
         python3 scripts/dist/prepare_release.py "${prepare_args[@]}"
         . scripts/package/linux/common.sh

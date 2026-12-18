@@ -59,9 +59,9 @@ mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR"
     -e CONMAN_REPORTED_VERSION="$REPORTED_VERSION" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION:-}" \
     -e LIBGHOSTTY_VT_SYS_CPU="$LIBGHOSTTY_CPU" \
-    -v "${REPO_ROOT}:/work:Z" \
-    -v "${CARGO_CACHE_DIR}:/cargo:Z" \
-    -v "${TARGET_CACHE_DIR}:/work/target/static-musl:Z" \
+    -v "${REPO_ROOT}:/work:z" \
+    -v "${CARGO_CACHE_DIR}:/cargo:z" \
+    -v "${TARGET_CACHE_DIR}:/work/target/static-musl:z" \
     -v "${OUTPUT_DIR}:/output:Z" \
     -w /work \
     "$BUILDER_IMAGE" \

@@ -108,14 +108,22 @@ assert sorted(data.get("executables", [])) == ["conman", "conmanctl"]
 PY
 }
 
+run_target() {
+    if [ -n "${CONMAN_TARGET_RUNNER:-}" ]; then
+        "$CONMAN_TARGET_RUNNER" "$@"
+    else
+        "$@"
+    fi
+}
+
 binary_version() {
     local binary_dir=$1 conman_version ctl_version
     if [ -n "${CONMAN_REPORTED_VERSION:-}" ]; then
         printf '%s\n' "$CONMAN_REPORTED_VERSION"
         return
     fi
-    conman_version=$("${binary_dir}/conman" --version | awk 'NF { value=$NF } END { print value }')
-    ctl_version=$("${binary_dir}/conmanctl" --version | awk 'NF { value=$NF } END { print value }')
+    conman_version=$(run_target "${binary_dir}/conman" --version | awk 'NF { value=$NF } END { print value }')
+    ctl_version=$(run_target "${binary_dir}/conmanctl" --version | awk 'NF { value=$NF } END { print value }')
     [ -n "$conman_version" ] || die "conman --version returned no version"
     [ "$conman_version" = "$ctl_version" ] || \
         die "binary version mismatch: conman=${conman_version}, conmanctl=${ctl_version}"

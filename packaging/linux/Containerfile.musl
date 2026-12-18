@@ -40,7 +40,7 @@ RUN apk add --no-cache \
         zlib-dev \
         zlib-static \
     && mkdir -p /opt/sysroot-aarch64 \
-    && apk --arch aarch64 --root /opt/sysroot-aarch64 --initdb --no-cache --allow-untrusted \
+    && apk --arch aarch64 --root /opt/sysroot-aarch64 --initdb --no-cache --keys-dir /etc/apk/keys \
         --no-scripts --repositories-file /etc/apk/repositories add \
         binutils \
         brotli-dev \

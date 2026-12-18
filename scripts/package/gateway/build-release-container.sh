@@ -96,7 +96,7 @@ else
     fi
     git -C "$GHOSTTY_HOST_DIR" reset --hard "$GHOSTTY_COMMIT"
     git -C "$GHOSTTY_HOST_DIR" clean -ffdx
-    GHOSTTY_MOUNT="${GHOSTTY_HOST_DIR}:/conman-cache/ghostty:ro,Z"
+    GHOSTTY_MOUNT="${GHOSTTY_HOST_DIR}:/conman-cache/ghostty:ro,z"
 fi
 
 # Debian 12 provides a conservative glibc 2.36 baseline. Keep the container
@@ -107,9 +107,9 @@ fi
     -e CONMAN_GATEWAY_ARCHES="$GATEWAY_ARCHES" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
     -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "${REPO_ROOT}:/workspace/conman:ro,Z" \
-    -v "${CARGO_CACHE_DIR}:/conman-cache/cargo:Z" \
-    -v "${TARGET_CACHE_DIR}:/conman-cache/target:Z" \
+    -v "${REPO_ROOT}:/workspace/conman:ro,z" \
+    -v "${CARGO_CACHE_DIR}:/conman-cache/cargo:z" \
+    -v "${TARGET_CACHE_DIR}:/conman-cache/target:z" \
     -v "${GHOSTTY_MOUNT}" \
     -v "${OUTPUT_DIR}:/conman-output:Z" \
     -w /workspace/conman \

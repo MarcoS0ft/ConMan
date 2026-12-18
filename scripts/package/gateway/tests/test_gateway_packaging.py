@@ -504,6 +504,15 @@ class BuildReleaseTests(unittest.TestCase):
                 (build_release.ROOT / "docs/web-client-integration.md").read_text(encoding="utf-8"),
             )
 
+    def test_release_container_uses_shared_selinux_labels_for_caches_and_checkouts(self) -> None:
+        script = (GATEWAY_DIR / "build-release-container.sh").read_text(encoding="utf-8")
+        self.assertIn('GHOSTTY_MOUNT="${GHOSTTY_HOST_DIR}:/conman-cache/ghostty:ro,z"', script)
+        self.assertNotIn(":/conman-cache/ghostty:ro,Z", script)
+        self.assertIn('-v "${REPO_ROOT}:/workspace/conman:ro,z"', script)
+        self.assertIn('-v "${CARGO_CACHE_DIR}:/conman-cache/cargo:z"', script)
+        self.assertIn('-v "${TARGET_CACHE_DIR}:/conman-cache/target:z"', script)
+        self.assertIn('-v "${OUTPUT_DIR}:/conman-output:Z"', script)
+
 
 if __name__ == "__main__":
     unittest.main()

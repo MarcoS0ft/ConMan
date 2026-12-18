@@ -87,8 +87,11 @@ def run(command: list[str], *, timeout: int = 60) -> str:
     return result.stdout
 
 
-def reported_version(executable: Path) -> str:
-    output = run([str(executable.resolve()), "--version"])
+def reported_version(executable: Path, *, target_runner: str | None = None) -> str:
+    command = [str(executable.resolve()), "--version"]
+    if target_runner:
+        command.insert(0, target_runner)
+    output = run(command)
     versions = VERSION_RE.findall(output)
     if not versions:
         raise RuntimeError(f"could not parse a semantic version from {executable} --version")
@@ -202,10 +205,30 @@ def provision_upx(platform: str, cache_dir: Path) -> Path:
     asset_name, expected_sha, executable_name = UPX_ASSETS[platform]
     cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / asset_name
-    if not archive.exists() or sha256(archive) != expected_sha:
-        archive.unlink(missing_ok=True)
+    try:
+        needs_download = sha256(archive) != expected_sha
+    except FileNotFoundError:
+        needs_download = True
+    if needs_download:
         print(f"Downloading pinned UPX {UPX_VERSION}: {asset_name}")
-        download(f"{UPX_RELEASE_BASE}/{asset_name}", archive)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=cache_dir,
+            prefix=f".{asset_name}.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            download(f"{UPX_RELEASE_BASE}/{asset_name}", tmp_path)
+            actual_sha = sha256(tmp_path)
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"UPX checksum mismatch for {asset_name}: expected {expected_sha}, got {actual_sha}"
+                )
+            os.replace(tmp_path, archive)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     actual_sha = sha256(archive)
     if actual_sha != expected_sha:
         archive.unlink(missing_ok=True)
@@ -261,6 +284,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "canonical version embedded in the staged binaries; skips executing "
             "them for cross-compiled targets that cannot run on this host"
+        ),
+    )
+    parser.add_argument(
+        "--target-runner",
+        default=os.environ.get("CONMAN_TARGET_RUNNER") or None,
+        help=(
+            "optional runner binary (for example /usr/bin/qemu-aarch64-static) "
+            "used to execute cross-compiled target binaries for --version probes; "
+            "defaults to CONMAN_TARGET_RUNNER when set"
         ),
     )
     parser.add_argument("--upx-cache", type=Path, default=Path(".cache/upx"))
@@ -328,6 +360,7 @@ def main() -> int:
             raise RuntimeError(f"required Windows runtime library is missing: {dll}")
         shutil.copy2(dll, args.stage_dir / dll.name)
 
+    target_runner = (args.target_runner or "").strip() or None
     cross_version = args.reported_version
     if cross_version is not None:
         cross_version = cross_version.strip()
@@ -342,7 +375,7 @@ def main() -> int:
                 )
         version = cross_version
     else:
-        version = reported_version(staged_executables[0])
+        version = reported_version(staged_executables[0], target_runner=target_runner)
     if args.expected_version and version != args.expected_version:
         raise RuntimeError(
             f"binary reports {version}, but release expects {args.expected_version}"
@@ -369,7 +402,7 @@ def main() -> int:
     # embedded version marker checked above instead of an execution probe.
     if cross_version is None:
         for executable in staged_executables:
-            if reported_version(executable) != version:
+            if reported_version(executable, target_runner=target_runner) != version:
                 raise RuntimeError(f"version changed after staging/finalization: {executable}")
 
     metadata = {

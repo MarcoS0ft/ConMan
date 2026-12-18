@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -351,6 +354,115 @@ class DistributionContractTests(unittest.TestCase):
             self.assertEqual(metadata["platform"], "linux-aarch64")
             self.assertEqual(metadata["version"], version)
             self.assertFalse(metadata["packed_with_upx"])
+
+    def test_target_runner_flag_and_env_probe_cross_compiled_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target"
+            target.mkdir()
+            version = "0.2.0-dev.42+gdeadbeef"
+            # Non-runnable binary payloads that fail direct execution without the runner.
+            for name in ("conman", "conmanctl"):
+                binary = target / name
+                binary.write_bytes(b"\x7fELF\x02\x01\x01\x00foreign-aarch64-stub")
+                binary.chmod(0o755)
+            log_file = root / "runner.log"
+            runner = root / "fake-qemu.sh"
+            runner.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                f'echo "ConMan {version}"\n',
+                encoding="utf-8",
+            )
+            runner.chmod(0o755)
+
+            result = self.run_prepare(
+                root,
+                "linux-aarch64",
+                "--skip-upx",
+                "--target-runner",
+                str(runner),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metadata = json.loads((root / "stage/release-metadata.json").read_text())
+            self.assertEqual(metadata["version"], version)
+            invocations = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(invocations), 2)
+            self.assertTrue(any("conman --version" in line for line in invocations))
+            self.assertTrue(any("conmanctl --version" in line for line in invocations))
+
+            # Also honor CONMAN_TARGET_RUNNER from the environment when flag is omitted.
+            log_file.unlink()
+            env = {**os.environ, "CONMAN_TARGET_RUNNER": str(runner)}
+            env_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(PREPARE),
+                    "--target-dir",
+                    str(target),
+                    "--stage-dir",
+                    str(root / "stage-env"),
+                    "--platform",
+                    "linux-aarch64",
+                    "--skip-upx",
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(env_result.returncode, 0, env_result.stderr)
+            self.assertTrue(log_file.is_file())
+
+    def test_provision_upx_downloads_atomically_and_cleans_temp_on_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache_dir = root / "upx-cache"
+            payload_tar = root / "fake-upx.tar.xz"
+            fake_bin = root / "upx"
+            fake_bin.write_text("#!/bin/sh\necho upx\n", encoding="utf-8")
+            with tarfile.open(payload_tar, "w:xz") as bundle:
+                bundle.add(fake_bin, arcname="upx-5.2.0-amd64_linux/upx")
+            archive_bytes = payload_tar.read_bytes()
+            good_sha = hashlib.sha256(archive_bytes).hexdigest()
+            asset_name = "upx-test-amd64_linux.tar.xz"
+            downloaded_targets: list[Path] = []
+
+            def fake_download(_url: str, destination: Path) -> None:
+                downloaded_targets.append(destination)
+                destination.write_bytes(archive_bytes)
+
+            with mock.patch.dict(
+                PREPARE_MODULE.UPX_ASSETS,
+                {"linux-x86_64": (asset_name, good_sha, "upx")},
+                clear=False,
+            ), mock.patch.object(PREPARE_MODULE, "download", side_effect=fake_download):
+                upx_path = PREPARE_MODULE.provision_upx("linux-x86_64", cache_dir)
+
+            self.assertTrue(upx_path.is_file())
+            self.assertEqual(len(downloaded_targets), 1)
+            self.assertNotEqual(downloaded_targets[0], cache_dir / asset_name)
+            self.assertEqual(downloaded_targets[0].parent, cache_dir)
+            self.assertTrue((cache_dir / asset_name).is_file())
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+            # Hash mismatch must raise, clean up temp file, and leave no corrupt archive.
+            bad_cache = root / "bad-upx-cache"
+
+            def corrupt_download(_url: str, destination: Path) -> None:
+                destination.write_bytes(b"corrupted-upx-archive")
+
+            with mock.patch.dict(
+                PREPARE_MODULE.UPX_ASSETS,
+                {"linux-x86_64": (asset_name, "0" * 64, "upx")},
+                clear=False,
+            ), mock.patch.object(PREPARE_MODULE, "download", side_effect=corrupt_download):
+                with self.assertRaisesRegex(RuntimeError, "UPX checksum mismatch"):
+                    PREPARE_MODULE.provision_upx("linux-x86_64", bad_cache)
+
+            self.assertFalse((bad_cache / asset_name).exists())
+            self.assertEqual(list(bad_cache.glob("*.tmp")), [])
 
     def test_package_contains_both_windows_executables_and_dll(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -46,9 +46,9 @@ fi
     -e CONMAN_CHECK_ARCH="$ARCH" \
     -e CONMAN_CHECK_TARGET="$RUST_TARGET" \
     -e LIBGHOSTTY_VT_SYS_CPU="$CPU_MODEL" \
-    -v "${REPO_ROOT}:/work:ro,Z" \
-    -v "${CARGO_CACHE_DIR}:/cargo:Z" \
-    -v "${TARGET_CACHE_DIR}:/cargo-target:Z" \
+    -v "${REPO_ROOT}:/work:ro,z" \
+    -v "${CARGO_CACHE_DIR}:/cargo:z" \
+    -v "${TARGET_CACHE_DIR}:/cargo-target:z" \
     -w /work \
     "$BUILDER_IMAGE" \
     bash -euxo pipefail -c '

@@ -268,6 +268,47 @@ if (require_finalized_stage "${WORK}/stage-aarch64" linux-x86_64) >/dev/null 2>&
 fi
 [ "$(CONMAN_REPORTED_VERSION='0.1.0-dev.2+gabc' binary_version "${WORK}/does-not-exist")" = '0.1.0-dev.2+gabc' ]
 
+# CONMAN_TARGET_RUNNER must be honored by run_target and binary_version without host binfmt_misc.
+mkdir -p "${WORK}/runner-stage"
+printf 'foreign-elf-stub\n' >"${WORK}/runner-stage/conman"
+printf 'foreign-elf-stub\n' >"${WORK}/runner-stage/conmanctl"
+chmod 0755 "${WORK}/runner-stage/conman" "${WORK}/runner-stage/conmanctl"
+cat >"${WORK}/fake-runner.sh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${FAKE_RUNNER_LOG:?}"
+printf 'ConMan 0.9.1-cross.1\n'
+EOF
+chmod 0755 "${WORK}/fake-runner.sh"
+FAKE_RUNNER_LOG="${WORK}/runner.log" \
+CONMAN_TARGET_RUNNER="${WORK}/fake-runner.sh" \
+    run_target "${WORK}/runner-stage/conman" --version >/dev/null
+[ "$(FAKE_RUNNER_LOG="${WORK}/runner.log" CONMAN_TARGET_RUNNER="${WORK}/fake-runner.sh" \
+    binary_version "${WORK}/runner-stage")" = '0.9.1-cross.1' ]
+grep -Fq "${WORK}/runner-stage/conman --version" "${WORK}/runner.log" || \
+    die "binary_version did not invoke conman through CONMAN_TARGET_RUNNER"
+grep -Fq "${WORK}/runner-stage/conmanctl --version" "${WORK}/runner.log" || \
+    die "binary_version did not invoke conmanctl through CONMAN_TARGET_RUNNER"
+
+# Security & SELinux hardening contracts for Linux container builders.
+if grep -rn -- '--allow-untrusted' "${REPO_ROOT}/packaging" >/dev/null 2>&1; then
+    die "Containerfiles must never pass --allow-untrusted to apk"
+fi
+grep -q -- '--keys-dir /etc/apk/keys' "${REPO_ROOT}/packaging/linux/Containerfile.musl"
+for container_script in \
+    "${REPO_ROOT}/scripts/package/linux/check-arch-container.sh" \
+    "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh" \
+    "${REPO_ROOT}/scripts/package/linux/build-static-container.sh"; do
+    if grep -Eq ':(/work|/cargo|/cargo-target|/work/target/[^:]+|/tools-cache):(ro,)?Z"' "$container_script"; then
+        die "shared cache or checkout mount uses exclusive :Z in ${container_script}"
+    fi
+done
+grep -q ':/output:Z"' "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh"
+grep -q ':/output:Z"' "${REPO_ROOT}/scripts/package/linux/build-static-container.sh"
+grep -q 'run_target ' "${REPO_ROOT}/scripts/package/linux/build-deb.sh"
+grep -q 'run_target ' "${REPO_ROOT}/scripts/package/linux/build-arch.sh"
+grep -q -- '--target-runner' "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh"
+grep -q 'binfmt_misc' "${REPO_ROOT}/scripts/package/linux/build-appimage.sh"
+
 grep -q 'aarch64-unknown-linux-gnu' "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh"
 grep -q 'qemu-user-static' "${REPO_ROOT}/packaging/linux/Containerfile.bookworm"
 grep -q 'aarch64-unknown-linux-gnu' "${REPO_ROOT}/packaging/linux/Containerfile.bookworm"

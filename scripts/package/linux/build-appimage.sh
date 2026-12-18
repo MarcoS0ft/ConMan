@@ -94,13 +94,18 @@ if [ ! -e /dev/fuse ] || [ "${APPIMAGE_EXTRACT_AND_RUN:-0}" = 1 ]; then
     EXTRACT=(--appimage-extract-and-run)
     export APPIMAGE_EXTRACT_AND_RUN=1
 fi
-TARGET_RUNNER=${CONMAN_TARGET_RUNNER:-}
-run_target() {
-    if [ -n "$TARGET_RUNNER" ]; then
-        "$TARGET_RUNNER" "$@"
-    else
-        "$@"
+run_appimage_tool() {
+    local tool_name=$1
+    shift
+    local err_file="${WORK}/${tool_name}.stderr"
+    if ! run_target "$@" 2>"$err_file"; then
+        cat "$err_file" >&2
+        if [ -n "${CONMAN_TARGET_RUNNER:-}" ] && grep -qiE 'exec format error|cannot execute binary file' "$err_file"; then
+            die "${tool_name} failed to execute a child ${ARCH} binary under ${CONMAN_TARGET_RUNNER}; register ${ARCH} qemu-user in host binfmt_misc"
+        fi
+        exit 1
     fi
+    cat "$err_file" >&2
 }
 
 APPDIR="${WORK}/ConMan.AppDir"
@@ -118,7 +123,7 @@ install_distribution_notices "$REPO_ROOT" "${APPDIR}/usr/share/doc/conman"
 ln -s usr/share/applications/com.marcos0ft.conman.desktop "${APPDIR}/com.marcos0ft.conman.desktop"
 ln -s usr/share/icons/hicolor/128x128/apps/com.marcos0ft.conman.png "${APPDIR}/com.marcos0ft.conman.png"
 
-run_target "$LINUXDEPLOY_BIN" "${EXTRACT[@]}" --appdir "$APPDIR" \
+run_appimage_tool linuxdeploy "$LINUXDEPLOY_BIN" "${EXTRACT[@]}" --appdir "$APPDIR" \
     --executable "${APPDIR}/usr/bin/conman" \
     --executable "${APPDIR}/usr/bin/conmanctl" \
     --desktop-file "${APPDIR}/usr/share/applications/com.marcos0ft.conman.desktop" \
@@ -133,18 +138,46 @@ install -m0755 "${BINARY_DIR}/conmanctl" "${APPDIR}/usr/bin/conmanctl"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
 ARTIFACT="${OUTPUT_DIR}/ConMan-$(artifact_version "$VERSION")-${ARCH}.AppImage"
-ARCH="$ARCH" run_target "$APPIMAGETOOL_BIN" "${EXTRACT[@]}" \
+ARCH="$ARCH" run_appimage_tool appimagetool "$APPIMAGETOOL_BIN" "${EXTRACT[@]}" \
     --runtime-file "$RUNTIME_BIN" "$APPDIR" "$ARTIFACT"
 chmod 0755 "$ARTIFACT"
 
 # Validate the embedded CLI and the opt-in PATH installation without opening a GUI.
-APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --conmanctl --version | grep -Fq "$VERSION" || \
+# When cross-packaging via CONMAN_TARGET_RUNNER without host binfmt_misc, AppRun
+# (a host /bin/sh script) cannot directly exec the target-architecture binaries;
+# fall back to --appimage-extract and probe the inner binaries via run_target,
+# or fail fast with an explicit binfmt_misc diagnostic.
+SMOKE_ERR="${WORK}/appimage-smoke.stderr"
+if SMOKE_OUT=$(APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --conmanctl --version 2>"$SMOKE_ERR") \
+    && printf '%s\n' "$SMOKE_OUT" | grep -Fq "$VERSION"; then
+    APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --version | grep -Fq "$VERSION" || \
+        die "AppImage conman version smoke failed"
+    TEST_HOME="${WORK}/home"
+    HOME="$TEST_HOME" APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --install-cli >/dev/null
+    APPIMAGE_EXTRACT_AND_RUN=1 run_target "${TEST_HOME}/.local/bin/conmanctl" --version | grep -Fq "$VERSION" || \
+        die "AppImage conmanctl installation smoke failed"
+elif [ -n "${CONMAN_TARGET_RUNNER:-}" ] && grep -qiE 'exec format error|cannot execute binary file' "$SMOKE_ERR"; then
+    printf 'note: direct AppRun smoke requires host binfmt_misc for %s; falling back to --appimage-extract + %s\n' \
+        "$ARCH" "$CONMAN_TARGET_RUNNER" >&2
+    VERIFY_EXTRACT="${WORK}/appimage-extract"
+    mkdir -p "$VERIFY_EXTRACT"
+    if ! (cd "$VERIFY_EXTRACT" && run_target "$ARTIFACT" --appimage-extract >/dev/null 2>"$SMOKE_ERR"); then
+        cat "$SMOKE_ERR" >&2
+        die "AppImage extraction failed under ${CONMAN_TARGET_RUNNER}; register ${ARCH} qemu-user in host binfmt_misc"
+    fi
+    EXTRACTED_ROOT="${VERIFY_EXTRACT}/squashfs-root"
+    [ -x "${EXTRACTED_ROOT}/AppRun" ] || die "extracted AppImage is missing executable AppRun"
+    APPIMAGE_LIB="${EXTRACTED_ROOT}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    LD_LIBRARY_PATH="$APPIMAGE_LIB" run_target "${EXTRACTED_ROOT}/usr/bin/conmanctl" --version | grep -Fq "$VERSION" || \
+        die "AppImage conmanctl version smoke failed under ${CONMAN_TARGET_RUNNER}"
+    LD_LIBRARY_PATH="$APPIMAGE_LIB" run_target "${EXTRACTED_ROOT}/usr/bin/conman" --version | grep -Fq "$VERSION" || \
+        die "AppImage conman version smoke failed under ${CONMAN_TARGET_RUNNER}"
+else
+    cat "$SMOKE_ERR" >&2
+    if [ -n "${CONMAN_TARGET_RUNNER:-}" ]; then
+        die "AppImage conmanctl version smoke failed under ${CONMAN_TARGET_RUNNER} (if running cross-arch without binfmt_misc, register ${ARCH} qemu-user in host binfmt_misc)"
+    fi
     die "AppImage conmanctl version smoke failed"
-APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --version | grep -Fq "$VERSION" || \
-    die "AppImage conman version smoke failed"
-TEST_HOME="${WORK}/home"
-HOME="$TEST_HOME" APPIMAGE_EXTRACT_AND_RUN=1 run_target "$ARTIFACT" --install-cli >/dev/null
-APPIMAGE_EXTRACT_AND_RUN=1 run_target "${TEST_HOME}/.local/bin/conmanctl" --version | grep -Fq "$VERSION" || \
-    die "AppImage conmanctl installation smoke failed"
+fi
 write_sha256 "$ARTIFACT"
 printf 'AppImage: %s\n' "$ARTIFACT"
