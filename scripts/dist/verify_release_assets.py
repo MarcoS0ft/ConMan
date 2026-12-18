@@ -11,11 +11,13 @@ version, release, and architecture.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import hashlib
 import re
 import sys
 from pathlib import Path
 
+SUPPORTED_ARCHES = ("x86_64", "aarch64")
 ARCH_PACKAGE_RE = re.compile(
     r"^conman-(?P<package>cli|gui)-"
     r"(?P<version>[A-Za-z0-9._+]+)-(?P<release>[1-9][0-9]*)-"
@@ -67,7 +69,29 @@ def verify_sidecar(sidecar: Path, directory: Path) -> str:
     return expected_name
 
 
-def verify_arch_packages(directory: Path, require_arch: bool) -> None:
+def parse_required_arches(raw: str | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ReleaseAssetError(
+            f"--require-arches must be a comma-separated list of architectures, got {raw!r}"
+        )
+    arches = tuple(dict.fromkeys(parts))
+    unknown = [arch for arch in arches if arch not in SUPPORTED_ARCHES]
+    if unknown:
+        raise ReleaseAssetError(
+            f"unsupported architecture(s) in --require-arches: {', '.join(unknown)} "
+            f"(supported: {', '.join(SUPPORTED_ARCHES)})"
+        )
+    return arches
+
+
+def verify_arch_packages(
+    directory: Path,
+    require_arch: bool,
+    required_arches: Sequence[str] = (),
+) -> None:
     arch_packages: dict[str, dict[str, list[re.Match[str]]]] = {}
     for artifact in sorted(directory.glob("*.pkg.tar.zst")):
         match = ARCH_PACKAGE_RE.fullmatch(artifact.name)
@@ -79,10 +103,22 @@ def verify_arch_packages(directory: Path, require_arch: bool) -> None:
         packages = arch_packages.setdefault(match.group("arch"), {"cli": [], "gui": []})
         packages[match.group("package")].append(match)
 
-    if not require_arch:
+    if not require_arch and not required_arches:
         return
+    if required_arches:
+        unknown = [arch for arch in required_arches if arch not in SUPPORTED_ARCHES]
+        if unknown:
+            raise ReleaseAssetError(
+                f"unsupported required Arch architecture(s): {', '.join(unknown)}"
+            )
+        missing = [arch for arch in required_arches if arch not in arch_packages]
+        if missing:
+            raise ReleaseAssetError(
+                f"missing required Arch package architecture(s): {', '.join(missing)}"
+            )
     if not arch_packages:
         raise ReleaseAssetError("expected matched conman-cli and conman-gui Arch packages, found none")
+    expected_identity: tuple[str, str, str] | None = None
     for arch, packages in sorted(arch_packages.items()):
         for package in ("cli", "gui"):
             matches = packages[package]
@@ -99,15 +135,33 @@ def verify_arch_packages(directory: Path, require_arch: bool) -> None:
                     f"conman-cli and conman-gui {field} differ for {arch}: "
                     f"{cli.group(field)!r} vs {gui.group(field)!r}"
                 )
+        if expected_identity is None:
+            expected_identity = (arch, cli.group("version"), cli.group("release"))
+        else:
+            first_arch, first_version, first_release = expected_identity
+            if cli.group("version") != first_version:
+                raise ReleaseAssetError(
+                    f"Arch package pkgver differs across architectures: "
+                    f"{first_arch}={first_version!r} vs {arch}={cli.group('version')!r}"
+                )
+            if cli.group("release") != first_release:
+                raise ReleaseAssetError(
+                    f"Arch package release differs across architectures: "
+                    f"{first_arch}={first_release!r} vs {arch}={cli.group('release')!r}"
+                )
 
 
-def verify_directory(directory: Path, require_arch: bool) -> list[str]:
+def verify_directory(
+    directory: Path,
+    require_arch: bool,
+    required_arches: Sequence[str] = (),
+) -> list[str]:
     if not directory.is_dir():
         raise ReleaseAssetError(f"asset directory does not exist: {directory}")
     verified: list[str] = []
     for sidecar in sorted(directory.glob("*.sha256")):
         verified.append(verify_sidecar(sidecar, directory))
-    verify_arch_packages(directory, require_arch)
+    verify_arch_packages(directory, require_arch, required_arches)
     return verified
 
 
@@ -119,13 +173,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="require matched conman-cli and conman-gui .pkg.tar.zst packages",
     )
+    parser.add_argument(
+        "--require-arches",
+        help=(
+            "comma-separated list of required Arch package architectures "
+            "(for example x86_64,aarch64); implies Arch package and cross-arch "
+            "pkgver/release parity checks"
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        verified = verify_directory(args.directory, args.require_arch)
+        required_arches = parse_required_arches(args.require_arches)
+        verified = verify_directory(args.directory, args.require_arch, required_arches)
     except ReleaseAssetError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

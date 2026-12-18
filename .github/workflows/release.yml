@@ -105,7 +105,7 @@ jobs:
 
       - name: Verify release assets
         shell: bash
-        run: python3 scripts/dist/verify_release_assets.py dist --require-arch
+        run: python3 scripts/dist/verify_release_assets.py dist --require-arches x86_64,aarch64
 
       - name: Publish stable GitHub release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2

@@ -291,7 +291,26 @@ jobs:
           git clean -ffdx -e target/ -e .zig/
 
       - name: Install pinned Rust toolchain
+        if: runner.os == 'Windows'
         run: rustup toolchain install 1.96.0 --profile minimal
+
+      - name: Ensure Linux container engine
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          if command -v podman >/dev/null 2>&1 || command -v docker >/dev/null 2>&1; then
+            exit 0
+          fi
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends podman
+          elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y podman
+          else
+            echo "Unsupported Linux package manager and neither podman nor docker is installed" >&2
+            exit 1
+          fi
 
       - name: Cross-check Linux aarch64 in the pinned Bookworm builder
         if: runner.os == 'Linux'

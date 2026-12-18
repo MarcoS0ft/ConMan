@@ -208,6 +208,86 @@ class ReleaseAssetVerificationTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_require_arches_accepts_matching_x86_64_and_aarch64(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for arch in ("x86_64", "aarch64"):
+                for package in ("cli", "gui"):
+                    name = f"conman-{package}-0.3.0dev.7.gabc-1-{arch}.pkg.tar.zst"
+                    write_asset(directory, name)
+                    write_sidecar(directory, name)
+
+            result = run_verifier(directory, "--require-arches", "x86_64,aarch64")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_require_arches_rejects_missing_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for package in ("cli", "gui"):
+                name = f"conman-{package}-0.3.0-1-x86_64.pkg.tar.zst"
+                write_asset(directory, name)
+                write_sidecar(directory, name)
+
+            result = run_verifier(directory, "--require-arches", "x86_64,aarch64")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing required Arch package architecture", result.stderr)
+            self.assertIn("aarch64", result.stderr)
+
+    def test_require_arches_rejects_pkgver_and_release_mismatch_across_arches(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for package in ("cli", "gui"):
+                x86_name = f"conman-{package}-0.3.0-1-x86_64.pkg.tar.zst"
+                arm_name = f"conman-{package}-0.3.1-1-aarch64.pkg.tar.zst"
+                write_asset(directory, x86_name)
+                write_sidecar(directory, x86_name)
+                write_asset(directory, arm_name)
+                write_sidecar(directory, arm_name)
+
+            result = run_verifier(directory, "--require-arches", "x86_64,aarch64")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pkgver differs across architectures", result.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for package in ("cli", "gui"):
+                x86_name = f"conman-{package}-0.3.0-1-x86_64.pkg.tar.zst"
+                arm_name = f"conman-{package}-0.3.0-2-aarch64.pkg.tar.zst"
+                write_asset(directory, x86_name)
+                write_sidecar(directory, x86_name)
+                write_asset(directory, arm_name)
+                write_sidecar(directory, arm_name)
+
+            result = run_verifier(directory, "--require-arches", "x86_64,aarch64")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("release differs across architectures", result.stderr)
+
+    def test_require_arches_rejects_unknown_or_empty_architecture_specs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for bad in ("", "x86_64,", "riscv64"):
+                with self.subTest(bad=bad):
+                    result = run_verifier(directory, "--require-arches", bad)
+                    self.assertNotEqual(result.returncode, 0)
+
+    def test_release_and_ci_workflows_wire_hardening_contracts(self) -> None:
+        workflows = SCRIPT.parents[2] / ".github" / "workflows"
+        for name in ("dev-release.yml", "release.yml"):
+            text = (workflows / name).read_text(encoding="utf-8")
+            self.assertIn(
+                "verify_release_assets.py dist --require-arches x86_64,aarch64",
+                text,
+            )
+        ci_text = (workflows / "ci.yml").read_text(encoding="utf-8")
+        gate_section = ci_text.split("aarch64-gate:", 1)[1]
+        self.assertIn("if: runner.os == 'Windows'\n        run: rustup toolchain install 1.96.0", gate_section)
+        self.assertIn("Ensure Linux container engine", gate_section)
+        self.assertIn("podman", gate_section)
+
 
 if __name__ == "__main__":
     unittest.main()

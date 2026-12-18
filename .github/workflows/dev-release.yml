@@ -68,7 +68,7 @@ jobs:
 
       - name: Verify release assets
         shell: bash
-        run: python3 scripts/dist/verify_release_assets.py dist --require-arch
+        run: python3 scripts/dist/verify_release_assets.py dist --require-arches x86_64,aarch64
 
       - name: Write release notes
         shell: bash
