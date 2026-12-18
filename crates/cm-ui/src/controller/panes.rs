@@ -134,6 +134,24 @@ pub(super) fn remap_pane_set_after_removal(panes: &mut BTreeSet<usize>, removed_
         .collect();
 }
 
+/// Whether a single pane can actually accept terminal broadcast input.
+///
+/// RDP panes (`Surface::Framebuffer`, `kind == "RDP"`, or `ConnectInfo::Rdp`)
+/// reject terminal `SessionInput::Key`/`Paste` commands, and dead panes
+/// (`Disconnected`, `Exited`, `Failed`, `ResourceLimit`) can no longer accept
+/// input. Sharing this predicate inside [`resolve_broadcast_recipients`] keeps
+/// `broadcast_fan_out` and `PaneCell.receives_broadcast` strictly identical
+/// with zero unsupported-input log spam.
+pub(super) fn pane_can_receive_broadcast(pane: &PaneState) -> bool {
+    matches!(pane.session.surface(), Surface::TerminalGrid(_))
+        && !pane.kind.eq_ignore_ascii_case("RDP")
+        && !matches!(pane.connect_info, Some(ConnectInfo::Rdp(_)))
+        && matches!(
+            pane.session.status(),
+            SessionStatus::Connecting | SessionStatus::Connected
+        )
+}
+
 /// Resolve the exact set of pane ids in `tab` that receive broadcast input
 /// when `broadcast_active` is `true` (or an empty set when `false`).
 ///
@@ -147,7 +165,7 @@ pub(super) fn resolve_broadcast_recipients(tab: &Tab, broadcast_active: bool) ->
     tab.broadcast_target
         .resolve(tab.pane_group.count())
         .into_iter()
-        .filter(|&id| tab.pane(id).is_some())
+        .filter(|&id| tab.pane(id).is_some_and(pane_can_receive_broadcast))
         .collect()
 }
 
@@ -182,6 +200,31 @@ pub(super) fn refresh_broadcast_label_from(st: &State, ui: &AppWindow) {
         .map(|t| t.broadcast_target.label(t.pane_group.count()))
         .unwrap_or_else(|| "all panes".to_string());
     ui.set_broadcast_target_label(SharedString::from(label));
+}
+
+/// Dismiss any open broadcast-target popover, clear any in-progress `bc_draft`
+/// pane selection from the outgoing tab, refresh the popover's models if it was
+/// open, and sync `broadcast-target-label` for the newly active tab.
+pub(super) fn sync_broadcast_on_tab_transition(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    {
+        state.borrow_mut().bc_draft.clear();
+    }
+    refresh_broadcast_label(state, ui);
+    if ui.get_broadcast_target_open() {
+        ui.set_broadcast_target_open(false);
+        refresh_broadcast_menu_models_for_state(&state.borrow());
+    }
+}
+
+/// Same broadcast-target popover cleanup for call sites that already hold a
+/// live `&mut State` borrow (e.g. `sessions::tick` detecting a tab switch).
+pub(super) fn dismiss_broadcast_target_for_state(st: &mut State, ui: &AppWindow) {
+    st.bc_draft.clear();
+    refresh_broadcast_label_from(st, ui);
+    if ui.get_broadcast_target_open() {
+        ui.set_broadcast_target_open(false);
+        refresh_broadcast_menu_models_for_state(st);
+    }
 }
 
 pub(super) fn refresh_broadcast_menu_models_for_state(st: &State) {
@@ -347,6 +390,10 @@ fn wire_broadcast_target(ctx: &Ctx) {
     ctx.ui.on_apply_broadcast_custom({
         let ctx = BroadcastCtx::from(ctx);
         move || {
+            let Some(ui) = ctx.weak.upgrade() else { return };
+            if !ui.get_broadcast_target_open() {
+                return;
+            }
             {
                 let mut st = ctx.state.borrow_mut();
                 let panes = st.bc_draft.clone();
@@ -355,11 +402,9 @@ fn wire_broadcast_target(ctx: &Ctx) {
                     tab.broadcast_target = BroadcastTarget::Custom { name: None, panes };
                 }
             }
-            if let Some(ui) = ctx.weak.upgrade() {
-                sync_pane_broadcast_marks(&ctx.state);
-                refresh_broadcast_label(&ctx.state, &ui);
-                ui.set_broadcast_target_open(false);
-            }
+            sync_pane_broadcast_marks(&ctx.state);
+            refresh_broadcast_label(&ctx.state, &ui);
+            ui.set_broadcast_target_open(false);
         }
     });
 
@@ -367,6 +412,9 @@ fn wire_broadcast_target(ctx: &Ctx) {
         let ctx = BroadcastCtx::from(ctx);
         move || {
             let Some(ui) = ctx.weak.upgrade() else { return };
+            if !ui.get_broadcast_target_open() {
+                return;
+            }
             let name = ui.get_broadcast_group_name_draft().trim().to_string();
             if name.is_empty() {
                 return;
@@ -4725,6 +4773,7 @@ mod tests {
     /// the API contract asks broadcast-targeting tests to assert against.
     struct RecordingSession {
         surface: Surface,
+        status: SessionStatus,
         cancellation: cm_core::SessionCancelHandle,
         sent: Arc<Mutex<Vec<SessionInput>>>,
         resized: Arc<Mutex<Vec<TerminalSize>>>,
@@ -4745,6 +4794,12 @@ mod tests {
             (session, sent)
         }
 
+        fn new_with_status(status: SessionStatus) -> (Self, Arc<Mutex<Vec<SessionInput>>>) {
+            let (mut session, sent) = Self::new();
+            session.status = status;
+            (session, sent)
+        }
+
         fn new_with_resize_sink() -> RecordingSessionParts {
             let (_tx, rx) = cm_core::latest::latest_channel::<cm_core::StagedArc<GridSnapshot>>();
             let sent = Arc::new(Mutex::new(Vec::new()));
@@ -4752,6 +4807,7 @@ mod tests {
             (
                 Self {
                     surface: Surface::TerminalGrid(rx),
+                    status: SessionStatus::Connected,
                     cancellation: cm_core::SessionCancelHandle::new(|| {}),
                     sent: sent.clone(),
                     resized: resized.clone(),
@@ -4783,6 +4839,7 @@ mod tests {
             (
                 Self {
                     surface: Surface::Framebuffer(rx),
+                    status: SessionStatus::Connected,
                     cancellation: cm_core::SessionCancelHandle::new(|| {}),
                     sent: Arc::new(Mutex::new(Vec::new())),
                     resized: Arc::new(Mutex::new(Vec::new())),
@@ -4807,12 +4864,22 @@ mod tests {
             false
         }
         fn status(&self) -> SessionStatus {
-            SessionStatus::Connected
+            self.status.clone()
         }
         fn shutdown(&self) {}
         fn try_admit(&self, command: cm_core::SessionCommand) -> cm_core::AdmissionResult {
             match command {
-                cm_core::SessionCommand::Input(input) => self.sent.lock().unwrap().push(input),
+                cm_core::SessionCommand::Input(input) => {
+                    if matches!(self.surface, Surface::Framebuffer(_))
+                        && !matches!(input, SessionInput::Rdp(_) | SessionInput::RdpClipboard(_))
+                    {
+                        return cm_core::AdmissionResult::Unsupported {
+                            command: cm_core::SessionCommandKind::Input,
+                            session: cm_core::SessionKind::Rdp,
+                        };
+                    }
+                    self.sent.lock().unwrap().push(input);
+                }
                 cm_core::SessionCommand::ResizeCells { cols, rows } => self
                     .resized
                     .lock()
@@ -4958,25 +5025,43 @@ mod tests {
 
     #[test]
     fn resolve_broadcast_recipients_matches_fan_out_and_pane_cells_across_modes() {
-        // 1. All panes (including mixed terminal + RDP pane): `resolve_broadcast_recipients`,
-        //    `broadcast_fan_out`, and `build_pane_cells` must agree 100%.
-        let (mut tab, mut sinks) = test_tab(3);
+        // 1. All panes (mixed live terminals + RDP pane + dead terminal panes):
+        //    `resolve_broadcast_recipients`, `broadcast_fan_out`, and
+        //    `build_pane_cells` must agree 100%, excluding RDP and non-active
+        //    panes alike (and never attempting unsupported terminal input on RDP).
+        let (mut tab, mut sinks) = test_tab(4);
         let (rdp_session, rdp_sink) = RecordingSession::new_rdp_with_sink();
+        assert!(
+            matches!(
+                rdp_session.try_admit(cm_core::SessionCommand::Input(SessionInput::Paste(
+                    b"probe".to_vec()
+                ))),
+                cm_core::AdmissionResult::Unsupported { .. }
+            ),
+            "RecordingSession RDP double must reject non-RDP input like real RDP sessions"
+        );
         tab.pane_mut(2).unwrap().session = Box::new(rdp_session);
+        tab.pane_mut(2).unwrap().kind = "RDP".to_owned();
         sinks[2] = rdp_sink;
+
+        let (dead_session, dead_sink) =
+            RecordingSession::new_with_status(SessionStatus::Disconnected);
+        tab.pane_mut(3).unwrap().session = Box::new(dead_session);
+        sinks[3] = dead_sink;
 
         // Broadcast off -> empty set, all cells unmarked.
         assert!(resolve_broadcast_recipients(&tab, false).is_empty());
         let off_cells = build_pane_cells(&mut tab, 0, false);
-        assert_eq!(off_cells.len(), 3);
+        assert_eq!(off_cells.len(), 4);
         assert!(
             off_cells.iter().all(|c| !c.receives_broadcast),
             "broadcast off must leave every PaneCell unmarked"
         );
 
-        // "all panes" -> every existing pane (including RDP) matches `broadcast_fan_out`.
+        // "all panes" -> only live terminal panes {0, 1} receive input & marks;
+        // RDP pane 2 and Disconnected pane 3 are excluded identically.
         let visible_recipients = resolve_broadcast_recipients(&tab, true);
-        assert_eq!(visible_recipients, BTreeSet::from([0, 1, 2]));
+        assert_eq!(visible_recipients, BTreeSet::from([0, 1]));
         let visible_cells = build_pane_cells(&mut tab, 0, true);
         let visible_marked: BTreeSet<usize> = visible_cells
             .iter()
@@ -4993,16 +5078,16 @@ mod tests {
             .collect();
         assert_eq!(visible_delivered, visible_recipients);
 
-        // 2. Custom selection (with a stale out-of-range id 9).
+        // 2. Custom selection including RDP (2), Disconnected (3), and stale (9).
         for s in &sinks {
             s.lock().unwrap().clear();
         }
         tab.broadcast_target = BroadcastTarget::Custom {
             name: None,
-            panes: BTreeSet::from([0, 2, 9]),
+            panes: BTreeSet::from([0, 2, 3, 9]),
         };
         let custom_recipients = resolve_broadcast_recipients(&tab, true);
-        assert_eq!(custom_recipients, BTreeSet::from([0, 2]));
+        assert_eq!(custom_recipients, BTreeSet::from([0]));
         let custom_cells = build_pane_cells(&mut tab, 0, true);
         let custom_marked: BTreeSet<usize> = custom_cells
             .iter()
@@ -5019,7 +5104,34 @@ mod tests {
             .collect();
         assert_eq!(custom_delivered, custom_recipients);
 
-        // 3. Saved group.
+        // 3. Connecting terminal pane IS eligible; Exited, Failed, and
+        //    ResourceLimit panes are all excluded.
+        for (status, expected) in [
+            (SessionStatus::Connecting, true),
+            (SessionStatus::Connected, true),
+            (SessionStatus::Disconnected, false),
+            (
+                SessionStatus::Exited(cm_core::ExitStatus {
+                    success: true,
+                    code: 0,
+                }),
+                false,
+            ),
+            (SessionStatus::Failed("err".to_owned()), false),
+            (SessionStatus::ResourceLimit, false),
+        ] {
+            let (session, sink) = RecordingSession::new_with_status(status.clone());
+            tab.pane_mut(3).unwrap().session = Box::new(session);
+            sinks[3] = sink;
+            tab.broadcast_target = BroadcastTarget::Visible;
+            assert_eq!(
+                resolve_broadcast_recipients(&tab, true).contains(&3),
+                expected,
+                "pane_can_receive_broadcast mismatch for status {status:?}"
+            );
+        }
+
+        // 4. Saved group.
         for s in &sinks {
             s.lock().unwrap().clear();
         }

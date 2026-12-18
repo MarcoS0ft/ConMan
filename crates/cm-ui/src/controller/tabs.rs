@@ -694,6 +694,7 @@ pub(super) fn push_tab(
     ui.set_connecting_kind(SharedString::from(kind));
     ui.set_session_insecure(insecure_transport);
     panes::refresh_pane_move_targets(state, tab_model, ui);
+    panes::sync_broadcast_on_tab_transition(state, ui);
     // keep the "restore last session" snapshot current on every tab
     // open (write-through rather than a single on-exit hook - robust
     // against a crash/kill, matching how other UI prefs already persist
@@ -893,7 +894,7 @@ pub(super) fn open_or_focus_home_tab(
     ui.set_session_insecure(false);
     ui.set_launchpad_open(true);
     panes::refresh_pane_move_targets(state, tab_model, ui);
-    panes::refresh_broadcast_label(state, ui);
+    panes::sync_broadcast_on_tab_transition(state, ui);
     launchpad::refresh_recents(state, ui);
     startup::persist_session_tabs(state);
 }
@@ -973,6 +974,7 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     if idx >= st.tabs.len() {
         return;
     }
+    let tab_changed = st.active != idx;
     st.drop_overlay = panes::DropOverlayCache::default();
     st.active = idx;
     ui.set_active_tab(idx as i32);
@@ -1010,7 +1012,11 @@ pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
     st.wake_if_live();
     panes::refresh_has_move_target_tabs(&st, ui);
     drop(st);
-    panes::refresh_broadcast_label(state, ui);
+    if tab_changed {
+        panes::sync_broadcast_on_tab_transition(state, ui);
+    } else {
+        panes::refresh_broadcast_label(state, ui);
+    }
     startup::persist_session_tabs(state);
 }
 
@@ -1181,6 +1187,8 @@ pub(super) fn close_tab(
         return;
     }
     st.drop_overlay = panes::DropOverlayCache::default();
+    let prev_active = st.active;
+    let prev_active_num = st.tabs.get(prev_active).map(|tab| tab.num);
     let closing_endpoints: Vec<_> = st.tabs[idx]
         .panes_iter()
         .map(|pane| pane.endpoint_id)
@@ -1226,6 +1234,10 @@ pub(super) fn close_tab(
         st.active = st.tabs.len() - 1;
     }
     let active = st.active;
+    let active_changed = st.tabs.get(active).map(|tab| tab.num) != prev_active_num;
+    if !active_changed && st.last_active_tab == prev_active {
+        st.last_active_tab = active;
+    }
     ui.set_active_tab(active as i32);
     ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     // Reset pane layout when switching to a single-pane tab.
@@ -1249,7 +1261,11 @@ pub(super) fn close_tab(
     drop(st);
     ui.invoke_cancel_active_drags();
     drop(retired_pane_frames);
-    panes::refresh_broadcast_label(state, ui);
+    if active_changed {
+        panes::sync_broadcast_on_tab_transition(state, ui);
+    } else {
+        panes::refresh_broadcast_label(state, ui);
+    }
     startup::persist_session_tabs(state);
 }
 
@@ -1314,6 +1330,7 @@ pub(super) fn close_tabs_by_num(
 
     let surviving_idx =
         prev_active_num.and_then(|num| st.tabs.iter().position(|tab| tab.num == num));
+    let mut active_transition = false;
     if let Some(surviving_idx) = surviving_idx {
         st.active = surviving_idx;
         if let Some(last_idx) =
@@ -1323,6 +1340,7 @@ pub(super) fn close_tabs_by_num(
         } else {
             // An un-ticked outgoing tab (`prev_last_active_num`) was closed;
             // flush cross-tab state it would have cleared on the next tick.
+            active_transition = true;
             st.bc_draft.clear();
             if ui.get_terminal_search_open() {
                 ui.set_terminal_search_open(false);
@@ -1333,6 +1351,7 @@ pub(super) fn close_tabs_by_num(
             st.last_active_tab = surviving_idx;
         }
     } else {
+        active_transition = true;
         if st.active >= st.tabs.len() {
             st.active = st.tabs.len() - 1;
         }
@@ -1382,7 +1401,11 @@ pub(super) fn close_tabs_by_num(
     drop(st);
     ui.invoke_cancel_active_drags();
     drop(retired_pane_frames);
-    panes::refresh_broadcast_label(state, ui);
+    if active_transition {
+        panes::sync_broadcast_on_tab_transition(state, ui);
+    } else {
+        panes::refresh_broadcast_label(state, ui);
+    }
     startup::persist_session_tabs(state);
 }
 

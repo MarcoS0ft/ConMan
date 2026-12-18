@@ -3638,6 +3638,10 @@ fn fail_reconnect_in_place(
             primary.session = Box::new(FailedSession::new(reason.clone()));
             primary.clear_last_snapshot();
         }
+        if st.active == tab_idx {
+            panes::sync_pane_cells_in_place_for_state(&mut st, Some(&BTreeSet::from([0])));
+        }
+        st.wake_redraw();
     }
     if let Some(mut item) = tab_model.row_data(tab_idx) {
         item.status = SharedString::from("error");
@@ -4594,15 +4598,19 @@ fn tick_tab(
                 panes::rebuild_pane_cells_for_state(st);
             }
         } else if st.tabs[i].pane_group.count() > 1 {
-            // Detect status-dot transitions on split panes so header dots stay
+            // Detect status-dot and broadcast-eligibility transitions on split
+            // panes so header dots and `receives_broadcast` badges/borders stay
             // live via in-place `set_row_data` without re-rasterizing clean panes.
+            let recipients = panes::resolve_broadcast_recipients(&st.tabs[i], st.broadcast_active);
             for row in 0..st.pane_model.row_count() {
                 if let Some(cell) = st.pane_model.row_data(row)
                     && let Ok(pane_id) = usize::try_from(cell.pane)
                     && let Some(pane) = st.tabs[i].pane(pane_id)
                 {
                     let dot = super::session_status_dot(&pane.session.status());
-                    if cell.status.as_str() != dot {
+                    let expected_broadcast = recipients.contains(&pane_id);
+                    if cell.status.as_str() != dot || cell.receives_broadcast != expected_broadcast
+                    {
                         dirty_panes.insert(pane_id);
                     }
                 }
@@ -5420,6 +5428,7 @@ fn tick(
                 }
             }
         }
+        panes::dismiss_broadcast_target_for_state(&mut st, ui);
         st.last_active_tab = active;
     }
 

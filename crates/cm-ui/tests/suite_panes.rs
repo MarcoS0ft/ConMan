@@ -81,6 +81,9 @@ fn panes_suite() {
     broadcast_marking_matches_target_sets_and_updates_in_place_preserving_focus();
     broadcast_marking_reevaluates_on_pane_close_and_keeps_focus_bar_distinct();
     broadcast_theme_tokens_distinct_and_wcag_readable_dark_and_light();
+    broadcast_excludes_rdp_and_dead_panes_and_updates_status_in_place();
+    broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400();
+    broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -6382,10 +6385,10 @@ fn broadcast_marking_matches_target_sets_and_updates_in_place_preserving_focus()
         .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "a".into() });
     h.ui.window()
         .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "a".into() });
-    for i in 0..3 {
+    for (i, &before_len) in before_all.iter().enumerate() {
         assert_eq!(
             provider.terminal_key_events_for(i).len(),
-            before_all[i] + 1,
+            before_len + 1,
             "all-panes broadcast must deliver key to pane {i}"
         );
     }
@@ -6802,4 +6805,453 @@ fn broadcast_theme_tokens_distinct_and_wcag_readable_dark_and_light() {
         dark_bc, light_bc,
         "color-broadcast must define distinct tuned values for dark and light themes"
     );
+}
+
+/// P14.10 Part A Finding #1: mixed Terminal + RDP splits and disconnected/dead
+/// terminal panes never receive broadcast keystrokes or `receives_broadcast`
+/// markings, and live status transitions update `PaneCell.receives_broadcast`
+/// in place via `set_row_data` without rebuilding `PaneSlot`s.
+fn broadcast_excludes_rdp_and_dead_panes_and_updates_status_in_place() {
+    use i_slint_backend_testing::ElementHandle;
+
+    let (h, _repo, provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1100.0, 720.0));
+    pump_ticks(2);
+
+    // Pane 0 = initial local terminal (session 0).
+    // Pane 1 = local terminal (session 1) with a test-controlled status cell.
+    let pane1_status =
+        std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_local(pane1_status.clone());
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    // Open an RDP tab (session 2, rdp_index 0) and join it into Tab 0 -> pane 2.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("bc-rdp.example".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret("secret".into());
+    h.ui.invoke_qc_connect();
+    provider.publish_rdp_frame(0, 800, 600);
+    pump_ticks(2);
+
+    let term_tab_id = h.ui.get_tabs().row_data(0).unwrap().id;
+    let rdp_tab_id = h.ui.get_tabs().row_data(1).unwrap().id;
+    h.ui.invoke_tab_move_into_split(rdp_tab_id, term_tab_id, 1);
+    pump_ticks(3);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(active_tab_pane_count(&h), 3);
+
+    let grid = fixture_grid(24, 80, 10);
+    provider.publish_terminal_grid(0, grid.clone());
+    provider.publish_terminal_grid(1, grid);
+    pump_ticks(2);
+
+    // Focus pane 0 so keyboard input is routed through pane 0's FocusScope.
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_focus_active_session();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_pane(), 0);
+
+    // Enable broadcast ("all panes"): live terminal panes 0 and 1 are marked,
+    // while RDP pane 2 MUST be excluded from both marks and key delivery.
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(1);
+    assert!(h.ui.get_broadcast_active());
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, true), (2, false)],
+        "RDP pane 2 must not be marked as receiving broadcast"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        2
+    );
+
+    let before_rdp_check: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "x".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "x".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        before_rdp_check[0] + 1
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_rdp_check[1] + 1
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        before_rdp_check[2],
+        "RDP pane 2 must never receive terminal broadcast keystrokes"
+    );
+
+    // Live transition of pane 1 to Disconnected must clear pane 1's broadcast
+    // mark and badge IN PLACE via `set_row_data` (keeping PaneSlot handles valid).
+    let slot_handles: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome").collect();
+    assert_eq!(slot_handles.len(), 3);
+
+    *pane1_status.lock().unwrap() = cm_core::SessionStatus::Disconnected;
+    pump_ticks(1);
+    assert!(
+        slot_handles.iter().all(ElementHandle::is_valid),
+        "live status transition to Disconnected must update PaneCell in place without rebuild"
+    );
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, true), (1, false), (2, false)],
+        "Disconnected terminal pane 1 must drop receives_broadcast immediately"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        1
+    );
+
+    // Keystrokes now reach ONLY live terminal pane 0.
+    let before_dead_check: Vec<usize> = (0..3)
+        .map(|i| provider.terminal_key_events_for(i).len())
+        .collect();
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "y".into() });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "y".into() });
+    assert_eq!(
+        provider.terminal_key_events_for(0).len(),
+        before_dead_check[0] + 1
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(1).len(),
+        before_dead_check[1],
+        "Disconnected pane 1 must not receive broadcast keystrokes"
+    );
+    assert_eq!(
+        provider.terminal_key_events_for(2).len(),
+        before_dead_check[2],
+        "RDP pane 2 must not receive broadcast keystrokes"
+    );
+
+    // Even if the user explicitly picks pane 1 (Disconnected) and pane 2 (RDP)
+    // in a custom broadcast target, neither may show `receives_broadcast` or
+    // receive keystrokes.
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 2").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    find_by_id(&h.ui, "AppWindow::apply-broadcast-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, false), (2, false)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        0
+    );
+
+    // Transitioning pane 1 back to Connected restores its broadcast mark in place.
+    *pane1_status.lock().unwrap() = cm_core::SessionStatus::Connected;
+    pump_ticks(1);
+    assert!(slot_handles.iter().all(ElementHandle::is_valid));
+    assert_eq!(
+        pane_cell_broadcast_flags(&h),
+        vec![(0, false), (1, true), (2, false)]
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").count(),
+        1
+    );
+}
+
+/// P14.10 Part A Finding #3: at compact `520x400` window sizes (both sidebar
+/// open and sidebar collapsed), split-pane headers keep `pane-broadcast-badge`
+/// visible and unclipped inside `chrome-body` / `PaneSlot` and preserve a
+/// strictly positive width for `pane-title`.
+fn broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400() {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(2);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h.ui.invoke_pane_focused(0);
+    h.ui.invoke_toggle_broadcast();
+    pump_ticks(2);
+
+    // 1. Sidebar open (default 252px): each HSplit pane is ultra-narrow (< 132px).
+    //    Inline split buttons hide (keeping `…` and `✕`), broadcast badge
+    //    collapses to the icon-only pill while keeping its accessible label,
+    //    and both `pane-title` and `pane-broadcast-badge` fit cleanly unclipped.
+    assert!(!h.ui.get_sidebar_collapsed());
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-split-right-btn").count(),
+        0,
+        "ultra-narrow (< 132px) split pane must hide inline split-right button"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-split-down-btn").count(),
+        0,
+        "ultra-narrow (< 132px) split pane must hide inline split-down button"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-actions-btn").count(),
+        1,
+        "focused ultra-narrow pane must retain pane-actions (`…`) button"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-label").count(),
+        0,
+        "compact header budget (< 112px) must collapse Broadcast text to icon-only pill"
+    );
+
+    let assert_compact_header_geometry = |context: &str, expected_panes: usize| {
+        let chromes: Vec<ElementHandle> =
+            ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome").collect();
+        let bodies: Vec<ElementHandle> =
+            ElementHandle::find_by_element_id(&h.ui, "PaneSlot::chrome-body").collect();
+        let titles: Vec<ElementHandle> =
+            ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-title").collect();
+        let badges: Vec<ElementHandle> =
+            ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-broadcast-badge").collect();
+        let close_btns: Vec<ElementHandle> =
+            ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-disconnect-btn").collect();
+        assert_eq!(
+            chromes.len(),
+            expected_panes,
+            "{context}: pane-chrome count"
+        );
+        assert_eq!(bodies.len(), expected_panes, "{context}: chrome-body count");
+        assert_eq!(titles.len(), expected_panes, "{context}: pane-title count");
+        assert_eq!(
+            badges.len(),
+            expected_panes,
+            "{context}: pane-broadcast-badge count"
+        );
+        assert_eq!(
+            close_btns.len(),
+            expected_panes,
+            "{context}: pane-disconnect-btn count"
+        );
+
+        for i in 0..expected_panes {
+            let chrome_pos = chromes[i].absolute_position();
+            let chrome_size = chromes[i].size();
+            let body_pos = bodies[i].absolute_position();
+            let body_size = bodies[i].size();
+            let title_pos = titles[i].absolute_position();
+            let title_size = titles[i].size();
+            let badge_pos = badges[i].absolute_position();
+            let badge_size = badges[i].size();
+            let close_pos = close_btns[i].absolute_position();
+
+            assert_eq!(
+                badges[i].accessible_role(),
+                Some(AccessibleRole::Text),
+                "{context} pane {i}: badge must preserve text accessible role"
+            );
+            assert_eq!(
+                badges[i].accessible_label().as_deref(),
+                Some("Broadcast"),
+                "{context} pane {i}: badge must preserve accessible-label even when icon-only"
+            );
+            assert!(
+                title_size.width > 0.0,
+                "{context} pane {i}: pane-title must keep strictly positive width (got {}, body_w={}, chrome_w={})",
+                title_size.width,
+                body_size.width,
+                chrome_size.width
+            );
+            assert!(
+                badge_size.width > 0.0 && badge_size.height > 0.0,
+                "{context} pane {i}: pane-broadcast-badge must have positive size"
+            );
+            assert!(
+                badge_pos.x >= body_pos.x - 0.5
+                    && badge_pos.x + badge_size.width <= body_pos.x + body_size.width + 0.5,
+                "{context} pane {i}: badge [{:.1}, {:.1}] must stay unclipped inside chrome-body [{:.1}, {:.1}]",
+                badge_pos.x,
+                badge_pos.x + badge_size.width,
+                body_pos.x,
+                body_pos.x + body_size.width
+            );
+            assert!(
+                badge_pos.x + badge_size.width <= chrome_pos.x + chrome_size.width + 0.5,
+                "{context} pane {i}: badge must stay inside PaneSlot chrome bounds"
+            );
+            assert!(
+                title_pos.x + title_size.width <= badge_pos.x + 0.5,
+                "{context} pane {i}: pane-title right ({:.1}) must stay left of badge ({:.1})",
+                title_pos.x + title_size.width,
+                badge_pos.x
+            );
+            assert!(
+                badge_pos.x + badge_size.width <= close_pos.x + 0.5,
+                "{context} pane {i}: badge right ({:.1}) must stay left of close button ({:.1})",
+                badge_pos.x + badge_size.width,
+                close_pos.x
+            );
+        }
+    };
+
+    assert_compact_header_geometry("520x400 sidebar-open 2-pane", 2);
+
+    // 2. Sidebar collapsed at 520x400 with 2-pane HSplit and 3-pane HSplit.
+    h.ui.set_sidebar_collapsed(true);
+    pump_ticks(2);
+    assert_compact_header_geometry("520x400 sidebar-collapsed 2-pane", 2);
+
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_compact_header_geometry("520x400 sidebar-collapsed 3-pane", 3);
+}
+
+/// P14.10 Part A Finding #4: opening a New/Home tab while broadcast has a
+/// custom/group target refreshes `broadcast-target-label` cleanly, and
+/// switching or closing tabs dismisses an open `broadcast-target` popup and
+/// clears `bc_draft` so stale pane indices can never mutate the new tab.
+fn broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft() {
+    let (h, _repo, _provider) = harness();
+    h.ui.show().expect("test AppWindow shows");
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1000.0, 680.0));
+    pump_ticks(2);
+
+    // Build a 3-pane Tab 0 with broadcast ON and a saved named group "ops" -> {0, 2}.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    h.ui.invoke_toggle_broadcast();
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 1").invoke_accessible_default_action();
+    find_descendant_by_label(&h.ui.root_element(), "Pane 3").invoke_accessible_default_action();
+    h.ui.set_broadcast_group_name_draft("ops".into());
+    h.ui.invoke_save_broadcast_group();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "group: ops");
+
+    // (a1) Opening a new tab while broadcast has a custom/group target must
+    //      refresh `broadcast-target-label` immediately to the new tab's default ("all panes")
+    //      and dismiss any open popup + draft.
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 1);
+    assert!(
+        !h.ui.get_broadcast_target_open(),
+        "opening a new tab must dismiss an open broadcast-target popup"
+    );
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "all panes",
+        "opening a new tab must refresh broadcast-target-label to the new tab's target"
+    );
+    // Split Tab 1 so it has 2 panes (both receiving under "all panes").
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    assert_eq!(pane_cell_broadcast_flags(&h), vec![(0, true), (1, true)]);
+
+    // Stale apply/save calls after dismissal must NOT mutate Tab 1.
+    h.ui.invoke_apply_broadcast_custom();
+    h.ui.set_broadcast_group_name_draft("stale".into());
+    h.ui.invoke_save_broadcast_group();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+    assert_eq!(pane_cell_broadcast_flags(&h), vec![(0, true), (1, true)]);
+
+    // (a2) Switch back to Tab 0 -> label restores "group: ops". Open popup on
+    //      Tab 0 (draft = {0, 2}), then open Home tab -> popup closes, draft clears,
+    //      and label updates to "all panes".
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "group: ops");
+
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+    h.ui.invoke_open_home_tab();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), 0, "Home tab pins at index 0");
+    assert!(
+        !h.ui.get_broadcast_target_open(),
+        "opening Home tab must dismiss an open broadcast-target popup"
+    );
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "all panes",
+        "opening Home tab must refresh broadcast-target-label"
+    );
+
+    // (b1) Switch to former Tab 0 (now index 1, 3 panes, "group: ops"), open
+    //      popup with draft {0, 2}, then switch to Tab 2 (2 panes, "all panes"):
+    //      popup must close, draft must clear, and Tab 2 must remain "all panes".
+    h.ui.invoke_request_tab_select(1);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "group: ops");
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+
+    h.ui.invoke_request_tab_select(2);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_broadcast_target_open(),
+        "switching tabs must dismiss an open broadcast-target popup"
+    );
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+    h.ui.invoke_apply_broadcast_custom();
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_broadcast_target_label().as_str(),
+        "all panes",
+        "stale apply after tab switch must not mutate the newly active tab"
+    );
+    assert_eq!(pane_cell_broadcast_flags(&h), vec![(0, true), (1, true)]);
+
+    // (b2) Switch back to Tab 1 (3 panes, "group: ops"), open popup (draft = {0, 2}),
+    //      then close Tab 1 -> popup must close, draft must clear, and surviving
+    //      Tab 2 (now index 1) must stay "all panes" with no stale draft leak.
+    h.ui.invoke_request_tab_select(1);
+    pump_ticks(1);
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    assert!(h.ui.get_broadcast_target_open());
+    h.ui.invoke_close_tab(1);
+    if h.ui.get_close_confirm_open() {
+        h.ui.invoke_close_confirm_accept();
+    }
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_broadcast_target_open(),
+        "closing active tab must dismiss an open broadcast-target popup"
+    );
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+    h.ui.invoke_apply_broadcast_custom();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_broadcast_target_label().as_str(), "all panes");
+
+    // Re-opening the popup on the remaining 2-pane tab must show fresh unchecked
+    // checkboxes (from BroadcastTarget::Visible), never Tab 1's stale {0, 2}.
+    let active_idx = h.ui.get_active_tab();
+    if active_idx == 0 {
+        // Landed on Home; switch to the remaining 2-pane tab at index 1.
+        h.ui.invoke_request_tab_select(1);
+        pump_ticks(1);
+    }
+    assert_eq!(active_tab_pane_count(&h), 2);
+    find_by_id(&h.ui, "AppWindow::bc-target-touch").invoke_accessible_default_action();
+    let checks: Vec<bool> = h.ui.get_broadcast_pane_checks().iter().collect();
+    assert_eq!(
+        checks,
+        vec![false, false],
+        "re-opening popup on another tab must never inherit stale bc_draft indices"
+    );
+    h.ui.invoke_close_broadcast_target();
 }

@@ -2231,6 +2231,39 @@ component PaneSlot inherits Rectangle {
     property <bool> action-hover-held: false;
     property <bool> show-chrome-actions: root.is-focused
         || root.action-hover-live || root.action-hover-held;
+    // Loop-free split-pane header width budget derived purely from `root.width`
+    // (never reading `chrome-body.width`) so narrow splits (e.g. 520x400) keep
+    // `pane-title` readable and `pane-broadcast-badge` unclipped.
+    property <bool> show-inline-split-actions: root.show-chrome-actions
+        && root.split-available
+        && root.width >= 132px;
+    property <int> chrome-action-count: 1
+        + (root.show-chrome-actions ? 1 : 0)
+        + (root.show-inline-split-actions ? 2 : 0);
+    property <length> chrome-action-strip-width:
+        root.chrome-action-count * Theme.icon-btn
+        + max(0, root.chrome-action-count - 1) * Theme.gap-hairline;
+    property <length> chrome-zoom-pill-width: root.is-zoomed
+        ? (64px + Theme.space-1)
+        : 0px;
+    property <length> chrome-body-budget: max(
+        0px,
+        root.width
+            - Theme.space-2
+            - Theme.space-1
+            - Theme.space-1
+            - root.chrome-zoom-pill-width
+            - root.chrome-action-strip-width
+    );
+    property <bool> show-broadcast-badge-label: root.chrome-body-budget >= 112px;
+    property <length> broadcast-badge-budget: root.receives-broadcast
+        ? (root.show-broadcast-badge-label ? 78px : 26px)
+        : 0px;
+    property <bool> show-chrome-kind: root.kind != ""
+        && (root.chrome-body-budget - root.broadcast-badge-budget) >= 140px;
+    property <bool> show-chrome-status-text: (root.status == "error" || root.status == "connecting")
+        && (root.chrome-body-budget - root.broadcast-badge-budget) >= 180px;
+    property <bool> chrome-compact-spacing: root.chrome-body-budget < 112px;
     property <bool> chrome-drag-pressed: false;
     property <bool> chrome-drag-started: false;
     property <bool> chrome-drag-cancelled: false;
@@ -2431,7 +2464,7 @@ component PaneSlot inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
-                    spacing: Theme.space-2;
+                    spacing: root.chrome-compact-spacing ? Theme.space-1 : Theme.space-2;
                     VerticalLayout {
                         alignment: center;
                         StatusDot { state: root.status; diameter: 6px; }
@@ -2445,26 +2478,27 @@ component PaneSlot inherits Rectangle {
                         vertical-alignment: center;
                         overflow: elide;
                         min-width: 0px;
+                        horizontal-stretch: (!root.show-chrome-kind && !root.show-chrome-status-text) ? 1 : 0;
                     }
-                    if root.status == "error" : Text {
+                    if root.show-chrome-status-text && root.status == "error" : Text {
                         text: "Connection failed";
                         color: Theme.color-error-foreground;
                         vertical-alignment: center;
                         font-size: Theme.font-xs;
                         font-family: Theme.font-family;
                     }
-                    if root.status == "connecting" : Text {
+                    if root.show-chrome-status-text && root.status == "connecting" : Text {
                         text: "Connecting…";
                         color: Theme.color-text-secondary;
                         vertical-alignment: center;
                         font-size: Theme.font-xs;
                         font-family: Theme.font-family;
                     }
-                    if root.kind != "" : VerticalLayout {
+                    if root.show-chrome-kind : VerticalLayout {
                         alignment: center;
                         KindTag { text: root.kind; }
                     }
-                    Rectangle {
+                    if root.show-chrome-kind || root.show-chrome-status-text : Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
                     }
@@ -2476,10 +2510,12 @@ component PaneSlot inherits Rectangle {
                             background: Theme.color-broadcast-subtle;
                             border-width: 1px;
                             border-color: Theme.color-broadcast-edge;
+                            accessible-role: text;
+                            accessible-label: "Broadcast";
                             HorizontalLayout {
-                                padding-left: Theme.space-1 + 2px;
-                                padding-right: Theme.space-1 + 2px;
-                                spacing: Theme.space-1;
+                                padding-left: root.show-broadcast-badge-label ? Theme.space-1 + 2px : Theme.space-1;
+                                padding-right: root.show-broadcast-badge-label ? Theme.space-1 + 2px : Theme.space-1;
+                                spacing: root.show-broadcast-badge-label ? Theme.space-1 : 0px;
                                 pane-broadcast-icon := Text {
                                     text: "\u{EAAD}";
                                     color: Theme.color-broadcast;
@@ -2487,7 +2523,7 @@ component PaneSlot inherits Rectangle {
                                     font-family: Theme.font-family-icons;
                                     vertical-alignment: center;
                                 }
-                                pane-broadcast-label := Text {
+                                if root.show-broadcast-badge-label : pane-broadcast-label := Text {
                                     text: "Broadcast";
                                     color: Theme.color-broadcast;
                                     font-size: Theme.font-xxs;
@@ -2541,11 +2577,13 @@ component PaneSlot inherits Rectangle {
             }
 
             // Adjacent, non-overlapping action-button strip. Split + "…" reveal
-            // on pane hover/focus; ✕ stays always visible.
+            // on pane hover/focus; ✕ stays always visible. Inline split buttons
+            // hide on ultra-narrow panes (< 132px) so `…` and `✕` remain reachable
+            // without crushing the header body.
             HorizontalLayout {
                 spacing: Theme.gap-hairline;
                 alignment: center;
-                if root.show-chrome-actions && root.split-available : VerticalLayout {
+                if root.show-inline-split-actions : VerticalLayout {
                     alignment: center;
                     pane-split-right-btn := IconButton {
                         glyph: "\u{EB56}";
@@ -2559,7 +2597,7 @@ component PaneSlot inherits Rectangle {
                         hover-changed(h) => { root.split-right-hover = h; }
                     }
                 }
-                if root.show-chrome-actions && root.split-available : VerticalLayout {
+                if root.show-inline-split-actions : VerticalLayout {
                     alignment: center;
                     pane-split-down-btn := IconButton {
                         glyph: "\u{EB57}";
